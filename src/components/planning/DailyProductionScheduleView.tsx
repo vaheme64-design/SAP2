@@ -42,7 +42,9 @@ interface DailyScheduleItem {
   status: 'IN_PROGRESS' | 'COMPLETED' | 'SCHEDULED';
 }
 
-export const DailyProductionScheduleView: React.FC = () => {
+export const DailyProductionScheduleView: React.FC<{ embedded?: boolean }> = ({
+  embedded = false,
+}) => {
   const { traceDocument } = useErpRouter();
   const [selectedHall, setSelectedHall] = useState<string>('ALL');
   const [selectedShift, setSelectedShift] = useState<string>('ALL');
@@ -275,7 +277,8 @@ export const DailyProductionScheduleView: React.FC = () => {
 
   return (
     <FioriDynamicPage
-      title="برنامه روزانه کارخانه به تفکیک سالن و دستور کار زنده (Live Daily Schedule)"
+      embedded={embedded}
+      title="برنامه روزانه کارخانه به تفکیک سالن و دستور کار زنده"
       subtitle="متصل به دستور کارهای فعال کارگاه (WIP Orders)، سالن‌های استقرار و آمار لحظه‌ای تولید سالم/ضایعات"
       status={
         <FioriObjectStatus

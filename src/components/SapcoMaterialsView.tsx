@@ -32,6 +32,15 @@ import { SearchableSelect } from './common/SearchableSelect';
 import { formatToJalali } from '../utils/jalali';
 import { useErpRouter } from '../context/RouterContext';
 import { InlinePageGuideButton } from './common/PageGuideSystem';
+import {
+  FioriDynamicPage,
+  FioriKpiStrip,
+  FioriDataTable,
+  FioriTableColumn,
+  FioriObjectStatus,
+  FioriMessageStrip,
+  FioriDialog,
+} from './fiori/ui';
 
 interface SapcoMaterialsViewProps {
   coils: SapcoCoilReceipt[];
@@ -39,6 +48,7 @@ interface SapcoMaterialsViewProps {
   onRefresh: () => Promise<void>;
   loading: boolean;
   onNavigateToDashboardOrder?: () => void;
+  embedded?: boolean;
 }
 
 const DEFAULT_HEAT_LINKS: Record<
@@ -95,6 +105,7 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
   parts,
   onRefresh,
   loading,
+  embedded = false,
 }) => {
   const { traceDocument } = useErpRouter();
   const [searchTerm, setSearchTerm] = useState('');
@@ -642,21 +653,183 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
     exportToCsv(`ردیابی_شماره_ذوب_و_بچ_کلاف_های_ساپکو_${Date.now()}`, headers, rows);
   };
 
-  return (
-    <div className="space-y-5 font-sans text-right" dir="rtl">
-      {/* Header */}
-      <div className="sap-card flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4">
+  const coilColumns: FioriTableColumn<SapcoCoilReceipt>[] = [
+    {
+      key: 'coilNumber',
+      header: 'شماره رسید و سریال کویل',
+      nowrap: true,
+      sortValue: c => c.coilNumber,
+      sortable: true,
+      render: coil => (
         <div>
-          <div className="flex items-center gap-2">
-            <Layers className="w-5 h-5 text-[#007cc0]" />
-            <h2 className="text-base font-bold text-[#333333]">
-              رهگیری کلاف‌های ساپکو، شماره ذوب (Heat No) و اتصال به بچ‌های تولید
-            </h2>
+          <button
+            type="button"
+            onClick={() => traceDocument(coil.coilNumber, 'COILS')}
+            className="sap-doc-link fiori-ltr-code font-mono font-bold"
+            title="رهگیری سریال کویل در موجودی رول‌ها"
+          >
+            {coil.coilNumber}
+          </button>
+          <div className="text-[11px] font-mono text-[var(--fiori-text-secondary)] mt-0.5">
+            رسید:{' '}
+            <button
+              type="button"
+              onClick={() => traceDocument(coil.receiptNumber, 'INVENTORY_LEDGER')}
+              className="sap-doc-link fiori-ltr-code"
+            >
+              {coil.receiptNumber}
+            </button>
           </div>
-          <p className="text-xs text-[#666666] mt-0.5">
-            ثبت شماره ذوب فولاد مبارکه، شماره بچ ورود کلاف و پیوند مستقیم ماده اولیه با بچ‌های ساخت (MO) در خط تولید
-          </p>
         </div>
+      ),
+    },
+    {
+      key: 'heatNumber',
+      header: 'شماره ذوب و بچ ورود',
+      nowrap: true,
+      sortValue: c => c.heatNumber || '',
+      sortable: true,
+      render: coil => (
+        <div>
+          <FioriObjectStatus
+            tone="critical"
+            size="sm"
+            ltrCode
+            label={`ذوب: ${coil.heatNumber || '—'}`}
+          />
+          <div className="text-[11px] font-mono text-[var(--fiori-text-secondary)] mt-0.5">
+            بچ ورود: <span className="fiori-ltr-code">{coil.batchNumber || '—'}</span>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'specs',
+      header: 'مشخصات ورق و گرید',
+      sortValue: c => c.partName,
+      sortable: true,
+      render: coil => (
+        <div>
+          <div className="font-semibold text-[var(--fiori-text-primary)]">{coil.partName}</div>
+          <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 font-mono">
+            گرید <span className="fiori-ltr-code">{coil.materialGrade}</span> · ضخامت{' '}
+            {toPersianDigits(coil.thicknessMm)} × عرض {toPersianDigits(coil.widthMm)} mm
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'weights',
+      header: 'وزن دریافتی / مانده',
+      nowrap: true,
+      isMono: true,
+      sortValue: c => Math.max(0, c.receivedWeightKg - c.consumedWeightKg),
+      sortable: true,
+      render: coil => {
+        const rem = Math.max(0, coil.receivedWeightKg - coil.consumedWeightKg);
+        const remPercent = Math.round((rem / Math.max(1, coil.receivedWeightKg)) * 100);
+        return (
+          <div>
+            <div className="font-semibold text-[var(--fiori-positive)]">
+              مانده: {formatWeightKg(rem)} ({toPersianDigits(remPercent)}٪)
+            </div>
+            <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
+              ورودی اولیه: {formatWeightKg(coil.receivedWeightKg)}
+            </div>
+          </div>
+        );
+      },
+    },
+    {
+      key: 'linkedBatches',
+      header: 'بچ‌های تولید متصل (دستور ساخت)',
+      render: coil => {
+        const linkedBatches = coil.linkedProductionBatches || [];
+        if (linkedBatches.length === 0) {
+          return (
+            <span className="text-[var(--fiori-text-muted)] text-[11px]">
+              هنوز به بچ تولید متصل نشده
+            </span>
+          );
+        }
+        return (
+          <div className="flex flex-wrap gap-1.5">
+            {linkedBatches.map(b => (
+              <span
+                key={b.batchCode + b.moCode}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] text-[var(--fiori-text-primary)] text-[11px]"
+              >
+                <span className="fiori-ltr-code font-mono font-semibold text-[var(--fiori-text-primary)]">
+                  {b.batchCode}
+                </span>
+                <span className="text-[var(--fiori-text-muted)]">|</span>
+                <button
+                  type="button"
+                  onClick={() => traceDocument(b.moCode, 'WIP_TRACEABILITY')}
+                  className="sap-doc-link fiori-ltr-code font-mono font-semibold"
+                  title="رهگیری دستور ساخت در جریان تولید (WIP)"
+                >
+                  {b.moCode}
+                </button>
+                <span className="text-[var(--fiori-text-secondary)]">({b.partName})</span>
+              </span>
+            ))}
+          </div>
+        );
+      },
+    },
+    {
+      key: 'actions',
+      header: 'ردیابی و اتصال به تولید',
+      align: 'left',
+      nowrap: true,
+      render: coil => (
+        <div className="inline-flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setLinkingCoil(coil);
+              const defaultMo =
+                activeManufacturingOrders[0]?.orderCode || 'MO-1404-2001';
+              setSelectedMoForLink(defaultMo);
+              setLinkProductionBatchCode(
+                `BCH-PRD-${defaultMo.replace('MO-', '')}`
+              );
+              setLinkAllocatedKg('2500');
+            }}
+            className="sap-btn-emphasized px-2.5 py-1 text-xs cursor-pointer inline-flex items-center gap-1"
+          >
+            <Link2 className="w-3.5 h-3.5" />
+            <span>اتصال به بچ تولید</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTraceabilityCoil(coil)}
+            className="sap-btn-standard px-2.5 py-1 text-xs cursor-pointer inline-flex items-center gap-1"
+          >
+            <Compass className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+            <span>شجره‌نامه ذوب</span>
+          </button>
+        </div>
+      ),
+    },
+  ];
+
+  return (
+    <FioriDynamicPage
+      embedded={embedded}
+      title="رهگیری کلاف‌های ساپکو، شماره ذوب و اتصال به بچ‌های تولید"
+      subtitle="ثبت شماره ذوب فولاد مبارکه، شماره بچ ورود کلاف و پیوند مستقیم ماده اولیه با بچ‌های ساخت (MO) در خط تولید"
+      status={
+        <FioriObjectStatus
+          tone="brand"
+          size="sm"
+          label={`${toPersianDigits(enrichedCoils.length)} کلاف فعال`}
+        />
+      }
+      collapsibleFilters={false}
+      headerActions={
         <div className="flex items-center gap-2 flex-wrap">
           <InlinePageGuideButton
             routeContext={{ tab: 'sapco' }}
@@ -665,9 +838,9 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
           <button
             type="button"
             onClick={handleExport}
-            className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+            className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
           >
-            <Download className="w-3.5 h-3.5 text-[#007cc0]" />
+            <Download className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
             <span>خروجی اکسل ردیابی ذوب</span>
           </button>
           <button
@@ -680,604 +853,437 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
               if (rawParts[0] && !selectedPartId) setSelectedPartId(rawParts[0].id);
               setShowModal(true);
             }}
-            className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
+            className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer whitespace-nowrap"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>ثبت رسید کلاف و شماره ذوب</span>
           </button>
         </div>
-      </div>
+      }
+      kpiStrip={
+        <FioriKpiStrip
+          columns={4}
+          items={[
+            {
+              id: 'coils-count',
+              label: 'کلاف‌های دارای شناسنامه ذوب',
+              value: toPersianDigits(enrichedCoils.length),
+              unit: 'رول ورق',
+              tone: 'brand',
+              icon: <Tag className="w-4 h-4" />,
+            },
+            {
+              id: 'total-received',
+              label: 'مجموع وزن ورودی ساپکو',
+              value: formatWeightKg(totalReceivedKg),
+              tone: 'neutral',
+              icon: <Scale className="w-4 h-4" />,
+            },
+            {
+              id: 'remaining-kg',
+              label: 'مانده خالص در انبار ورق',
+              value: formatWeightKg(remainingKg),
+              tone: 'positive',
+              icon: <CheckCircle2 className="w-4 h-4" />,
+            },
+            {
+              id: 'linked-batches',
+              label: 'بچ‌های تولید متصل به شماره ذوب',
+              value: toPersianDigits(totalLinkedBatchesCount),
+              unit: 'بچ ساخت (MO)',
+              tone: 'brand',
+              icon: <GitBranch className="w-4 h-4" />,
+            },
+          ]}
+        />
+      }
+      filterBar={
+        <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center justify-between">
+          <div className="relative w-full sm:w-96">
+            <Search className="w-4 h-4 absolute right-3 top-2 text-[var(--fiori-text-secondary)] pointer-events-none" />
+            <input
+              type="text"
+              placeholder="جستجوی شماره ذوب (HT-...)، بچ کلاف، سریال کویل یا دستور تولید (MO)..."
+              value={searchTerm}
+              onChange={e => setSearchTerm(e.target.value)}
+              className="fiori-input w-full pr-9 pl-3 py-1.5"
+            />
+          </div>
 
+          <div className="flex items-center gap-1.5 overflow-x-auto w-full sm:w-auto pb-0.5 sm:pb-0">
+            {['ALL', 'DC04', 'DC01A', 'ST14', 'DX51D', 'ST37'].map(grade => (
+              <button
+                key={grade}
+                type="button"
+                onClick={() => setGradeFilter(grade)}
+                className={`px-3 py-1 rounded-[var(--fiori-radius-sm)] text-xs font-medium transition-colors cursor-pointer shrink-0 border whitespace-nowrap ${
+                  gradeFilter === grade
+                    ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
+                    : 'bg-[var(--fiori-bg-surface)] hover:bg-[var(--fiori-bg-hover)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)]'
+                }`}
+              >
+                {grade === 'ALL' ? 'همه گریدها' : `گرید ${grade}`}
+              </button>
+            ))}
+          </div>
+        </div>
+      }
+    >
       {/* Toast Feedback */}
       {toastNotice && (
-        <div className="p-3 rounded-sm bg-[#eefaf2] border border-[#b6e4c8] text-[#107e3e] text-xs flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-[#107e3e] shrink-0" />
-            <div>
-              <span className="font-bold">{toastNotice.title}: </span>
-              <span>{toastNotice.detail}</span>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setToastNotice(null)}
-            className="sap-btn-standard px-2.5 py-1 text-xs cursor-pointer"
-          >
-            بستن
-          </button>
-        </div>
+        <FioriMessageStrip
+          tone="success"
+          title={toastNotice.title}
+          onClose={() => setToastNotice(null)}
+        >
+          {toastNotice.detail}
+        </FioriMessageStrip>
       )}
 
-      {/* Minimal Summary Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-        <div className="sap-card p-3.5">
-          <div className="flex items-center justify-between text-[#666666]">
-            <span>کلاف‌های دارای شناسنامه ذوب</span>
-            <Tag className="w-3.5 h-3.5 text-[#007cc0]" />
-          </div>
-          <div className="text-lg font-bold text-[#333333] font-mono mt-1 tabular-nums">
-            {toPersianDigits(enrichedCoils.length)} رول ورق
-          </div>
-        </div>
-
-        <div className="sap-card p-3.5">
-          <div className="flex items-center justify-between text-[#666666]">
-            <span>مجموع وزن ورودی ساپکو</span>
-            <Scale className="w-3.5 h-3.5 text-[#007cc0]" />
-          </div>
-          <div className="text-lg font-bold text-[#333333] font-mono mt-1 tabular-nums">
-            {formatWeightKg(totalReceivedKg)}
-          </div>
-        </div>
-
-        <div className="sap-card p-3.5">
-          <div className="flex items-center justify-between text-[#666666]">
-            <span>مانده خالص در انبار ورق</span>
-            <CheckCircle2 className="w-3.5 h-3.5 text-[#107e3e]" />
-          </div>
-          <div className="text-lg font-bold text-[#107e3e] font-mono mt-1 tabular-nums">
-            {formatWeightKg(remainingKg)}
-          </div>
-        </div>
-
-        <div className="sap-card p-3.5">
-          <div className="flex items-center justify-between text-[#666666]">
-            <span>بچ‌های تولید متصل به شماره ذوب</span>
-            <GitBranch className="w-3.5 h-3.5 text-[#007cc0]" />
-          </div>
-          <div className="text-lg font-bold text-[#007cc0] font-mono mt-1 tabular-nums">
-            {toPersianDigits(totalLinkedBatchesCount)} بچ ساخت (MO)
-          </div>
-        </div>
-      </div>
-
-      {/* Filter and Search Bar */}
-      <div className="sap-card flex flex-col sm:flex-row gap-3 items-center justify-between p-3">
-        <div className="relative w-full sm:w-96">
-          <Search className="w-4 h-4 absolute right-3 top-2 text-[#666666]" />
-          <input
-            type="text"
-            placeholder="جستجوی شماره ذوب (HT-...)، بچ کلاف، سریال کویل یا دستور تولید (MO)..."
-            value={searchTerm}
-            onChange={e => setSearchTerm(e.target.value)}
-            className="w-full bg-[#ffffff] border border-[#d9d9d9] rounded-sm pr-9 pl-3 py-1.5 text-xs text-[#333333] placeholder-[#666666] focus:outline-none focus:border-[#007cc0] transition-colors"
-          />
-        </div>
-
-        <div className="flex items-center gap-1.5 overflow-x-auto w-full sm:w-auto">
-          {['ALL', 'DC04', 'DC01A', 'ST14', 'DX51D', 'ST37'].map(grade => (
-            <button
-              key={grade}
-              type="button"
-              onClick={() => setGradeFilter(grade)}
-              className={`px-3 py-1 rounded-sm text-xs font-semibold transition-colors cursor-pointer shrink-0 border ${
-                gradeFilter === grade
-                  ? 'bg-[#007cc0] text-white border-[#007cc0]'
-                  : 'bg-white hover:bg-[#e5f3fa] text-[#333333] border-[#d9d9d9]'
-              }`}
-            >
-              {grade === 'ALL' ? 'همه گریدها' : `گرید ${grade}`}
-            </button>
-          ))}
-        </div>
-      </div>
-
       {/* Coils & Heat/Batch Traceability Table */}
-      <div className="sap-card overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="sap-table-compact w-full text-right text-xs">
-            <thead className="bg-[#ffffff] text-[#333333] border-b border-[#d9d9d9] font-semibold">
-              <tr>
-                <th>شماره رسید و سریال کویل</th>
-                <th>شماره ذوب (Heat No) و بچ ورود</th>
-                <th>مشخصات ورق و گرید</th>
-                <th>وزن دریافتی / مانده</th>
-                <th>بچ‌های تولید متصل (Production Batches)</th>
-                <th className="text-left">ردیابی و اتصال به تولید</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#e8e8e8] text-[#333333]">
-              {filteredCoils.map(coil => {
-                const rem = Math.max(0, coil.receivedWeightKg - coil.consumedWeightKg);
-                const remPercent = Math.round(
-                  (rem / Math.max(1, coil.receivedWeightKg)) * 100
-                );
-                const linkedBatches = coil.linkedProductionBatches || [];
-
-                return (
-                  <tr key={coil.id} className="hover:bg-[#e5f3fa]/55 transition-colors">
-                    <td className="whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => traceDocument(coil.coilNumber, 'COILS')}
-                        className="sap-doc-link font-mono font-bold"
-                        title="رهگیری سریال کویل در موجودی رول‌ها"
-                      >
-                        {coil.coilNumber}
-                      </button>
-                      <div className="text-[11px] font-mono text-[#666666] mt-0.5">
-                        رسید:{' '}
-                        <button
-                          type="button"
-                          onClick={() => traceDocument(coil.receiptNumber, 'INVENTORY_LEDGER')}
-                          className="sap-doc-link"
-                        >
-                          {coil.receiptNumber}
-                        </button>
-                      </div>
-                    </td>
-
-                    <td className="whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm bg-[#fff7eb] text-[#e9730c] border border-[#f5d29c] font-mono font-bold text-[11px]">
-                        <span>ذوب: {coil.heatNumber || '—'}</span>
-                      </div>
-                      <div className="text-[11px] font-mono text-[#666666] mt-0.5">
-                        بچ ورود: {coil.batchNumber || '—'}
-                      </div>
-                    </td>
-
-                    <td>
-                      <div className="font-bold text-[#333333]">{coil.partName}</div>
-                      <div className="text-[11px] text-[#666666] mt-0.5 font-mono">
-                        گرید {coil.materialGrade} · ضخامت {toPersianDigits(coil.thicknessMm)} × عرض{' '}
-                        {toPersianDigits(coil.widthMm)} mm
-                      </div>
-                    </td>
-
-                    <td className="whitespace-nowrap font-mono">
-                      <div className="font-bold text-[#107e3e]">
-                        مانده: {formatWeightKg(rem)} ({toPersianDigits(remPercent)}٪)
-                      </div>
-                      <div className="text-[11px] text-[#666666] mt-0.5">
-                        ورودی اولیه: {formatWeightKg(coil.receivedWeightKg)}
-                      </div>
-                    </td>
-
-                    <td>
-                      {linkedBatches.length === 0 ? (
-                        <span className="text-[#666666] text-[11px]">
-                          هنوز به بچ تولید متصل نشده
-                        </span>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {linkedBatches.map(b => (
-                            <span
-                              key={b.batchCode + b.moCode}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm bg-[#f0f0f0] border border-[#d9d9d9] text-[#333333] text-[11px]"
-                            >
-                              <span className="font-mono font-bold text-[#333333]">
-                                {b.batchCode}
-                              </span>
-                              <span className="text-[#666666]">|</span>
-                              <button
-                                type="button"
-                                onClick={() => traceDocument(b.moCode, 'WIP_TRACEABILITY')}
-                                className="sap-doc-link font-mono font-semibold"
-                                title="رهگیری دستور ساخت در جریان تولید (WIP)"
-                              >
-                                {b.moCode}
-                              </button>
-                              <span className="text-[#666666]">({b.partName})</span>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </td>
-
-                    <td className="text-left whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setLinkingCoil(coil);
-                            const defaultMo =
-                              activeManufacturingOrders[0]?.orderCode || 'MO-1404-2001';
-                            setSelectedMoForLink(defaultMo);
-                            setLinkProductionBatchCode(
-                              `BCH-PRD-${defaultMo.replace('MO-', '')}`
-                            );
-                            setLinkAllocatedKg('2500');
-                          }}
-                          className="sap-btn-emphasized px-2.5 py-1 text-xs cursor-pointer flex items-center gap-1"
-                        >
-                          <Link2 className="w-3.5 h-3.5" />
-                          <span>اتصال به بچ تولید</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setTraceabilityCoil(coil)}
-                          className="sap-btn-standard px-2.5 py-1 text-xs cursor-pointer flex items-center gap-1"
-                        >
-                          <Compass className="w-3.5 h-3.5 text-[#007cc0]" />
-                          <span>شجره‌نامه ذوب</span>
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <FioriDataTable<SapcoCoilReceipt>
+        data={filteredCoils}
+        rowKey={c => c.id}
+        columns={coilColumns}
+        compact
+      />
 
       {/* ==================================================================== */}
       {/* MODAL 1: NEW SAPCO COIL RECEIPT WITH HEAT & BATCH TRACKING           */}
       {/* ==================================================================== */}
-      {showModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#333333]/40 backdrop-blur-xs overflow-y-auto">
-          <div className="bg-white border border-[#d9d9d9] rounded-sm w-full max-w-xl p-5 space-y-4 shadow-xl my-8">
-            <div className="flex items-center justify-between border-b border-[#e8e8e8] pb-3">
-              <div>
-                <h3 className="text-sm font-bold text-[#333333]">
-                  ثبت رسید ورود کلاف ساپکو با شماره ذوب (Heat No) و بچ تولید
-                </h3>
-                <p className="text-[11px] text-[#666666] mt-0.5">
-                  اطلاعات ذوب و بچ کلاف مستقیماً در کاردکس انبار و شناسنامه بچ‌های تولید ثبت می‌شود.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowModal(false)}
-                className="text-[#666666] hover:text-[#333333] text-sm cursor-pointer"
-              >
-                ✕
-              </button>
+      <FioriDialog
+        isOpen={showModal}
+        onClose={() => setShowModal(false)}
+        title="ثبت رسید ورود کلاف ساپکو با شماره ذوب و بچ تولید"
+        subtitle="اطلاعات ذوب و بچ کلاف مستقیماً در کاردکس انبار و شناسنامه بچ‌های تولید ثبت می‌شود."
+        icon={<Layers className="w-4 h-4" />}
+        tone="brand"
+        size="lg"
+        disableClose={submitting}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setShowModal(false)}
+              disabled={submitting}
+              className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="sapco-create-coil-form"
+              disabled={submitting}
+              className="sap-btn-emphasized px-5 py-1.5 text-xs disabled:opacity-50 cursor-pointer"
+            >
+              {submitting ? 'در حال ثبت...' : 'ثبت رسید کلاف و شناسنامه ذوب'}
+            </button>
+          </>
+        }
+      >
+        {errorMsg && (
+          <FioriMessageStrip tone="error" compact>
+            {errorMsg}
+          </FioriMessageStrip>
+        )}
+
+        <form id="sapco-create-coil-form" onSubmit={handleCreateCoil} className="space-y-3.5 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+                شماره رسید حواله ساپکو <span className="text-[var(--fiori-negative)]">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="مثال: SAP-RC-98520"
+                value={receiptNumber}
+                onChange={e => setReceiptNumber(e.target.value)}
+                className="fiori-input w-full px-3 py-1.5 font-mono fiori-ltr-code"
+              />
             </div>
+            <div>
+              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+                شماره سریال کویل فولاد مبارکه <span className="text-[var(--fiori-negative)]">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="مثال: MOB-2025-DC04-912"
+                value={coilNumber}
+                onChange={e => setCoilNumber(e.target.value)}
+                className="fiori-input w-full px-3 py-1.5 font-mono fiori-ltr-code"
+              />
+            </div>
+          </div>
 
-            {errorMsg && (
-              <div className="p-3 bg-[#fff2f2] border border-[#f5bcbc] text-[#bb0000] text-xs rounded-sm">
-                {errorMsg}
-              </div>
-            )}
+          {/* Heat Number & Batch Number Row */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-critical-bg)] border border-[var(--fiori-critical-border)]">
+            <div>
+              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+                شماره ذوب فولاد (Heat Number) <span className="text-[var(--fiori-negative)]">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="مثال: HT-99412-MOB"
+                value={heatNumber}
+                onChange={e => setHeatNumber(e.target.value)}
+                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold fiori-ltr-code"
+              />
+            </div>
+            <div>
+              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+                شماره بچ محموله ورودی (Batch No) <span className="text-[var(--fiori-negative)]">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="مثال: BCH-SAP-1404-105"
+                value={batchNumber}
+                onChange={e => setBatchNumber(e.target.value)}
+                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold fiori-ltr-code"
+              />
+            </div>
+          </div>
 
-            <form onSubmit={handleCreateCoil} className="space-y-3.5 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[#333333] font-semibold mb-1">
-                    شماره رسید حواله ساپکو *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="مثال: SAP-RC-98520"
-                    value={receiptNumber}
-                    onChange={e => setReceiptNumber(e.target.value)}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-3 py-1.5 font-mono text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[#333333] font-semibold mb-1">
-                    شماره سریال کویل فولاد مبارکه *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="مثال: MOB-2025-DC04-912"
-                    value={coilNumber}
-                    onChange={e => setCoilNumber(e.target.value)}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-3 py-1.5 font-mono text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                  />
-                </div>
-              </div>
+          <div>
+            <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+              ماده اولیه مرتبط در کاتالوگ (متصل به اطلاعات پایه) <span className="text-[var(--fiori-negative)]">*</span>
+            </label>
+            <SearchableSelect
+              value={selectedPartId}
+              onChange={val => setSelectedPartId(val)}
+              placeholder="-- جستجو و انتخاب ورق / ماده اولیه --"
+              searchPlaceholder="جستجو با کد یا عنوان کالا..."
+              options={rawParts.map(p => ({
+                value: p.id,
+                label: p.name,
+                sublabel: `${p.code} • ${p.unit || 'کیلوگرم'}`,
+                badge: 'ماده اولیه',
+              }))}
+              required
+            />
+          </div>
 
-              {/* Heat Number & Batch Number Row */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-sm bg-[#fff7eb] border border-[#f5d29c]">
-                <div>
-                  <label className="block text-[#333333] font-bold mb-1">
-                    شماره ذوب فولاد (Heat Number) *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="مثال: HT-99412-MOB"
-                    value={heatNumber}
-                    onChange={e => setHeatNumber(e.target.value)}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-3 py-1.5 font-mono font-bold text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[#333333] font-bold mb-1">
-                    شماره بچ محموله ورودی (Batch No) *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="مثال: BCH-SAP-1404-105"
-                    value={batchNumber}
-                    onChange={e => setBatchNumber(e.target.value)}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-3 py-1.5 font-mono font-bold text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[#333333] font-semibold mb-1">
-                  ماده اولیه مرتبط در کاتالوگ (متصل به اطلاعات پایه) *
-                </label>
-                <SearchableSelect
-                  value={selectedPartId}
-                  onChange={val => setSelectedPartId(val)}
-                  placeholder="-- جستجو و انتخاب ورق / ماده اولیه --"
-                  searchPlaceholder="جستجو با کد یا عنوان کالا..."
-                  options={rawParts.map(p => ({
-                    value: p.id,
-                    label: p.name,
-                    sublabel: `${p.code} • ${p.unit || 'کیلوگرم'}`,
-                    badge: 'ماده اولیه',
-                  }))}
-                  required
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[#333333] font-semibold">گرید آلیاژ</label>
-                    <button
-                      type="button"
-                      onClick={() => setIsGradeModalOpen(true)}
-                      className="text-[10px] text-[#007cc0] hover:text-[#006299] font-semibold cursor-pointer"
-                    >
-                      + گرید جدید
-                    </button>
-                  </div>
-                  <select
-                    value={materialGrade}
-                    onChange={e => setMaterialGrade(e.target.value)}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-2.5 py-1.5 font-mono font-semibold text-[#333333] cursor-pointer focus:border-[#007cc0] focus:outline-none"
-                  >
-                    {materialGradesList.map(g => (
-                      <option key={g.code} value={g.code}>
-                        {g.code} — {g.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[#333333] font-semibold mb-1">ضخامت (mm)</label>
-                  <input
-                    type="number"
-                    step="0.05"
-                    min={0.1}
-                    value={thicknessMm}
-                    onChange={e => setThicknessMm(Number(e.target.value))}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-3 py-1.5 font-mono text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[#333333] font-semibold mb-1">عرض کویل (mm)</label>
-                  <input
-                    type="number"
-                    min={100}
-                    value={widthMm}
-                    onChange={e => setWidthMm(Number(e.target.value))}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-3 py-1.5 font-mono text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[#333333] font-semibold mb-1">
-                    وزن دریافتی کلاف (کیلوگرم) *
-                  </label>
-                  <input
-                    type="number"
-                    required
-                    min={100}
-                    value={receivedWeightKg}
-                    onChange={e => setReceivedWeightKg(Number(e.target.value))}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-3 py-1.5 font-mono font-bold text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[#333333] font-semibold mb-1">
-                    اتصال مستقیم به دستور تولید فعال (اختیاری):
-                  </label>
-                  <select
-                    value={initialLinkedMoCode}
-                    onChange={e => setInitialLinkedMoCode(e.target.value)}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-3 py-1.5 text-[#333333] cursor-pointer focus:border-[#007cc0] focus:outline-none"
-                  >
-                    <option value="">-- بدون تخصیص اولیه (مانده آزاد در انبار) --</option>
-                    {activeManufacturingOrders.map((mo: any) => (
-                      <option key={mo.orderCode} value={mo.orderCode}>
-                        {mo.orderCode} — {mo.partName} ({formatNumber(mo.orderQty)} عدد)
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#e8e8e8]">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[var(--fiori-text-primary)] font-semibold">گرید آلیاژ</label>
                 <button
                   type="button"
-                  onClick={() => setShowModal(false)}
-                  className="sap-btn-standard px-4 py-1.5 cursor-pointer"
+                  onClick={() => setIsGradeModalOpen(true)}
+                  className="text-[10px] text-[var(--fiori-brand)] hover:text-[var(--fiori-brand-hover)] font-semibold cursor-pointer"
                 >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="sap-btn-emphasized px-5 py-1.5 disabled:opacity-50 cursor-pointer"
-                >
-                  {submitting ? 'در حال ثبت...' : 'ثبت رسید کلاف و شناسنامه ذوب'}
+                  + گرید جدید
                 </button>
               </div>
-            </form>
+              <select
+                value={materialGrade}
+                onChange={e => setMaterialGrade(e.target.value)}
+                className="fiori-input w-full px-2.5 py-1.5 font-mono font-semibold cursor-pointer"
+              >
+                {materialGradesList.map(g => (
+                  <option key={g.code} value={g.code}>
+                    {g.code} — {g.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">ضخامت (mm)</label>
+              <input
+                type="number"
+                step="0.05"
+                min={0.1}
+                value={thicknessMm}
+                onChange={e => setThicknessMm(Number(e.target.value))}
+                className="fiori-input w-full px-3 py-1.5 font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">عرض کویل (mm)</label>
+              <input
+                type="number"
+                min={100}
+                value={widthMm}
+                onChange={e => setWidthMm(Number(e.target.value))}
+                className="fiori-input w-full px-3 py-1.5 font-mono"
+              />
+            </div>
           </div>
-        </div>
-      )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+                وزن دریافتی کلاف (کیلوگرم) <span className="text-[var(--fiori-negative)]">*</span>
+              </label>
+              <input
+                type="number"
+                required
+                min={100}
+                value={receivedWeightKg}
+                onChange={e => setReceivedWeightKg(Number(e.target.value))}
+                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold"
+              />
+            </div>
+            <div>
+              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+                اتصال مستقیم به دستور تولید فعال (اختیاری):
+              </label>
+              <select
+                value={initialLinkedMoCode}
+                onChange={e => setInitialLinkedMoCode(e.target.value)}
+                className="fiori-input w-full px-3 py-1.5 cursor-pointer"
+              >
+                <option value="">-- بدون تخصیص اولیه (مانده آزاد در انبار) --</option>
+                {activeManufacturingOrders.map((mo: any) => (
+                  <option key={mo.orderCode} value={mo.orderCode}>
+                    {mo.orderCode} — {mo.partName} ({formatNumber(mo.orderQty)} عدد)
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </form>
+      </FioriDialog>
 
       {/* ==================================================================== */}
       {/* MODAL 2: LINK COIL HEAT NUMBER DIRECTLY TO A PRODUCTION BATCH (MO)   */}
       {/* ==================================================================== */}
-      {linkingCoil && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#333333]/40 backdrop-blur-xs">
-          <div className="bg-white border border-[#d9d9d9] rounded-sm w-full max-w-md p-5 space-y-4 shadow-xl text-xs">
-            <div className="flex items-center justify-between border-b border-[#e8e8e8] pb-3">
-              <div>
-                <h3 className="text-sm font-bold text-[#333333]">
-                  اتصال شماره ذوب کلاف به بچ تولید (Production Batch)
-                </h3>
-                <p className="text-[11px] text-[#666666] mt-0.5">
-                  کلاف {linkingCoil.coilNumber} · شماره ذوب:{' '}
-                  <strong className="font-mono text-[#333333]">
-                    {linkingCoil.heatNumber}
-                  </strong>
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLinkingCoil(null)}
-                className="text-[#666666] hover:text-[#333333] text-sm cursor-pointer"
+      <FioriDialog
+        isOpen={Boolean(linkingCoil)}
+        onClose={() => setLinkingCoil(null)}
+        title="اتصال شماره ذوب کلاف به بچ تولید"
+        subtitle={
+          linkingCoil ? (
+            <>
+              کلاف <span className="fiori-ltr-code font-mono">{linkingCoil.coilNumber}</span> · شماره ذوب:{' '}
+              <strong className="fiori-ltr-code font-mono text-[var(--fiori-text-primary)]">
+                {linkingCoil.heatNumber}
+              </strong>
+            </>
+          ) : undefined
+        }
+        icon={<Link2 className="w-4 h-4" />}
+        tone="brand"
+        size="sm"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setLinkingCoil(null)}
+              className="sap-btn-standard px-3.5 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="sapco-link-batch-form"
+              className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer"
+            >
+              ثبت اتصال ذوب به بچ تولید
+            </button>
+          </>
+        }
+      >
+        {linkingCoil && (
+          <form id="sapco-link-batch-form" onSubmit={handleSaveProductionBatchLink} className="space-y-3.5 text-xs">
+            <div>
+              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                انتخاب دستور تولید (MO) در جریان کارگاه:
+              </label>
+              <select
+                value={selectedMoForLink}
+                onChange={e => {
+                  const moCode = e.target.value;
+                  setSelectedMoForLink(moCode);
+                  setLinkProductionBatchCode(`BCH-PRD-${moCode.replace('MO-', '')}`);
+                }}
+                className="fiori-input w-full px-3 py-1.5 font-semibold cursor-pointer"
               >
-                ✕
-              </button>
+                {activeManufacturingOrders.map((mo: any) => (
+                  <option key={mo.orderCode} value={mo.orderCode}>
+                    {mo.orderCode} — {mo.partName} ({formatNumber(mo.orderQty)} عدد)
+                  </option>
+                ))}
+              </select>
             </div>
 
-            <form onSubmit={handleSaveProductionBatchLink} className="space-y-3.5">
-              <div>
-                <label className="block font-semibold text-[#333333] mb-1">
-                  انتخاب دستور تولید (MO) در جریان کارگاه:
-                </label>
-                <select
-                  value={selectedMoForLink}
-                  onChange={e => {
-                    const moCode = e.target.value;
-                    setSelectedMoForLink(moCode);
-                    setLinkProductionBatchCode(`BCH-PRD-${moCode.replace('MO-', '')}`);
-                  }}
-                  className="w-full px-3 py-1.5 rounded-sm bg-white border border-[#d9d9d9] font-semibold text-[#333333] cursor-pointer focus:border-[#007cc0] focus:outline-none"
-                >
-                  {activeManufacturingOrders.map((mo: any) => (
-                    <option key={mo.orderCode} value={mo.orderCode}>
-                      {mo.orderCode} — {mo.partName} ({formatNumber(mo.orderQty)} عدد)
-                    </option>
-                  ))}
-                </select>
-              </div>
+            <div>
+              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                شماره بچ تولیدی اختصاص‌یافته:
+              </label>
+              <input
+                type="text"
+                required
+                value={linkProductionBatchCode}
+                onChange={e => setLinkProductionBatchCode(e.target.value)}
+                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold fiori-ltr-code"
+              />
+            </div>
 
-              <div>
-                <label className="block font-semibold text-[#333333] mb-1">
-                  شماره بچ تولیدی اختصاص‌یافته (Production Batch Code):
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={linkProductionBatchCode}
-                  onChange={e => setLinkProductionBatchCode(e.target.value)}
-                  className="w-full px-3 py-1.5 rounded-sm bg-white border border-[#d9d9d9] font-mono font-bold text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block font-semibold text-[#333333] mb-1">
-                  وزن ورق تخصیص‌یافته از این ذوب به بچ تولید (کیلوگرم):
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={Math.max(1, linkingCoil.receivedWeightKg - linkingCoil.consumedWeightKg)}
-                  required
-                  value={linkAllocatedKg}
-                  onChange={e => setLinkAllocatedKg(e.target.value)}
-                  className="w-full px-3 py-1.5 rounded-sm bg-white border border-[#d9d9d9] font-mono font-bold text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#e8e8e8]">
-                <button
-                  type="button"
-                  onClick={() => setLinkingCoil(null)}
-                  className="sap-btn-standard px-3.5 py-1.5 cursor-pointer"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  className="sap-btn-emphasized px-4 py-1.5 cursor-pointer"
-                >
-                  ثبت اتصال ذوب به بچ تولید
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+            <div>
+              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                وزن ورق تخصیص‌یافته از این ذوب به بچ تولید (کیلوگرم):
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={Math.max(1, linkingCoil.receivedWeightKg - linkingCoil.consumedWeightKg)}
+                required
+                value={linkAllocatedKg}
+                onChange={e => setLinkAllocatedKg(e.target.value)}
+                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold"
+              />
+            </div>
+          </form>
+        )}
+      </FioriDialog>
 
       {/* ==================================================================== */}
       {/* MODAL 3: END-TO-END HEAT & BATCH TRACEABILITY TREE                   */}
       {/* ==================================================================== */}
-      {traceabilityCoil && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#333333]/40 backdrop-blur-xs">
-          <div className="bg-white border border-[#d9d9d9] rounded-sm w-full max-w-xl p-5 space-y-4 shadow-xl text-xs">
-            <div className="flex items-center justify-between border-b border-[#e8e8e8] pb-3">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-sm bg-[#e5f3fa] border border-[#b3d7ff] text-[#007cc0] flex items-center justify-center">
-                  <Compass className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-[#333333]">
-                    شجره‌نامه ردیابی شماره ذوب {traceabilityCoil.heatNumber}
-                  </h3>
-                  <p className="text-[11px] text-[#666666]">
-                    ردیابی کامل از رسید ساپکو تا بچ‌های ساخت محصول نهایی
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTraceabilityCoil(null)}
-                className="text-[#666666] hover:text-[#333333] text-sm cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
+      <FioriDialog
+        isOpen={Boolean(traceabilityCoil)}
+        onClose={() => setTraceabilityCoil(null)}
+        title={traceabilityCoil ? `شجره‌نامه ردیابی شماره ذوب ${traceabilityCoil.heatNumber}` : 'شجره‌نامه ردیابی'}
+        subtitle="ردیابی کامل از رسید ساپکو تا بچ‌های ساخت محصول نهایی"
+        icon={<Compass className="w-4 h-4" />}
+        tone="brand"
+        size="lg"
+        footer={
+          <button
+            type="button"
+            onClick={() => setTraceabilityCoil(null)}
+            className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer"
+          >
+            بستن شجره‌نامه
+          </button>
+        }
+      >
+        {traceabilityCoil && (
+          <div className="space-y-3.5 text-xs">
             {/* Step 1: Raw Coil & Heat Certificate */}
-            <div className="p-3.5 rounded-sm bg-[#f7f9fa] border border-[#d9d9d9] space-y-2">
-              <div className="font-bold text-[#333333]">
+            <div className="p-3.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] space-y-2">
+              <div className="font-semibold text-[var(--fiori-text-primary)]">
                 ۱. شناسنامه ورود کلاف و آنالیز ذوب (فولاد مبارکه / ساپکو)
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
                 <div>
-                  <span className="text-[#666666]">شماره ذوب (Heat No): </span>
-                  <strong className="font-mono text-[#e9730c]">
+                  <span className="text-[var(--fiori-text-secondary)]">شماره ذوب (Heat No): </span>
+                  <strong className="fiori-ltr-code font-mono text-[var(--fiori-critical)]">
                     {traceabilityCoil.heatNumber}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-[#666666]">شماره بچ ورود: </span>
-                  <strong className="font-mono text-[#333333]">
+                  <span className="text-[var(--fiori-text-secondary)]">شماره بچ ورود: </span>
+                  <strong className="fiori-ltr-code font-mono text-[var(--fiori-text-primary)]">
                     {traceabilityCoil.batchNumber}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-[#666666]">سریال کلاف: </span>
+                  <span className="text-[var(--fiori-text-secondary)]">سریال کلاف: </span>
                   <button
                     type="button"
                     onClick={() => {
@@ -1285,13 +1291,13 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                       setTraceabilityCoil(null);
                       traceDocument(cNum, 'COILS');
                     }}
-                    className="sap-doc-link font-mono font-bold"
+                    className="sap-doc-link fiori-ltr-code font-mono font-bold"
                   >
                     {traceabilityCoil.coilNumber}
                   </button>
                 </div>
                 <div>
-                  <span className="text-[#666666]">شماره رسید ساپکو: </span>
+                  <span className="text-[var(--fiori-text-secondary)]">شماره رسید ساپکو: </span>
                   <button
                     type="button"
                     onClick={() => {
@@ -1299,21 +1305,21 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                       setTraceabilityCoil(null);
                       traceDocument(rNum, 'INVENTORY_LEDGER');
                     }}
-                    className="sap-doc-link font-mono font-bold"
+                    className="sap-doc-link fiori-ltr-code font-mono font-bold"
                   >
                     {traceabilityCoil.receiptNumber}
                   </button>
                 </div>
                 <div>
-                  <span className="text-[#666666]">گرید و ابعاد: </span>
-                  <strong className="font-mono text-[#333333]">
+                  <span className="text-[var(--fiori-text-secondary)]">گرید و ابعاد: </span>
+                  <strong className="fiori-ltr-code font-mono text-[var(--fiori-text-primary)]">
                     {traceabilityCoil.materialGrade} ({traceabilityCoil.thicknessMm}×
                     {traceabilityCoil.widthMm})
                   </strong>
                 </div>
                 <div>
-                  <span className="text-[#666666]">وزن کل کلاف: </span>
-                  <strong className="font-mono text-[#333333]">
+                  <span className="text-[var(--fiori-text-secondary)]">وزن کل کلاف: </span>
+                  <strong className="font-mono text-[var(--fiori-text-primary)]">
                     {formatWeightKg(traceabilityCoil.receivedWeightKg)}
                   </strong>
                 </div>
@@ -1321,14 +1327,14 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
             </div>
 
             {/* Step 2: Linked Production Batches */}
-            <div className="border border-[#d9d9d9] rounded-sm overflow-hidden">
-              <div className="bg-[#f0f0f0] px-3.5 py-2 border-b border-[#d9d9d9] font-bold text-[#333333] flex items-center gap-1.5">
-                <FileCheck2 className="w-4 h-4 text-[#107e3e]" />
+            <div className="border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-hidden">
+              <div className="bg-[var(--fiori-bg-subtle)] px-3.5 py-2 border-b border-[var(--fiori-border-default)] font-semibold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
+                <FileCheck2 className="w-4 h-4 text-[var(--fiori-positive)]" />
                 <span>۲. بچ‌های تولید و قطعات ساخته‌شده از این شماره ذوب:</span>
               </div>
-              <div className="divide-y divide-[#e8e8e8]">
+              <div className="divide-y divide-[var(--fiori-border-subtle)]">
                 {(traceabilityCoil.linkedProductionBatches || []).length === 0 ? (
-                  <div className="p-4 text-center text-[#666666]">
+                  <div className="p-4 text-center text-[var(--fiori-text-secondary)]">
                     هیچ بچ تولیدی به این شماره ذوب متصل نشده است.
                   </div>
                 ) : (
@@ -1338,8 +1344,8 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                       className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                     >
                       <div>
-                        <div className="flex items-center gap-2">
-                          <span className="px-2 py-0.5 rounded-sm bg-[#007cc0] text-white font-mono font-bold text-[11px]">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand)] text-white font-mono font-semibold text-[11px] fiori-ltr-code">
                             {batch.batchCode}
                           </span>
                           <button
@@ -1348,13 +1354,13 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                               setTraceabilityCoil(null);
                               traceDocument(batch.moCode, 'WIP_TRACEABILITY');
                             }}
-                            className="sap-doc-link font-mono font-bold"
+                            className="sap-doc-link fiori-ltr-code font-mono font-bold"
                           >
                             {batch.moCode}
                           </button>
-                          <span className="font-bold text-[#333333]">{batch.partName}</span>
+                          <span className="font-semibold text-[var(--fiori-text-primary)]">{batch.partName}</span>
                         </div>
-                        <div className="text-[11px] text-[#666666] mt-1 font-mono">
+                        <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 font-mono">
                           کد فنی محصول:{' '}
                           <button
                             type="button"
@@ -1362,7 +1368,7 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                               setTraceabilityCoil(null);
                               traceDocument(batch.partCode, 'INVENTORY_LEDGER');
                             }}
-                            className="sap-doc-link"
+                            className="sap-doc-link fiori-ltr-code"
                           >
                             {batch.partCode}
                           </button>{' '}
@@ -1370,10 +1376,10 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                         </div>
                       </div>
                       <div className="text-left font-mono">
-                        <div className="font-bold text-[#333333]">
+                        <div className="font-semibold text-[var(--fiori-text-primary)]">
                           ورق مصرفی: {formatNumber(batch.allocatedKg)} ک.گ
                         </div>
-                        <div className="text-[11px] text-[#107e3e]">
+                        <div className="text-[11px] text-[var(--fiori-positive)]">
                           تیراژ هدف: {formatNumber(batch.targetQtyPcs)} عدد
                         </div>
                       </div>
@@ -1382,113 +1388,94 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                 )}
               </div>
             </div>
-
-            <div className="flex items-center justify-end pt-2">
-              <button
-                type="button"
-                onClick={() => setTraceabilityCoil(null)}
-                className="sap-btn-emphasized px-4 py-1.5 cursor-pointer"
-              >
-                بستن شجره‌نامه
-              </button>
-            </div>
           </div>
-        </div>
-      )}
+        )}
+      </FioriDialog>
 
       {/* Dynamic Steel Grades Management Modal */}
-      {isGradeModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#333333]/40 backdrop-blur-xs">
-          <div className="bg-white border border-[#d9d9d9] rounded-sm w-full max-w-md p-5 space-y-4 shadow-xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[#e8e8e8]">
-              <div className="flex items-center gap-2">
-                <Settings className="w-4 h-4 text-[#007cc0]" />
-                <h3 className="text-sm font-bold text-[#333333]">
-                  مدیریت گریدهای آلیاژ فولاد ساپکو
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsGradeModalOpen(false)}
-                className="text-[#666666] hover:text-[#333333] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="space-y-1.5 max-h-48 overflow-y-auto divide-y divide-[#e8e8e8]">
-              {materialGradesList.map(g => (
-                <div key={g.code} className="flex items-center justify-between py-2 px-1 text-xs">
-                  <div>
-                    <span className="font-bold text-[#333333] font-mono">{g.code}</span>
-                    <span className="text-[#666666] mr-2 text-[11px]">{g.name}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteGrade(g.code)}
-                    className="text-[#bb0000] hover:bg-[#fff2f2] p-1 rounded-sm cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-
-            <form onSubmit={handleAddGrade} className="pt-3 border-t border-[#e8e8e8] space-y-2.5 text-xs">
-              <div className="grid grid-cols-2 gap-2">
+      <FioriDialog
+        isOpen={isGradeModalOpen}
+        onClose={() => setIsGradeModalOpen(false)}
+        title="مدیریت گریدهای آلیاژ فولاد ساپکو"
+        icon={<Settings className="w-4 h-4" />}
+        tone="brand"
+        size="sm"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setIsGradeModalOpen(false)}
+              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
+            >
+              بستن
+            </button>
+            <button
+              type="submit"
+              form="sapco-add-grade-form"
+              className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer"
+            >
+              + ذخیره گرید
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <div className="space-y-1.5 max-h-48 overflow-y-auto divide-y divide-[var(--fiori-border-subtle)]">
+            {materialGradesList.map(g => (
+              <div key={g.code} className="flex items-center justify-between py-2 px-1 text-xs">
                 <div>
-                  <label className="text-[10px] text-[#666666] block mb-0.5">کد گرید *</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="مثال: CR240"
-                    value={newGradeCode}
-                    onChange={e => setNewGradeCode(e.target.value)}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-2.5 py-1.5 font-mono text-xs uppercase focus:border-[#007cc0] focus:outline-none"
-                  />
+                  <span className="fiori-ltr-code font-semibold text-[var(--fiori-text-primary)] font-mono">{g.code}</span>
+                  <span className="text-[var(--fiori-text-secondary)] mr-2 text-[11px]">{g.name}</span>
                 </div>
-                <div>
-                  <label className="text-[10px] text-[#666666] block mb-0.5">استاندارد مرجع</label>
-                  <input
-                    type="text"
-                    placeholder="DIN 1623"
-                    value={newGradeStandard}
-                    onChange={e => setNewGradeStandard(e.target.value)}
-                    className="w-full bg-white border border-[#d9d9d9] rounded-sm px-2.5 py-1.5 text-xs focus:border-[#007cc0] focus:outline-none"
-                  />
-                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteGrade(g.code)}
+                  className="text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] p-1 rounded-[var(--fiori-radius-sm)] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
               </div>
+            ))}
+          </div>
+
+          <form id="sapco-add-grade-form" onSubmit={handleAddGrade} className="pt-3 border-t border-[var(--fiori-border-subtle)] space-y-2.5 text-xs">
+            <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="text-[10px] text-[#666666] block mb-0.5">عنوان فارسی *</label>
+                <label className="text-[10px] text-[var(--fiori-text-secondary)] block mb-0.5">کد گرید *</label>
                 <input
                   type="text"
                   required
-                  placeholder="مثال: ورق استحکام بالا"
-                  value={newGradeName}
-                  onChange={e => setNewGradeName(e.target.value)}
-                  className="w-full bg-white border border-[#d9d9d9] rounded-sm px-2.5 py-1.5 text-xs focus:border-[#007cc0] focus:outline-none"
+                  placeholder="مثال: CR240"
+                  value={newGradeCode}
+                  onChange={e => setNewGradeCode(e.target.value)}
+                  className="fiori-input w-full px-2.5 py-1.5 font-mono text-xs uppercase"
                 />
               </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setIsGradeModalOpen(false)}
-                  className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
-                >
-                  بستن
-                </button>
-                <button
-                  type="submit"
-                  className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer"
-                >
-                  + ذخیره گرید
-                </button>
+              <div>
+                <label className="text-[10px] text-[var(--fiori-text-secondary)] block mb-0.5">استاندارد مرجع</label>
+                <input
+                  type="text"
+                  placeholder="DIN 1623"
+                  value={newGradeStandard}
+                  onChange={e => setNewGradeStandard(e.target.value)}
+                  className="fiori-input w-full px-2.5 py-1.5 text-xs"
+                />
               </div>
-            </form>
-          </div>
+            </div>
+            <div>
+              <label className="text-[10px] text-[var(--fiori-text-secondary)] block mb-0.5">عنوان فارسی *</label>
+              <input
+                type="text"
+                required
+                placeholder="مثال: ورق استحکام بالا"
+                value={newGradeName}
+                onChange={e => setNewGradeName(e.target.value)}
+                className="fiori-input w-full px-2.5 py-1.5 text-xs"
+              />
+            </div>
+          </form>
         </div>
-      )}
-    </div>
+      </FioriDialog>
+    </FioriDynamicPage>
   );
 };

@@ -1,16 +1,12 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
-  X,
   ArrowUpRight,
-  AlertTriangle,
   CheckCircle2,
-  AlertCircle,
   FileText,
   ArrowLeft,
   Sparkles,
   Plus,
   Building2,
-  Tag,
   Truck,
   Layers,
 } from 'lucide-react';
@@ -21,9 +17,10 @@ import {
   CustomerDefinition,
   SapcoContract,
 } from '../../types/inventory';
-import { formatNumber, formatWeightKg, toPersianDigits } from '../../utils/formatters';
+import { formatNumber, formatWeightKg } from '../../utils/formatters';
 import { ContextualHelp } from '../common/ContextualHelp';
 import { SearchableSelect } from '../common/SearchableSelect';
+import { FioriDialog, FioriMessageStrip, FioriObjectStatus } from '../fiori/ui';
 
 export interface IssueDraftPayload {
   partId?: string;
@@ -501,82 +498,128 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#333333]/40 backdrop-blur-[1px] flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white border border-[#d9d9d9] w-full max-w-3xl rounded-md shadow-xl overflow-hidden my-6 text-right" dir="rtl">
-        {/* Header */}
-        <div className="px-5 py-3.5 bg-[#ffffff] border-b border-[#d9d9d9] flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <span className="p-2 bg-[#fff5eb] border border-[#f5d0a9] text-[#e9730c] rounded">
-              <ArrowUpRight className="w-4 h-4" />
-            </span>
-            <div>
-              <h3 className="text-sm font-semibold text-[#333333]">
-                {issuePurpose === 'CUSTOMER_DELIVERY'
-                  ? 'صدور حواله خروج و تحویل محصول نهایی به مشتری / خودروساز'
-                  : 'صدور حواله خروج کالا و ارسال رول / متریال به خط تولید'}
-              </h3>
-              <p className="text-[11px] text-[#666666] mt-0.5">
-                ثبت بدون وقفه خروج‌ها، ثبت درجا مشتری/کالا/انبار/قرارداد، و کسر هوشمند از کاردکس موجودی
-              </p>
+    <>
+      <FioriDialog
+        isOpen={isOpen}
+        onClose={onClose}
+        title={
+          issuePurpose === 'CUSTOMER_DELIVERY'
+            ? 'صدور حواله خروج و تحویل محصول نهایی به مشتری / خودروساز'
+            : 'صدور حواله خروج کالا و ارسال رول / متریال به خط تولید'
+        }
+        subtitle="ثبت بدون وقفه خروج‌ها، ثبت درجا مشتری/کالا/انبار/قرارداد، و کسر هوشمند از کاردکس موجودی"
+        icon={<ArrowUpRight className="w-4 h-4" />}
+        tone="warning"
+        size="xl"
+        disableClose={loading}
+        footer={
+          <div className="w-full flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={loading}
+                className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+              >
+                انصراف
+              </button>
+              {step === 2 && (
+                <button
+                  type="button"
+                  onClick={() => setStep(1)}
+                  disabled={loading}
+                  className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+                >
+                  بازگشت
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {step === 1 ? (
+                <button
+                  type="button"
+                  onClick={handleProceedToReview}
+                  disabled={requestedQty <= 0 || isOverdraft}
+                  className="sap-btn-emphasized px-5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  <span>پیش‌نمایش حواله خروج</span>
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => handleFinalSubmit(false)}
+                    className="px-4 py-1.5 bg-[var(--fiori-critical-bg)] hover:opacity-90 text-[var(--fiori-critical)] border border-[var(--fiori-critical-border)] rounded-[var(--fiori-radius-sm)] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    ثبت موقت (پیش‌نویس)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => handleFinalSubmit(true)}
+                    className="fiori-btn-positive px-5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{loading ? 'در حال خروج...' : 'ثبت قطعی و کسر از کاردکس'}</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 text-[#666666] hover:text-[#333333] rounded hover:bg-[#f5f5f5] transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
+        }
+      >
         {/* Stepper */}
-        <div className="px-6 py-2.5 bg-[#f7f7f7] border-b border-[#d9d9d9] flex items-center gap-4 text-xs">
-          <div className={`flex items-center gap-2 font-semibold ${step === 1 ? 'text-[#007cc0]' : 'text-[#107e3e]'}`}>
-            <span className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] ${step === 1 ? 'bg-[#007cc0] text-white' : 'bg-[#107e3e] text-white'}`}>
+        <div className="-mx-4 -mt-3.5 px-4 py-2.5 bg-[var(--fiori-bg-subtle)] border-b border-[var(--fiori-border-subtle)] flex items-center gap-4 text-xs mb-3">
+          <div className={`flex items-center gap-2 font-semibold ${step === 1 ? 'text-[var(--fiori-brand)]' : 'text-[var(--fiori-positive)]'}`}>
+            <span
+              className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] ${
+                step === 1 ? 'bg-[var(--fiori-brand)] text-white' : 'bg-[var(--fiori-positive)] text-white'
+              }`}
+            >
               ۱
             </span>
             <span>انتخاب هدف خروج، کالا و مقدار</span>
           </div>
-          <span className="text-[#bfbfbf]">───</span>
-          <div className={`flex items-center gap-2 font-semibold ${step === 2 ? 'text-[#007cc0]' : 'text-[#666666]'}`}>
-            <span className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] ${step === 2 ? 'bg-[#007cc0] text-white' : 'bg-[#e8e8e8] text-[#333333]'}`}>
+          <span className="text-[var(--fiori-border-default)]">───</span>
+          <div className={`flex items-center gap-2 font-semibold ${step === 2 ? 'text-[var(--fiori-brand)]' : 'text-[var(--fiori-text-secondary)]'}`}>
+            <span
+              className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] ${
+                step === 2
+                  ? 'bg-[var(--fiori-brand)] text-white'
+                  : 'bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)]'
+              }`}
+            >
               ۲
             </span>
             <span>پیش‌نمایش و ثبت قطعی / موقت</span>
           </div>
         </div>
 
-        <div className="p-6 space-y-4 text-xs max-h-[78vh] overflow-y-auto">
+        <div className="space-y-4 text-xs">
           {isAiPrefilled && (
-            <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl flex items-center justify-between text-amber-950 shadow-xs">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-amber-600 shrink-0 animate-pulse" />
-                <div>
-                  <p className="font-bold text-xs text-amber-900">پیش‌نویس خودکار توسط دستیار هوش مصنوعی</p>
-                  <p className="text-[11px] text-amber-800 mt-0.5">
-                    مقادیر کالا، مقدار خروج و انبارها پر شده است. لطفاً بررسی و تایید بفرمایید.
-                  </p>
-                </div>
-              </div>
-              <span className="hidden sm:inline-block px-2 py-0.5 rounded-lg bg-amber-200 text-amber-900 font-bold text-[10px]">
-                آماده تایید
-              </span>
-            </div>
+            <FioriMessageStrip
+              tone="warning"
+              icon={<Sparkles className="w-4 h-4 shrink-0" />}
+              title="پیش‌نویس خودکار توسط دستیار"
+              actions={<FioriObjectStatus tone="critical" label="آماده تایید" />}
+            >
+              مقادیر کالا، مقدار خروج و انبارها پر شده است. لطفاً بررسی و تایید بفرمایید.
+            </FioriMessageStrip>
           )}
 
           {errorMessage && (
-            <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-rose-700">
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-              <span>{errorMessage}</span>
-            </div>
+            <FioriMessageStrip tone="error">{errorMessage}</FioriMessageStrip>
           )}
 
           {step === 1 ? (
             <div className="space-y-4">
               {/* Purpose Selection Bar */}
               <div>
-                <label className="block text-slate-800 font-bold mb-2">
-                  ۱. نوع عملیات خروج از انبار را انتخاب کنید <span className="text-rose-500">*</span>
+                <label className="block text-[var(--fiori-text-primary)] font-semibold mb-2">
+                  ۱. نوع عملیات خروج از انبار را انتخاب کنید <span className="text-[var(--fiori-negative)]">*</span>
                 </label>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {[
@@ -590,14 +633,14 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                         key={p.id}
                         type="button"
                         onClick={() => setIssuePurpose(p.id as any)}
-                        className={`p-3.5 rounded-xl border text-right transition-all cursor-pointer ${
+                        className={`p-3 rounded-[var(--fiori-radius-md)] border text-right transition-all cursor-pointer ${
                           active
-                            ? 'bg-white text-slate-900 border-slate-900 shadow-xs'
-                            : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200'
+                            ? 'bg-[var(--fiori-brand-bg)] text-[var(--fiori-text-primary)] border-[var(--fiori-brand)] shadow-xs'
+                            : 'bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-bg-hover)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)]'
                         }`}
                       >
-                        <div className="font-bold text-xs">{p.label}</div>
-                        <div className={`text-[11px] mt-1 ${active ? 'text-slate-700' : 'text-slate-500'}`}>{p.desc}</div>
+                        <div className={`font-semibold text-xs ${active ? 'text-[var(--fiori-brand)]' : ''}`}>{p.label}</div>
+                        <div className="text-[11px] mt-1 text-[var(--fiori-text-secondary)]">{p.desc}</div>
                       </button>
                     );
                   })}
@@ -605,25 +648,25 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
               </div>
 
               {/* Warehouse & Customer Select Row */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-100">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-3 border-t border-[var(--fiori-border-subtle)]">
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-slate-700 font-semibold">
-                      انبار مبدا خروج <span className="text-rose-500">*</span>
+                    <label className="text-[var(--fiori-text-secondary)] font-semibold">
+                      انبار مبدا خروج <span className="text-[var(--fiori-negative)]">*</span>
                     </label>
                     <button
                       type="button"
                       onClick={() => setIsQuickWarehouseOpen(true)}
-                      className="text-emerald-700 hover:text-emerald-800 font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
+                      className="text-[var(--fiori-positive)] hover:underline font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
                     >
                       <Plus className="w-3 h-3" />
-                      <span>+ انبار جدید</span>
+                      <span>انبار جدید</span>
                     </button>
                   </div>
                   <select
                     value={warehouseId}
                     onChange={e => setWarehouseId(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900 focus:outline-none focus:bg-white"
+                    className="fiori-input w-full"
                   >
                     {localWarehouses.map(w => (
                       <option key={w.id} value={w.id}>
@@ -636,22 +679,22 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                 {issuePurpose === 'CUSTOMER_DELIVERY' ? (
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <label className="text-slate-700 font-semibold">
-                        مشتری / خودروساز تحویل‌گیرنده <span className="text-rose-500">*</span>
+                      <label className="text-[var(--fiori-text-secondary)] font-semibold">
+                        مشتری / خودروساز تحویل‌گیرنده <span className="text-[var(--fiori-negative)]">*</span>
                       </label>
                       <button
                         type="button"
                         onClick={() => setIsQuickCustomerOpen(true)}
-                        className="text-emerald-700 hover:text-emerald-800 font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
+                        className="text-[var(--fiori-positive)] hover:underline font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
                       >
                         <Plus className="w-3 h-3" />
-                        <span>+ مشتری جدید</span>
+                        <span>مشتری جدید</span>
                       </button>
                     </div>
                     <select
                       value={selectedCustomerId}
                       onChange={e => setSelectedCustomerId(e.target.value)}
-                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900 font-semibold focus:outline-none focus:bg-white"
+                      className="fiori-input w-full font-semibold"
                     >
                       {localCustomers.map(c => (
                         <option key={c.id || c.code} value={c.id || c.code}>
@@ -662,13 +705,13 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                   </div>
                 ) : (
                   <div>
-                    <label className="block text-slate-700 font-semibold mb-1">
-                      ایستگاه / انبار مقصد تحویل <span className="text-rose-500">*</span>
+                    <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                      ایستگاه / انبار مقصد تحویل <span className="text-[var(--fiori-negative)]">*</span>
                     </label>
                     <select
                       value={targetWarehouseId}
                       onChange={e => setTargetWarehouseId(e.target.value)}
-                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900 focus:outline-none focus:bg-white"
+                      className="fiori-input w-full"
                     >
                       <option value="WH-WIP-STAMP">انبار پای کار سالن پرس (WIP)</option>
                       <option value="WH-WIP-WELD">انبار پای کار سالن جوشکاری و مونتاژ</option>
@@ -681,16 +724,16 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
 
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="block text-slate-700 font-semibold">
+                    <label className="block text-[var(--fiori-text-secondary)] font-semibold">
                       {issuePurpose === 'CUSTOMER_DELIVERY'
                         ? 'شماره حواله خروج / بارنامه'
-                        : 'شماره دستور ساخت (MO) - پیشنهاد سیستم (قابل ویرایش)'}
+                        : 'شماره دستور ساخت (MO)'}
                     </label>
                     {issuePurpose !== 'CUSTOMER_DELIVERY' && (
                       <button
                         type="button"
                         onClick={() => setReferenceNumber(generateSuggestedMoNumber())}
-                        className="text-[10px] font-semibold text-[#007cc0] hover:text-[#006299] bg-[#e5f3fa] px-2 py-0.5 rounded border border-[#b3ddf2] cursor-pointer"
+                        className="text-[10px] font-semibold text-[var(--fiori-brand)] hover:underline bg-[var(--fiori-brand-bg)] px-2 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)] cursor-pointer"
                       >
                         پیشنهاد کد جدید
                       </button>
@@ -701,20 +744,20 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                     value={referenceNumber}
                     onChange={e => setReferenceNumber(e.target.value)}
                     placeholder={issuePurpose === 'CUSTOMER_DELIVERY' ? 'مثلاً SHP-1404-8820' : 'مثلاً MO-1404-1025'}
-                    className="w-full bg-white border border-[#bfbfbf] rounded px-3 py-2 text-[#333333] font-mono font-bold focus:outline-none focus:border-[#007cc0]"
+                    className="fiori-input w-full fiori-ltr-code font-mono font-bold"
                   />
                   {issuePurpose !== 'CUSTOMER_DELIVERY' && (
                     <div className="flex items-center gap-1.5 mt-1.5 flex-wrap text-[10px]">
-                      <span className="text-[#666666]">دستورات فعال:</span>
+                      <span className="text-[var(--fiori-text-secondary)]">دستورات فعال:</span>
                       {['MO-1404-1001', 'MO-1404-1002', 'MO-1404-5000'].map(moCode => (
                         <button
                           key={moCode}
                           type="button"
                           onClick={() => setReferenceNumber(moCode)}
-                          className={`px-2 py-0.5 rounded font-mono border cursor-pointer ${
+                          className={`px-2 py-0.5 rounded-[var(--fiori-radius-sm)] font-mono border cursor-pointer ${
                             referenceNumber === moCode
-                              ? 'bg-[#007cc0] text-white border-[#007cc0] font-bold'
-                              : 'bg-[#f7f7f7] text-[#333333] border-[#d9d9d9] hover:bg-[#e5f3fa] hover:border-[#007cc0]'
+                              ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)] font-semibold'
+                              : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-brand-bg)]'
                           }`}
                         >
                           {moCode}
@@ -729,19 +772,19 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div className="md:col-span-2">
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-slate-700 font-semibold">
+                    <label className="text-[var(--fiori-text-secondary)] font-semibold">
                       {issuePurpose === 'CUSTOMER_DELIVERY'
                         ? 'جستجو و انتخاب محصول نهایی / مجموعه جهت تحویل'
                         : 'جستجو و انتخاب کالا / ورق / قطعه مورد نیاز'}{' '}
-                      <span className="text-rose-500">*</span>
+                      <span className="text-[var(--fiori-negative)]">*</span>
                     </label>
                     <button
                       type="button"
                       onClick={() => setIsQuickPartOpen(true)}
-                      className="text-emerald-700 hover:text-emerald-800 font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
+                      className="text-[var(--fiori-positive)] hover:underline font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
                     >
                       <Plus className="w-3 h-3" />
-                      <span>+ تعریف سریع کالا جدید</span>
+                      <span>تعریف سریع کالا جدید</span>
                     </button>
                   </div>
                   <SearchableSelect
@@ -767,15 +810,15 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
 
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-slate-700 font-semibold">
-                      قرارداد مرتبط (پیشنهاد خودکار / قابل حذف)
+                    <label className="text-[var(--fiori-text-secondary)] font-semibold">
+                      قرارداد مرتبط (قابل حذف)
                     </label>
                     <div className="flex items-center gap-2">
                       {selectedContractId && (
                         <button
                           type="button"
                           onClick={() => setSelectedContractId('')}
-                          className="text-rose-600 hover:text-rose-800 font-bold text-[10px] bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200 cursor-pointer"
+                          className="text-[var(--fiori-negative)] font-semibold text-[10px] bg-[var(--fiori-negative-bg)] px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-negative-border)] cursor-pointer"
                         >
                           حذف قرارداد
                         </button>
@@ -783,17 +826,17 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                       <button
                         type="button"
                         onClick={() => setIsQuickContractOpen(true)}
-                        className="text-emerald-700 hover:text-emerald-800 font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
+                        className="text-[var(--fiori-positive)] hover:underline font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
                       >
                         <Plus className="w-3 h-3" />
-                        <span>+ جدید</span>
+                        <span>جدید</span>
                       </button>
                     </div>
                   </div>
                   <select
                     value={selectedContractId}
                     onChange={e => setSelectedContractId(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 font-mono focus:outline-none focus:bg-white"
+                    className="fiori-input w-full font-mono"
                   >
                     <option value="">-- بدون قرارداد / آزاد --</option>
                     {localContracts.map(cnt => (
@@ -807,8 +850,8 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
 
               {/* Select Specific Coil-Pack / Lot */}
               <div>
-                <label className="block text-slate-700 font-semibold mb-1">
-                  انتخاب کویل‌پک / پالت / بچ موجود در انبار <span className="text-rose-500">*</span>
+                <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                  انتخاب کویل‌پک / پالت / بچ موجود در انبار <span className="text-[var(--fiori-negative)]">*</span>
                   <ContextualHelp
                     title="انتخاب کویل‌پک / پالت"
                     description="فهرست رول‌ها یا پالت‌هایی که هم‌اکنون در انبار موجودی آزاد دارند."
@@ -817,15 +860,14 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                   />
                 </label>
                 {availableLots.length === 0 ? (
-                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
-                    <span>در حال حاضر هیچ موجودی آزادی از این کالا در انبار وجود ندارد.</span>
-                  </div>
+                  <FioriMessageStrip tone="warning" compact>
+                    در حال حاضر هیچ موجودی آزادی از این کالا در انبار وجود ندارد.
+                  </FioriMessageStrip>
                 ) : (
                   <select
                     value={selectedLotNumber}
                     onChange={e => setSelectedLotNumber(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 font-mono font-bold"
+                    className="fiori-input w-full font-mono font-bold"
                   >
                     {availableLots.map(lot => (
                       <option key={lot.id} value={lot.lotNumber || ''}>
@@ -841,32 +883,34 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
 
               {/* Eligible Stock Details Card */}
               {selectedLotBalance && (
-                <div className="bg-[#f7f7f7] border border-[#d9d9d9] rounded p-3 grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 grid grid-cols-2 sm:grid-cols-5 gap-3">
                   <div>
-                    <span className="text-[11px] text-[#666666] block">بچ / کویل‌پک انتخابی</span>
-                    <strong className="font-mono text-[#333333] mt-0.5 block">{selectedLotBalance.lotNumber || 'عمومی'}</strong>
+                    <span className="text-[11px] text-[var(--fiori-text-secondary)] block">بچ / کویل‌پک انتخابی</span>
+                    <strong className="fiori-ltr-code font-mono text-[var(--fiori-text-primary)] mt-0.5 block">
+                      {selectedLotBalance.lotNumber || 'عمومی'}
+                    </strong>
                   </div>
                   <div>
-                    <span className="text-[11px] text-[#107e3e] block">آزاد مجاز (Unrestricted)</span>
-                    <strong className="font-mono text-[#107e3e] text-sm mt-0.5 block">
+                    <span className="text-[11px] text-[var(--fiori-positive)] block">آزاد مجاز (Unrestricted)</span>
+                    <strong className="font-mono text-[var(--fiori-positive)] text-sm mt-0.5 block tabular-nums">
                       {formatNumber(selectedLotBalance.unrestrictedQty ?? selectedLotBalance.availableQty)} {selectedLotBalance.unit === 'KG' ? 'kg' : 'عدد'}
                     </strong>
                   </div>
                   <div>
-                    <span className="text-[11px] text-[#e9730c] block">قرنطینه / مسدود (قفل)</span>
-                    <strong className="font-mono text-[#bb0000] mt-0.5 block">
+                    <span className="text-[11px] text-[var(--fiori-critical)] block">قرنطینه / مسدود (قفل)</span>
+                    <strong className="font-mono text-[var(--fiori-negative)] mt-0.5 block tabular-nums">
                       {formatNumber((selectedLotBalance.qualityInspectionQty || 0) + (selectedLotBalance.blockedQty || 0))} {selectedLotBalance.unit === 'KG' ? 'kg' : 'عدد'}
                     </strong>
                   </div>
                   <div>
-                    <span className="text-[11px] text-[#666666] block">نوع مالکیت</span>
-                    <strong className="text-[#333333] mt-0.5 block">
+                    <span className="text-[11px] text-[var(--fiori-text-secondary)] block">نوع مالکیت</span>
+                    <strong className="text-[var(--fiori-text-primary)] mt-0.5 block">
                       {selectedLotBalance.ownership === 'SAPCO_SUPPLIER_OWNED' ? 'امانی ساپکو' : 'ملکی کارخانه'}
                     </strong>
                   </div>
                   <div>
-                    <span className="text-[11px] text-[#666666] block">شماره قرارداد کویل</span>
-                    <strong className="font-mono text-[#333333] mt-0.5 block">
+                    <span className="text-[11px] text-[var(--fiori-text-secondary)] block">شماره قرارداد کویل</span>
+                    <strong className="fiori-ltr-code font-mono text-[var(--fiori-text-primary)] mt-0.5 block">
                       {selectedLotBalance.contractNumber || 'آزاد / عمومی'}
                     </strong>
                   </div>
@@ -876,9 +920,9 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
               {/* Quantity & Weight */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-slate-700 font-semibold mb-1">
+                  <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                     مقدار / وزن درخواستی جهت خروج ({selectedPart?.unit === 'KG' ? 'کیلوگرم' : 'عدد'}){' '}
-                    <span className="text-rose-500">*</span>
+                    <span className="text-[var(--fiori-negative)]">*</span>
                   </label>
                   <input
                     type="number"
@@ -889,26 +933,25 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                       if (errorMessage) setErrorMessage(null);
                     }}
                     placeholder="مثلاً 500"
-                    className={`w-full border rounded px-3.5 py-2 font-mono font-bold text-sm focus:outline-none ${
+                    className={`fiori-input w-full font-mono font-bold ${
                       isOverdraft && requestedQty > 0
-                        ? 'border-[#bb0000] bg-[#ffecec]/50 text-[#bb0000]'
-                        : 'bg-[#f5f5f5] border-[#bfbfbf] text-[#333333] focus:bg-white focus:border-[#007cc0]'
+                        ? '!border-[var(--fiori-negative)] !bg-[var(--fiori-negative-bg)] !text-[var(--fiori-negative)]'
+                        : ''
                     }`}
                   />
                   {isOverdraft && requestedQty > 0 && (
-                    <p className="mt-1 text-[11px] font-semibold text-[#bb0000]">
+                    <p className="mt-1 text-[11px] font-semibold text-[var(--fiori-negative)]">
                       مقدار واردشده از سقف موجودی آزاد (Unrestricted: {formatNumber(availableToIssue)}) بیشتر است و امکان صدور ندارد.
                     </p>
                   )}
-                  {/* Explicit Warehouse Stock Display Directly Underneath Quantity Input */}
-                  <div className="mt-2 p-2.5 rounded bg-[#eef7f1] border border-[#b7dfc4] flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <div className="text-[#107e3e]">
+                  <div className="mt-2 p-2.5 rounded-[var(--fiori-radius-md)] bg-[var(--fiori-positive-bg)] border border-[var(--fiori-positive-border)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="text-[var(--fiori-positive)]">
                       <span>سقف موجودی آزاد (Unrestricted): </span>
-                      <strong className="font-mono text-xs">
+                      <strong className="font-mono text-xs tabular-nums">
                         {formatNumber(totalAvailableInWarehouse)} {selectedPart?.unit === 'KG' ? 'کیلوگرم' : 'عدد'}
                       </strong>
                       {selectedLotBalance && (
-                        <span className="text-[#333333] mr-1.5">
+                        <span className="text-[var(--fiori-text-primary)] mr-1.5">
                           (بچ انتخابی:{' '}
                           <strong className="font-mono">{formatNumber(selectedLotBalance.availableQty)}</strong>{' '}
                           {selectedPart?.unit === 'KG' ? 'kg' : 'عدد'})
@@ -922,7 +965,7 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                           setQuantity(String(availableToIssue));
                           if (errorMessage) setErrorMessage(null);
                         }}
-                        className="px-2 py-0.5 bg-[#107e3e] hover:bg-[#0d6832] text-white rounded font-semibold text-[10px] cursor-pointer"
+                        className="fiori-btn-positive px-2 py-0.5 text-[10px] cursor-pointer"
                       >
                         انتخاب سقف آزاد ({formatNumber(availableToIssue)})
                       </button>
@@ -931,10 +974,10 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-slate-700 font-semibold mb-1">
+                  <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                     معادل وزنی کل (کیلوگرم)
                   </label>
-                  <div className="bg-slate-100 border border-slate-200 rounded-xl px-3.5 py-2.5 text-slate-900 font-mono font-bold text-sm">
+                  <div className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3.5 py-2 text-[var(--fiori-text-primary)] font-mono font-bold text-sm tabular-nums">
                     {formatWeightKg(calculatedWeightKg)}
                   </div>
                 </div>
@@ -942,446 +985,372 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
 
               {/* Vehicle & Shipping info for Customer Delivery */}
               {issuePurpose === 'CUSTOMER_DELIVERY' && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-blue-50/50 p-3.5 rounded-xl border border-blue-200">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-[var(--fiori-brand-bg)] p-3.5 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-brand-border)]">
                   <div>
-                    <label className="block text-slate-700 font-semibold mb-1">نام راننده و ناوگان حمل</label>
+                    <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">نام راننده و ناوگان حمل</label>
                     <input
                       type="text"
                       value={driverName}
                       onChange={e => setDriverName(e.target.value)}
                       placeholder="آقای احمدی - باربری کوثر"
-                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
+                      className="fiori-input w-full"
                     />
                   </div>
                   <div>
-                    <label className="block text-slate-700 font-semibold mb-1">شماره پلاک خودروی حمل</label>
+                    <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">شماره پلاک خودروی حمل</label>
                     <input
                       type="text"
                       value={vehiclePlate}
                       onChange={e => setVehiclePlate(e.target.value)}
                       placeholder="۶۸ ب ۴۴۱ ایران ۵۵"
-                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono"
+                      className="fiori-input w-full font-mono"
                     />
                   </div>
                 </div>
               )}
 
               <div>
-                <label className="block text-slate-700 font-semibold mb-1">توضیحات و ملاحظات خروج</label>
+                <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">توضیحات و ملاحظات خروج</label>
                 <input
                   type="text"
                   value={notes}
                   onChange={e => setNotes(e.target.value)}
                   placeholder="شماره پالت، بسته‌بندی، تحویل‌گیرنده..."
-                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900"
+                  className="fiori-input w-full"
                 />
               </div>
             </div>
           ) : (
             /* STEP 2: Review & Confirm */
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4 text-xs">
-              <div className="flex items-center gap-2 text-slate-900 font-bold text-sm border-b border-slate-200 pb-3">
-                <FileText className="w-4 h-4 text-amber-600" />
+            <div className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-4 space-y-3.5 text-xs">
+              <div className="flex items-center gap-2 text-[var(--fiori-text-primary)] font-semibold text-sm border-b border-[var(--fiori-border-subtle)] pb-2.5">
+                <FileText className="w-4 h-4 text-[var(--fiori-critical)]" />
                 <span>پیش‌نمایش حواله خروج پیش از ثبت قطعی</span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <span className="text-slate-500 block">هدف و انبار مبدا:</span>
-                  <strong className="text-slate-900 mt-1 block">
+                <div className="sap-card p-3">
+                  <span className="text-[var(--fiori-text-secondary)] block">هدف و انبار مبدا:</span>
+                  <strong className="text-[var(--fiori-text-primary)] mt-1 block">
                     {issuePurpose === 'CUSTOMER_DELIVERY' ? 'تحویل به مشتری' : 'ارسال به تولید'} — {localWarehouses.find(w => w.id === warehouseId)?.name}
                   </strong>
                 </div>
 
                 {issuePurpose === 'CUSTOMER_DELIVERY' ? (
-                  <div className="bg-blue-50 p-3 rounded-lg border border-blue-200">
-                    <span className="text-blue-700 block">مشتری تحویل‌گیرنده:</span>
-                    <strong className="text-blue-900 font-bold mt-1 block">
+                  <div className="bg-[var(--fiori-brand-bg)] p-3 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-brand-border)]">
+                    <span className="text-[var(--fiori-brand)] block">مشتری تحویل‌گیرنده:</span>
+                    <strong className="text-[var(--fiori-text-primary)] font-semibold mt-1 block">
                       {localCustomers.find(c => c.id === selectedCustomerId || c.code === selectedCustomerId)?.name || 'مشتری'}
                     </strong>
                   </div>
                 ) : (
-                  <div className="bg-white p-3 rounded-lg border border-slate-200">
-                    <span className="text-slate-500 block">ایستگاه مقصد:</span>
-                    <strong className="text-slate-900 mt-1 block">{targetWarehouseId}</strong>
+                  <div className="sap-card p-3">
+                    <span className="text-[var(--fiori-text-secondary)] block">ایستگاه مقصد:</span>
+                    <strong className="text-[var(--fiori-text-primary)] mt-1 block">{targetWarehouseId}</strong>
                   </div>
                 )}
 
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <span className="text-slate-500 block">کالا / محصول:</span>
-                  <strong className="text-slate-900 mt-1 block">
+                <div className="sap-card p-3">
+                  <span className="text-[var(--fiori-text-secondary)] block">کالا / محصول:</span>
+                  <strong className="text-[var(--fiori-text-primary)] mt-1 block">
                     {selectedPart?.name} ({selectedPart?.code})
                   </strong>
                 </div>
 
-                <div className="bg-amber-50 p-3 rounded-lg border border-amber-200">
-                  <span className="text-amber-800 block">مقدار / وزن خروجی:</span>
-                  <strong className="text-amber-900 font-mono text-sm mt-1 block">
+                <div className="bg-[var(--fiori-critical-bg)] p-3 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-critical-border)]">
+                  <span className="text-[var(--fiori-critical)] block">مقدار / وزن خروجی:</span>
+                  <strong className="text-[var(--fiori-critical)] font-mono text-sm mt-1 block tabular-nums">
                     {formatNumber(requestedQty)} {selectedPart?.unit === 'KG' ? 'کیلوگرم' : 'عدد'} ({formatWeightKg(calculatedWeightKg)})
                   </strong>
                 </div>
 
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <span className="text-slate-500 block">بچ / کویل‌پک:</span>
-                  <strong className="text-slate-900 font-mono mt-1 block">{selectedLotNumber || 'عمومی'}</strong>
+                <div className="sap-card p-3">
+                  <span className="text-[var(--fiori-text-secondary)] block">بچ / کویل‌پک:</span>
+                  <strong className="fiori-ltr-code text-[var(--fiori-text-primary)] font-mono mt-1 block">{selectedLotNumber || 'عمومی'}</strong>
                 </div>
 
                 {referenceNumber && (
-                  <div className="bg-white p-3 rounded-lg border border-slate-200">
-                    <span className="text-slate-500 block">شماره ارجاع / بارنامه:</span>
-                    <strong className="text-slate-900 font-mono mt-1 block">{referenceNumber}</strong>
+                  <div className="sap-card p-3">
+                    <span className="text-[var(--fiori-text-secondary)] block">شماره ارجاع / بارنامه:</span>
+                    <strong className="fiori-ltr-code text-[var(--fiori-text-primary)] font-mono mt-1 block">{referenceNumber}</strong>
                   </div>
                 )}
               </div>
             </div>
           )}
-
-          {/* Footer Buttons */}
-          <div className="pt-4 border-t border-[#d9d9d9] flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                disabled={loading}
-                className="sap-btn-standard px-4 py-1.5 cursor-pointer"
-              >
-                انصراف
-              </button>
-              {step === 2 && (
-                <button
-                  type="button"
-                  onClick={() => setStep(1)}
-                  disabled={loading}
-                  className="sap-btn-standard px-4 py-1.5 cursor-pointer"
-                >
-                  بازگشت
-                </button>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              {step === 1 ? (
-                <button
-                  type="button"
-                  onClick={handleProceedToReview}
-                  disabled={requestedQty <= 0 || isOverdraft}
-                  className="sap-btn-emphasized px-5 py-1.5 flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                >
-                  <span>پیش‌نمایش حواله خروج</span>
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleFinalSubmit(false)}
-                    className="px-4 py-1.5 bg-[#fff5eb] hover:bg-[#fde8d2] text-[#e9730c] border border-[#f5d0a9] rounded font-semibold transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    ثبت موقت (پیش‌نویس)
-                  </button>
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleFinalSubmit(true)}
-                    className="px-5 py-1.5 bg-[#107e3e] hover:bg-[#0d6833] text-white rounded font-semibold transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>{loading ? 'در حال خروج...' : 'ثبت قطعی و کسر از کاردکس'}</span>
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
         </div>
-      </div>
+      </FioriDialog>
 
       {/* QUICK PART CREATION SUB-MODAL */}
-      {isQuickPartOpen && (
-        <div className="fixed inset-0 z-60 bg-[#333333]/40 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 text-right shadow-2xl">
-            <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-3">
-              <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <Layers className="w-4 h-4 text-emerald-600" />
-                <span>تعریف سریع کالا / محصول جدید (درجا)</span>
-              </h4>
-              <button type="button" onClick={() => setIsQuickPartOpen(false)} className="text-slate-400 p-1 cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleQuickCreatePart} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">کد کالا *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً PRT-FG-102"
-                  value={qPartCode}
-                  onChange={e => setQPartCode(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">نام کالا / شرح قطعه *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً مجموعه رام زیر موتور پژو ۲۰۶"
-                  value={qPartName}
-                  onChange={e => setQPartName(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-700 font-semibold mb-1">گروه کالا</label>
-                  <select
-                    value={qPartCategory}
-                    onChange={e => setQPartCategory(e.target.value as any)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
-                  >
-                    <option value="FINISHED_GOOD">محصول نهایی</option>
-                    <option value="WIP_PART">نیم‌ساخته (WIP)</option>
-                    <option value="RAW_MATERIAL">ماده اولیه (ورق/پیچ/لاستیک)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-semibold mb-1">واحد سنجش</label>
-                  <select
-                    value={qPartUnit}
-                    onChange={e => setQPartUnit(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
-                  >
-                    <option value="PCS">عدد (PCS)</option>
-                    <option value="KG">کیلوگرم (KG)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsQuickPartOpen(false)}
-                  className="px-3 py-1.5 bg-slate-100 text-slate-700 rounded-lg cursor-pointer"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingQuick}
-                  className="px-4 py-1.5 bg-emerald-600 text-white font-bold rounded-lg cursor-pointer shadow-xs disabled:opacity-50"
-                >
-                  {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب کالا'}
-                </button>
-              </div>
-            </form>
+      <FioriDialog
+        isOpen={isQuickPartOpen}
+        onClose={() => setIsQuickPartOpen(false)}
+        title="تعریف سریع کالا / محصول جدید (درجا)"
+        icon={<Layers className="w-4 h-4" />}
+        tone="positive"
+        size="sm"
+        disableClose={submittingQuick}
+        footer={
+          <div className="w-full flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setIsQuickPartOpen(false)}
+              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="quick-issue-part-form"
+              disabled={submittingQuick}
+              className="fiori-btn-positive px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب کالا'}
+            </button>
           </div>
-        </div>
-      )}
+        }
+      >
+        <form id="quick-issue-part-form" onSubmit={handleQuickCreatePart} className="space-y-3 text-xs">
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">کد کالا *</label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً PRT-FG-102"
+              value={qPartCode}
+              onChange={e => setQPartCode(e.target.value)}
+              className="fiori-input w-full fiori-ltr-code font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">نام کالا / شرح قطعه *</label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً مجموعه رام زیر موتور پژو ۲۰۶"
+              value={qPartName}
+              onChange={e => setQPartName(e.target.value)}
+              className="fiori-input w-full"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">گروه کالا</label>
+              <select
+                value={qPartCategory}
+                onChange={e => setQPartCategory(e.target.value as any)}
+                className="fiori-input w-full"
+              >
+                <option value="FINISHED_GOOD">محصول نهایی</option>
+                <option value="WIP_PART">نیم‌ساخته (WIP)</option>
+                <option value="RAW_MATERIAL">ماده اولیه (ورق/پیچ/لاستیک)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">واحد سنجش</label>
+              <select
+                value={qPartUnit}
+                onChange={e => setQPartUnit(e.target.value)}
+                className="fiori-input w-full"
+              >
+                <option value="PCS">عدد (PCS)</option>
+                <option value="KG">کیلوگرم (KG)</option>
+              </select>
+            </div>
+          </div>
+        </form>
+      </FioriDialog>
 
       {/* QUICK CUSTOMER CREATION SUB-MODAL */}
-      {isQuickCustomerOpen && (
-        <div className="fixed inset-0 z-60 bg-[#333333]/40 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 text-right shadow-2xl">
-            <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-3">
-              <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <Truck className="w-4 h-4 text-emerald-600" />
-                <span>تعریف سریع مشتری / خودروساز جدید (درجا)</span>
-              </h4>
-              <button type="button" onClick={() => setIsQuickCustomerOpen(false)} className="text-slate-400 p-1 cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleQuickCreateCustomer} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">کد مشتری *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً CUST-BAHMAN"
-                  value={qCustCode}
-                  onChange={e => setQCustCode(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">نام مشتری / خودروساز *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً شرکت بهمن موتور / سازه‌گستر"
-                  value={qCustName}
-                  onChange={e => setQCustName(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsQuickCustomerOpen(false)}
-                  className="px-3 py-1.5 bg-slate-100 text-slate-700 rounded-lg cursor-pointer"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingQuick}
-                  className="px-4 py-1.5 bg-emerald-600 text-white font-bold rounded-lg cursor-pointer shadow-xs disabled:opacity-50"
-                >
-                  {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب مشتری'}
-                </button>
-              </div>
-            </form>
+      <FioriDialog
+        isOpen={isQuickCustomerOpen}
+        onClose={() => setIsQuickCustomerOpen(false)}
+        title="تعریف سریع مشتری / خودروساز جدید (درجا)"
+        icon={<Truck className="w-4 h-4" />}
+        tone="positive"
+        size="sm"
+        disableClose={submittingQuick}
+        footer={
+          <div className="w-full flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setIsQuickCustomerOpen(false)}
+              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="quick-issue-customer-form"
+              disabled={submittingQuick}
+              className="fiori-btn-positive px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب مشتری'}
+            </button>
           </div>
-        </div>
-      )}
+        }
+      >
+        <form id="quick-issue-customer-form" onSubmit={handleQuickCreateCustomer} className="space-y-3 text-xs">
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">کد مشتری *</label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً CUST-BAHMAN"
+              value={qCustCode}
+              onChange={e => setQCustCode(e.target.value)}
+              className="fiori-input w-full fiori-ltr-code font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">نام مشتری / خودروساز *</label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً شرکت بهمن موتور / سازه‌گستر"
+              value={qCustName}
+              onChange={e => setQCustName(e.target.value)}
+              className="fiori-input w-full"
+            />
+          </div>
+        </form>
+      </FioriDialog>
 
       {/* QUICK WAREHOUSE CREATION SUB-MODAL */}
-      {isQuickWarehouseOpen && (
-        <div className="fixed inset-0 z-60 bg-[#333333]/40 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 text-right shadow-2xl">
-            <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-3">
-              <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <Building2 className="w-4 h-4 text-emerald-600" />
-                <span>تعریف سریع انبار جدید (درجا)</span>
-              </h4>
-              <button type="button" onClick={() => setIsQuickWarehouseOpen(false)} className="text-slate-400 p-1 cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleQuickCreateWarehouse} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">کد انبار *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً WH-FG-02"
-                  value={qWhCode}
-                  onChange={e => setQWhCode(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">نام انبار *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً انبار شماره ۲ محصول نهایی"
-                  value={qWhName}
-                  onChange={e => setQWhName(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsQuickWarehouseOpen(false)}
-                  className="px-3 py-1.5 bg-slate-100 text-slate-700 rounded-lg cursor-pointer"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingQuick}
-                  className="px-4 py-1.5 bg-emerald-600 text-white font-bold rounded-lg cursor-pointer shadow-xs disabled:opacity-50"
-                >
-                  {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب انبار'}
-                </button>
-              </div>
-            </form>
+      <FioriDialog
+        isOpen={isQuickWarehouseOpen}
+        onClose={() => setIsQuickWarehouseOpen(false)}
+        title="تعریف سریع انبار جدید (درجا)"
+        icon={<Building2 className="w-4 h-4" />}
+        tone="positive"
+        size="sm"
+        disableClose={submittingQuick}
+        footer={
+          <div className="w-full flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setIsQuickWarehouseOpen(false)}
+              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="quick-issue-warehouse-form"
+              disabled={submittingQuick}
+              className="fiori-btn-positive px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب انبار'}
+            </button>
           </div>
-        </div>
-      )}
+        }
+      >
+        <form id="quick-issue-warehouse-form" onSubmit={handleQuickCreateWarehouse} className="space-y-3 text-xs">
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">کد انبار *</label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً WH-FG-02"
+              value={qWhCode}
+              onChange={e => setQWhCode(e.target.value)}
+              className="fiori-input w-full fiori-ltr-code font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">نام انبار *</label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً انبار شماره ۲ محصول نهایی"
+              value={qWhName}
+              onChange={e => setQWhName(e.target.value)}
+              className="fiori-input w-full"
+            />
+          </div>
+        </form>
+      </FioriDialog>
 
       {/* QUICK CONTRACT CREATION SUB-MODAL */}
-      {isQuickContractOpen && (
-        <div className="fixed inset-0 z-60 bg-[#333333]/40 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 text-right shadow-2xl">
-            <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-3">
-              <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <FileText className="w-4 h-4 text-emerald-600" />
-                <span>تعریف سریع قرارداد جدید (درجا)</span>
-              </h4>
-              <button type="button" onClick={() => setIsQuickContractOpen(false)} className="text-slate-400 p-1 cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleQuickCreateContract} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">شماره قرارداد *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً CNT-SAPCO-1404-02 یا CNT-SAIPA-101"
-                  value={qCntNumber}
-                  onChange={e => setQCntNumber(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">نام مشتری / طرف قرارداد *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="شرکت ساپکو / سازه‌گستر سایپا"
-                  value={qCntCustomer}
-                  onChange={e => setQCntCustomer(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">عنوان قرارداد</label>
-                <input
-                  type="text"
-                  placeholder="تحویل قطعات پرسی و مجموعه‌ها"
-                  value={qCntTitle}
-                  onChange={e => setQCntTitle(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">سهمیه وزنی (کیلوگرم)</label>
-                <input
-                  type="number"
-                  value={qCntWeight}
-                  onChange={e => setQCntWeight(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsQuickContractOpen(false)}
-                  className="px-3 py-1.5 bg-slate-100 text-slate-700 rounded-lg cursor-pointer"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingQuick}
-                  className="px-4 py-1.5 bg-emerald-600 text-white font-bold rounded-lg cursor-pointer shadow-xs disabled:opacity-50"
-                >
-                  {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب قرارداد'}
-                </button>
-              </div>
-            </form>
+      <FioriDialog
+        isOpen={isQuickContractOpen}
+        onClose={() => setIsQuickContractOpen(false)}
+        title="تعریف سریع قرارداد جدید (درجا)"
+        icon={<FileText className="w-4 h-4" />}
+        tone="positive"
+        size="sm"
+        disableClose={submittingQuick}
+        footer={
+          <div className="w-full flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setIsQuickContractOpen(false)}
+              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="quick-issue-contract-form"
+              disabled={submittingQuick}
+              className="fiori-btn-positive px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب قرارداد'}
+            </button>
           </div>
-        </div>
-      )}
-    </div>
+        }
+      >
+        <form id="quick-issue-contract-form" onSubmit={handleQuickCreateContract} className="space-y-3 text-xs">
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">شماره قرارداد *</label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً CNT-SAPCO-1404-02 یا CNT-SAIPA-101"
+              value={qCntNumber}
+              onChange={e => setQCntNumber(e.target.value)}
+              className="fiori-input w-full fiori-ltr-code font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">نام مشتری / طرف قرارداد *</label>
+            <input
+              type="text"
+              required
+              placeholder="شرکت ساپکو / سازه‌گستر سایپا"
+              value={qCntCustomer}
+              onChange={e => setQCntCustomer(e.target.value)}
+              className="fiori-input w-full"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">عنوان قرارداد</label>
+            <input
+              type="text"
+              placeholder="تحویل قطعات پرسی و مجموعه‌ها"
+              value={qCntTitle}
+              onChange={e => setQCntTitle(e.target.value)}
+              className="fiori-input w-full"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">سهمیه وزنی (کیلوگرم)</label>
+            <input
+              type="number"
+              value={qCntWeight}
+              onChange={e => setQCntWeight(e.target.value)}
+              className="fiori-input w-full font-mono"
+            />
+          </div>
+        </form>
+      </FioriDialog>
+    </>
   );
 };

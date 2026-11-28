@@ -886,15 +886,15 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
         </div>
       </div>
 
-      {/* Standalone Analytical & Forecasting Modules (already Fiori-standardized) */}
-      {activeReport === 'custom_builder' && <CustomReportsView />}
-      {activeReport === 'comprehensive_production' && <ComprehensiveProductionReportView />}
-      {activeReport === 'production_workflow' && <ProductionWorkflowDocumentationView />}
-      {activeReport === 'tpm_maintenance' && <PlantMaintenanceModuleView machines={machines} />}
-      {activeReport === 'oee_module' && <OeeModuleView machines={machines} />}
-      {activeReport === 'machine_utilization' && <MachineUtilizationView machines={machines} />}
-      {activeReport === 'consumables_forecast' && <ConsumablesForecastView />}
-      {activeReport === 'mrp_forecast' && <MrpModuleView />}
+      {/* Standalone Analytical & Forecasting Modules (embedded mode eliminates stacked duplicate headers) */}
+      {activeReport === 'custom_builder' && <CustomReportsView embedded />}
+      {activeReport === 'comprehensive_production' && <ComprehensiveProductionReportView embedded />}
+      {activeReport === 'production_workflow' && <ProductionWorkflowDocumentationView embedded />}
+      {activeReport === 'tpm_maintenance' && <PlantMaintenanceModuleView embedded machines={machines} />}
+      {activeReport === 'oee_module' && <OeeModuleView embedded machines={machines} />}
+      {activeReport === 'machine_utilization' && <MachineUtilizationView embedded machines={machines} />}
+      {activeReport === 'consumables_forecast' && <ConsumablesForecastView embedded />}
+      {activeReport === 'mrp_forecast' && <MrpModuleView embedded />}
 
       {/* Filters Bar (for standard tabular reports) */}
       {!isStandaloneModule && (

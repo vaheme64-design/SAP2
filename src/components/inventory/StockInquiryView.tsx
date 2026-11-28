@@ -53,6 +53,7 @@ import {
   FioriObjectStatus,
   FioriMessageStrip,
   FioriDialog,
+  FioriIconTabBar,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
 import {
@@ -930,80 +931,73 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
     <div className="space-y-4">
       {/* SAP Fiori IconTabBar & Actions */}
       <div className="sap-card overflow-hidden">
-        <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-2 px-3 bg-[#ffffff] border-b border-[#d9d9d9]">
-          <div className="sap-icon-tab-bar border-b-0 flex-1">
-            <button
-              type="button"
-              onClick={() => setInquiryMode('PART_CARDEX')}
-              className={`sap-icon-tab ${inquiryMode === 'PART_CARDEX' ? 'sap-icon-tab-active' : ''}`}
-            >
-              <History className="w-3.5 h-3.5" />
-              <span>۱. فهرست قطعات و کاردکس کالا</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setInquiryMode('ANALYTICAL_TABLE')}
-              className={`sap-icon-tab ${inquiryMode === 'ANALYTICAL_TABLE' ? 'sap-icon-tab-active' : ''}`}
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>۲. جدول تحلیلی کل موجودی انبارها</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setInquiryMode('COIL_SLITTING')}
-              className={`sap-icon-tab ${inquiryMode === 'COIL_SLITTING' ? 'sap-icon-tab-active' : ''}`}
-            >
-              <GitBranch className="w-3.5 h-3.5" />
-              <span>۳. شجره‌نامه برش کلاف</span>
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 py-2 lg:py-0">
-            {route.docQuery && (
+        <FioriIconTabBar
+          className="border-t-0"
+          activeTab={inquiryMode}
+          onChange={id => setInquiryMode(id as 'PART_CARDEX' | 'ANALYTICAL_TABLE' | 'COIL_SLITTING')}
+          tabs={[
+            {
+              id: 'PART_CARDEX',
+              label: '۱. فهرست قطعات و کاردکس کالا',
+              icon: <History className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'ANALYTICAL_TABLE',
+              label: '۲. جدول تحلیلی کل موجودی انبارها',
+              icon: <FileSpreadsheet className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'COIL_SLITTING',
+              label: '۳. شجره‌نامه برش کلاف',
+              icon: <GitBranch className="w-3.5 h-3.5" />,
+            },
+          ]}
+          endContent={
+            <div className="flex flex-wrap items-center gap-2">
+              {route.docQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearDocQuery();
+                    setSearchTerm('');
+                    setPartSearchQuery('');
+                  }}
+                  className="px-2.5 py-1 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                  title="پاک کردن فیلتر رهگیری سند"
+                >
+                  فیلتر رهگیری: {route.docQuery} ×
+                </button>
+              )}
+              {inquiryMode === 'ANALYTICAL_TABLE' && (
+                <button
+                  type="button"
+                  onClick={() => setShowColumnPicker(!showColumnPicker)}
+                  className="sap-btn-standard flex items-center gap-1.5 px-2.5 py-1 text-xs cursor-pointer whitespace-nowrap"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>تنظیم ستون‌ها</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => {
-                  clearDocQuery();
-                  setSearchTerm('');
-                  setPartSearchQuery('');
-                }}
-                className="px-2.5 py-1 rounded bg-[#e5f3fa] border border-[#b3ddf2] text-[#007cc0] text-[11px] font-medium cursor-pointer whitespace-nowrap"
-                title="پاک کردن فیلتر رهگیری سند"
-              >
-                فیلتر رهگیری: {route.docQuery} ×
-              </button>
-            )}
-            {inquiryMode === 'ANALYTICAL_TABLE' && (
-              <button
-                type="button"
-                onClick={() => setShowColumnPicker(!showColumnPicker)}
+                onClick={onRefresh}
+                disabled={loading}
                 className="sap-btn-standard flex items-center gap-1.5 px-2.5 py-1 text-xs cursor-pointer whitespace-nowrap"
               >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span>تنظیم ستون‌ها</span>
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>به‌روزرسانی</span>
               </button>
-            )}
-            <button
-              type="button"
-              onClick={onRefresh}
-              disabled={loading}
-              className="sap-btn-standard flex items-center gap-1.5 px-2.5 py-1 text-xs cursor-pointer whitespace-nowrap"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>به‌روزرسانی</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleExportCsv}
-              className="flex items-center gap-1.5 px-3 py-1 bg-[#107e3e] hover:bg-[#0d6832] text-white rounded text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>خروجی اکسل (CSV)</span>
-            </button>
-          </div>
-        </div>
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="fiori-btn-positive flex items-center gap-1.5 px-3 py-1 text-xs cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>خروجی اکسل (CSV)</span>
+              </button>
+            </div>
+          }
+        />
       </div>
 
       {/* ==================================================================== */}
@@ -1015,35 +1009,37 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           {/* SAP Master-Detail Right List (3 columns) */}
           <div className="lg:col-span-3 sap-card overflow-hidden">
-            <div className="p-3 border-b border-[#d9d9d9] bg-[#ffffff] space-y-2">
+            <div className="p-3 border-b border-[var(--fiori-border-default)] bg-[var(--fiori-bg-surface)] space-y-2">
               <div className="flex items-center justify-between">
-                <h3 className="text-xs font-semibold text-[#333333]">فهرست اقلام و ورق‌ها</h3>
-                <span className="text-[11px] font-mono tabular-nums bg-[#e5f3fa] px-2 py-0.5 rounded border border-[#b3ddf2] text-[#007cc0]">
-                  {toPersianDigits(catalogPartsWithStock.length)} قلم
-                </span>
+                <h3 className="text-xs font-semibold text-[var(--fiori-text-primary)]">فهرست اقلام و ورق‌ها</h3>
+                <FioriObjectStatus
+                  tone="brand"
+                  size="sm"
+                  label={`${toPersianDigits(catalogPartsWithStock.length)} قلم`}
+                />
               </div>
               <div className="relative">
-                <Search className="w-3.5 h-3.5 text-[#666666] absolute right-2.5 top-2" />
+                <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-2" />
                 <input
                   type="text"
                   value={partSearchQuery}
                   onChange={e => setPartSearchQuery(e.target.value)}
                   placeholder="جستجوی نام یا کد کالا..."
-                  className="w-full bg-[#ffffff] border border-[#d9d9d9] rounded pr-8 pl-2.5 py-1 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                  className="fiori-input w-full pr-8 pl-2.5 py-1 text-xs"
                 />
               </div>
-              <label className="flex items-center gap-1.5 text-[11px] font-normal text-[#666666] cursor-pointer pt-0.5">
+              <label className="flex items-center gap-1.5 text-[11px] font-normal text-[var(--fiori-text-secondary)] cursor-pointer pt-0.5">
                 <input
                   type="checkbox"
                   checked={onlyBelowReorderPoint}
                   onChange={e => setOnlyBelowReorderPoint(e.target.checked)}
-                  className="rounded border-[#cccccc] text-[#007cc0] focus:ring-[#007cc0]"
+                  className="rounded border-[var(--fiori-border-input)] text-[var(--fiori-brand)]"
                 />
                 <span>فقط اقلام زیر نقطه سفارش</span>
               </label>
             </div>
 
-            <div className="max-h-[660px] overflow-y-auto divide-y divide-[#e8e8e8] bg-[#ffffff]">
+            <div className="max-h-[660px] overflow-y-auto divide-y divide-[var(--fiori-border-subtle)] bg-[var(--fiori-bg-surface)]">
               {catalogPartsWithStock.map(item => {
                 const isSelected =
                   activeCardexPartSummary?.part.id === item.part.id;
@@ -1152,13 +1148,13 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                         {activeCardexPartSummary.part.materialGrade && (
                           <span>
                             {' '}
-                            · گرید: <strong className="text-[#333333]">{activeCardexPartSummary.part.materialGrade}</strong>
+                            · گرید: <strong className="fiori-ltr-code text-[var(--fiori-text-primary)]">{activeCardexPartSummary.part.materialGrade}</strong>
                           </span>
                         )}
                         {activeCardexPartSummary.part.thicknessMm && (
                           <span>
                             {' '}
-                            · ضخامت: <strong className="text-[#333333]">{activeCardexPartSummary.part.thicknessMm} mm</strong>
+                            · ضخامت: <strong className="fiori-ltr-code text-[var(--fiori-text-primary)]">{activeCardexPartSummary.part.thicknessMm} mm</strong>
                           </span>
                         )}
                       </p>
@@ -1173,7 +1169,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                               docQuery: activeCardexPartSummary.part.code,
                             })
                           }
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#e5f3fa] hover:bg-[#d2eaf7] text-[#007cc0] border border-[#b3ddf2] text-[11px] font-semibold cursor-pointer transition-colors"
+                          className="sap-btn-standard inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[var(--fiori-brand)] border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)]/50 cursor-pointer"
                           title="مشاهده دستورات ساخت (MO) مرتبط با این کد کالا"
                         >
                           <ClipboardList className="w-3 h-3" />
@@ -1188,44 +1184,44 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                               docQuery: activeCardexPartSummary.part.code,
                             })
                           }
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#e5f3fa] text-[#333333] hover:text-[#007cc0] border border-[#d9d9d9] text-[11px] font-semibold cursor-pointer transition-colors"
+                          className="sap-btn-standard inline-flex items-center gap-1 px-2 py-0.5 text-[11px] cursor-pointer"
                           title="مشاهده درخت محصول (BOM) مرتبط با این کد کالا"
                         >
-                          <ListTree className="w-3 h-3 text-[#007cc0]" />
+                          <ListTree className="w-3 h-3 text-[var(--fiori-brand)]" />
                           <span>درخت محصول (BOM)</span>
                         </button>
                       </div>
                     </div>
 
                     {/* Clean Inline KPI Strip */}
-                    <div className="flex flex-wrap items-center gap-4 text-xs bg-[#f5f5f5] px-3 py-1.5 rounded border border-[#d9d9d9] tabular-nums">
+                    <div className="flex flex-wrap items-center gap-4 text-xs bg-[var(--fiori-bg-subtle)] px-3 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] tabular-nums">
                       <div>
-                        <span className="text-[#666666] text-[11px] ml-1.5">موجودی فیزیکی:</span>
-                        <strong className="font-mono text-[#333333]">
+                        <span className="text-[var(--fiori-text-secondary)] text-[11px] ml-1.5">موجودی فیزیکی:</span>
+                        <strong className="font-mono text-[var(--fiori-text-primary)]">
                           {formatNumber(activeCardexPartSummary.physicalTotal)}
                         </strong>
                       </div>
-                      <div className="h-3.5 w-px bg-[#d9d9d9]" />
+                      <div className="h-3.5 w-px bg-[var(--fiori-border-default)]" />
                       <div>
-                        <span className="text-[#666666] text-[11px] ml-1.5">قرنطینه:</span>
-                        <strong className="font-mono text-[#bb0000]">
+                        <span className="text-[var(--fiori-text-secondary)] text-[11px] ml-1.5">قرنطینه:</span>
+                        <strong className="font-mono text-[var(--fiori-negative)]">
                           {formatNumber(activeCardexPartSummary.blockedTotal)}
                         </strong>
                       </div>
-                      <div className="h-3.5 w-px bg-[#d9d9d9]" />
+                      <div className="h-3.5 w-px bg-[var(--fiori-border-default)]" />
                       <div>
-                        <span className="text-[#666666] text-[11px] ml-1.5">موجودی آزاد (ATP):</span>
-                        <strong className="font-mono text-sm text-[#107e3e]">
+                        <span className="text-[var(--fiori-text-secondary)] text-[11px] ml-1.5">موجودی آزاد (ATP):</span>
+                        <strong className="font-mono text-sm text-[var(--fiori-positive)]">
                           {formatNumber(activeCardexPartSummary.availableTotal)}{' '}
                           <span className="text-[11px] font-sans font-normal">
                             {activeCardexPartSummary.part.unit === 'KG' ? 'kg' : 'عدد'}
                           </span>
                         </strong>
                       </div>
-                      <div className="h-3.5 w-px bg-[#d9d9d9]" />
+                      <div className="h-3.5 w-px bg-[var(--fiori-border-default)]" />
                       <div>
-                        <span className="text-[#666666] text-[11px] ml-1.5">نقطه سفارش:</span>
-                        <strong className="font-mono text-[#333333]">
+                        <span className="text-[var(--fiori-text-secondary)] text-[11px] ml-1.5">نقطه سفارش:</span>
+                        <strong className="font-mono text-[var(--fiori-text-primary)]">
                           {formatNumber(activeCardexPartSummary.reorderPoint)}
                         </strong>
                       </div>
@@ -1672,7 +1668,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
             <select
               value={selectedMaterialFamilyFilter}
               onChange={e => setSelectedMaterialFamilyFilter(e.target.value as any)}
-              className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+              className="fiori-input w-auto px-2.5 py-1.5 text-xs"
             >
               <option value="ALL">همه گروه‌های کالا</option>
               {(Object.keys(MATERIAL_FAMILY_LABELS_FA) as MaterialFamily[]).map(fam => (
@@ -1683,7 +1679,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
             <select
               value={selectedWarehouseFilter}
               onChange={e => setSelectedWarehouseFilter(e.target.value)}
-              className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+              className="fiori-input w-auto px-2.5 py-1.5 text-xs"
             >
               <option value="ALL">همه انبارها</option>
               {warehouses.map(w => (
@@ -1697,7 +1693,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                 setSelectedGradeFilter(e.target.value);
                 setSelectedLotFilter('ALL');
               }}
-              className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+              className="fiori-input w-auto px-2.5 py-1.5 text-xs"
             >
               <option value="ALL">همه گریدهای ورق</option>
               {grades.map(g => (
@@ -1711,7 +1707,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                 setSelectedThicknessFilter(e.target.value);
                 setSelectedLotFilter('ALL');
               }}
-              className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+              className="fiori-input w-auto px-2.5 py-1.5 text-xs"
             >
               <option value="ALL">همه ضخامت‌ها</option>
               {thicknesses.map(t => (
@@ -1725,7 +1721,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                 setSelectedContractFilter(e.target.value);
                 setSelectedLotFilter('ALL');
               }}
-              className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+              className="fiori-input w-auto px-2.5 py-1.5 text-xs"
             >
               <option value="ALL">همه قراردادها</option>
               {contractNumbers.map(c => (
@@ -1736,7 +1732,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
             <select
               value={selectedLotFilter}
               onChange={e => setSelectedLotFilter(e.target.value)}
-              className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] font-mono focus:outline-none focus:border-[#007cc0]"
+              className="fiori-input w-auto px-2.5 py-1.5 text-xs font-mono"
             >
               <option value="ALL">همه کویل‌پک‌ها / بچ‌ها</option>
               {matchingPacksOrLots.map(lot => (
@@ -1747,7 +1743,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
             <select
               value={selectedOwnershipFilter}
               onChange={e => setSelectedOwnershipFilter(e.target.value as any)}
-              className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+              className="fiori-input w-auto px-2.5 py-1.5 text-xs"
             >
               <option value="ALL">همه مالکیت‌ها</option>
               <option value="SAPCO_SUPPLIER_OWNED">امانی ساپکو</option>
@@ -1757,7 +1753,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
             <select
               value={groupBy}
               onChange={e => setGroupBy(e.target.value as StockGroupingKey)}
-              className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+              className="fiori-input w-auto px-2.5 py-1.5 text-xs"
             >
               <option value="NONE">بدون گروه‌بندی</option>
               <option value="GRADE">گروه‌بندی: گرید ورق</option>
@@ -1768,12 +1764,12 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
               <option value="OWNERSHIP">گروه‌بندی: مالکیت</option>
             </select>
 
-            <label className="flex items-center gap-1.5 text-xs text-[#333333] cursor-pointer whitespace-nowrap px-1">
+            <label className="flex items-center gap-1.5 text-xs text-[var(--fiori-text-primary)] cursor-pointer whitespace-nowrap px-1">
               <input
                 type="checkbox"
                 checked={onlyAvailable}
                 onChange={e => setOnlyAvailable(e.target.checked)}
-                className="rounded border-[#cccccc] text-[#007cc0]"
+                className="rounded border-[var(--fiori-border-input)] text-[var(--fiori-brand)]"
               />
               <span>فقط دارای آزاد</span>
             </label>
@@ -2180,14 +2176,14 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                     <button
                       type="button"
                       onClick={() => openQmTransferModal(synced, '322')}
-                      className="sap-btn-standard px-2.5 py-1.5 text-xs text-[#e9730c] border-[#f5cba7] cursor-pointer"
+                      className="sap-btn-standard px-2.5 py-1.5 text-xs text-[var(--fiori-critical)] border-[var(--fiori-critical-border)] hover:bg-[var(--fiori-critical-bg)] cursor-pointer"
                     >
                       انتقال به قرنطینه (۳۲۲)
                     </button>
                     <button
                       type="button"
                       onClick={() => openQmTransferModal(synced, '344')}
-                      className="sap-btn-standard px-2.5 py-1.5 text-xs text-[#bb0000] border-[#f2b8b5] cursor-pointer"
+                      className="sap-btn-standard px-2.5 py-1.5 text-xs text-[var(--fiori-negative)] border-[var(--fiori-negative-border)] hover:bg-[var(--fiori-negative-bg)] cursor-pointer"
                     >
                       مسدودسازی (۳۴۴)
                     </button>
@@ -2216,28 +2212,28 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                 label: 'تفکیک وضعیت فیزیکی QM',
                 content: (
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                    <div className="p-3 bg-[#fafafa] border border-[#d9d9d9] rounded space-y-1.5">
-                      <div className="font-semibold text-[#333333]">وضعیت سه‌گانه موجودی SAP MM/QM</div>
+                    <div className="p-3 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] space-y-1.5 tabular-nums">
+                      <div className="font-semibold text-[var(--fiori-text-primary)]">وضعیت سه‌گانه موجودی SAP MM/QM</div>
                       <div className="flex justify-between"><span>فیزیکی کل:</span><strong className="font-mono">{formatNumber(synced.physicalQty)} {unitLbl}</strong></div>
-                      <div className="flex justify-between text-[#107e3e]"><span>آزاد (Unrestricted):</span><strong className="font-mono">{formatNumber(synced.unrestrictedQty)} {unitLbl}</strong></div>
-                      <div className="flex justify-between text-[#e9730c]"><span>قرنطینه (QI):</span><strong className="font-mono">{formatNumber(synced.qualityInspectionQty)} {unitLbl}</strong></div>
-                      <div className="flex justify-between text-[#bb0000]"><span>مسدود (Blocked):</span><strong className="font-mono">{formatNumber(synced.blockedQty)} {unitLbl}</strong></div>
-                      <div className="flex justify-between text-[#007cc0]"><span>رزرو دستور کار:</span><strong className="font-mono">{formatNumber(synced.reservedQty)} {unitLbl}</strong></div>
+                      <div className="flex justify-between text-[var(--fiori-positive)]"><span>آزاد (Unrestricted):</span><strong className="font-mono">{formatNumber(synced.unrestrictedQty)} {unitLbl}</strong></div>
+                      <div className="flex justify-between text-[var(--fiori-critical)]"><span>قرنطینه (QI):</span><strong className="font-mono">{formatNumber(synced.qualityInspectionQty)} {unitLbl}</strong></div>
+                      <div className="flex justify-between text-[var(--fiori-negative)]"><span>مسدود (Blocked):</span><strong className="font-mono">{formatNumber(synced.blockedQty)} {unitLbl}</strong></div>
+                      <div className="flex justify-between text-[var(--fiori-brand)]"><span>رزرو دستور کار:</span><strong className="font-mono">{formatNumber(synced.reservedQty)} {unitLbl}</strong></div>
                     </div>
 
-                    <div className="p-3 bg-[#fafafa] border border-[#d9d9d9] rounded space-y-1.5">
-                      <div className="font-semibold text-[#333333]">شناسایی متالورژیکی و مکان</div>
-                      <div>کد کالا: <strong className="font-mono">{synced.partCode}</strong></div>
-                      <div>کویل‌پک / بچ: <strong className="font-mono">{synced.lotNumber || 'عمومی'}</strong></div>
-                      <div>شماره ذوب: <strong className="font-mono">{synced.heatNumber || '—'}</strong></div>
-                      <div>گرید و ضخامت: <strong className="font-mono">{synced.materialGrade || '—'} {synced.thicknessMm ? `(${synced.thicknessMm} mm)` : ''}</strong></div>
+                    <div className="p-3 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] space-y-1.5">
+                      <div className="font-semibold text-[var(--fiori-text-primary)]">شناسایی متالورژیکی و مکان</div>
+                      <div>کد کالا: <strong className="fiori-ltr-code font-mono">{synced.partCode}</strong></div>
+                      <div>کویل‌پک / بچ: <strong className="fiori-ltr-code font-mono">{synced.lotNumber || 'عمومی'}</strong></div>
+                      <div>شماره ذوب: <strong className="fiori-ltr-code font-mono">{synced.heatNumber || '—'}</strong></div>
+                      <div>گرید و ضخامت: <strong className="fiori-ltr-code font-mono">{synced.materialGrade || '—'} {synced.thicknessMm ? `(${synced.thicknessMm} mm)` : ''}</strong></div>
                     </div>
 
-                    <div className="p-3 bg-[#fafafa] border border-[#d9d9d9] rounded space-y-1.5">
-                      <div className="font-semibold text-[#333333]">مالکیت و محدودیت مصرف</div>
+                    <div className="p-3 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] space-y-1.5">
+                      <div className="font-semibold text-[var(--fiori-text-primary)]">مالکیت و محدودیت مصرف</div>
                       <div>مالکیت: <strong>{synced.ownership === 'SAPCO_SUPPLIER_OWNED' ? 'امانی ساپکو' : 'ملکی شرکت'}</strong></div>
-                      <div>قرارداد مرتبط: <strong className="font-mono">{synced.contractNumber || 'آزاد'}</strong></div>
-                      <div className="text-[11px] text-[#666666] pt-1">
+                      <div>قرارداد مرتبط: <strong className="fiori-ltr-code font-mono">{synced.contractNumber || 'آزاد'}</strong></div>
+                      <div className="text-[11px] text-[var(--fiori-text-secondary)] pt-1">
                         موجودی‌های قرنطینه (QI) و مسدود (Blocked) به صورت خودکار توسط موتور MRP و فرم حواله ۲۶۱ غیرقابل تخصیص هستند.
                       </div>
                     </div>

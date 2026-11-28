@@ -7,6 +7,7 @@ import {
 import { ReportFilterParams } from '../../types/managementReports';
 import { Part, Machine } from '../../types/inventory';
 import { FioriToolbar } from '../fiori/ui';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 
 interface ReportFiltersBarProps {
   parts: Part[];
@@ -98,11 +99,10 @@ export const ReportFiltersBar: React.FC<ReportFiltersBarProps> = ({
           <label className="block text-[11px] font-medium text-[var(--fiori-text-secondary)] mb-1">
             از تاریخ:
           </label>
-          <input
-            type="date"
+          <JalaliDatePicker
             value={localFilters.startDate || ''}
-            onChange={e => setLocalFilters({ ...localFilters, startDate: e.target.value || undefined })}
-            className="fiori-input w-full px-2.5 py-1.5"
+            onChange={(_, iso) => setLocalFilters({ ...localFilters, startDate: iso || undefined })}
+            placeholder="از تاریخ..."
           />
         </div>
 
@@ -111,11 +111,10 @@ export const ReportFiltersBar: React.FC<ReportFiltersBarProps> = ({
           <label className="block text-[11px] font-medium text-[var(--fiori-text-secondary)] mb-1">
             تا تاریخ:
           </label>
-          <input
-            type="date"
+          <JalaliDatePicker
             value={localFilters.endDate || ''}
-            onChange={e => setLocalFilters({ ...localFilters, endDate: e.target.value || undefined })}
-            className="fiori-input w-full px-2.5 py-1.5"
+            onChange={(_, iso) => setLocalFilters({ ...localFilters, endDate: iso || undefined })}
+            placeholder="تا تاریخ..."
           />
         </div>
 

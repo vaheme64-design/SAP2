@@ -1,9 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
-  X,
   ArrowRightLeft,
   CheckCircle2,
-  AlertCircle,
   ArrowLeft,
   Building2,
   Plus,
@@ -16,6 +14,7 @@ import {
 import { formatNumber } from '../../utils/formatters';
 import { QuickEntryModals, QuickCreateEntityType } from '../common/QuickEntryModals';
 import { classifyMaterialFamily, MaterialFamily, MATERIAL_FAMILY_LABELS_FA } from '../../utils/materialClassification';
+import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
 
 interface TransferFormModalProps {
   isOpen: boolean;
@@ -197,46 +196,49 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#333333]/40 backdrop-blur-[1px] flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white border border-[#d9d9d9] w-full max-w-2xl rounded-md shadow-xl overflow-hidden my-6">
-        {/* Header */}
-        <div className="px-5 py-3.5 bg-[#ffffff] border-b border-[#d9d9d9] flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <span className="p-2 bg-[#e5f3fa] border border-[#b3ddf2] text-[#007cc0] rounded">
-              <ArrowRightLeft className="w-4 h-4" />
-            </span>
-            <div>
-              <h3 className="text-sm font-semibold text-[#333333]">
-                انتقال کالا و رول بین انبارها (Warehouse Transfer)
-              </h3>
-              <p className="text-[11px] text-[#666666] mt-0.5">
-                جابجایی فیزیکی رول ورق یا قطعات از انبار مبدا به انبار مقصد با حفظ مالکیت و شماره کویل‌پک
-              </p>
-            </div>
+    <>
+      <FioriDialog
+        isOpen={isOpen}
+        onClose={onClose}
+        title="انتقال کالا و رول بین انبارها (Warehouse Transfer)"
+        subtitle="جابجایی فیزیکی رول ورق یا قطعات از انبار مبدا به انبار مقصد با حفظ مالکیت و شماره کویل‌پک"
+        icon={<ArrowRightLeft className="w-4 h-4" />}
+        tone="brand"
+        size="lg"
+        disableClose={loading}
+        footer={
+          <div className="w-full flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={loading}
+              className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="transfer-warehouse-form"
+              disabled={loading || isOverdraft || isSameWarehouse || requestedQty <= 0}
+              className="sap-btn-emphasized px-5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{loading ? 'در حال ثبت انتقال...' : 'ثبت قطعی انتقال بین انبارها'}</span>
+            </button>
           </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-200/60 transition-colors cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {/* Form */}
-        <form onSubmit={handleSubmit} className="p-6 space-y-5 text-xs">
+        }
+      >
+        <form id="transfer-warehouse-form" onSubmit={handleSubmit} className="space-y-4 text-xs">
           {errorMessage && (
-            <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-rose-700">
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-              <span>{errorMessage}</span>
-            </div>
+            <FioriMessageStrip tone="error">{errorMessage}</FioriMessageStrip>
           )}
 
           {/* Visual Source -> Destination Flow */}
           <div className="grid grid-cols-1 md:grid-cols-11 gap-3 items-center">
-            <div className="md:col-span-5 bg-amber-50/60 p-4 rounded-xl border border-amber-200 space-y-2.5">
+            <div className="md:col-span-5 bg-[var(--fiori-critical-bg)] p-3.5 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-critical-border)] space-y-2.5">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-bold text-amber-900">
-                  <Building2 className="w-4 h-4 text-amber-700" />
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--fiori-critical)]">
+                  <Building2 className="w-4 h-4" />
                   <span>۱. انبار مبدا (خروج از)</span>
                 </div>
                 <button
@@ -245,10 +247,10 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                     setQuickWarehouseTarget('SOURCE');
                     setActiveQuickModal('WAREHOUSE');
                   }}
-                  className="text-[11px] font-semibold text-amber-800 hover:text-amber-950 flex items-center gap-0.5 cursor-pointer"
+                  className="text-[11px] font-semibold text-[var(--fiori-critical)] hover:underline flex items-center gap-0.5 cursor-pointer"
                 >
                   <Plus className="w-3 h-3" />
-                  <span>+ انبار جدید</span>
+                  <span>انبار جدید</span>
                 </button>
               </div>
               <select
@@ -258,7 +260,7 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                   const wh = localWarehouses.find(w => w.id === e.target.value);
                   if (wh && wh.locations.length > 0) setSourceLocationCode(wh.locations[0]);
                 }}
-                className="w-full bg-white border border-amber-300 rounded-lg px-3 py-2 text-slate-900 font-semibold"
+                className="fiori-input w-full font-semibold"
               >
                 {localWarehouses.map(w => (
                   <option key={w.id} value={w.id}>
@@ -267,11 +269,11 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                 ))}
               </select>
               <div>
-                <span className="text-[11px] text-slate-600 block mb-1">جایگاه مبدا:</span>
+                <span className="text-[11px] text-[var(--fiori-text-secondary)] block mb-1">جایگاه مبدا:</span>
                 <select
                   value={sourceLocationCode}
                   onChange={e => setSourceLocationCode(e.target.value)}
-                  className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-800 font-mono"
+                  className="fiori-input w-full fiori-ltr-code font-mono"
                 >
                   {(sourceWh?.locations || ['LOC-01']).map(loc => (
                     <option key={loc} value={loc}>
@@ -283,15 +285,15 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
             </div>
 
             <div className="md:col-span-1 flex justify-center">
-              <div className="w-8 h-8 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-600">
+              <div className="w-8 h-8 rounded-[var(--fiori-radius-md)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] flex items-center justify-center text-[var(--fiori-text-secondary)]">
                 <ArrowLeft className="w-4 h-4" />
               </div>
             </div>
 
-            <div className="md:col-span-5 bg-emerald-50/60 p-4 rounded-xl border border-emerald-200 space-y-2.5">
+            <div className="md:col-span-5 bg-[var(--fiori-positive-bg)] p-3.5 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-positive-border)] space-y-2.5">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-bold text-emerald-900">
-                  <Building2 className="w-4 h-4 text-emerald-700" />
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--fiori-positive)]">
+                  <Building2 className="w-4 h-4" />
                   <span>۲. انبار مقصد (ورود به)</span>
                 </div>
                 <button
@@ -300,10 +302,10 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                     setQuickWarehouseTarget('TARGET');
                     setActiveQuickModal('WAREHOUSE');
                   }}
-                  className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 flex items-center gap-0.5 cursor-pointer"
+                  className="text-[11px] font-semibold text-[var(--fiori-positive)] hover:underline flex items-center gap-0.5 cursor-pointer"
                 >
                   <Plus className="w-3 h-3" />
-                  <span>+ انبار جدید</span>
+                  <span>انبار جدید</span>
                 </button>
               </div>
               <select
@@ -313,7 +315,7 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                   const wh = localWarehouses.find(w => w.id === e.target.value);
                   if (wh && wh.locations.length > 0) setTargetLocationCode(wh.locations[0]);
                 }}
-                className="w-full bg-white border border-emerald-300 rounded-lg px-3 py-2 text-slate-900 font-semibold"
+                className="fiori-input w-full font-semibold"
               >
                 {localWarehouses.map(w => (
                   <option key={w.id} value={w.id}>
@@ -322,11 +324,11 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                 ))}
               </select>
               <div>
-                <span className="text-[11px] text-slate-600 block mb-1">جایگاه مقصد:</span>
+                <span className="text-[11px] text-[var(--fiori-text-secondary)] block mb-1">جایگاه مقصد:</span>
                 <select
                   value={targetLocationCode}
                   onChange={e => setTargetLocationCode(e.target.value)}
-                  className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-800 font-mono"
+                  className="fiori-input w-full fiori-ltr-code font-mono"
                 >
                   {(targetWh?.locations || ['LOC-01']).map(loc => (
                     <option key={loc} value={loc}>
@@ -339,24 +341,23 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
           </div>
 
           {isSameWarehouse && (
-            <div className="p-2.5 bg-[#ffecec] border border-[#f2b8b5] rounded flex items-center gap-2 text-[#bb0000] font-semibold">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>انبار مبدا و انبار مقصد نمی‌توانند یکسان باشند (کنترل آنی جابجایی MvT 311).</span>
-            </div>
+            <FioriMessageStrip tone="error" compact>
+              انبار مبدا و انبار مقصد نمی‌توانند یکسان باشند (کنترل آنی جابجایی MvT 311).
+            </FioriMessageStrip>
           )}
 
           {/* Material Family Filter */}
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] font-semibold text-slate-600 ml-1">گروه کالا:</span>
+            <span className="text-[11px] font-semibold text-[var(--fiori-text-secondary)] ml-1">گروه کالا:</span>
             {(['ALL', 'SHEET_METAL', 'FASTENER', 'RUBBER', 'WIP', 'FINISHED_GOOD'] as const).map(fam => (
               <button
                 key={fam}
                 type="button"
                 onClick={() => setMaterialFamilyFilter(fam)}
-                className={`px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer transition-colors ${
+                className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border text-[11px] font-medium cursor-pointer transition-colors ${
                   materialFamilyFilter === fam
-                    ? 'bg-[#007cc0] text-white border-[#007cc0]'
-                    : 'bg-[#f5f5f5] text-[#333333] border-[#d9d9d9] hover:bg-[#e5f3fa]'
+                    ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
+                    : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-brand-bg)]'
                 }`}
               >
                 {fam === 'ALL' ? 'همه اقلام' : MATERIAL_FAMILY_LABELS_FA[fam]}
@@ -365,25 +366,25 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
           </div>
 
           {/* Item & Lot Selection */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-slate-700 font-semibold">
-                  انتخاب کالا / ورق / پیچ و مهره / لاستیک <span className="text-rose-500">*</span>
+                <label className="text-[var(--fiori-text-secondary)] font-semibold">
+                  انتخاب کالا / ورق / پیچ و مهره / لاستیک <span className="text-[var(--fiori-negative)]">*</span>
                 </label>
                 <button
                   type="button"
                   onClick={() => setActiveQuickModal('PART')}
-                  className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 flex items-center gap-0.5 cursor-pointer"
+                  className="text-[11px] font-semibold text-[var(--fiori-positive)] hover:underline flex items-center gap-0.5 cursor-pointer"
                 >
                   <Plus className="w-3 h-3" />
-                  <span>+ تعریف سریع کالا</span>
+                  <span>تعریف سریع کالا</span>
                 </button>
               </div>
               <select
                 value={selectedPartId}
                 onChange={e => setSelectedPartId(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 font-semibold"
+                className="fiori-input w-full font-semibold"
               >
                 {filteredParts.map(p => (
                   <option key={p.id} value={p.id}>
@@ -394,7 +395,7 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-slate-700 font-semibold mb-1">
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                 انتخاب کویل‌پک / بچ / مالکیت موجود در مبدا
               </label>
               <select
@@ -404,7 +405,7 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                   const found = sourceLots.find(l => l.id === e.target.value);
                   if (found?.locationCode) setSourceLocationCode(found.locationCode);
                 }}
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 font-mono"
+                className="fiori-input w-full font-mono"
               >
                 {sourceLots.length === 0 ? (
                   <option value="">موجودی آزاد در انبار مبدا وجود ندارد</option>
@@ -417,7 +418,7 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                 )}
               </select>
               {selectedBalance && (
-                <div className="mt-1 text-[11px] text-[#007cc0] flex flex-wrap items-center gap-2">
+                <div className="mt-1.5 text-[11px] text-[var(--fiori-brand)] flex flex-wrap items-center gap-2">
                   <span>
                     مالکیت منتقل‌شونده:{' '}
                     <strong>
@@ -429,7 +430,7 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                     </strong>
                   </span>
                   {selectedBalance.contractNumber && (
-                    <span className="font-mono bg-[#e5f3fa] px-1.5 py-0.5 rounded border border-[#b3ddf2]">
+                    <span className="fiori-ltr-code font-mono bg-[var(--fiori-brand-bg)] px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)]">
                       قرارداد: {selectedBalance.contractNumber}
                     </span>
                   )}
@@ -439,10 +440,10 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
           </div>
 
           {/* Quantity and Ref */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <div>
-              <label className="block text-slate-700 font-semibold mb-1">
-                مقدار انتقال ({selectedPart?.unit === 'KG' ? 'کیلوگرم' : 'عدد'}) <span className="text-rose-500">*</span>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                مقدار انتقال ({selectedPart?.unit === 'KG' ? 'کیلوگرم' : 'عدد'}) <span className="text-[var(--fiori-negative)]">*</span>
               </label>
               <input
                 type="number"
@@ -453,27 +454,27 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                   if (errorMessage) setErrorMessage(null);
                 }}
                 placeholder="مقدار جابجایی..."
-                className={`w-full border rounded px-3.5 py-2 font-mono font-bold text-sm focus:outline-none ${
-                  isOverdraft ? 'border-[#bb0000] bg-[#ffecec]/50 text-[#bb0000]' : 'bg-[#f5f5f5] border-[#bfbfbf] text-[#333333] focus:bg-white focus:border-[#007cc0]'
+                className={`fiori-input w-full font-mono font-bold ${
+                  isOverdraft ? '!border-[var(--fiori-negative)] !bg-[var(--fiori-negative-bg)] !text-[var(--fiori-negative)]' : ''
                 }`}
               />
-              <div className="text-[11px] text-[#107e3e] mt-1 flex flex-wrap items-center gap-2">
-                <span>سقف آزاد (Unrestricted): <strong className="font-mono">{formatNumber(availableInSource)}</strong></span>
+              <div className="text-[11px] text-[var(--fiori-positive)] mt-1 flex flex-wrap items-center gap-2">
+                <span>سقف آزاد (Unrestricted): <strong className="font-mono tabular-nums">{formatNumber(availableInSource)}</strong></span>
                 {qmLockedInSource > 0 && (
-                  <span className="text-[#e9730c]">
-                    · در قرنطینه/مسدود (غیرقابل جابجایی ۳۱۱): <strong className="font-mono">{formatNumber(qmLockedInSource)}</strong>
+                  <span className="text-[var(--fiori-critical)]">
+                    · در قرنطینه/مسدود (غیرقابل جابجایی ۳۱۱): <strong className="font-mono tabular-nums">{formatNumber(qmLockedInSource)}</strong>
                   </span>
                 )}
               </div>
               {isOverdraft && (
-                <span className="text-[11px] font-semibold text-[#bb0000] mt-1 block">
+                <span className="text-[11px] font-semibold text-[var(--fiori-negative)] mt-1 block">
                   مقدار درخواستی از سقف موجودی آزاد مبدا ({formatNumber(availableInSource)}) بیشتر است.
                 </span>
               )}
             </div>
 
             <div>
-              <label className="block text-slate-700 font-semibold mb-1">
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                 شماره مجوز / حواله جابجایی
               </label>
               <input
@@ -481,43 +482,23 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
                 value={referenceNumber}
                 onChange={e => setReferenceNumber(e.target.value)}
                 placeholder="مثلاً TRF-1403-402"
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-slate-900 font-mono"
+                className="fiori-input w-full fiori-ltr-code font-mono"
               />
             </div>
           </div>
 
           <div>
-            <label className="block text-slate-700 font-semibold mb-1">توضیحات انتقال</label>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">توضیحات انتقال</label>
             <input
               type="text"
               value={notes}
               onChange={e => setNotes(e.target.value)}
               placeholder="علت انتقال بین انبارها..."
-              className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-slate-900"
+              className="fiori-input w-full"
             />
           </div>
-
-          {/* Actions */}
-          <div className="pt-4 border-t border-[#d9d9d9] flex items-center justify-between">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={loading}
-              className="sap-btn-standard px-4 py-1.5 cursor-pointer"
-            >
-              انصراف
-            </button>
-            <button
-              type="submit"
-              disabled={loading || isOverdraft || isSameWarehouse || requestedQty <= 0}
-              className="sap-btn-emphasized px-5 py-1.5 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>{loading ? 'در حال ثبت انتقال...' : 'ثبت قطعی انتقال بین انبارها'}</span>
-            </button>
-          </div>
         </form>
-      </div>
+      </FioriDialog>
 
       <QuickEntryModals
         activeModal={activeQuickModal}
@@ -539,6 +520,6 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
           if (onItemCreated) onItemCreated();
         }}
       />
-    </div>
+    </>
   );
 };

@@ -23,6 +23,13 @@ import {
 } from '../../types/inventory';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { QuickEntryModals, QuickCreateEntityType } from '../common/QuickEntryModals';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import {
+  FioriDialog,
+  FioriIconTabBar,
+  FioriMessageStrip,
+  FioriObjectStatus,
+} from '../fiori/ui';
 
 interface ContractCreateModalProps {
   isOpen: boolean;
@@ -289,79 +296,99 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
   const productDeliveries = commercialLines.filter(l => l.lineType === 'FINISHED_PRODUCT_DELIVERY');
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#333333]/40 backdrop-blur-[1px] overflow-y-auto" dir="rtl">
-      <div className="relative w-full max-w-4xl bg-white border border-[#d9d9d9] shadow-xl rounded-md overflow-hidden my-6">
-        {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 bg-[#ffffff] border-b border-[#d9d9d9]">
-          <div className="flex items-center gap-3">
-            <div className="p-2 bg-[#e5f3fa] text-[#007cc0] border border-[#b3ddf2] rounded">
-              <FileSignature className="w-5 h-5" />
+    <>
+      <FioriDialog
+        isOpen={isOpen}
+        onClose={onClose}
+        title="ثبت قرارداد جدید و تعهدات تجاری / تأمین مواد"
+        subtitle="تعریف قراردادهای تأمین امانی ساپکو، قطعات تأمینی مشتری (ورق، پیچ و مهره، لاستیک) و تعهدات تحویل محصول"
+        icon={<FileSignature className="w-5 h-5" />}
+        tone="brand"
+        size="xl"
+        disableClose={loading}
+        footer={
+          <div className="w-full flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs text-[var(--fiori-text-secondary)]">
+              <span>ردیف‌های ماده: {toPersianDigits(incomingMaterials.length)}</span>
+              <span>•</span>
+              <span>تعهدات محصول: {toPersianDigits(productDeliveries.length)}</span>
+              <span>•</span>
+              <span>کلاف‌های متصل: {toPersianDigits(selectedCoilAllocations.length)}</span>
             </div>
-            <div>
-              <h2 className="text-sm font-bold text-[#333333]">ثبت قرارداد جدید و تعهدات تجاری / تأمین مواد</h2>
-              <p className="text-xs text-[#666666]">
-                تعریف قراردادهای تأمین امانی ساپکو، قطعات تأمینی مشتری (ورق، پیچ و مهره، لاستیک) و تعهدات تحویل محصول
-              </p>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={loading}
+                className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+              >
+                انصراف
+              </button>
+              <button
+                type="submit"
+                form="contract-create-form"
+                disabled={loading}
+                className="sap-btn-emphasized flex items-center gap-2 px-5 py-1.5 text-xs cursor-pointer disabled:opacity-60"
+              >
+                {loading ? (
+                  <span>در حال ثبت...</span>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-4 h-4" />
+                    ثبت قطعی قرارداد در سیستم
+                  </>
+                )}
+              </button>
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 text-[#666666] hover:text-[#333333] hover:bg-[#f0f0f0] rounded transition-colors cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
+        }
+      >
         {/* Tab Navigation */}
-        <div className="sap-icon-tab-bar px-5">
-          <button
-            type="button"
-            onClick={() => setActiveTab('BASE')}
-            className={`sap-icon-tab cursor-pointer ${activeTab === 'BASE' ? 'sap-icon-tab-active' : ''}`}
-          >
-            ۱. اطلاعات پایه و طرف حساب
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('MATERIALS')}
-            className={`sap-icon-tab flex items-center gap-1.5 cursor-pointer ${activeTab === 'MATERIALS' ? 'sap-icon-tab-active' : ''}`}
-          >
-            <Package className="w-3.5 h-3.5" />
-            ۲. مواد دریافتی از مشتری ({toPersianDigits(incomingMaterials.length)})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('PRODUCTS')}
-            className={`sap-icon-tab flex items-center gap-1.5 cursor-pointer ${activeTab === 'PRODUCTS' ? 'sap-icon-tab-active' : ''}`}
-          >
-            <PackageCheck className="w-3.5 h-3.5" />
-            ۳. تعهدات تحویل محصول ({toPersianDigits(productDeliveries.length)})
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('COILS')}
-            className={`sap-icon-tab flex items-center gap-1.5 cursor-pointer ${activeTab === 'COILS' ? 'sap-icon-tab-active' : ''}`}
-          >
-            <Layers className="w-3.5 h-3.5" />
-            ۴. تخصیص کلاف‌های اولیه ({toPersianDigits(selectedCoilAllocations.length)})
-          </button>
-        </div>
+        <FioriIconTabBar
+          className="border-t-0 border-b border-[var(--fiori-border-subtle)] -mx-4 px-4 -mt-3.5"
+          activeTab={activeTab}
+          onChange={id => setActiveTab(id as 'BASE' | 'MATERIALS' | 'PRODUCTS' | 'COILS')}
+          tabs={[
+            { id: 'BASE', label: '۱. اطلاعات پایه و طرف حساب' },
+            {
+              id: 'MATERIALS',
+              label: '۲. مواد دریافتی از مشتری',
+              icon: <Package className="w-3.5 h-3.5" />,
+              count: incomingMaterials.length,
+              badgeTone: 'brand',
+            },
+            {
+              id: 'PRODUCTS',
+              label: '۳. تعهدات تحویل محصول',
+              icon: <PackageCheck className="w-3.5 h-3.5" />,
+              count: productDeliveries.length,
+              badgeTone: 'positive',
+            },
+            {
+              id: 'COILS',
+              label: '۴. تخصیص کلاف‌های اولیه',
+              icon: <Layers className="w-3.5 h-3.5" />,
+              count: selectedCoilAllocations.length,
+              badgeTone: 'neutral',
+            },
+          ]}
+        />
 
         {error && (
-          <div className="mx-5 mt-4 p-3 bg-[#fde8e8] border border-[#f5b7b7] text-[#bb0000] text-xs rounded flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{error}</span>
-          </div>
+          <FioriMessageStrip tone="error" compact>
+            {error}
+          </FioriMessageStrip>
         )}
 
         {/* Content */}
-        <form onSubmit={handleSubmit} className="p-5 space-y-5">
+        <form id="contract-create-form" onSubmit={handleSubmit} className="space-y-5 pt-1">
           {/* TAB 1: BASE INFO */}
           {activeTab === 'BASE' && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">
-                  شماره قرارداد <span className="text-[#bb0000]">*</span>
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">
+                  شماره قرارداد <span className="text-[var(--fiori-negative)]">*</span>
                 </label>
                 <input
                   type="text"
@@ -369,17 +396,17 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                   placeholder="e.g. CNT-SAPCO-1403-Q4 یا CNT-SAIPA-1404-01"
                   value={contractNumber}
                   onChange={e => setContractNumber(e.target.value)}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] placeholder-[#888888] focus:outline-none focus:border-[#007cc0] font-mono text-left"
+                  className="fiori-input w-full px-3 py-1.5 text-xs font-mono text-left"
                   dir="ltr"
                 />
-                <span className="text-[10px] text-[#666666] mt-0.5 block">
+                <span className="text-[10px] text-[var(--fiori-text-secondary)] mt-0.5 block">
                   کد یکتای ثبت قرارداد در دفاتر مالی و زنجیره تأمین
                 </span>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">
-                  عنوان یا موضوع قرارداد <span className="text-[#bb0000]">*</span>
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">
+                  عنوان یا موضوع قرارداد <span className="text-[var(--fiori-negative)]">*</span>
                 </label>
                 <input
                   type="text"
@@ -387,19 +414,19 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                   placeholder="e.g. تأمین ورق DC04 و مهره جوشی جهت تحویل براکت رام پژو ۲۰۶"
                   value={title}
                   onChange={e => setTitle(e.target.value)}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] placeholder-[#888888] focus:outline-none focus:border-[#007cc0]"
+                  className="fiori-input w-full px-3 py-1.5 text-xs"
                 />
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-medium text-[#333333]">
-                    طرف حساب / مشتری / کارفرما <span className="text-[#bb0000]">*</span>
+                  <label className="text-xs font-medium text-[var(--fiori-text-primary)]">
+                    طرف حساب / مشتری / کارفرما <span className="text-[var(--fiori-negative)]">*</span>
                   </label>
                   <button
                     type="button"
                     onClick={() => setActiveQuickModal('CUSTOMER')}
-                    className="text-[11px] font-semibold text-[#107e3e] hover:underline flex items-center gap-0.5 cursor-pointer"
+                    className="text-[11px] font-semibold text-[var(--fiori-positive)] hover:underline flex items-center gap-0.5 cursor-pointer"
                   >
                     <Plus className="w-3 h-3" />
                     <span>+ مشتری جدید</span>
@@ -410,7 +437,7 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                     <select
                       value={customerName}
                       onChange={e => setCustomerName(e.target.value)}
-                      className="w-1/2 px-2.5 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                      className="fiori-input w-1/2 px-2.5 py-1.5 text-xs"
                     >
                       <option value={customerName}>{customerName}</option>
                       {localCustomers.map(c => (
@@ -426,17 +453,17 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                     placeholder="e.g. شرکت ساپکو، سازه‌گستر سایپا، ایران‌خودرو"
                     value={customerName}
                     onChange={e => setCustomerName(e.target.value)}
-                    className="flex-1 px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] placeholder-[#888888] focus:outline-none focus:border-[#007cc0]"
+                    className="fiori-input flex-1 px-3 py-1.5 text-xs"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">نوع ساختار قرارداد</label>
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">نوع ساختار قرارداد</label>
                 <select
                   value={contractType}
                   onChange={e => setContractType(e.target.value as any)}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                  className="fiori-input w-full px-3 py-1.5 text-xs"
                 >
                   <option value="HYBRID">قرارداد دوطرفه (دریافت مواد/قطعات + تعهد تحویل محصول نهایی)</option>
                   <option value="SAPCO_CONSIGNMENT">تأمین امانی مواد و ورق خام ساپکو (Mobarakeh/SAPCO)</option>
@@ -446,11 +473,11 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">نوع مالکیت متریال در انبار</label>
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">نوع مالکیت متریال در انبار</label>
                 <select
                   value={ownership}
                   onChange={e => setOwnership(e.target.value as StockOwnership)}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                  className="fiori-input w-full px-3 py-1.5 text-xs"
                 >
                   <option value="SAPCO_SUPPLIER_OWNED">امانی تأمین‌کننده (SAPCO_SUPPLIER_OWNED)</option>
                   <option value="CUSTOMER_SUPPLIED">تأمینی مستقیم مشتری (CUSTOMER_SUPPLIED)</option>
@@ -460,18 +487,19 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">گرید پیش‌فرض فولاد یا مشخصه ماده</label>
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">گرید پیش‌فرض فولاد یا مشخصه ماده</label>
                 <input
                   type="text"
                   placeholder="e.g. DC04, ST14, DX51D, ST37"
                   value={materialGrade}
                   onChange={e => setMaterialGrade(e.target.value)}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] placeholder-[#888888] focus:outline-none focus:border-[#007cc0]"
+                  className="fiori-input w-full px-3 py-1.5 text-xs font-mono text-left"
+                  dir="ltr"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">
                   کل سهمیه وزنی قرارداد (کیلوگرم)
                 </label>
                 <input
@@ -480,54 +508,54 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                   step="100"
                   value={allocatedWeightKg}
                   onChange={e => setAllocatedWeightKg(Number(e.target.value))}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] placeholder-[#888888] focus:outline-none focus:border-[#007cc0] font-mono"
+                  className="fiori-input w-full px-3 py-1.5 text-xs font-mono text-left"
                   dir="ltr"
                 />
-                <span className="text-[10px] text-[#666666] mt-0.5 block">
+                <span className="text-[10px] text-[var(--fiori-text-secondary)] mt-0.5 block">
                   معادل {formatNumber(Math.round(allocatedWeightKg / 1000))} تن
                 </span>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">موجودی اول دوره قرارداد (کیلوگرم)</label>
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">موجودی اول دوره قرارداد (کیلوگرم)</label>
                 <input
                   type="number"
                   min="0"
                   value={openingBalanceKg}
                   onChange={e => setOpeningBalanceKg(Number(e.target.value))}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] placeholder-[#888888] focus:outline-none focus:border-[#007cc0] font-mono"
+                  className="fiori-input w-full px-3 py-1.5 text-xs font-mono text-left"
                   dir="ltr"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">تاریخ شروع قرارداد</label>
-                <input
-                  type="date"
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">تاریخ شروع قرارداد</label>
+                <JalaliDatePicker
                   value={startDate}
-                  onChange={e => setStartDate(e.target.value)}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] focus:outline-none focus:border-[#007cc0] font-mono"
+                  onChange={(_, iso) => iso && setStartDate(iso)}
+                  placeholder="انتخاب تاریخ شروع..."
+                  popupDirection="auto"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">تاریخ انقضا / خاتمه قرارداد</label>
-                <input
-                  type="date"
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">تاریخ انقضا / خاتمه قرارداد</label>
+                <JalaliDatePicker
                   value={endDate}
-                  onChange={e => setEndDate(e.target.value)}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] focus:outline-none focus:border-[#007cc0] font-mono"
+                  onChange={(_, iso) => iso && setEndDate(iso)}
+                  placeholder="انتخاب تاریخ خاتمه..."
+                  popupDirection="auto"
                 />
               </div>
 
               <div className="md:col-span-2">
-                <label className="block text-xs font-medium text-[#333333] mb-1">توضیحات و ملاحظات قرارداد</label>
+                <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">توضیحات و ملاحظات قرارداد</label>
                 <textarea
                   rows={2}
                   placeholder="ملاحظات بازرگانی، شروط تحویل، تلورانس وزنی باسکول یا درصد ضایعات مجاز..."
                   value={notes}
                   onChange={e => setNotes(e.target.value)}
-                  className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] placeholder-[#888888] focus:outline-none focus:border-[#007cc0]"
+                  className="fiori-input w-full px-3 py-1.5 text-xs"
                 />
               </div>
             </div>
@@ -536,10 +564,10 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
           {/* TAB 2: INCOMING MATERIALS */}
           {activeTab === 'MATERIALS' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between pb-2 border-b border-[#d9d9d9]">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--fiori-border-subtle)]">
                 <div>
-                  <h3 className="text-xs font-bold text-[#333333]">مواد و قطعات دریافتی مستقیم از کارفرما / تأمین‌کننده</h3>
-                  <p className="text-[11px] text-[#666666]">
+                  <h3 className="text-xs font-bold text-[var(--fiori-text-primary)]">مواد و قطعات دریافتی مستقیم از کارفرما / تأمین‌کننده</h3>
+                  <p className="text-[11px] text-[var(--fiori-text-secondary)]">
                     ورق‌های کلاف، پیچ و مهره‌های جوشی، ضربه‌گیرهای لاستیکی و سایر اقلامی که ساپکو یا مشتری مستقیماً ارسال می‌کند
                   </p>
                 </div>
@@ -552,7 +580,7 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                     }}
                     className="sap-btn-standard flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium cursor-pointer"
                   >
-                    <Plus className="w-3.5 h-3.5 text-[#107e3e]" />
+                    <Plus className="w-3.5 h-3.5 text-[var(--fiori-positive)]" />
                     <span>+ تعریف ماده/ورق جدید</span>
                   </button>
                   <button
@@ -567,7 +595,7 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
               </div>
 
               {incomingMaterials.length === 0 ? (
-                <div className="py-8 text-center text-[#666666] text-xs border border-dashed border-[#bfbfbf] rounded bg-[#f7f7f7]">
+                <div className="py-8 text-center text-[var(--fiori-text-secondary)] text-xs border border-dashed border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)]">
                   هیچ ردیف ماده‌ای تعریف نشده است. جهت ثبت سهمیه ورق، پیچ و مهره یا لاستیک دکمه بالا را بزنید.
                 </div>
               ) : (
@@ -575,17 +603,17 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                   {incomingMaterials.map((line, index) => (
                     <div
                       key={line.id}
-                      className="p-3 bg-[#f7f7f7] border border-[#d9d9d9] rounded grid grid-cols-1 md:grid-cols-12 gap-3 items-center"
+                      className="p-3 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] grid grid-cols-1 md:grid-cols-12 gap-3 items-center"
                     >
-                      <div className="md:col-span-1 text-center font-mono text-xs text-[#666666]">
+                      <div className="md:col-span-1 text-center font-mono text-xs text-[var(--fiori-text-secondary)]">
                         #{toPersianDigits(index + 1)}
                       </div>
                       <div className="md:col-span-4">
-                        <label className="block text-[10px] text-[#666666] mb-1">انتخاب کالا / قطعه</label>
+                        <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">انتخاب کالا / قطعه</label>
                         <select
                           value={line.partId}
                           onChange={e => handleUpdateLine(line.id, { partId: e.target.value })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                          className="fiori-input w-full px-2.5 py-1.5 text-xs"
                         >
                           {localParts.map(p => (
                             <option key={p.id} value={p.id}>
@@ -595,35 +623,35 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                         </select>
                       </div>
                       <div className="md:col-span-2">
-                        <label className="block text-[10px] text-[#666666] mb-1">واحد سنجش</label>
+                        <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">واحد سنجش</label>
                         <select
                           value={line.unit}
                           onChange={e => handleUpdateLine(line.id, { unit: e.target.value as any })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                          className="fiori-input w-full px-2.5 py-1.5 text-xs"
                         >
                           <option value="KG">کیلوگرم (KG)</option>
                           <option value="PCS">عدد (PCS)</option>
                         </select>
                       </div>
                       <div className="md:col-span-2">
-                        <label className="block text-[10px] text-[#666666] mb-1">سهمیه قرارداد</label>
+                        <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">سهمیه قرارداد</label>
                         <input
                           type="number"
                           min="0"
                           value={line.contractQty}
                           onChange={e => handleUpdateLine(line.id, { contractQty: Number(e.target.value) })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] font-mono text-left focus:outline-none focus:border-[#007cc0]"
+                          className="fiori-input w-full px-2.5 py-1.5 text-xs font-mono text-left"
                           dir="ltr"
                         />
                       </div>
                       <div className="md:col-span-2">
-                        <label className="block text-[10px] text-[#666666] mb-1">وزن کل (کیلوگرم)</label>
+                        <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">وزن کل (کیلوگرم)</label>
                         <input
                           type="number"
                           min="0"
                           value={line.contractWeightKg}
                           onChange={e => handleUpdateLine(line.id, { contractWeightKg: Number(e.target.value) })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] font-mono text-left focus:outline-none focus:border-[#007cc0]"
+                          className="fiori-input w-full px-2.5 py-1.5 text-xs font-mono text-left"
                           dir="ltr"
                         />
                       </div>
@@ -631,7 +659,7 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                         <button
                           type="button"
                           onClick={() => handleRemoveLine(line.id)}
-                          className="p-1.5 text-[#666666] hover:text-[#bb0000] hover:bg-[#fde8e8] rounded transition-colors cursor-pointer"
+                          className="p-1.5 text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] rounded-[var(--fiori-radius-sm)] transition-colors cursor-pointer"
                           title="حذف ردیف"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -647,10 +675,10 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
           {/* TAB 3: PRODUCT DELIVERIES */}
           {activeTab === 'PRODUCTS' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between pb-2 border-b border-[#d9d9d9]">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--fiori-border-subtle)]">
                 <div>
-                  <h3 className="text-xs font-bold text-[#333333]">تعهدات تجاری تحویل محصول تولیدی به مشتری</h3>
-                  <p className="text-[11px] text-[#666666]">
+                  <h3 className="text-xs font-bold text-[var(--fiori-text-primary)]">تعهدات تجاری تحویل محصول تولیدی به مشتری</h3>
+                  <p className="text-[11px] text-[var(--fiori-text-secondary)]">
                     قطعات نهایی پرسی و مجموعه‌های مونتاژی که کارخانه طبق این قرارداد متعهد به تولید و تحویل است
                   </p>
                 </div>
@@ -663,7 +691,7 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                     }}
                     className="sap-btn-standard flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium cursor-pointer"
                   >
-                    <Plus className="w-3.5 h-3.5 text-[#107e3e]" />
+                    <Plus className="w-3.5 h-3.5 text-[var(--fiori-positive)]" />
                     <span>+ تعریف محصول جدید</span>
                   </button>
                   <button
@@ -678,7 +706,7 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
               </div>
 
               {productDeliveries.length === 0 ? (
-                <div className="py-8 text-center text-[#666666] text-xs border border-dashed border-[#bfbfbf] rounded bg-[#f7f7f7]">
+                <div className="py-8 text-center text-[var(--fiori-text-secondary)] text-xs border border-dashed border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)]">
                   هیچ تعهد محصولی اضافه نشده است. جهت ثبت قطعات تحویلی دکمه بالا را بزنید.
                 </div>
               ) : (
@@ -686,17 +714,17 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                   {productDeliveries.map((line, index) => (
                     <div
                       key={line.id}
-                      className="p-3 bg-[#f7f7f7] border border-[#d9d9d9] rounded grid grid-cols-1 md:grid-cols-12 gap-3 items-center"
+                      className="p-3 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] grid grid-cols-1 md:grid-cols-12 gap-3 items-center"
                     >
-                      <div className="md:col-span-1 text-center font-mono text-xs text-[#666666]">
+                      <div className="md:col-span-1 text-center font-mono text-xs text-[var(--fiori-text-secondary)]">
                         #{toPersianDigits(index + 1)}
                       </div>
                       <div className="md:col-span-5">
-                        <label className="block text-[10px] text-[#666666] mb-1">قطعه محصول نهایی</label>
+                        <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">قطعه محصول نهایی</label>
                         <select
                           value={line.partId}
                           onChange={e => handleUpdateLine(line.id, { partId: e.target.value })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                          className="fiori-input w-full px-2.5 py-1.5 text-xs"
                         >
                           {localParts
                             .filter(p => p.category === 'FINISHED_GOOD' || p.category === 'WIP_PART')
@@ -708,24 +736,24 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                         </select>
                       </div>
                       <div className="md:col-span-3">
-                        <label className="block text-[10px] text-[#666666] mb-1">تیراژ تعهد شده (عدد)</label>
+                        <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">تیراژ تعهد شده (عدد)</label>
                         <input
                           type="number"
                           min="1"
                           value={line.contractQty}
                           onChange={e => handleUpdateLine(line.id, { contractQty: Number(e.target.value) })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] font-mono text-left focus:outline-none focus:border-[#007cc0]"
+                          className="fiori-input w-full px-2.5 py-1.5 text-xs font-mono text-left"
                           dir="ltr"
                         />
                       </div>
                       <div className="md:col-span-2">
-                        <label className="block text-[10px] text-[#666666] mb-1">تخمین وزن کل (کیلوگرم)</label>
+                        <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">تخمین وزن کل (کیلوگرم)</label>
                         <input
                           type="number"
                           min="0"
                           value={line.contractWeightKg}
                           onChange={e => handleUpdateLine(line.id, { contractWeightKg: Number(e.target.value) })}
-                          className="w-full px-2.5 py-1.5 bg-white border border-[#bfbfbf] rounded text-xs text-[#333333] font-mono text-left focus:outline-none focus:border-[#007cc0]"
+                          className="fiori-input w-full px-2.5 py-1.5 text-xs font-mono text-left"
                           dir="ltr"
                         />
                       </div>
@@ -733,7 +761,7 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                         <button
                           type="button"
                           onClick={() => handleRemoveLine(line.id)}
-                          className="p-1.5 text-[#666666] hover:text-[#bb0000] hover:bg-[#fde8e8] rounded transition-colors cursor-pointer"
+                          className="p-1.5 text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] rounded-[var(--fiori-radius-sm)] transition-colors cursor-pointer"
                           title="حذف ردیف"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -749,17 +777,17 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
           {/* TAB 4: INITIAL COIL ALLOCATIONS */}
           {activeTab === 'COILS' && (
             <div className="space-y-4">
-              <div className="pb-2 border-b border-[#d9d9d9]">
-                <h3 className="text-xs font-bold text-[#333333]">تخصیص کلاف‌های موجود در انبار به این قرارداد</h3>
-                <p className="text-[11px] text-[#666666]">
+              <div className="pb-2 border-b border-[var(--fiori-border-subtle)]">
+                <h3 className="text-xs font-bold text-[var(--fiori-text-primary)]">تخصیص کلاف‌های موجود در انبار به این قرارداد</h3>
+                <p className="text-[11px] text-[var(--fiori-text-secondary)]">
                   می‌توانید یک یا چند کلاف (یا بخشی از وزن یک کلاف) را از همین ابتدا به این شماره قرارداد متصل کنید
                 </p>
               </div>
 
               {coils.length === 0 ? (
-                <div className="py-6 text-center text-[#666666] text-xs">کلافی در انبار یافت نشد.</div>
+                <div className="py-6 text-center text-[var(--fiori-text-secondary)] text-xs">کلافی در انبار یافت نشد.</div>
               ) : (
-                <div className="max-h-72 overflow-y-auto space-y-2 border border-[#d9d9d9] rounded p-2 bg-[#f7f7f7]">
+                <div className="max-h-72 overflow-y-auto space-y-2 border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] p-2 bg-[var(--fiori-bg-subtle)]">
                   {coils.map(coil => {
                     const isSelected = selectedCoilAllocations.some(c => c.coilId === coil.coilId);
                     const selectedAlloc = selectedCoilAllocations.find(c => c.coilId === coil.coilId);
@@ -767,10 +795,10 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                     return (
                       <div
                         key={coil.id}
-                        className={`p-3 rounded border transition-colors flex items-center justify-between gap-4 ${
+                        className={`p-3 rounded-[var(--fiori-radius-sm)] border transition-colors flex flex-wrap items-center justify-between gap-3 ${
                           isSelected
-                            ? 'bg-[#e5f3fa] border-[#007cc0]'
-                            : 'bg-white border-[#d9d9d9] hover:border-[#bfbfbf]'
+                            ? 'bg-[var(--fiori-bg-selected)] border-[var(--fiori-brand)]'
+                            : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-default)] hover:border-[var(--fiori-border-input)]'
                         }`}
                       >
                         <div className="flex items-center gap-3">
@@ -778,19 +806,21 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => handleToggleCoil(coil)}
-                            className="w-4 h-4 rounded text-[#007cc0] bg-white border-[#bfbfbf] focus:ring-0"
+                            className="w-4 h-4 rounded text-[var(--fiori-brand)] bg-white border-[var(--fiori-border-input)] focus:ring-0"
                           />
                           <div>
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono text-xs font-bold text-[#333333]">{coil.coilId}</span>
-                              <span className="px-1.5 py-0.5 bg-[#e5f3fa] text-[10px] text-[#007cc0] font-mono rounded">
-                                پکینگ: {coil.coilPackNumber}
-                              </span>
-                              <span className="text-[11px] text-[#666666] font-medium">
-                                گرید: {coil.materialGrade} | ضخامت: {coil.thicknessMm}mm | عرض: {coil.widthMm}mm
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="fiori-ltr-code font-mono text-xs font-bold text-[var(--fiori-text-primary)]">{coil.coilId}</span>
+                              <FioriObjectStatus
+                                tone="brand"
+                                size="sm"
+                                label={`پکینگ: ${coil.coilPackNumber}`}
+                              />
+                              <span className="text-[11px] text-[var(--fiori-text-secondary)] font-medium">
+                                گرید: <span className="fiori-ltr-code font-mono">{coil.materialGrade}</span> | ضخامت: <span className="fiori-ltr-code font-mono">{coil.thicknessMm}mm</span> | عرض: <span className="fiori-ltr-code font-mono">{coil.widthMm}mm</span>
                               </span>
                             </div>
-                            <span className="text-[10px] text-[#666666]">
+                            <span className="text-[10px] text-[var(--fiori-text-secondary)]">
                               انبار: {coil.warehouseName} | مانده در انبار: {formatNumber(coil.remainingWeightKg)} kg
                             </span>
                           </div>
@@ -798,17 +828,17 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
 
                         {isSelected && (
                           <div className="flex items-center gap-2">
-                            <span className="text-xs text-[#666666]">وزن تخصیصی:</span>
+                            <span className="text-xs text-[var(--fiori-text-secondary)]">وزن تخصیصی:</span>
                             <input
                               type="number"
                               min="1"
                               max={coil.originalWeightKg}
                               value={selectedAlloc?.allocatedWeightKg || coil.remainingWeightKg}
                               onChange={e => handleUpdateCoilWeight(coil.coilId, Number(e.target.value))}
-                              className="w-24 px-2 py-1 bg-white border border-[#007cc0] rounded text-xs text-[#333333] font-mono text-left"
+                              className="fiori-input w-24 px-2 py-1 text-xs font-mono text-left border-[var(--fiori-brand)]"
                               dir="ltr"
                             />
-                            <span className="text-xs text-[#666666]">کیلوگرم</span>
+                            <span className="text-xs text-[var(--fiori-text-secondary)]">کیلوگرم</span>
                           </div>
                         )}
                       </div>
@@ -818,43 +848,8 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
               )}
             </div>
           )}
-
-          {/* Footer Actions */}
-          <div className="flex items-center justify-between pt-4 border-t border-[#d9d9d9]">
-            <div className="flex items-center gap-2 text-xs text-[#666666]">
-              <span>ردیف‌های ماده: {toPersianDigits(incomingMaterials.length)}</span>
-              <span>•</span>
-              <span>تعهدات محصول: {toPersianDigits(productDeliveries.length)}</span>
-              <span>•</span>
-              <span>کلاف‌های متصل: {toPersianDigits(selectedCoilAllocations.length)}</span>
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                onClick={onClose}
-                className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
-              >
-                انصراف
-              </button>
-              <button
-                type="submit"
-                disabled={loading}
-                className="sap-btn-emphasized flex items-center gap-2 px-5 py-1.5 text-xs cursor-pointer disabled:opacity-60"
-              >
-                {loading ? (
-                  <span>در حال ثبت...</span>
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    ثبت قطعی قرارداد در سیستم
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
         </form>
-      </div>
+      </FioriDialog>
 
       <QuickEntryModals
         activeModal={activeQuickModal}
@@ -869,6 +864,6 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
           }
         }}
       />
-    </div>
+    </>
   );
 };

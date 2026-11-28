@@ -1,12 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import {
-  X,
   FileEdit,
-  Building2,
-  AlertTriangle,
   CheckCircle2,
-  AlertCircle,
-  ShieldAlert,
   Plus,
 } from 'lucide-react';
 import {
@@ -14,8 +9,9 @@ import {
   WarehouseDefinition,
   DetailedStockBalance,
 } from '../../types/inventory';
-import { formatNumber, formatWeightKg } from '../../utils/formatters';
+import { formatNumber } from '../../utils/formatters';
 import { QuickEntryModals, QuickCreateEntityType } from '../common/QuickEntryModals';
+import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
 
 interface AdjustmentFormModalProps {
   isOpen: boolean;
@@ -142,49 +138,52 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-white backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white border border-slate-200/80 w-full max-w-xl rounded-2xl shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-        {/* Header */}
-        <div className="p-5 bg-white border-b border-slate-100 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <span className="p-2 bg-slate-100 text-slate-800 rounded-lg">
-              <FileEdit className="w-5 h-5" />
-            </span>
-            <div>
-              <h3 className="text-sm lg:text-base font-bold text-slate-900">
-                ثبت سند تعدیل انبارگردانی و مغایرت باسکول (Inventory Adjustment)
-              </h3>
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                تعدیل رسمی مقادیر با الزام درج علت و لاگ ممیزی حسابرسی صنعتی
-              </p>
-            </div>
+    <>
+      <FioriDialog
+        isOpen={isOpen}
+        onClose={onClose}
+        title="ثبت سند تعدیل انبارگردانی و مغایرت باسکول (Inventory Adjustment)"
+        subtitle="تعدیل رسمی مقادیر با الزام درج علت و لاگ ممیزی حسابرسی صنعتی"
+        icon={<FileEdit className="w-4 h-4" />}
+        tone="default"
+        size="md"
+        disableClose={loading}
+        footer={
+          <div className="w-full flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={loading}
+              className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="inventory-adjustment-form"
+              disabled={loading || rawQty <= 0}
+              className="sap-btn-emphasized px-5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{loading ? 'در حال ثبت...' : 'ثبت قطعی تعدیل در دفاتر'}</span>
+            </button>
           </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {/* Form */}
-        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-xs">
+        }
+      >
+        <form id="inventory-adjustment-form" onSubmit={handleSubmit} className="space-y-4 text-xs">
           {errorMessage && (
-            <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-2 text-rose-700 text-xs">
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-              <span>{errorMessage}</span>
-            </div>
+            <FioriMessageStrip tone="error">{errorMessage}</FioriMessageStrip>
           )}
 
           {/* Direction Toggle */}
-          <div className="grid grid-cols-2 gap-2 bg-slate-100 p-1 rounded-xl border border-slate-200/60">
+          <div className="grid grid-cols-2 gap-1.5 bg-[var(--fiori-bg-subtle)] p-1 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
             <button
               type="button"
               onClick={() => setAdjustmentDirection('NEGATIVE')}
-              className={`py-2 rounded-lg font-medium transition-all cursor-pointer ${
+              className={`py-2 rounded-[var(--fiori-radius-sm)] font-medium transition-all cursor-pointer ${
                 adjustmentDirection === 'NEGATIVE'
-                  ? 'bg-white text-rose-700 shadow-xs font-semibold'
-                  : 'text-slate-500 hover:text-slate-900'
+                  ? 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-negative)] border border-[var(--fiori-negative-border)] shadow-xs font-semibold'
+                  : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
               }`}
             >
               کسری انبارگردانی / افت وزنی (-)
@@ -192,10 +191,10 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
             <button
               type="button"
               onClick={() => setAdjustmentDirection('POSITIVE')}
-              className={`py-2 rounded-lg font-medium transition-all cursor-pointer ${
+              className={`py-2 rounded-[var(--fiori-radius-sm)] font-medium transition-all cursor-pointer ${
                 adjustmentDirection === 'POSITIVE'
-                  ? 'bg-white text-emerald-700 shadow-xs font-semibold'
-                  : 'text-slate-500 hover:text-slate-900'
+                  ? 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-positive)] border border-[var(--fiori-positive-border)] shadow-xs font-semibold'
+                  : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
               }`}
             >
               مازاد انبارگردانی (+)
@@ -206,22 +205,22 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-slate-700 font-medium">
-                  کالا / ماده اولیه <span className="text-rose-500">*</span>
+                <label className="text-[var(--fiori-text-secondary)] font-semibold">
+                  کالا / ماده اولیه <span className="text-[var(--fiori-negative)]">*</span>
                 </label>
                 <button
                   type="button"
                   onClick={() => setActiveQuickModal('PART')}
-                  className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 flex items-center gap-0.5 cursor-pointer"
+                  className="text-[11px] font-semibold text-[var(--fiori-positive)] hover:underline flex items-center gap-0.5 cursor-pointer"
                 >
                   <Plus className="w-3 h-3" />
-                  <span>+ کالا جدید</span>
+                  <span>کالا جدید</span>
                 </button>
               </div>
               <select
                 value={selectedPartId}
                 onChange={e => setSelectedPartId(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:bg-white focus:border-slate-900 transition-colors"
+                className="fiori-input w-full"
               >
                 {localParts.map(p => (
                   <option key={p.id} value={p.id}>
@@ -233,16 +232,16 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
 
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-slate-700 font-medium">
-                  انبار مورد تعدیل <span className="text-rose-500">*</span>
+                <label className="text-[var(--fiori-text-secondary)] font-semibold">
+                  انبار مورد تعدیل <span className="text-[var(--fiori-negative)]">*</span>
                 </label>
                 <button
                   type="button"
                   onClick={() => setActiveQuickModal('WAREHOUSE')}
-                  className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 flex items-center gap-0.5 cursor-pointer"
+                  className="text-[11px] font-semibold text-[var(--fiori-positive)] hover:underline flex items-center gap-0.5 cursor-pointer"
                 >
                   <Plus className="w-3 h-3" />
-                  <span>+ انبار جدید</span>
+                  <span>انبار جدید</span>
                 </button>
               </div>
               <select
@@ -252,7 +251,7 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
                   const wh = localWarehouses.find(w => w.id === e.target.value);
                   if (wh && wh.locations.length > 0) setLocationCode(wh.locations[0]);
                 }}
-                className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:bg-white focus:border-slate-900 transition-colors"
+                className="fiori-input w-full"
               >
                 {localWarehouses.map(w => (
                   <option key={w.id} value={w.id}>
@@ -264,9 +263,9 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
           </div>
 
           {/* Current Stock Banner */}
-          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between">
-            <span className="text-slate-500">موجودی فعلی در این انبار:</span>
-            <span className="font-mono font-bold text-slate-900 text-sm">
+          <div className="p-3 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] flex items-center justify-between">
+            <span className="text-[var(--fiori-text-secondary)]">موجودی فعلی در این انبار:</span>
+            <span className="font-mono font-bold text-[var(--fiori-text-primary)] text-sm tabular-nums">
               {formatNumber(currentBalance?.physicalQty || 0)} {selectedPart?.unit} (آزاد: {formatNumber(currentBalance?.availableQty || 0)})
             </span>
           </div>
@@ -274,8 +273,8 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
           {/* Quantity and Lot Number */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
-              <label className="block text-slate-700 font-medium mb-1">
-                مقدار تعدیل ({selectedPart?.unit}) <span className="text-rose-500">*</span>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                مقدار تعدیل ({selectedPart?.unit}) <span className="text-[var(--fiori-negative)]">*</span>
               </label>
               <div className="relative">
                 <input
@@ -284,18 +283,20 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
                   value={quantity}
                   onChange={e => setQuantity(e.target.value)}
                   placeholder="مقدار قدرمطلق..."
-                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-900 font-mono font-bold text-sm focus:outline-none focus:bg-white focus:border-slate-900 transition-colors"
+                  className="fiori-input w-full font-mono font-bold pl-8"
                 />
-                <span className={`absolute left-3 top-2.5 font-bold font-mono text-sm ${
-                  adjustmentDirection === 'POSITIVE' ? 'text-emerald-600' : 'text-rose-600'
-                }`}>
+                <span
+                  className={`absolute left-3 top-2 font-bold font-mono text-sm ${
+                    adjustmentDirection === 'POSITIVE' ? 'text-[var(--fiori-positive)]' : 'text-[var(--fiori-negative)]'
+                  }`}
+                >
                   {adjustmentDirection === 'POSITIVE' ? '+' : '-'}
                 </span>
               </div>
             </div>
 
             <div>
-              <label className="block text-slate-700 font-medium mb-1">
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                 شماره سریال رول یا بچ (اختیاری)
               </label>
               <input
@@ -303,20 +304,20 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
                 value={lotNumber}
                 onChange={e => setLotNumber(e.target.value)}
                 placeholder="e.g. COIL-SAP-1403-0498"
-                className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-800 font-mono focus:outline-none focus:bg-white focus:border-slate-900 transition-colors"
+                className="fiori-input w-full fiori-ltr-code font-mono"
               />
             </div>
           </div>
 
           {/* Mandatory Reason */}
           <div>
-            <label className="block text-slate-700 font-medium mb-1">
-              علت تعدیل انبارگردانی (الزامی) <span className="text-rose-500">*</span>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+              علت تعدیل انبارگردانی (الزامی) <span className="text-[var(--fiori-negative)]">*</span>
             </label>
             <select
               value={adjustmentReason}
               onChange={e => setAdjustmentReason(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:bg-white focus:border-slate-900 mb-2 transition-colors"
+              className="fiori-input w-full"
             >
               <option value="کسری انبارگردانی دوره‌ای طبق شمارش فیزیکی">کسری انبارگردانی دوره‌ای طبق شمارش فیزیکی</option>
               <option value="مازاد انبارگردانی دوره‌ای طبق شمارش فیزیکی">مازاد انبارگردانی دوره‌ای طبق شمارش فیزیکی</option>
@@ -328,7 +329,7 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
           </div>
 
           <div>
-            <label className="block text-slate-700 font-medium mb-1">
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
               توضیحات ممیزی و مجوز مدیریت
             </label>
             <input
@@ -336,31 +337,11 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
               value={auditNote}
               onChange={e => setAuditNote(e.target.value)}
               placeholder="صورتجلسه انبارگردانی شماره... تایید شده توسط مدیر کارخانه"
-              className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:bg-white focus:border-slate-900 transition-colors"
+              className="fiori-input w-full"
             />
           </div>
-
-          {/* Action buttons */}
-          <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-2.5">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={loading}
-              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-medium cursor-pointer transition-colors"
-            >
-              انصراف
-            </button>
-            <button
-              type="submit"
-              disabled={loading || rawQty <= 0}
-              className="px-5 py-2 bg-white hover:bg-slate-100 text-slate-900 rounded-lg text-xs font-medium transition-all shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>{loading ? 'در حال ثبت...' : 'ثبت قطعی تعدیل در دفاتر'}</span>
-            </button>
-          </div>
         </form>
-      </div>
+      </FioriDialog>
 
       <QuickEntryModals
         activeModal={activeQuickModal}
@@ -377,6 +358,6 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
           if (onItemCreated) onItemCreated();
         }}
       />
-    </div>
+    </>
   );
 };

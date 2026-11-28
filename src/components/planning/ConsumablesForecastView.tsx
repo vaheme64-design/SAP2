@@ -32,7 +32,9 @@ import {
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
 
-export const ConsumablesForecastView: React.FC = () => {
+export const ConsumablesForecastView: React.FC<{ embedded?: boolean }> = ({
+  embedded = false,
+}) => {
   const { traceDocument } = useErpRouter();
   const [data, setData] = useState<ConsumablesForecastSummary | null>(null);
   const [loading, setLoading] = useState(false);
@@ -454,9 +456,10 @@ export const ConsumablesForecastView: React.FC = () => {
   return (
     <>
       <FioriDynamicPage
-        title="ماژول پیش‌بینی مواد مصرفی و ملزومات کارگاهی (Consumables & Supplies Forecasting)"
-        subtitle="پیش‌بینی هوشمند مصرف سیم جوش CO2، الکترود نقطه‌جوش، روغن کشش ورق، سنبه‌های قالب، رنگ ED و ملزومات بسته‌بندی بر اساس ضرب پرس و تیراژ دستور کارها"
-        status={<FioriObjectStatus tone="info" label="ROP & Burn-Rate Engine" ltrCode size="sm" />}
+        embedded={embedded}
+        title="پیش‌بینی مواد مصرفی و ملزومات کارگاهی"
+        subtitle="پیش‌بینی مصرف سیم جوش CO2، الکترود نقطه‌جوش، روغن کشش ورق، سنبه‌های قالب، رنگ ED و ملزومات بسته‌بندی بر اساس ضرب پرس و تیراژ دستور کارها"
+        status={<FioriObjectStatus tone="info" label="پایش نقطه سفارش و نرخ مصرف" size="sm" />}
         activeFiltersCount={activeFiltersCount}
         onResetFilters={() => {
           setCategoryFilter('ALL');

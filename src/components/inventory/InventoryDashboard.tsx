@@ -34,6 +34,7 @@ interface InventoryDashboardProps {
   warehouses: WarehouseDefinition[];
   balances: DetailedStockBalance[];
   loading: boolean;
+  embedded?: boolean;
   onRefresh: () => Promise<void>;
   onOpenReceipt: () => void;
   onOpenIssue: () => void;
@@ -51,6 +52,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
   warehouses,
   balances,
   loading,
+  embedded = false,
   onRefresh,
   onOpenReceipt,
   onOpenIssue,
@@ -152,12 +154,13 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
 
   return (
     <FioriDynamicPage
+      embedded={embedded}
       title="سامانه مدیریت و کاردکس انبار قطعات و ورق (SAP MM / WM)"
       subtitle="محاسبه بر مبنای اسناد قطعی‌شده، کنترل عدم منفی‌شدن موجودی، تفکیک مالکیت امانی ساپکو و رهگیری کلاف‌ها"
       collapsibleFilters={false}
       kpiStrip={kpiStrip}
       headerActions={
-        <div className="flex flex-wrap items-center gap-2">
+        embedded ? (
           <button
             type="button"
             onClick={onRefresh}
@@ -167,49 +170,61 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>به‌روزرسانی</span>
           </button>
-          <button
-            type="button"
-            onClick={onOpenReceipt}
-            className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
-          >
-            <ArrowDownLeft className="w-4 h-4" />
-            <span>رسید کالا / ورق (MIGO)</span>
-          </button>
-          <button
-            type="button"
-            onClick={onOpenIssue}
-            className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
-          >
-            <ArrowUpRight className="w-4 h-4" />
-            <span>حواله مصرف به خط</span>
-          </button>
-          {onOpenCustomerDelivery && (
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onOpenCustomerDelivery}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--fiori-positive)] hover:opacity-95 text-white rounded-[var(--fiori-radius-sm)] text-xs font-medium transition-all cursor-pointer"
+              onClick={onRefresh}
+              disabled={loading}
+              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
             >
-              <Truck className="w-4 h-4" />
-              <span>تحویل محصول به مشتری</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>به‌روزرسانی</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={onOpenTransfer}
-            className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
-          >
-            <ArrowRightLeft className="w-4 h-4" />
-            <span>انتقال بین انبارها</span>
-          </button>
-          <button
-            type="button"
-            onClick={onOpenAdjustment}
-            className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
-          >
-            <FileEdit className="w-4 h-4" />
-            <span>تعدیل انبارگردانی</span>
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={onOpenReceipt}
+              className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
+            >
+              <ArrowDownLeft className="w-4 h-4" />
+              <span>رسید کالا / ورق (MIGO)</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenIssue}
+              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+            >
+              <ArrowUpRight className="w-4 h-4" />
+              <span>حواله مصرف به خط</span>
+            </button>
+            {onOpenCustomerDelivery && (
+              <button
+                type="button"
+                onClick={onOpenCustomerDelivery}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--fiori-positive)] hover:opacity-95 text-white rounded-[var(--fiori-radius-sm)] text-xs font-medium transition-all cursor-pointer"
+              >
+                <Truck className="w-4 h-4" />
+                <span>تحویل محصول به مشتری</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenTransfer}
+              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+            >
+              <ArrowRightLeft className="w-4 h-4" />
+              <span>انتقال بین انبارها</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenAdjustment}
+              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+            >
+              <FileEdit className="w-4 h-4" />
+              <span>تعدیل انبارگردانی</span>
+            </button>
+          </div>
+        )
       }
     >
       {/* Warehouse Status Grid & Contracts Glance */}

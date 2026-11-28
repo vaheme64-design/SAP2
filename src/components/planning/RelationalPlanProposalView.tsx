@@ -14,6 +14,7 @@ import {
   FioriToolbar,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 
 type Proposal = {
   id: string;
@@ -54,7 +55,10 @@ async function api<T = any>(path: string, init?: RequestInit): Promise<T> {
   return body.data as T;
 }
 
-export const RelationalPlanProposalView: React.FC<{ onReleased?: () => Promise<void> }> = ({ onReleased }) => {
+export const RelationalPlanProposalView: React.FC<{ onReleased?: () => Promise<void>; embedded?: boolean }> = ({
+  onReleased,
+  embedded = false,
+}) => {
   const { route, navigate, traceDocument, pushSelectionStep } = useErpRouter();
   const { requestConfirm } = useEnterpriseUx();
   const [proposals, setProposals] = useState<Proposal[]>([]);
@@ -361,6 +365,7 @@ export const RelationalPlanProposalView: React.FC<{ onReleased?: () => Promise<v
 
   return (
     <FioriDynamicPage
+      embedded={embedded}
       title="میز کار پیشنهادهای برنامه تولید (MRP · BOM · تخصیص پرس)"
       subtitle="پیشنهادها به‌صورت پیش‌نویس تولید می‌شوند و تا پیش از بازبینی و تأیید برنامه‌ریز هیچ دستور کاری به صورت خودکار صادر نمی‌شود."
       status={
@@ -630,34 +635,30 @@ export const RelationalPlanProposalView: React.FC<{ onReleased?: () => Promise<v
                                 className="w-28 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-[var(--fiori-bg-surface)] px-2 py-1 text-xs font-mono tabular-nums text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
                               />
                             </label>
-                            <label className="flex flex-col gap-1">
+                            <div className="flex flex-col gap-1 w-40">
                               <span className="text-[10px] text-[var(--fiori-text-secondary)]">تاریخ شروع</span>
-                              <input
-                                type="date"
+                              <JalaliDatePicker
                                 value={lEdit.startDate}
-                                onChange={e =>
+                                onChange={(_, iso) =>
                                   setLineEdits(prev => ({
                                     ...prev,
-                                    [line.id]: { ...lEdit, startDate: e.target.value },
+                                    [line.id]: { ...lEdit, startDate: iso || lEdit.startDate },
                                   }))
                                 }
-                                className="rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-[var(--fiori-bg-surface)] px-2 py-1 text-xs font-mono text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
                               />
-                            </label>
-                            <label className="flex flex-col gap-1">
+                            </div>
+                            <div className="flex flex-col gap-1 w-40">
                               <span className="text-[10px] text-[var(--fiori-text-secondary)]">موعد پایان</span>
-                              <input
-                                type="date"
+                              <JalaliDatePicker
                                 value={lEdit.endDate}
-                                onChange={e =>
+                                onChange={(_, iso) =>
                                   setLineEdits(prev => ({
                                     ...prev,
-                                    [line.id]: { ...lEdit, endDate: e.target.value },
+                                    [line.id]: { ...lEdit, endDate: iso || lEdit.endDate },
                                   }))
                                 }
-                                className="rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-[var(--fiori-bg-surface)] px-2 py-1 text-xs font-mono text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
                               />
-                            </label>
+                            </div>
                           </div>
                         ) : (
                           <div className="text-left text-xs">
@@ -763,32 +764,32 @@ export const RelationalPlanProposalView: React.FC<{ onReleased?: () => Promise<v
                                   )}
                                 </select>
 
-                                <div className="flex items-center gap-1 text-[11px] font-mono">
-                                  <input
-                                    type="date"
-                                    disabled={detail.status !== 'DRAFT'}
-                                    value={dChoice.start}
-                                    onChange={e =>
-                                      setOpDateChoices(prev => ({
-                                        ...prev,
-                                        [key]: { ...dChoice, start: e.target.value },
-                                      }))
-                                    }
-                                    className="rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-[var(--fiori-bg-surface)] px-1.5 py-1 text-[11px] text-[var(--fiori-text-primary)] disabled:opacity-60"
-                                  />
+                                <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 text-[11px]">
+                                  <div className="w-36">
+                                    <JalaliDatePicker
+                                      disabled={detail.status !== 'DRAFT'}
+                                      value={dChoice.start}
+                                      onChange={(_, iso) =>
+                                        setOpDateChoices(prev => ({
+                                          ...prev,
+                                          [key]: { ...dChoice, start: iso || dChoice.start },
+                                        }))
+                                      }
+                                    />
+                                  </div>
                                   <span className="text-[var(--fiori-text-secondary)]">تا</span>
-                                  <input
-                                    type="date"
-                                    disabled={detail.status !== 'DRAFT'}
-                                    value={dChoice.end}
-                                    onChange={e =>
-                                      setOpDateChoices(prev => ({
-                                        ...prev,
-                                        [key]: { ...dChoice, end: e.target.value },
-                                      }))
-                                    }
-                                    className="rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-[var(--fiori-bg-surface)] px-1.5 py-1 text-[11px] text-[var(--fiori-text-primary)] disabled:opacity-60"
-                                  />
+                                  <div className="w-36">
+                                    <JalaliDatePicker
+                                      disabled={detail.status !== 'DRAFT'}
+                                      value={dChoice.end}
+                                      onChange={(_, iso) =>
+                                        setOpDateChoices(prev => ({
+                                          ...prev,
+                                          [key]: { ...dChoice, end: iso || dChoice.end },
+                                        }))
+                                      }
+                                    />
+                                  </div>
                                 </div>
                               </div>
 

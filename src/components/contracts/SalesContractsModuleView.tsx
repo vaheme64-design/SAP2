@@ -30,6 +30,7 @@ import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter } from '../../context/RouterContext';
 import { InlinePageGuideButton } from '../common/PageGuideSystem';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 
 export type ContractsSubTab = 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS';
 
@@ -862,12 +863,11 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
                       />
                     </div>
                     <div>
-                      <label className="block font-bold text-slate-700 mb-1">موعد تحویل:</label>
-                      <input
-                        type="date"
+                      <JalaliDatePicker
+                        label="موعد تحویل"
                         value={editOrderDueDate}
-                        onChange={e => setEditOrderDueDate(e.target.value)}
-                        className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono"
+                        onChange={(_, iso) => iso && setEditOrderDueDate(iso)}
+                        popupDirection="auto"
                       />
                     </div>
                   </div>
@@ -1033,12 +1033,11 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[#333333] font-medium mb-1">موعد تحویل</label>
-                  <input
-                    type="date"
+                  <JalaliDatePicker
+                    label="موعد تحویل"
                     value={dueDate}
-                    onChange={e => setDueDate(e.target.value)}
-                    className="w-full px-3 py-1.5 bg-white border border-[#bfbfbf] rounded font-mono text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                    onChange={(_, iso) => iso && setDueDate(iso)}
+                    popupDirection="auto"
                   />
                 </div>
               </div>

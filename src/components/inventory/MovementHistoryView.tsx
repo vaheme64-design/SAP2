@@ -1029,7 +1029,7 @@ export const MovementHistoryView: React.FC<MovementHistoryViewProps> = ({
                   setCurrentPage(1);
                 }}
                 aria-label="فیلتر کد حرکت SAP"
-                className="fiori-input px-2.5 py-1.5 font-mono cursor-pointer"
+                className="fiori-input w-full px-2.5 py-1.5 font-mono cursor-pointer"
               >
                 <option value="ALL">همه کدهای حرکت SAP</option>
                 {(Object.keys(SAP_MOVEMENT_CATALOG) as SapMovementType[]).map(
@@ -1048,7 +1048,7 @@ export const MovementHistoryView: React.FC<MovementHistoryViewProps> = ({
                   setCurrentPage(1);
                 }}
                 aria-label="فیلتر نوع سند"
-                className="fiori-input px-2.5 py-1.5 cursor-pointer"
+                className="fiori-input w-full px-2.5 py-1.5 cursor-pointer"
               >
                 <option value="ALL">همه انواع اسناد</option>
                 <option value="RECEIPT_RAW_MATERIAL">رسید مواد اولیه</option>
@@ -1069,7 +1069,7 @@ export const MovementHistoryView: React.FC<MovementHistoryViewProps> = ({
                   setCurrentPage(1);
                 }}
                 aria-label="فیلتر انبار"
-                className="fiori-input px-2.5 py-1.5 cursor-pointer"
+                className="fiori-input w-full px-2.5 py-1.5 cursor-pointer"
               >
                 <option value="ALL">همه انبارها</option>
                 {warehouses.map(w => (
@@ -1086,7 +1086,7 @@ export const MovementHistoryView: React.FC<MovementHistoryViewProps> = ({
                   setCurrentPage(1);
                 }}
                 aria-label="فیلتر وضعیت سند"
-                className="fiori-input px-2.5 py-1.5 cursor-pointer"
+                className="fiori-input w-full px-2.5 py-1.5 cursor-pointer"
               >
                 <option value="ALL">همه وضعیت‌ها</option>
                 <option value="POSTED">قطعی (Posted)</option>

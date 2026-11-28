@@ -32,6 +32,7 @@ import { EmptyState } from '../common/EmptyState';
 
 export interface MachineUtilizationViewProps {
   machines?: any[];
+  embedded?: boolean;
 }
 
 const UTILIZATION_STATUS_META: Record<
@@ -44,7 +45,9 @@ const UTILIZATION_STATUS_META: Record<
   DOWNTIME_ALERT: { label: 'توقف / تعمیرات', tone: 'negative' },
 };
 
-export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = () => {
+export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
+  embedded = false,
+}) => {
   const { traceDocument, navigate } = useErpRouter();
   const [data, setData] = useState<MachineUtilizationSummary | null>(null);
   const [loading, setLoading] = useState(false);
@@ -300,9 +303,10 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = () 
 
   return (
     <FioriDynamicPage
-      title="ماژول گزارش بهره ماشین و کارکرد خطوط پرس (Machine Utilization Analytics)"
+      embedded={embedded}
+      title="گزارش بهره ماشین و کارکرد خطوط پرس"
       subtitle="موازنه ساعات تقویمی شیفت، کارکرد خالص تولیدی، توقفات تعویض قالب (SMED)، تعمیرات اضطراری و راندمان ضرب (SPM) همگام با داده‌های واقعی اجرای کارگاه و OEE"
-      status={<FioriObjectStatus tone="info" label="Unified Shop-Floor Data" ltrCode />}
+      status={<FioriObjectStatus tone="info" label="مبنای داده یکپارچه کارگاه" />}
       activeFiltersCount={activeFiltersCount}
       onResetFilters={handleResetFilters}
       headerActions={

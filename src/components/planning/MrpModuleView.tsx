@@ -49,6 +49,7 @@ import {
   QcHoldRecord,
 } from '../../utils/qcHoldStore';
 import {
+  FioriIconTabBar,
   FioriMessageStrip,
   FioriObjectStatus,
   FioriToolbar,
@@ -86,9 +87,13 @@ interface IssuedPrRecord {
 
 interface MrpModuleViewProps {
   onRefreshGlobal?: () => Promise<void>;
+  embedded?: boolean;
 }
 
-export const MrpModuleView: React.FC<MrpModuleViewProps> = ({ onRefreshGlobal }) => {
+export const MrpModuleView: React.FC<MrpModuleViewProps> = ({
+  onRefreshGlobal,
+  embedded = false,
+}) => {
   const { requestConfirm, showUndoToast, recordAudit } = useEnterpriseUx();
   const { traceDocument } = useErpRouter();
   const [activeTab, setActiveTab] = useState<'materials' | 'pre_issue' | 'parts' | 'simulation'>('materials');
@@ -740,83 +745,85 @@ export const MrpModuleView: React.FC<MrpModuleViewProps> = ({ onRefreshGlobal })
     return true;
   });
 
+  const mrpActions = (
+    <div className="flex items-center flex-wrap gap-2">
+      {mrpData && (
+        <div className="text-[11px] text-[var(--fiori-text-secondary)] hidden lg:flex items-center gap-1.5 bg-[var(--fiori-bg-subtle)] px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
+          <Clock className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+          <span>آخرین محاسبه:</span>
+          <span className="text-[var(--fiori-text-primary)] font-semibold tabular-nums">{mrpData.ranAtFa}</span>
+        </div>
+      )}
+
+      <button
+        type="button"
+        onClick={() => loadMrp()}
+        disabled={loading}
+        className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
+      >
+        <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[var(--fiori-brand)]' : ''}`} />
+        <span>محاسبه مجدد</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={handleExportCsv}
+        disabled={!mrpData}
+        className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
+      >
+        <Download className="w-3.5 h-3.5 text-[var(--fiori-positive)]" />
+        <span>خروجی اکسل</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => window.print()}
+        className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
+      >
+        <Printer className="w-3.5 h-3.5" />
+        <span>چاپ رسمی</span>
+      </button>
+    </div>
+  );
+
   return (
     <div className="space-y-4 print:space-y-3">
       {/* SAP Horizon Fiori Header & IconTabBar */}
-      <div className="sap-card overflow-hidden no-print border border-[var(--fiori-border)]">
-        <div className="px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-[var(--fiori-border)] bg-[var(--fiori-surface)]">
-          <div className="flex items-start gap-2.5">
-            <span className="p-2 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-subtle)] text-[var(--fiori-brand)] border border-[var(--fiori-info-border)] shrink-0">
-              <Calculator className="w-4 h-4" />
-            </span>
-            <div>
-              <h1 className="text-sm font-semibold text-[var(--fiori-text-primary)] flex items-center gap-2 flex-wrap">
-                پیش‌بینی نیازمندی مواد و موازنه کلاف (MRP)
-                <FioriObjectStatus tone="info" size="sm" ltrCode label="ATP & BOM Explosion" />
-              </h1>
-              <p className="text-xs text-[var(--fiori-text-secondary)] mt-0.5">
-                انفجار درخت محصول (BOM)، کسر موجودی آزاد ملکی و امانی ساپکو، حذف قرنطینه و پیش‌بینی پوشش قراردادها
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center flex-wrap gap-2">
-            {mrpData && (
-              <div className="text-[11px] text-[var(--fiori-text-secondary)] hidden lg:flex items-center gap-1.5 bg-[var(--fiori-surface-subtle)] px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border)]">
-                <Clock className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                <span>آخرین محاسبه:</span>
-                <span className="text-[var(--fiori-text-primary)] font-semibold tabular-nums">{mrpData.ranAtFa}</span>
+      <div className="sap-card overflow-hidden no-print border border-[var(--fiori-border-default)]">
+        {!embedded && (
+          <div className="px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-[var(--fiori-border-subtle)] bg-[var(--fiori-bg-surface)]">
+            <div className="flex items-start gap-2.5">
+              <span className="p-2 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] border border-[var(--fiori-brand-border)] shrink-0">
+                <Calculator className="w-4 h-4" />
+              </span>
+              <div>
+                <h1 className="text-sm font-semibold text-[var(--fiori-text-primary)] flex items-center gap-2 flex-wrap">
+                  پیش‌بینی نیازمندی مواد و موازنه کلاف (MRP)
+                  <FioriObjectStatus tone="info" size="sm" label="انفجار BOM و موجودی آزاد ATP" />
+                </h1>
+                <p className="text-xs text-[var(--fiori-text-secondary)] mt-0.5">
+                  انفجار درخت محصول (BOM)، کسر موجودی آزاد ملکی و امانی ساپکو، حذف قرنطینه و پیش‌بینی پوشش قراردادها
+                </p>
               </div>
-            )}
+            </div>
 
-            <button
-              type="button"
-              onClick={() => loadMrp()}
-              disabled={loading}
-              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[var(--fiori-brand)]' : ''}`} />
-              <span>محاسبه مجدد</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleExportCsv}
-              disabled={!mrpData}
-              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5 text-[var(--fiori-positive)]" />
-              <span>خروجی اکسل</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              <span>چاپ رسمی</span>
-            </button>
+            {mrpActions}
           </div>
-        </div>
+        )}
 
-        <div className="sap-icon-tab-bar px-2 border-b-0">
-          {[
-            { id: 'materials', label: `۱. موازنه کلاف‌ها و مواد اولیه (${toPersianDigits(mrpData?.materials.length || 0)})` },
-            { id: 'pre_issue', label: '۲. کنترل پیش از حواله دستور کار (Pre-Issue ATP)' },
-            { id: 'parts', label: `۳. موازنه تقاضای قطعات (${toPersianDigits(mrpData?.parts.length || 0)})` },
+        <FioriIconTabBar
+          ariaLabel="بخش‌های موتور نیازسنجی مواد"
+          className={embedded ? 'border-t-0' : ''}
+          activeTab={activeTab}
+          onChange={id => setActiveTab(id as any)}
+          tabs={[
+            { id: 'materials', label: '۱. موازنه کلاف‌ها و مواد اولیه', count: mrpData?.materials.length || 0 },
+            { id: 'pre_issue', label: '۲. کنترل پیش از حواله دستور کار' },
+            { id: 'parts', label: '۳. موازنه تقاضای قطعات', count: mrpData?.parts.length || 0 },
             { id: 'simulation', label: '۴. شبیه‌ساز What-If' },
-          ].map(t => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setActiveTab(t.id as any)}
-              className={`sap-icon-tab ${activeTab === t.id ? 'sap-icon-tab-active' : ''}`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
+          ]}
+          endContent={embedded ? mrpActions : undefined}
+        />
       </div>
 
       {/* Error & Notice Banners */}

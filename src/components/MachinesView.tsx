@@ -17,7 +17,6 @@ import {
   ShieldCheck,
   Clock,
   Gauge,
-  SlidersHorizontal,
   Edit2,
   Trash2,
   FileText,
@@ -46,7 +45,7 @@ import { SearchableSelect } from './common/SearchableSelect';
 import { useEnterpriseUx } from '../context/EnterpriseUxContext';
 import { useErpRouter } from '../context/RouterContext';
 import { InlinePageGuideButton } from './common/PageGuideSystem';
-import { FioriDialog, FioriMessageStrip, FioriObjectStatus, FioriToolbar } from './fiori/ui';
+import { FioriDialog, FioriIconTabBar, FioriMessageStrip, FioriObjectStatus, FioriToolbar } from './fiori/ui';
 import { EmptyState } from './common/EmptyState';
 
 interface MachinesViewProps {
@@ -572,59 +571,21 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
     await onSaveMachine({ ...m, status: nextStatus });
   };
 
-  const subTabsList: { id: SubTab; label: string; shortLabel: string }[] = [
-    {
-      id: 'machines',
-      label: `۱. پرس‌ها و ماشین‌آلات (${toPersianDigits(machines.length)} دستگاه)`,
-      shortLabel: 'پرس‌ها و ماشین‌آلات',
-    },
-    {
-      id: 'maintenance',
-      label: '۲. نگهداری و تعمیرات، دستورکارها و TPM (استاندارد Odoo / ERPNext)',
-      shortLabel: 'نگهداری و تعمیرات (TPM)',
-    },
-    {
-      id: 'oee',
-      label: '۳. ماژول OEE و ۶ ضایعه بزرگ',
-      shortLabel: 'داشبورد OEE',
-    },
-    {
-      id: 'utilization',
-      label: '۴. گزارش بهره ماشین و کارکرد',
-      shortLabel: 'بهره ماشین',
-    },
-    {
-      id: 'dies',
-      label: `۵. قالب‌های پرس و فیکسچرها (${toPersianDigits(dies.length)} قالب)`,
-      shortLabel: 'قالب‌های پرس',
-    },
-    {
-      id: 'halls',
-      label: `۶. سالن‌ها و نواحی کارخانه (${toPersianDigits(halls.length)} سالن)`,
-      shortLabel: 'سالن‌های کارخانه',
-    },
-    {
-      id: 'operators',
-      label: `۷. اپراتورها و پرسنل خطوط (${toPersianDigits(operators.length)} نفر)`,
-      shortLabel: 'اپراتورها و پرسنل',
-    },
-  ];
-
   return (
     <div className="space-y-5">
-      {/* SAP HANA Fiori Header & Selector Bar */}
-      <div className="sap-card p-4 space-y-3.5">
-        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+      {/* SAP Horizon Header Card & FioriIconTabBar */}
+      <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
+        <div className="px-4 py-3 flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
           <div className="flex items-start sm:items-center gap-3">
             <div className="w-9 h-9 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-info-bg)] border border-[var(--fiori-info-border)] text-[var(--fiori-brand)] flex items-center justify-center shrink-0">
               <Cpu className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-[var(--fiori-text-primary)]">
-                مرکز تجهیزات، قالب‌های پرس، سالن‌ها و اپراتورهای کارخانه
+              <h2 className="text-sm sm:text-base font-semibold text-[var(--fiori-text-primary)]">
+                مرکز تجهیزات، نگهداری و تعمیرات، قالب‌های پرس و OEE
               </h2>
-              <p className="text-xs text-[var(--fiori-text-secondary)] mt-0.5">
-                پرس‌های چندمنظوره (کشش، پانچ، خم)، مدیریت قالب‌های سنبه ماتریس، سالن‌های تولیدی، شاخص OEE و پرسنل خطوط
+              <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
+                مدیریت پرس‌های چندمنظوره، دستورکارهای نت (TPM)، شاخص OEE، قالب‌های سنبه ماتریس، سالن‌ها و پرسنل خطوط
               </p>
             </div>
           </div>
@@ -637,6 +598,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
             />
             {activeSubTab === 'machines' && (
               <button
+                type="button"
                 onClick={handleOpenNewMachine}
                 className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
               >
@@ -646,6 +608,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
             )}
             {activeSubTab === 'dies' && (
               <button
+                type="button"
                 onClick={handleOpenNewDie}
                 className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
               >
@@ -655,6 +618,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
             )}
             {activeSubTab === 'operators' && (
               <button
+                type="button"
                 onClick={handleOpenNewOp}
                 className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
               >
@@ -665,53 +629,26 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
           </div>
         </div>
 
-        {/* Unified Dropdown List Selector + Quick Chips */}
-        <div className="pt-3 border-t border-[var(--fiori-border-subtle)] flex flex-wrap items-center justify-between gap-2.5 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center gap-2 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1">
-              <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-              <span className="text-[var(--fiori-text-secondary)] font-medium">انتخاب بخش ماشین‌آلات و ظرفیت:</span>
-              <select
-                value={activeSubTab}
-                onChange={e => handleSelectSubTab(e.target.value as SubTab)}
-                className="bg-transparent font-bold text-[var(--fiori-text-primary)] focus:outline-none cursor-pointer"
-              >
-                {subTabsList.map(tab => (
-                  <option key={tab.id} value={tab.id}>
-                    {tab.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Quick Tag Filter Chips */}
-            <div className="flex items-center gap-1.5 overflow-x-auto">
-              {subTabsList.map(tab => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => handleSelectSubTab(tab.id)}
-                  className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer border ${
-                    activeSubTab === tab.id
-                      ? 'bg-[var(--fiori-bg-selected)] text-[var(--fiori-brand)] border-[var(--fiori-brand)] font-bold'
-                      : 'bg-[var(--fiori-bg-surface)] hover:bg-[var(--fiori-bg-hover)] text-[var(--fiori-text-secondary)] border-[var(--fiori-border-default)]'
-                  }`}
-                >
-                  {tab.shortLabel}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="text-[11px] text-[var(--fiori-text-secondary)] tabular-nums">
-            کل پرس‌ها: {toPersianDigits(machines.length)} • قالب‌ها: {toPersianDigits(dies.length)} • پرسنل: {toPersianDigits(operators.length)}
-          </div>
-        </div>
+        <FioriIconTabBar
+          ariaLabel="بخش‌های ماشین‌آلات و نگهداری و تعمیرات"
+          activeTab={activeSubTab}
+          onChange={id => handleSelectSubTab(id as SubTab)}
+          tabs={[
+            { id: 'machines', label: '۱. پرس‌ها و ماشین‌آلات', count: machines.length },
+            { id: 'maintenance', label: '۲. نگهداری و تعمیرات (TPM)' },
+            { id: 'oee', label: '۳. داشبورد OEE' },
+            { id: 'utilization', label: '۴. بهره ماشین' },
+            { id: 'dies', label: '۵. قالب‌های پرس', count: dies.length },
+            { id: 'halls', label: '۶. سالن‌های کارخانه', count: halls.length },
+            { id: 'operators', label: '۷. اپراتورها و پرسنل', count: operators.length },
+          ]}
+        />
       </div>
 
-      {/* TAB MAINTENANCE & TPM MODULE (Odoo Maintenance & ERPNext Asset Maintenance) */}
+      {/* TAB MAINTENANCE & TPM MODULE */}
       {activeSubTab === 'maintenance' && (
         <PlantMaintenanceModuleView
+          embedded
           machines={machines}
           dies={dies}
           operators={operators}
@@ -719,10 +656,10 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
       )}
 
       {/* TAB OEE MODULE */}
-      {activeSubTab === 'oee' && <OeeModuleView machines={machines} />}
+      {activeSubTab === 'oee' && <OeeModuleView embedded machines={machines} />}
 
       {/* TAB MACHINE UTILIZATION MODULE */}
-      {activeSubTab === 'utilization' && <MachineUtilizationView machines={machines} />}
+      {activeSubTab === 'utilization' && <MachineUtilizationView embedded machines={machines} />}
 
       {/* TAB 1: MACHINES & MULTI-CAPABILITY PRESSES */}
       {activeSubTab === 'machines' && (

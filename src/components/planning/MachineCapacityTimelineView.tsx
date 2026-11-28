@@ -30,12 +30,14 @@ import {
   FioriToolbar,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 
 interface MachineCapacityTimelineViewProps {
   suggestions?: ProductionPlanSuggestion[];
   parts?: Part[];
   machines?: Machine[];
   initialMachineCode?: string | null;
+  embedded?: boolean;
 }
 
 interface ShiftItem {
@@ -147,6 +149,7 @@ const statusTone: Record<string, FioriStatusTone> = {
 
 export const MachineCapacityTimelineView: React.FC<MachineCapacityTimelineViewProps> = ({
   initialMachineCode,
+  embedded = false,
 }) => {
   const { requestConfirm, recordAudit } = useEnterpriseUx();
   const { traceDocument } = useErpRouter();
@@ -478,6 +481,7 @@ export const MachineCapacityTimelineView: React.FC<MachineCapacityTimelineViewPr
   return (
     <>
       <FioriDynamicPage
+        embedded={embedded}
         title="تقویم ظرفیت ماشین‌آلات و نوبت‌دهی شیفت‌ها"
         subtitle="مشاهده بارگذاری واقعی دستورات کار روی پرس‌ها به تفکیک شیفت، تشخیص تداخل، و تخصیص یا جابجایی تحت کنترل برنامه‌ریز."
         status={
@@ -603,13 +607,13 @@ export const MachineCapacityTimelineView: React.FC<MachineCapacityTimelineViewPr
                   </option>
                 ))}
               </select>
-              <input
-                type="date"
-                value={selectedDateFilter}
-                onChange={e => setSelectedDateFilter(e.target.value)}
-                aria-label="فیلتر تاریخ"
-                className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1 text-xs font-mono text-[var(--fiori-text-primary)]"
-              />
+              <div className="w-44">
+                <JalaliDatePicker
+                  value={selectedDateFilter}
+                  onChange={(_, iso) => setSelectedDateFilter(iso)}
+                  placeholder="فیلتر تاریخ اجرا..."
+                />
+              </div>
               {selectedDateFilter && (
                 <button
                   type="button"
@@ -1015,17 +1019,16 @@ export const MachineCapacityTimelineView: React.FC<MachineCapacityTimelineViewPr
                   </select>
                 </label>
 
-                <label className="block space-y-1">
-                  <span className="font-semibold text-[var(--fiori-text-primary)]">تاریخ اجرا</span>
-                  <input
-                    type="date"
+                <div className="space-y-1">
+                  <JalaliDatePicker
+                    label="تاریخ اجرا"
                     value={assignDraft.assignedDate}
-                    onChange={e =>
-                      setAssignDraft(prev => (prev ? { ...prev, assignedDate: e.target.value, conflictWarning: null } : null))
+                    onChange={(_, iso) =>
+                      setAssignDraft(prev => (prev ? { ...prev, assignedDate: iso || prev.assignedDate, conflictWarning: null } : null))
                     }
-                    className="w-full rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-[var(--fiori-bg-surface)] px-2.5 py-1.5 text-xs font-mono text-[var(--fiori-text-primary)]"
+                    required
                   />
-                </label>
+                </div>
               </div>
 
               <label className="block space-y-1">

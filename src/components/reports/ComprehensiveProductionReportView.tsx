@@ -90,7 +90,9 @@ const DOWNTIME_CATEGORY_TONE: Record<MachineDowntimeEvent['category'], FioriStat
   OPERATOR_ABSENCE: 'neutral',
 };
 
-export const ComprehensiveProductionReportView: React.FC = () => {
+export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }> = ({
+  embedded = false,
+}) => {
   const { traceDocument } = useErpRouter();
   // Horizon Filter: Today, Yesterday, Current Week, Monthly
   const [selectedHorizon, setSelectedHorizon] = useState<'TODAY' | 'YESTERDAY' | 'WEEKLY' | 'MONTHLY'>('TODAY');
@@ -1000,7 +1002,8 @@ export const ComprehensiveProductionReportView: React.FC = () => {
 
   return (
     <FioriDynamicPage
-      title="داشبورد گزارش‌دهی جامع تولید: شاخص‌های بهره‌وری (OEE)، توقفات ماشین‌آلات و انحراف برنامه (Schedule Adherence)"
+      embedded={embedded}
+      title="داشبورد گزارش‌دهی جامع تولید: شاخص‌های بهره‌وری (OEE)، توقفات ماشین‌آلات و انحراف برنامه"
       subtitle="رصد بلادرنگ زنجیره ارزش تولید: ساختار سلسله‌مراتبی OEE (دسترس‌پذیری × عملکرد × کیفیت)، توقفات سالن‌های پرس بر روی خط زمان (Gantt/Timeline) و تحلیل شکاف زمانی و مقداری دستورهای ساخت (MO)."
       status={
         <FioriObjectStatus

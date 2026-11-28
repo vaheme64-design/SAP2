@@ -44,6 +44,7 @@ interface PlanningDashboardViewProps {
   onNavigateToRecommendations: (partId?: string) => void;
   onNavigateToCapacityGantt?: (machineCode?: string) => void;
   loading?: boolean;
+  embedded?: boolean;
 }
 
 interface MachineWorkloadTask {
@@ -83,6 +84,7 @@ export const PlanningDashboardView: React.FC<PlanningDashboardViewProps> = ({
   onNavigateToRecommendations,
   onNavigateToCapacityGantt,
   loading = false,
+  embedded = false,
 }) => {
   const { traceDocument } = useErpRouter();
   const [selectedMachineLoad, setSelectedMachineLoad] = useState<ComputedMachineLoad | null>(null);
@@ -422,6 +424,7 @@ export const PlanningDashboardView: React.FC<PlanningDashboardViewProps> = ({
   return (
     <>
       <FioriDynamicPage
+        embedded={embedded}
         title="موتور برنامه‌ریزی پیشرفته تولید و موازنه تقاضا (APS & MRP)"
         subtitle="محاسبه خودکار نیازمندی‌های خالص تولید بر اساس سفارشات ساپکو، کسر موجودی انبار محصول و WIP، بررسی کلاف ورق و پیشنهاد هوشمند خطوط پرس"
         status={

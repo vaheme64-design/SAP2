@@ -16,6 +16,7 @@ import { ProductionPlan, Part } from '../types/inventory';
 import { formatNumber, toPersianDigits } from '../utils/formatters';
 import { formatToJalali } from '../utils/jalali';
 import { useErpRouter } from '../context/RouterContext';
+import { JalaliDatePicker } from './common/JalaliDatePicker';
 
 interface ProductionPlanningViewProps {
   plans: ProductionPlan[];
@@ -368,25 +369,23 @@ export const ProductionPlanningView: React.FC<ProductionPlanningViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-[#333333] mb-1">تاریخ شروع</label>
-                  <input
-                    type="date"
+                  <JalaliDatePicker
+                    label="تاریخ شروع"
                     required
                     value={startDate}
-                    onChange={e => setStartDate(e.target.value)}
-                    className="w-full bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-3 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                    onChange={(_, iso) => iso && setStartDate(iso)}
+                    popupDirection="auto"
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-[#333333] mb-1">تاریخ تحویل</label>
-                  <input
-                    type="date"
+                  <JalaliDatePicker
+                    label="تاریخ تحویل"
                     required
                     value={endDate}
-                    onChange={e => setEndDate(e.target.value)}
-                    className="w-full bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-3 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                    onChange={(_, iso) => iso && setEndDate(iso)}
+                    popupDirection="auto"
                   />
                 </div>
               </div>

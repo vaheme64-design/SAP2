@@ -2,17 +2,14 @@ import React, { useState, useEffect } from 'react';
 import {
   FilePlus,
   Edit3,
-  X,
-  AlertCircle,
-  Building2,
-  Calendar,
   Plus,
 } from 'lucide-react';
 import { Part, CustomerDefinition, SapcoContract } from '../../types/inventory';
 import { CustomerOrder } from '../../types/productionPlanning';
 import { QuickEntryModals, QuickCreateEntityType } from '../common/QuickEntryModals';
-import { SearchableSelect, SearchableOption } from '../common/SearchableSelect';
+import { SearchableSelect } from '../common/SearchableSelect';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
 
 interface NewCustomerOrderModalProps {
   isOpen: boolean;
@@ -150,51 +147,60 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#333333]/40 backdrop-blur-xs">
-      <div className="bg-white border border-[#d9d9d9] rounded-md max-w-lg w-full p-5 space-y-4 shadow-xl">
-        <div className="flex items-center justify-between border-b border-[#d9d9d9] pb-3">
-          <div className="flex items-center gap-2.5">
-            <div className="p-2 bg-[#e5f3fa] text-[#007cc0] border border-[#b3d7ff] rounded">
-              {orderToEdit ? <Edit3 className="w-5 h-5" /> : <FilePlus className="w-5 h-5" />}
-            </div>
-            <div>
-              <h3 className="text-sm font-bold text-[#333333]">
-                {orderToEdit ? `ویرایش سفارش ${orderToEdit.orderNumber}` : 'ثبت سفارش تقاضای مشتری (Customer Order)'}
-              </h3>
-              <p className="text-xs text-[#666666]">
-                {orderToEdit
-                  ? 'بروزرسانی تیراژ، اولویت‌بندی داینامیک و موعد تحویل در تقویم شمسی'
-                  : 'محاسبه بلادرنگ الزام خالص تولید و ارزیابی کمبود مواد اولیه'}
-              </p>
-            </div>
-          </div>
-          <button
-            onClick={onClose}
-            className="text-[#666666] hover:text-[#333333] p-1 rounded hover:bg-[#f5f5f5] cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
+    <>
+      <FioriDialog
+        isOpen={isOpen}
+        onClose={onClose}
+        size="lg"
+        tone="brand"
+        icon={orderToEdit ? <Edit3 className="w-4 h-4" /> : <FilePlus className="w-4 h-4" />}
+        title={orderToEdit ? `ویرایش سفارش ${orderToEdit.orderNumber}` : 'ثبت سفارش تقاضای مشتری'}
+        subtitle={
+          orderToEdit
+            ? 'بروزرسانی تیراژ، اولویت‌بندی و موعد تحویل در تقویم شمسی'
+            : 'محاسبه بلادرنگ الزام خالص تولید و ارزیابی کمبود مواد اولیه'
+        }
+        disableClose={isSubmitting}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={isSubmitting}
+              className="sap-btn-standard px-4 py-1.5 text-xs font-medium cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="new-customer-order-form"
+              disabled={isSubmitting}
+              className="sap-btn-emphasized px-5 py-1.5 text-xs font-semibold disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
+            >
+              {orderToEdit ? <Edit3 className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+              <span>{orderToEdit ? 'ذخیره تغییرات سفارش' : 'ثبت و محاسبه MRP'}</span>
+            </button>
+          </>
+        }
+      >
         {errorMsg && (
-          <div className="p-3 bg-[#fde8e8] border border-[#f5b8b8] rounded text-xs text-[#bb0000] flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{errorMsg}</span>
-          </div>
+          <FioriMessageStrip tone="error" compact>
+            {errorMsg}
+          </FioriMessageStrip>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form id="new-customer-order-form" onSubmit={handleSubmit} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <label className="text-xs font-semibold text-slate-900">مشتری خودروساز</label>
+                <label className="text-xs font-semibold text-[var(--fiori-text-primary)]">مشتری خودروساز</label>
                 <button
                   type="button"
                   onClick={() => setActiveQuickModal('CUSTOMER')}
-                  className="text-[11px] font-semibold text-emerald-600 hover:text-emerald-700 flex items-center gap-0.5 cursor-pointer"
+                  className="text-[11px] font-semibold text-[var(--fiori-positive)] hover:underline flex items-center gap-0.5 cursor-pointer"
                 >
                   <Plus className="w-3 h-3" />
-                  <span>+ مشتری جدید</span>
+                  <span>مشتری جدید</span>
                 </button>
               </div>
               <SearchableSelect
@@ -219,14 +225,14 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <label className="text-xs font-semibold text-slate-900">شماره قرارداد</label>
+                <label className="text-xs font-semibold text-[var(--fiori-text-primary)]">شماره قرارداد</label>
                 <button
                   type="button"
                   onClick={() => setActiveQuickModal('CONTRACT')}
-                  className="text-[11px] font-semibold text-emerald-600 hover:text-emerald-700 flex items-center gap-0.5 cursor-pointer"
+                  className="text-[11px] font-semibold text-[var(--fiori-positive)] hover:underline flex items-center gap-0.5 cursor-pointer"
                 >
                   <Plus className="w-3 h-3" />
-                  <span>+ قرارداد جدید</span>
+                  <span>قرارداد جدید</span>
                 </button>
               </div>
               <SearchableSelect
@@ -252,16 +258,16 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <label className="text-xs font-semibold text-slate-900">
-                قطعه خودرویی مورد سفارش <span className="text-rose-500">*</span>
+              <label className="text-xs font-semibold text-[var(--fiori-text-primary)]">
+                قطعه خودرویی مورد سفارش <span className="text-[var(--fiori-negative)]">*</span>
               </label>
               <button
                 type="button"
                 onClick={() => setActiveQuickModal('PART')}
-                className="text-[11px] font-semibold text-emerald-600 hover:text-emerald-700 flex items-center gap-0.5 cursor-pointer"
+                className="text-[11px] font-semibold text-[var(--fiori-positive)] hover:underline flex items-center gap-0.5 cursor-pointer"
               >
                 <Plus className="w-3 h-3" />
-                <span>+ تعریف سریع قطعه جدید</span>
+                <span>تعریف سریع قطعه جدید</span>
               </button>
             </div>
             <SearchableSelect
@@ -283,15 +289,15 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-[#333333]">
-                تعداد سفارش (PCS) <span className="text-[#bb0000]">*</span>
+              <label className="text-xs font-semibold text-[var(--fiori-text-primary)]">
+                تعداد سفارش (عدد) <span className="text-[var(--fiori-negative)]">*</span>
               </label>
               <input
                 type="number"
                 min="1"
                 value={quantity}
                 onChange={e => setQuantity(e.target.value)}
-                className="w-full bg-white border border-[#bfbfbf] rounded p-2 text-xs text-[#333333] font-mono focus:outline-none focus:border-[#007cc0]"
+                className="fiori-input w-full px-3 py-1.5 text-xs font-mono tabular-nums"
               />
             </div>
 
@@ -307,52 +313,33 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-[#333333]">
-                اولویت تولید در الگوریتم MRP <span className="text-[#bb0000]">*</span>
+              <label className="text-xs font-semibold text-[var(--fiori-text-primary)]">
+                اولویت تولید در الگوریتم MRP <span className="text-[var(--fiori-negative)]">*</span>
               </label>
               <select
                 value={priority}
                 onChange={e => setPriority(Number(e.target.value) as 1 | 2 | 3)}
-                className="w-full bg-white border border-[#bfbfbf] rounded p-2 text-xs font-medium text-[#333333] focus:outline-none focus:border-[#007cc0] cursor-pointer"
+                className="fiori-input w-full px-3 py-1.5 text-xs font-medium cursor-pointer"
               >
-                <option value={1}>🔴 اولویت ۱: فوری و بحرانی (High Priority)</option>
-                <option value={2}>🔵 اولویت ۲: عادی و استاندارد (Normal Priority)</option>
-                <option value={3}>⚪ اولویت ۳: مازاد / کم‌اهمیت (Low Priority)</option>
+                <option value={1}>اولویت ۱: فوری و بحرانی</option>
+                <option value={2}>اولویت ۲: عادی و استاندارد</option>
+                <option value={3}>اولویت ۳: مازاد / کم‌اهمیت</option>
               </select>
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-[#333333]">توضیحات سفارش</label>
+              <label className="text-xs font-semibold text-[var(--fiori-text-primary)]">توضیحات سفارش</label>
               <input
                 type="text"
                 value={notes}
                 onChange={e => setNotes(e.target.value)}
                 placeholder="تحویل خط تهران / سالن بدنه..."
-                className="w-full bg-white border border-[#bfbfbf] rounded p-2 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                className="fiori-input w-full px-3 py-1.5 text-xs"
               />
             </div>
           </div>
-
-          <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#d9d9d9]">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={isSubmitting}
-              className="sap-btn-standard px-4 py-1.5 text-xs font-medium cursor-pointer"
-            >
-              انصراف
-            </button>
-            <button
-              type="submit"
-              disabled={isSubmitting}
-              className="sap-btn-emphasized px-5 py-1.5 text-xs font-bold disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
-            >
-              {orderToEdit ? <Edit3 className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-              <span>{orderToEdit ? 'ذخیره تغییرات سفارش' : 'ثبت و محاسبه MRP'}</span>
-            </button>
-          </div>
         </form>
-      </div>
+      </FioriDialog>
 
       <QuickEntryModals
         activeModal={activeQuickModal}
@@ -373,6 +360,6 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
           }
         }}
       />
-    </div>
+    </>
   );
 };

@@ -389,25 +389,28 @@
   outline-offset: 1px;
 }
 
-.fiori-input {
-  background-color: var(--fiori-bg-surface);
-  border: 1px solid var(--fiori-border-input);
-  border-radius: var(--fiori-radius-sm);
-  color: var(--fiori-text-primary);
-  font-size: 0.75rem;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
+@layer components {
+  .fiori-input {
+    padding: 0.375rem 0.625rem;
+    background-color: var(--fiori-bg-surface);
+    border: 1px solid var(--fiori-border-input);
+    border-radius: var(--fiori-radius-sm);
+    color: var(--fiori-text-primary);
+    font-size: 0.75rem;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
 
-.fiori-input:focus {
-  outline: none;
-  border-color: var(--fiori-border-focus);
-  box-shadow: 0 0 0 2px rgba(0, 112, 242, 0.14);
-}
+  .fiori-input:focus {
+    outline: none;
+    border-color: var(--fiori-border-focus);
+    box-shadow: 0 0 0 2px rgba(0, 112, 242, 0.14);
+  }
 
-.fiori-input:disabled {
-  background-color: var(--fiori-bg-subtle);
-  color: var(--fiori-text-muted);
-  cursor: not-allowed;
+  .fiori-input:disabled {
+    background-color: var(--fiori-bg-subtle);
+    color: var(--fiori-text-muted);
+    cursor: not-allowed;
+  }
 }
 
 /* Minimal SAP scrollbars */

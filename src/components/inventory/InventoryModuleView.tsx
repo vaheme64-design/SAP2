@@ -60,6 +60,8 @@ import {
   FioriDataTable,
   FioriTableColumn,
   FioriObjectStatus,
+  FioriIconTabBar,
+  FioriIconTabItem,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
 import { QualityUsageDecisionView } from '../quality/QualityUsageDecisionView';
@@ -134,6 +136,25 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [showSecondaryTabs, setShowSecondaryTabs] = useState(false);
   const [showMoreActions, setShowMoreActions] = useState(false);
+  const moreActionsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showMoreActions) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
+        setShowMoreActions(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowMoreActions(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [showMoreActions]);
 
   // Dedicated Reorder Alerts Page Filters
   const [alertCategoryFilter, setAlertCategoryFilter] = useState<'ALL' | PartCategory>('ALL');
@@ -594,125 +615,125 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
         </FioriMessageStrip>
       )}
 
-      {/* Clean SAP HANA Fiori IconTabBar & Primary Operations Bar */}
-      <div className="sap-card overflow-hidden">
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2 px-3 border-b border-[#d9d9d9] bg-white">
-          <div className="sap-icon-tab-bar border-b-0 flex-1">
-            {[...primaryTabs, ...secondaryTabs].map(tab => {
-              const isActive = activeSubTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => handleSelectSubTab(tab.id)}
-                  className={`sap-icon-tab whitespace-nowrap shrink-0 ${isActive ? 'sap-icon-tab-active' : ''}`}
-                >
-                  <span>{tab.label}</span>
-                  {typeof tab.badge === 'number' && tab.badge > 0 && (
-                    <span className="font-mono text-[11px] text-[#007cc0] tabular-nums">
-                      ({toPersianDigits(tab.badge)})
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Primary Task-Oriented Operations + Progressive Disclosure Menu */}
-          <div className="flex items-center gap-2 flex-wrap shrink-0 py-2 xl:py-0">
-            <button
-              type="button"
-              onClick={() => setIsReceiptOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-[#107e3e] hover:bg-[#0d6832] text-white rounded text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <ArrowDownLeft className="w-3.5 h-3.5" />
-              <span>ثبت رسید</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIssueModalPreset({ subType: 'PRODUCTION_LINE', warehouseId: 'WH-RAW' });
-                setIsIssueOpen(true);
-              }}
-              className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
-            >
-              <ArrowUpRight className="w-3.5 h-3.5" />
-              <span>حواله به خط</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIssueModalPreset({ subType: 'CUSTOMER_DELIVERY', warehouseId: 'WH-FINISHED' });
-                setIsIssueOpen(true);
-              }}
-              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
-            >
-              <Truck className="w-3.5 h-3.5 text-[#007cc0]" />
-              <span>تحویل مشتری</span>
-            </button>
-
-            <div className="relative">
+      {/* Clean SAP Fiori Horizon IconTabBar & Primary Operations Bar */}
+      <div className="sap-card overflow-visible">
+        <FioriIconTabBar
+          className="border-t-0 rounded-[var(--fiori-radius-md)]"
+          ariaLabel="بخش‌های مدیریت انبار"
+          activeTab={activeSubTab}
+          onChange={id => handleSelectSubTab(id as InventorySubTab)}
+          tabs={[...primaryTabs, ...secondaryTabs].map(
+            (tab): FioriIconTabItem => ({
+              id: tab.id,
+              label: tab.label,
+              count: typeof tab.badge === 'number' && tab.badge > 0 ? tab.badge : undefined,
+              badgeTone:
+                tab.id === 'ALERTS' && criticalAlertsCount > 0
+                  ? 'negative'
+                  : tab.id === 'ALERTS' && reorderAlerts.length > 0
+                  ? 'critical'
+                  : undefined,
+            })
+          )}
+          endContent={
+            <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"
-                onClick={() => setShowMoreActions(prev => !prev)}
-                className={`sap-btn-standard flex items-center gap-1.5 px-2.5 py-1.5 text-xs cursor-pointer whitespace-nowrap ${
-                  showMoreActions ? 'bg-[#e5f3fa] border-[#007cc0]' : ''
-                }`}
+                onClick={() => setIsReceiptOpen(true)}
+                className="fiori-btn-positive flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
               >
-                <MoreHorizontal className="w-3.5 h-3.5" />
-                <span>سایر عملیات</span>
+                <ArrowDownLeft className="w-3.5 h-3.5" />
+                <span>ثبت رسید</span>
               </button>
-              {showMoreActions && (
-                <div className="absolute left-0 mt-1.5 w-52 bg-white border border-[#d9d9d9] rounded-md shadow-lg p-1.5 z-30 space-y-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMoreActions(false);
-                      setIsMaterialIssueOpen(true);
-                    }}
-                    className="w-full text-right px-3 py-1.5 rounded text-xs font-medium text-[#333333] hover:bg-[#e5f3fa] hover:text-[#007cc0] flex items-center gap-2 cursor-pointer"
-                  >
-                    <ArrowRightLeft className="w-3.5 h-3.5 text-[#007cc0]" />
-                    <span>حواله مواد به عملیات (OP)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMoreActions(false);
-                      setIsReturnOpen(true);
-                    }}
-                    className="w-full text-right px-3 py-1.5 rounded text-xs font-medium text-[#333333] hover:bg-[#e5f3fa] hover:text-[#007cc0] flex items-center gap-2 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5 text-[#007cc0]" />
-                    <span>برگشت از خط به انبار</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMoreActions(false);
-                      setIsTransferOpen(true);
-                    }}
-                    className="w-full text-right px-3 py-1.5 rounded text-xs font-medium text-[#333333] hover:bg-[#e5f3fa] hover:text-[#007cc0] flex items-center gap-2 cursor-pointer"
-                  >
-                    <ArrowRightLeft className="w-3.5 h-3.5 text-[#007cc0]" />
-                    <span>انتقال بین انبارها</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMoreActions(false);
-                      setIsAdjustmentOpen(true);
-                    }}
-                    className="w-full text-right px-3 py-2 rounded text-xs font-medium text-[#1D2D3E] hover:bg-[#EBF5FF] hover:text-[#0064D9] flex items-center gap-2 cursor-pointer"
-                  >
-                    <Scale className="w-3.5 h-3.5 text-[#0070F2]" />
-                    <span>تعدیل و انبارگردانی</span>
-                  </button>
-                </div>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setIssueModalPreset({ subType: 'PRODUCTION_LINE', warehouseId: 'WH-RAW' });
+                  setIsIssueOpen(true);
+                }}
+                className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" />
+                <span>حواله به خط</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIssueModalPreset({ subType: 'CUSTOMER_DELIVERY', warehouseId: 'WH-FINISHED' });
+                  setIsIssueOpen(true);
+                }}
+                className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
+              >
+                <Truck className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                <span>تحویل مشتری</span>
+              </button>
+
+              <div className="relative" ref={moreActionsRef}>
+                <button
+                  type="button"
+                  aria-expanded={showMoreActions}
+                  onClick={() => setShowMoreActions(prev => !prev)}
+                  className={`sap-btn-standard flex items-center gap-1.5 px-2.5 py-1.5 text-xs cursor-pointer whitespace-nowrap ${
+                    showMoreActions
+                      ? '!bg-[var(--fiori-bg-selected)] !border-[var(--fiori-brand)] !text-[var(--fiori-brand)]'
+                      : ''
+                  }`}
+                >
+                  <MoreHorizontal className="w-3.5 h-3.5" />
+                  <span>سایر عملیات</span>
+                </button>
+                {showMoreActions && (
+                  <div className="absolute left-0 mt-1.5 w-52 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-popover)] p-1.5 z-30 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreActions(false);
+                        setIsMaterialIssueOpen(true);
+                      }}
+                      className="w-full text-right px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-medium text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)] hover:text-[var(--fiori-brand)] flex items-center gap-2 cursor-pointer"
+                    >
+                      <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                      <span>حواله مواد به عملیات (OP)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreActions(false);
+                        setIsReturnOpen(true);
+                      }}
+                      className="w-full text-right px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-medium text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)] hover:text-[var(--fiori-brand)] flex items-center gap-2 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                      <span>برگشت از خط به انبار</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreActions(false);
+                        setIsTransferOpen(true);
+                      }}
+                      className="w-full text-right px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-medium text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)] hover:text-[var(--fiori-brand)] flex items-center gap-2 cursor-pointer"
+                    >
+                      <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                      <span>انتقال بین انبارها</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreActions(false);
+                        setIsAdjustmentOpen(true);
+                      }}
+                      className="w-full text-right px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-medium text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)] hover:text-[var(--fiori-brand)] flex items-center gap-2 cursor-pointer"
+                    >
+                      <Scale className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                      <span>تعدیل و انبارگردانی</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        </div>
+          }
+        />
       </div>
 
       {/* Toast Notification */}
@@ -728,7 +749,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
       {/* DEDICATED ALP PAGE: Reorder Point Alerts & Material Shortages (ALERTS Sub-Tab) */}
       {activeSubTab === 'ALERTS' && (
         <FioriAnalyticalListPage
-          title="پایش نقطه سفارش و کسری موجودی آزاد (SAP MM Reorder Point ALP)"
+          title="پایش نقطه سفارش و کسری موجودی آزاد (SAP MM)"
           subtitle="مقایسه موجودی آزاد (Unrestricted ATP) با حداقل موجودی اطمینان بدون احتساب اقلام قرنطینه/مسدود"
           searchValue={alertSearchQuery}
           onSearchChange={setAlertSearchQuery}
@@ -799,7 +820,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
               <select
                 value={alertSeverityFilter}
                 onChange={e => setAlertSeverityFilter(e.target.value as any)}
-                className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                className="fiori-input px-2.5 py-1.5"
               >
                 <option value="ALL">همه سطوح هشدار</option>
                 <option value="CRITICAL">فقط وضعیت بحرانی</option>
@@ -808,7 +829,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
               <select
                 value={alertCategoryFilter}
                 onChange={e => setAlertCategoryFilter(e.target.value as any)}
-                className="bg-white border border-[#bfbfbf] rounded px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                className="fiori-input px-2.5 py-1.5"
               >
                 <option value="ALL">همه گروه‌های کالا</option>
                 <option value="RAW_MATERIAL">ورق و مواد اولیه</option>
@@ -956,6 +977,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
       {/* Sub-Tab 1: Dashboard */}
       {activeSubTab === 'DASHBOARD' && (
         <InventoryDashboard
+          embedded
           metrics={metrics}
           contracts={contracts}
           warehouses={warehouses}
@@ -982,6 +1004,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
       {/* Sub-Tab: Contracts Management & Product/Material Commitments */}
       {activeSubTab === 'CONTRACTS' && (
         <ContractsManagementView
+          embedded
           contracts={contracts}
           parts={parts}
           coils={coils}
@@ -1017,12 +1040,13 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
 
       {/* Sub-Tab: Customizable Reports */}
       {activeSubTab === 'CUSTOM_REPORTS' && (
-        <CustomReportsView />
+        <CustomReportsView embedded />
       )}
 
       {/* Sub-Tab: Data Import & Export */}
       {activeSubTab === 'IMPORT_EXPORT' && (
         <DataImportExportView
+          embedded
           currentUser={currentUser}
           onSuccess={async () => {
             await loadInventoryData(true);
@@ -1065,6 +1089,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
       {/* Quality Management & Product Quality Control (P6 QM Workbench) */}
       {activeSubTab === 'QUALITY_QM' && (
         <QualityUsageDecisionView
+          embedded
           parts={parts}
           balances={balances}
           stageBalances={stageBalances}

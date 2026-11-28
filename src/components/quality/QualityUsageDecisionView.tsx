@@ -45,6 +45,7 @@ import { formatDateTime, formatNumber, toPersianDigits } from '../../utils/forma
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import {
   FioriDynamicPage,
+  FioriIconTabBar,
   FioriToolbar,
   FioriDataTable,
   FioriTableColumn,
@@ -63,6 +64,7 @@ interface QualityUsageDecisionViewProps {
   warehouses?: WarehouseDefinition[];
   currentUser?: { uid: string; displayName: string; role: string };
   onGlobalRefresh?: () => Promise<void>;
+  embedded?: boolean;
 }
 
 interface CatalogData {
@@ -210,6 +212,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
   warehouses = [],
   currentUser,
   onGlobalRefresh,
+  embedded = false,
 }) => {
   const { recordAudit } = useEnterpriseUx();
 
@@ -1527,71 +1530,73 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
 
   return (
     <FioriDynamicPage
-      title="مدیریت کیفیت و کنترل محصول (KPIMS QM — بازرسی، NCR، دوباره‌کاری و ردیابی)"
-      subtitle="بازرسی ورودی (IQC)، حین فرآیند (IPQC) و نهایی (FQC)، ثبت و مهار عدم انطباق، دوباره‌کاری، مسدودسازی خودکار مصرف و گزارش تامین‌کنندگان"
+      embedded={embedded}
+      title="مدیریت کیفیت و کنترل محصول"
+      subtitle="بازرسی ورودی مواد و کلاف (IQC)، حین فرآیند (IPQC) و محصول نهایی (FQC)، ثبت و مهار عدم انطباق (NCR)، دوباره‌کاری، مسدودسازی مصرف و گزارش تامین‌کنندگان"
       status={
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
           <ShieldCheck className="w-4 h-4 text-[var(--fiori-brand)]" />
           <FioriObjectStatus
             tone={openNcrCount > 0 ? 'critical' : 'positive'}
             label={`${toPersianDigits(openNcrCount)} عدم انطباق باز`}
           />
+          <FioriObjectStatus
+            tone="neutral"
+            label={`${toPersianDigits(inspections.length)} پرونده بازرسی`}
+          />
         </div>
       }
       collapsibleFilters={false}
       headerActions={
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {(
-            [
-              { id: 'DASHBOARD', label: '۱. پیشخوان و گزارش کیفیت', icon: BarChart3 },
-              {
-                id: 'INSPECTIONS',
-                label: `۲. بازرسی‌ها (${toPersianDigits(inspections.length)})`,
-                icon: ClipboardCheck,
-              },
-              {
-                id: 'NCR',
-                label: `۳. عدم انطباق NCR (${toPersianDigits(openNcrCount)})`,
-                icon: AlertTriangle,
-              },
-              {
-                id: 'REWORK',
-                label: `۴. دوباره‌کاری (${toPersianDigits(activeReworkCount)})`,
-                icon: Wrench,
-              },
-              { id: 'UD_AND_HISTORY', label: '۵. ترخیص سریع و ردیابی کیفی', icon: History },
-            ] as const
-          ).map(tab => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-semibold cursor-pointer transition flex items-center gap-1.5 ${
-                  active
-                    ? 'bg-[var(--fiori-brand)] text-white shadow-xs'
-                    : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border border-[var(--fiori-border-default)] hover:bg-[var(--fiori-brand-bg)]'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
-
-          <button
-            type="button"
-            onClick={() => loadQualityData()}
-            disabled={loading}
-            className="sap-btn-standard px-2.5 py-1.5 text-xs font-semibold cursor-pointer flex items-center gap-1"
-            title="به‌روزرسانی داده‌های کنترل کیفیت"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>به‌روزرسانی</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => loadQualityData()}
+          disabled={loading}
+          className="sap-btn-standard px-3 py-1.5 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+          title="به‌روزرسانی داده‌های کنترل کیفیت"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>به‌روزرسانی</span>
+        </button>
+      }
+      tabs={
+        <FioriIconTabBar
+          ariaLabel="بخش‌های کنترل کیفیت"
+          activeTab={activeTab}
+          onChange={id => setActiveTab(id as QualityTab)}
+          tabs={[
+            {
+              id: 'DASHBOARD',
+              label: '۱. پیشخوان و گزارش کیفیت',
+              icon: <BarChart3 className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'INSPECTIONS',
+              label: '۲. بازرسی‌ها',
+              icon: <ClipboardCheck className="w-3.5 h-3.5" />,
+              count: inspections.length,
+            },
+            {
+              id: 'NCR',
+              label: '۳. عدم انطباق (NCR)',
+              icon: <AlertTriangle className="w-3.5 h-3.5" />,
+              count: openNcrCount,
+              badgeTone: openNcrCount > 0 ? 'critical' : 'neutral',
+            },
+            {
+              id: 'REWORK',
+              label: '۴. دوباره‌کاری',
+              icon: <Wrench className="w-3.5 h-3.5" />,
+              count: activeReworkCount,
+              badgeTone: activeReworkCount > 0 ? 'brand' : 'neutral',
+            },
+            {
+              id: 'UD_AND_HISTORY',
+              label: '۵. تعیین تکلیف و ردیابی کیفی',
+              icon: <History className="w-3.5 h-3.5" />,
+            },
+          ]}
+        />
       }
     >
       {/* Toast Notification */}

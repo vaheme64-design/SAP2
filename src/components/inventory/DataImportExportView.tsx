@@ -12,6 +12,12 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { formatNumber, toPersianDigits, exportToCsv } from '../../utils/formatters';
+import {
+  FioriDynamicPage,
+  FioriIconTabBar,
+  FioriMessageStrip,
+  FioriObjectStatus,
+} from '../fiori/ui';
 
 interface DataImportExportViewProps {
   currentUser: {
@@ -20,6 +26,7 @@ interface DataImportExportViewProps {
   };
   initialTemplateType?: string;
   onSuccess?: () => void | Promise<void>;
+  embedded?: boolean;
 }
 
 const PART_COLUMN_ALIASES: Record<string, string[]> = {
@@ -89,6 +96,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
   currentUser,
   initialTemplateType = 'PARTS',
   onSuccess,
+  embedded = false,
 }) => {
   const [activeMode, setActiveMode] = useState<'IMPORT' | 'EXPORT'>('IMPORT');
   const [templateType, setTemplateType] = useState<string>(initialTemplateType);
@@ -445,89 +453,63 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
   };
 
   return (
-    <div className="space-y-4 text-right" dir="rtl">
-      {/* Header & Mode Switcher */}
-      <div className="sap-card p-4 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-base font-bold text-[#333333] flex items-center gap-2">
-            <FileSpreadsheet className="w-5 h-5 text-[#107e3e]" />
-            <span>مرکز ورود اطلاعات از اکسل (.xlsx / .csv) و دریافت خروجی‌های کارخانه‌ای</span>
-          </h2>
-          <p className="text-xs text-[#666666] mt-1">
-            ورود گروهی رول‌ها، کالاها (ورق، پیچ و مهره، لاستیک)، انبارها و قراردادها همراه با پشتیبانی مستقیم از فایل‌های اکسل Excel
-          </p>
-        </div>
-
-        <div className="flex items-center gap-1 bg-[#f5f5f5] p-1 rounded-sm border border-[#d9d9d9]">
-          <button
-            type="button"
-            onClick={() => setActiveMode('IMPORT')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-sm text-xs font-semibold transition-colors cursor-pointer ${
-              activeMode === 'IMPORT' ? 'bg-[#007cc0] text-white' : 'text-[#333333] hover:bg-[#e5f3fa]'
-            }`}
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>۱. ورود اطلاعات از اکسل (Import)</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveMode('EXPORT')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-sm text-xs font-semibold transition-colors cursor-pointer ${
-              activeMode === 'EXPORT' ? 'bg-[#007cc0] text-white' : 'text-[#333333] hover:bg-[#e5f3fa]'
-            }`}
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>۲. خروجی اکسل و گزارشات (Export)</span>
-          </button>
-        </div>
-      </div>
-
+    <FioriDynamicPage
+      embedded={embedded}
+      title="مرکز ورود اطلاعات از اکسل (.xlsx / .csv) و دریافت خروجی‌های کارخانه‌ای"
+      subtitle="ورود گروهی رول‌ها، کالاها (ورق، پیچ و مهره، لاستیک)، انبارها و قراردادها همراه با پشتیبانی مستقیم از فایل‌های اکسل Excel"
+      collapsibleFilters={false}
+      tabs={
+        <FioriIconTabBar
+          activeTab={activeMode}
+          onChange={id => setActiveMode(id as 'IMPORT' | 'EXPORT')}
+          tabs={[
+            {
+              id: 'IMPORT',
+              label: '۱. ورود اطلاعات از اکسل (Import)',
+              icon: <Upload className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'EXPORT',
+              label: '۲. خروجی اکسل و گزارشات (Export)',
+              icon: <Download className="w-3.5 h-3.5" />,
+            },
+          ]}
+        />
+      }
+    >
       {notification && (
-        <div
-          className={`p-3 rounded-sm border flex items-center justify-between text-xs ${
-            notification.type === 'success'
-              ? 'bg-[#ebf7ef] border-[#a9dfbf] text-[#107e3e]'
-              : 'bg-[#ffecec] border-[#f5b7b1] text-[#bb0000]'
-          }`}
+        <FioriMessageStrip
+          tone={notification.type === 'success' ? 'success' : 'error'}
+          onClose={() => setNotification(null)}
         >
-          <div className="flex items-center gap-2">
-            {notification.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-            ) : (
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-            )}
-            <span>{notification.message}</span>
-          </div>
-          <button onClick={() => setNotification(null)} className="text-xs opacity-70 hover:opacity-100 cursor-pointer">
-            ✕
-          </button>
-        </div>
+          {notification.message}
+        </FioriMessageStrip>
       )}
 
       {activeMode === 'IMPORT' ? (
         <div className="space-y-4">
           {/* Step 1 & 2: Choose Type & Download Template */}
           <div className="sap-card p-4 space-y-3.5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#e8e8e8] pb-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--fiori-border-subtle)] pb-3">
               <div>
-                <h3 className="text-xs font-bold text-[#333333]">
+                <h3 className="text-xs font-bold text-[var(--fiori-text-primary)]">
                   گام اول: نوع اطلاعاتی که می‌خواهید وارد کنید را انتخاب نمایید
                 </h3>
-                <p className="text-[11px] text-[#666666] mt-0.5">
+                <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
                   پس از انتخاب نوع اطلاعات، فایل نمونه اکسل را دانلود کرده و طبق راهنمای ستون‌ها تکمیل کنید.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={handleDownloadSampleCsv}
-                className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs shrink-0"
+                className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs shrink-0 cursor-pointer"
               >
-                <Download className="w-3.5 h-3.5 text-[#107e3e]" />
+                <Download className="w-3.5 h-3.5 text-[var(--fiori-positive)]" />
                 <span>دانلود فایل نمونه اکسل (CSV/Excel)</span>
               </button>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
               {[
                 { id: 'PHYSICAL_COILS', label: 'رول‌های ورق و کویل‌پک' },
                 { id: 'CONTRACTS', label: 'قراردادها و سهمیه‌ها' },
@@ -540,10 +522,10 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                   key={t.id}
                   type="button"
                   onClick={() => setTemplateType(t.id)}
-                  className={`p-2.5 rounded-sm border text-xs font-semibold transition-all cursor-pointer ${
+                  className={`p-2.5 rounded-[var(--fiori-radius-sm)] border text-xs font-semibold transition-all cursor-pointer ${
                     templateType === t.id
-                      ? 'bg-[#e5f3fa] text-[#007cc0] border-[#007cc0]'
-                      : 'bg-[#f5f5f5] text-[#333333] border-[#d9d9d9] hover:bg-[#e8e8e8]'
+                      ? 'bg-[var(--fiori-bg-selected)] text-[var(--fiori-brand)] border-[var(--fiori-brand)]'
+                      : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
                   }`}
                 >
                   {t.label}
@@ -555,14 +537,14 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
           {/* Step 3: Persian Column Guide Table */}
           {templateData && (
             <div className="sap-card p-4 space-y-3">
-              <div className="flex items-center gap-2 text-xs font-bold text-[#333333]">
-                <Info className="w-4 h-4 text-[#007cc0]" />
+              <div className="flex items-center gap-2 text-xs font-bold text-[var(--fiori-text-primary)]">
+                <Info className="w-4 h-4 text-[var(--fiori-brand)]" />
                 <span>گام دوم: راهنمای ستون‌های فایل اکسل «{templateData.title}»</span>
               </div>
 
-              <div className="overflow-x-auto rounded-sm border border-[#d9d9d9]">
+              <div className="overflow-x-auto rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
                 <table className="w-full text-right text-xs sap-table-compact">
-                  <thead className="bg-[#ffffff] text-[#333333] border-b border-[#d9d9d9]">
+                  <thead className="bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-b border-[var(--fiori-border-default)]">
                     <tr>
                       <th>عنوان ستون</th>
                       <th>نام لاتین ستون (کلید)</th>
@@ -570,19 +552,19 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                       <th>نمونه مقدار معتبر</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#e8e8e8]">
+                  <tbody className="divide-y divide-[var(--fiori-border-subtle)]">
                     {(templateData.columns || []).map((col: any) => (
-                      <tr key={col.key} className="hover:bg-[#e5f3fa]">
-                        <td className="font-bold text-[#333333]">{col.titlePersian || col.label || col.key}</td>
-                        <td className="font-mono text-[#007cc0]">{col.key}</td>
+                      <tr key={col.key} className="hover:bg-[var(--fiori-bg-hover)]">
+                        <td className="font-bold text-[var(--fiori-text-primary)]">{col.titlePersian || col.label || col.key}</td>
+                        <td className="fiori-ltr-code font-mono text-[var(--fiori-brand)]">{col.key}</td>
                         <td>
                           {col.required ? (
-                            <span className="text-[#bb0000] font-semibold">الزامی (*)</span>
+                            <FioriObjectStatus tone="negative" size="sm" label="الزامی (*)" />
                           ) : (
-                            <span className="text-[#666666]">اختیاری</span>
+                            <FioriObjectStatus tone="neutral" variant="text" size="sm" label="اختیاری" />
                           )}
                         </td>
-                        <td className="font-mono text-[#107e3e]">{String(col.example ?? '—')}</td>
+                        <td className="fiori-ltr-code font-mono text-[var(--fiori-positive)]">{String(col.example ?? '—')}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -595,17 +577,17 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
           <div className="sap-card p-4 space-y-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h3 className="text-xs font-bold text-[#333333]">
+                <h3 className="text-xs font-bold text-[var(--fiori-text-primary)]">
                   گام سوم: بارگذاری فایل اکسل (.xlsx / .csv) و پیش‌نمایش
                 </h3>
-                <p className="text-[11px] text-[#666666] mt-0.5">
+                <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
                   فایل اکسل خود را انتخاب فرمایید. سیستم به صورت اتوماتیک ستون‌ها را اعتبارسنجی می‌کند.
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
-                <label className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs">
-                  <FileUp className="w-4 h-4 text-[#107e3e]" />
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer">
+                  <FileUp className="w-4 h-4 text-[var(--fiori-positive)]" />
                   <span>انتخاب فایل اکسل (.xlsx / .csv)</span>
                   <input type="file" accept=".xlsx,.xls,.csv,.txt" onChange={handleExcelFileUpload} className="hidden" />
                 </label>
@@ -614,7 +596,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                   type="button"
                   onClick={handleValidate}
                   disabled={isValidating || previewRows.length === 0}
-                  className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50"
+                  className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs disabled:opacity-50 cursor-pointer"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   <span>{isValidating ? 'در حال اعتبارسنجی...' : 'بررسی و اعتبارسنجی ردیف‌ها'}</span>
@@ -632,9 +614,9 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
 
               return (
                 <div className="space-y-2">
-                  <div className="overflow-x-auto rounded-sm border border-[#d9d9d9] max-h-80">
+                  <div className="overflow-x-auto rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] max-h-80">
                     <table className="w-full text-right text-xs sap-table-compact">
-                      <thead className="bg-[#ffffff] text-[#333333] border-b border-[#d9d9d9] sticky top-0">
+                      <thead className="bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-b border-[var(--fiori-border-default)] sticky top-0">
                         <tr>
                           <th className="w-12">ردیف</th>
                           {(templateData.columns || []).map((c: any) => (
@@ -644,16 +626,16 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                           ))}
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-[#e8e8e8]">
+                      <tbody className="divide-y divide-[var(--fiori-border-subtle)]">
                         {visibleRows.map((row, localIdx) => {
                           const idx = startIdx + localIdx;
                           return (
-                            <tr key={idx} className="hover:bg-[#e5f3fa]">
-                              <td className="font-mono text-[#666666]">{toPersianDigits(idx + 1)}</td>
+                            <tr key={idx} className="hover:bg-[var(--fiori-bg-hover)]">
+                              <td className="font-mono text-[var(--fiori-text-secondary)]">{toPersianDigits(idx + 1)}</td>
                               {(templateData.columns || []).map((c: any) => {
                                 const val = row[c.key] ?? row[c.titlePersian] ?? row[c.label] ?? '';
                                 return (
-                                  <td key={c.key} className="font-mono text-[#333333]">
+                                  <td key={c.key} className="font-mono text-[var(--fiori-text-primary)]">
                                     <input
                                       type="text"
                                       value={val}
@@ -662,7 +644,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                                         next[idx] = { ...next[idx], [c.key]: e.target.value };
                                         setPreviewRows(next);
                                       }}
-                                      className="w-full bg-transparent border-b border-transparent focus:border-[#007cc0] focus:bg-[#ffffff] px-1 py-0.5 rounded-sm focus:outline-none"
+                                      className="w-full bg-transparent border-b border-transparent focus:border-[var(--fiori-brand)] focus:bg-[var(--fiori-bg-surface)] px-1 py-0.5 rounded-[var(--fiori-radius-sm)] focus:outline-none"
                                     />
                                   </td>
                                 );
@@ -674,11 +656,11 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                     </table>
                   </div>
                   {previewRows.length > pageSize && (
-                    <div className="flex items-center justify-between text-[11px] text-[#666666] px-1">
+                    <div className="flex items-center justify-between text-[11px] text-[var(--fiori-text-secondary)] px-1">
                       <span>
                         نمایش ردیف‌های {toPersianDigits(startIdx + 1)} تا{' '}
                         {toPersianDigits(Math.min(startIdx + pageSize, previewRows.length))} از{' '}
-                        <strong className="text-[#333333] font-mono">{formatNumber(previewRows.length)}</strong> ردیف
+                        <strong className="text-[var(--fiori-text-primary)] font-mono">{formatNumber(previewRows.length)}</strong> ردیف
                       </span>
                       <div className="flex items-center gap-1.5">
                         <button
@@ -709,18 +691,18 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
 
             {/* Step 6 & 7: Validation Results & Confirm Import */}
             {validationResult && (
-              <div className="pt-3 border-t border-[#e8e8e8] space-y-3">
+              <div className="pt-3 border-t border-[var(--fiori-border-subtle)] space-y-3">
                 {/* Missing Master Data Auto-Addition Prompt Section */}
                 {validationResult.missingMasterData && validationResult.missingMasterData.hasMissingMasterData && (
-                  <div className="bg-[#fff4e5] border border-[#f9d6a7] p-3.5 rounded-sm space-y-3">
+                  <div className="bg-[var(--fiori-critical-bg)] border border-[var(--fiori-critical-border)] p-3.5 rounded-[var(--fiori-radius-sm)] space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="flex items-start gap-2.5">
-                        <AlertTriangle className="w-5 h-5 text-[#e9730c] shrink-0 mt-0.5" />
+                        <AlertTriangle className="w-5 h-5 text-[var(--fiori-critical)] shrink-0 mt-0.5" />
                         <div>
-                          <h4 className="text-xs font-bold text-[#333333]">
+                          <h4 className="text-xs font-bold text-[var(--fiori-text-primary)]">
                             شناسایی اطلاعات پایه جدید (واحدهای سنجش، دسته‌بندی‌ها، انبارها، قطعات یا مشتریان غیرموجود)
                           </h4>
-                          <p className="text-[11px] text-[#666666] mt-0.5">
+                          <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
                             در این فایل اکسل، مواردی یافت شد که هنوز در اطلاعات پایه نرم‌افزار ثبت نشده‌اند. نیازی به اصلاح فایل اکسل نیست؛ با کلیک دکمه زیر، این موارد خودکار به اطلاعات پایه افزوده شده و اعتبارسنجی تکمیل می‌شود.
                           </p>
                         </div>
@@ -730,7 +712,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                         type="button"
                         onClick={handleCreateMissingMasterData}
                         disabled={isCreatingMasterData}
-                        className="flex items-center gap-1.5 px-3.5 py-2 bg-[#e9730c] hover:bg-[#d06408] text-white rounded-sm text-xs font-bold transition-colors cursor-pointer shrink-0"
+                        className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold cursor-pointer shrink-0 disabled:opacity-60"
                       >
                         <Plus className="w-4 h-4" />
                         <span>
@@ -741,46 +723,46 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                       </button>
                     </div>
 
-                    <div className="flex flex-wrap gap-2 pt-2 border-t border-[#f9d6a7] text-[11px]">
+                    <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--fiori-critical-border)] text-[11px]">
                       {validationResult.missingMasterData.units?.map((u: any, idx: number) => (
-                        <span key={`u-${idx}`} className="bg-[#ffffff] border border-[#f9d6a7] text-[#333333] px-2.5 py-1 rounded-sm flex items-center gap-1">
-                          <span className="font-semibold text-[#e9730c]">واحد سنجش:</span> <span className="font-mono font-bold">{u.symbol}</span> ({toPersianDigits(u.count)} ردیف)
+                        <span key={`u-${idx}`} className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-critical-border)] text-[var(--fiori-text-primary)] px-2.5 py-1 rounded-[var(--fiori-radius-sm)] flex items-center gap-1">
+                          <span className="font-semibold text-[var(--fiori-critical)]">واحد سنجش:</span> <span className="fiori-ltr-code font-mono font-bold">{u.symbol}</span> ({toPersianDigits(u.count)} ردیف)
                         </span>
                       ))}
                       {validationResult.missingMasterData.categories?.map((c: any, idx: number) => (
-                        <span key={`cat-${idx}`} className="bg-[#ffffff] border border-[#f9d6a7] text-[#333333] px-2.5 py-1 rounded-sm flex items-center gap-1">
-                          <span className="font-semibold text-[#e9730c]">دسته کالا:</span> {c.name} ({toPersianDigits(c.count)} ردیف)
+                        <span key={`cat-${idx}`} className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-critical-border)] text-[var(--fiori-text-primary)] px-2.5 py-1 rounded-[var(--fiori-radius-sm)] flex items-center gap-1">
+                          <span className="font-semibold text-[var(--fiori-critical)]">دسته کالا:</span> {c.name} ({toPersianDigits(c.count)} ردیف)
                         </span>
                       ))}
                       {validationResult.missingMasterData.parts?.map((p: any, idx: number) => (
-                        <span key={`p-${idx}`} className="bg-[#ffffff] border border-[#f9d6a7] text-[#333333] px-2.5 py-1 rounded-sm flex items-center gap-1">
-                          <span className="font-semibold text-[#e9730c]">کالا/ورق:</span> <span className="font-mono font-bold">{p.code}</span> ({p.name})
+                        <span key={`p-${idx}`} className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-critical-border)] text-[var(--fiori-text-primary)] px-2.5 py-1 rounded-[var(--fiori-radius-sm)] flex items-center gap-1">
+                          <span className="font-semibold text-[var(--fiori-critical)]">کالا/ورق:</span> <span className="fiori-ltr-code font-mono font-bold">{p.code}</span> ({p.name})
                         </span>
                       ))}
                       {validationResult.missingMasterData.warehouses?.map((w: any, idx: number) => (
-                        <span key={`wh-${idx}`} className="bg-[#ffffff] border border-[#f9d6a7] text-[#333333] px-2.5 py-1 rounded-sm flex items-center gap-1">
-                          <span className="font-semibold text-[#e9730c]">انبار:</span> <span className="font-mono font-bold">{w.code}</span> ({w.name})
+                        <span key={`wh-${idx}`} className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-critical-border)] text-[var(--fiori-text-primary)] px-2.5 py-1 rounded-[var(--fiori-radius-sm)] flex items-center gap-1">
+                          <span className="font-semibold text-[var(--fiori-critical)]">انبار:</span> <span className="fiori-ltr-code font-mono font-bold">{w.code}</span> ({w.name})
                         </span>
                       ))}
                       {validationResult.missingMasterData.customers?.map((cust: any, idx: number) => (
-                        <span key={`cust-${idx}`} className="bg-[#ffffff] border border-[#f9d6a7] text-[#333333] px-2.5 py-1 rounded-sm flex items-center gap-1">
-                          <span className="font-semibold text-[#e9730c]">مشتری:</span> {cust.name}
+                        <span key={`cust-${idx}`} className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-critical-border)] text-[var(--fiori-text-primary)] px-2.5 py-1 rounded-[var(--fiori-radius-sm)] flex items-center gap-1">
+                          <span className="font-semibold text-[var(--fiori-critical)]">مشتری:</span> {cust.name}
                         </span>
                       ))}
                     </div>
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-[#f7f7f7] p-3 rounded-sm border border-[#d9d9d9]">
-                  <div className="flex items-center gap-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-[var(--fiori-bg-subtle)] p-3 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
+                  <div className="flex flex-wrap items-center gap-4 text-xs">
                     <span>
-                      کل ردیف‌های خوانده‌شده: <strong className="font-mono">{formatNumber(validationResult.totalRows)}</strong>
+                      کل ردیف‌های خوانده‌شده: <strong className="font-mono tabular-nums">{formatNumber(validationResult.totalRows)}</strong>
                     </span>
-                    <span className="text-[#107e3e] font-bold">
-                      معتبر و قابل ثبت: <strong className="font-mono">{formatNumber(validationResult.validRowsCount)}</strong>
+                    <span className="text-[var(--fiori-positive)] font-bold">
+                      معتبر و قابل ثبت: <strong className="font-mono tabular-nums">{formatNumber(validationResult.validRowsCount)}</strong>
                     </span>
-                    <span className="text-[#bb0000] font-bold">
-                      دارای خطا: <strong className="font-mono">{formatNumber(validationResult.invalidRowsCount)}</strong>
+                    <span className="text-[var(--fiori-negative)] font-bold">
+                      دارای خطا: <strong className="font-mono tabular-nums">{formatNumber(validationResult.invalidRowsCount)}</strong>
                     </span>
                   </div>
 
@@ -789,7 +771,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                       type="button"
                       onClick={handleConfirmImport}
                       disabled={isConfirming}
-                      className="flex items-center gap-1.5 px-4 py-2 bg-[#107e3e] hover:bg-[#0d6832] text-white rounded-sm text-xs font-bold transition-colors cursor-pointer"
+                      className="fiori-btn-positive flex items-center gap-1.5 px-4 py-2 text-xs font-bold cursor-pointer disabled:opacity-60"
                     >
                       <Check className="w-4 h-4" />
                       <span>
@@ -804,13 +786,12 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                 {validationResult.invalidRowsCount > 0 && validationResult.errors && (
                   <div className="space-y-1.5 max-h-40 overflow-y-auto">
                     {validationResult.errors.map((err: any, idx: number) => (
-                      <div
-                        key={idx}
-                        className="p-2 bg-[#ffecec] border border-[#f5b7b1] rounded-sm text-xs text-[#bb0000] flex items-center justify-between"
-                      >
-                        <span className="font-bold">ردیف شماره {toPersianDigits(err.rowNumber)}:</span>
-                        <span>{err.errorMessage}</span>
-                      </div>
+                      <FioriMessageStrip key={idx} tone="error" compact>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold">ردیف شماره {toPersianDigits(err.rowNumber)}:</span>
+                          <span>{err.errorMessage}</span>
+                        </div>
+                      </FioriMessageStrip>
                     ))}
                   </div>
                 )}
@@ -821,10 +802,10 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
       ) : (
         /* TAB 2: Export Builder */
         <div className="sap-card p-4 space-y-4 text-xs">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#e8e8e8] pb-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--fiori-border-subtle)] pb-3">
             <div>
-              <h3 className="font-bold text-[#333333] text-sm">دریافت خروجی اکسل (CSV / XLSX فارسی)</h3>
-              <p className="text-[#666666] mt-0.5">
+              <h3 className="font-bold text-[var(--fiori-text-primary)] text-sm">دریافت خروجی اکسل (CSV / XLSX فارسی)</h3>
+              <p className="text-[var(--fiori-text-secondary)] mt-0.5">
                 گزارش مورد نظر خود را انتخاب کرده، پیش‌نمایش را مشاهده کنید و فایل اکسل را دانلود نمایید.
               </p>
             </div>
@@ -832,7 +813,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
             <button
               type="button"
               onClick={handleExecuteExport}
-              className="sap-btn-emphasized flex items-center gap-1.5 px-4 py-1.5"
+              className="sap-btn-emphasized flex items-center gap-1.5 px-4 py-1.5 cursor-pointer"
             >
               <Download className="w-4 h-4" />
               <span>دانلود فایل اکسل (CSV)</span>
@@ -849,26 +830,26 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setExportDataset(item.id as any)}
-                className={`p-3.5 rounded-sm border text-right transition-all cursor-pointer ${
+                className={`p-3.5 rounded-[var(--fiori-radius-sm)] border text-right transition-all cursor-pointer ${
                   exportDataset === item.id
-                    ? 'bg-[#e5f3fa] text-[#007cc0] border-[#007cc0]'
-                    : 'bg-[#f5f5f5] text-[#333333] border-[#d9d9d9] hover:bg-[#e8e8e8]'
+                    ? 'bg-[var(--fiori-bg-selected)] text-[var(--fiori-brand)] border-[var(--fiori-brand)]'
+                    : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
                 }`}
               >
                 <div className="font-bold">{item.title}</div>
-                <div className={`text-[11px] mt-1 ${exportDataset === item.id ? 'text-[#006299]' : 'text-[#666666]'}`}>
+                <div className={`text-[11px] mt-1 ${exportDataset === item.id ? 'text-[var(--fiori-brand-hover)]' : 'text-[var(--fiori-text-secondary)]'}`}>
                   {item.desc}
                 </div>
               </button>
             ))}
           </div>
 
-          <div className="pt-2 text-[#666666]">
-            تعداد رکوردهای آماده خروجی: <strong className="text-[#333333] font-mono">{formatNumber(exportPreviewList.length)}</strong> ردیف
+          <div className="pt-2 text-[var(--fiori-text-secondary)]">
+            تعداد رکوردهای آماده خروجی: <strong className="text-[var(--fiori-text-primary)] font-mono tabular-nums">{formatNumber(exportPreviewList.length)}</strong> ردیف
             {exportLoading && <span className="mr-2">(در حال بارگذاری...)</span>}
           </div>
         </div>
       )}
-    </div>
+    </FioriDynamicPage>
   );
 };

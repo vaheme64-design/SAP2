@@ -44,6 +44,17 @@ import { ContractCreateModal } from './ContractCreateModal';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter } from '../../context/RouterContext';
 import { FormulaTooltip } from '../common/FormulaTooltip';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import {
+  FioriDynamicPage,
+  FioriKpiStrip,
+  FioriKpiItem,
+  FioriObjectStatus,
+  FioriIconTabBar,
+  FioriDialog,
+  FioriMessageStrip,
+  FioriStatusTone,
+} from '../fiori/ui';
 
 interface ContractsManagementViewProps {
   contracts: SapcoContract[];
@@ -54,6 +65,7 @@ interface ContractsManagementViewProps {
   onViewContractLedger?: (contractId: string) => void;
   initialSearchQuery?: string;
   currentUser: { uid: string; displayName: string; role: string };
+  embedded?: boolean;
 }
 
 const CONTRACT_REVISIONS_STORAGE_KEY = 'kpims_contract_revisions_v1';
@@ -99,6 +111,7 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
   onViewContractLedger,
   initialSearchQuery,
   currentUser,
+  embedded = false,
 }) => {
   const { requestConfirm, showUndoToast, recordAudit } = useEnterpriseUx();
   const { route, traceDocument } = useErpRouter();
@@ -523,47 +536,119 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
     exportToCsv(`گزارش_قراردادها_و_تعهدات_${Date.now()}`, headers, rows);
   };
 
-  const contractTypeBadges: Record<string, { label: string; color: string }> = {
-    CONSIGNMENT_MATERIAL: { label: 'تأمین مواد امانی', color: 'bg-amber-500/15 text-amber-800 border-amber-500/30' },
-    SALES_DELIVERY: { label: 'فروش و تحویل محصول', color: 'bg-emerald-500/15 text-emerald-700 border-emerald-500/30' },
-    HYBRID: { label: 'ترکیبی (تأمین ورق + تحویل قطعه)', color: 'bg-blue-500/15 text-blue-700 border-blue-500/30' },
+  const contractTypeBadges: Record<string, { label: string; tone: FioriStatusTone }> = {
+    CONSIGNMENT_MATERIAL: { label: 'تأمین مواد امانی', tone: 'critical' },
+    SALES_DELIVERY: { label: 'فروش و تحویل محصول', tone: 'positive' },
+    HYBRID: { label: 'ترکیبی (تأمین ورق + تحویل قطعه)', tone: 'brand' },
   };
 
-  const getContractStatusBadge = (status: SapcoContract['status']) => {
+  const getContractStatusBadge = (status: SapcoContract['status']): { label: string; tone: FioriStatusTone } => {
     if (status === 'ACTIVE') {
       return {
         label: 'فعال (Active)',
-        cls: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
+        tone: 'positive',
       };
     }
     if (status === 'SUSPENDED') {
       return {
         label: 'معلق (Suspended)',
-        cls: 'bg-amber-50 text-amber-800 border border-amber-300',
+        tone: 'critical',
       };
     }
     return {
       label: 'خاتمه‌یافته (Terminated)',
-      cls: 'bg-slate-100 text-slate-700 border border-slate-300',
+      tone: 'neutral',
     };
   };
 
-  return (
-    <div className="space-y-4">
-      {/* Header Bar */}
-      <div className="sap-card flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-[#ffffff] p-4">
-        <div>
-          <h2 className="text-sm font-semibold text-[#333333] flex items-center gap-2">
-            <FileSignature className="w-4 h-4 text-[#007cc0]" />
-            <span>مدیریت قراردادها، وضعیت اجرایی (فعال / معلق / خاتمه‌یافته) و تاریخچه تیراژ (Revisions)</span>
-          </h2>
-          <p className="text-xs text-[#666666] mt-1">
-            ویرایش کامل مفاد قرارداد، تغییر وضعیت اجرایی و ثبت خودکار تاریخچه تغییرات تیراژ (Revisions) در کشوی جزئیات هر قرارداد
-          </p>
-        </div>
+  const activeFiltersCount = [
+    searchTerm.trim() !== '',
+    selectedCustomer !== 'ALL',
+    selectedType !== 'ALL',
+    selectedStatus !== 'ALL',
+  ].filter(Boolean).length;
 
-        <div className="flex flex-wrap items-center gap-2">
+  const kpiItems: FioriKpiItem[] = [
+    {
+      id: 'contracts-count',
+      label: 'تعداد کل قراردادها',
+      value: toPersianDigits(mergedContracts.length),
+      unit: 'قرارداد',
+      tone: 'brand',
+      icon: <FileSignature className="w-4 h-4" />,
+      subtext: (
+        <span className="flex items-center gap-1.5">
+          <span className="text-[var(--fiori-positive)] font-semibold">
+            فعال: {toPersianDigits(mergedContracts.filter(c => c.status === 'ACTIVE').length)}
+          </span>
+          <span>·</span>
+          <span className="text-[var(--fiori-critical)] font-semibold">
+            معلق: {toPersianDigits(mergedContracts.filter(c => c.status === 'SUSPENDED').length)}
+          </span>
+          <span>·</span>
+          <span>
+            خاتمه:{' '}
+            {toPersianDigits(
+              mergedContracts.filter(c => c.status === 'TERMINATED' || c.status === 'FULFILLED' || c.status === 'EXPIRED').length
+            )}
+          </span>
+        </span>
+      ),
+    },
+    {
+      id: 'contracts-quota',
+      label: 'کل سهمیه ورق قراردادها',
+      value: formatNumber(totalAllocatedKg),
+      unit: 'کیلوگرم',
+      tone: 'critical',
+      icon: <Scale className="w-4 h-4" />,
+      subtext: `دریافت: ${formatWeightKg(totalReceivedKg)} · مصرف: ${formatWeightKg(totalConsumedKg)}`,
+    },
+    {
+      id: 'contracts-closing',
+      label: 'مانده تعهد ورق امانی',
+      value: formatNumber(totalClosingBalanceKg),
+      unit: 'کیلوگرم',
+      tone: 'positive',
+      icon: <Layers className="w-4 h-4" />,
+      subtext: (
+        <span className="inline-flex items-center gap-1">
+          <span>موجودی ورق در تعهد نزد مشتری</span>
+          <FormulaTooltip
+            title="فرمول مانده سهمیه ورق قرارداد"
+            formula="ClosingQuota = AllocatedQuota - TotalConsumedKg"
+            description="مانده سهمیه ورق امانی ساپکو که هنوز به محصول نهایی تبدیل و تسویه نشده است."
+          />
+        </span>
+      ),
+    },
+    {
+      id: 'contracts-delivery',
+      label: 'تعهد تحویل قطعات نهایی',
+      value: `${formatNumber(totalDeliveredProducts)} / ${formatNumber(totalCommittedProducts)}`,
+      unit: 'عدد',
+      tone: 'brand',
+      icon: <PackageCheck className="w-4 h-4" />,
+      subtext: `مانده تحویل به مشتری: ${formatNumber(Math.max(0, totalCommittedProducts - totalDeliveredProducts))} عدد`,
+    },
+  ];
+
+  return (
+    <FioriDynamicPage
+      embedded={embedded}
+      title="مدیریت قراردادها، وضعیت اجرایی و تاریخچه تیراژ (Revisions)"
+      subtitle="ویرایش مفاد قرارداد، تغییر وضعیت اجرایی (فعال / معلق / خاتمه‌یافته) و ثبت خودکار تاریخچه بازنگری تیراژ"
+      activeFiltersCount={activeFiltersCount}
+      onResetFilters={() => {
+        setSearchTerm('');
+        setSelectedCustomer('ALL');
+        setSelectedType('ALL');
+        setSelectedStatus('ALL');
+      }}
+      headerActions={
+        <>
           <button
+            type="button"
             onClick={() => setIsCreateModalOpen(true)}
             className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
           >
@@ -572,6 +657,7 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
           </button>
 
           <button
+            type="button"
             onClick={onRefresh}
             disabled={loading}
             className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
@@ -581,144 +667,70 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
           </button>
 
           <button
+            type="button"
             onClick={handleExportContractsCsv}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-[#107e3e] hover:bg-[#0d6832] text-white rounded text-xs font-medium transition-colors cursor-pointer"
+            className="fiori-btn-positive flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             <span>خروجی اکسل</span>
           </button>
+        </>
+      }
+      kpiStrip={<FioriKpiStrip items={kpiItems} columns={4} />}
+      filterBar={
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div className="relative">
+            <Search className="w-4 h-4 text-[var(--fiori-text-muted)] absolute right-3 top-2" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={e => setSearchTerm(e.target.value)}
+              placeholder="جستجوی شماره قرارداد، مشتری، قطعه، کویل‌پک..."
+              className="fiori-input w-full pr-9 pl-3 py-1.5 text-xs"
+            />
+          </div>
+
+          <select
+            value={selectedCustomer}
+            onChange={e => setSelectedCustomer(e.target.value)}
+            className="fiori-input w-full px-3 py-1.5 text-xs"
+          >
+            <option value="ALL">همه مشتریان / طرف‌حساب‌ها</option>
+            {customers.map(cust => (
+              <option key={cust} value={cust}>
+                {cust}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={selectedType}
+            onChange={e => setSelectedType(e.target.value)}
+            className="fiori-input w-full px-3 py-1.5 text-xs"
+          >
+            <option value="ALL">همه انواع قرارداد</option>
+            <option value="HYBRID">ترکیبی (دریافت مواد + تحویل محصول)</option>
+            <option value="CONSIGNMENT_MATERIAL">فقط دریافت مواد و ورق امانی</option>
+            <option value="SALES_DELIVERY">فقط فروش و تحویل محصول نهایی</option>
+          </select>
+
+          <select
+            value={selectedStatus}
+            onChange={e => setSelectedStatus(e.target.value)}
+            className="fiori-input w-full px-3 py-1.5 text-xs font-medium"
+          >
+            <option value="ALL">همه وضعیت‌ها (فعال / معلق / خاتمه‌یافته)</option>
+            <option value="ACTIVE">فعال (Active)</option>
+            <option value="SUSPENDED">معلق (Suspended)</option>
+            <option value="TERMINATED">خاتمه‌یافته (Terminated)</option>
+          </select>
         </div>
-      </div>
-
-      {/* KPI Summary Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="sap-card p-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-[#666666]">تعداد کل قراردادها</span>
-            <FileSignature className="w-4 h-4 text-[#007cc0]" />
-          </div>
-          <div className="text-lg font-semibold text-[#333333] mt-1 font-mono">
-            {toPersianDigits(mergedContracts.length)}{' '}
-            <span className="text-xs font-normal text-[#666666]">قرارداد</span>
-          </div>
-          <div className="text-[11px] text-[#666666] mt-1 flex items-center gap-2">
-            <span className="text-[#107e3e] font-semibold">
-              فعال: {toPersianDigits(mergedContracts.filter(c => c.status === 'ACTIVE').length)}
-            </span>
-            <span>|</span>
-            <span className="text-[#e9730c] font-semibold">
-              معلق: {toPersianDigits(mergedContracts.filter(c => c.status === 'SUSPENDED').length)}
-            </span>
-            <span>|</span>
-            <span className="text-[#666666] font-semibold">
-              خاتمه:{' '}
-              {toPersianDigits(
-                mergedContracts.filter(c => c.status === 'TERMINATED' || c.status === 'FULFILLED' || c.status === 'EXPIRED').length
-              )}
-            </span>
-          </div>
-        </div>
-
-        <div className="sap-card p-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-[#666666]">کل سهمیه ورق قراردادها</span>
-            <Scale className="w-4 h-4 text-[#e9730c]" />
-          </div>
-          <div className="text-lg font-semibold text-[#e9730c] mt-1 font-mono">
-            {formatWeightKg(totalAllocatedKg)}
-          </div>
-          <div className="text-[11px] text-[#666666] mt-1">
-            دریافت شده: {formatWeightKg(totalReceivedKg)} | مصرف: {formatWeightKg(totalConsumedKg)}
-          </div>
-        </div>
-
-        <div className="sap-card p-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-[#666666] flex items-center">
-              <span>مانده تعهد ورق امانی</span>
-              <FormulaTooltip
-                title="فرمول مانده سهمیه ورق قرارداد"
-                formula="ClosingQuota = AllocatedQuota - TotalConsumedKg"
-                description="مانده سهمیه ورق امانی ساپکو که هنوز به محصول نهایی تبدیل و تسویه نشده است."
-              />
-            </span>
-            <Layers className="w-4 h-4 text-[#107e3e]" />
-          </div>
-          <div className="text-lg font-semibold text-[#107e3e] mt-1 font-mono">
-            {formatWeightKg(totalClosingBalanceKg)}
-          </div>
-          <div className="text-[11px] text-[#666666] mt-1">
-            موجودی ورق در تعهد کارخانه نزد مشتری
-          </div>
-        </div>
-
-        <div className="sap-card p-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-[#666666]">تعهد تحویل قطعات نهایی</span>
-            <PackageCheck className="w-4 h-4 text-[#007cc0]" />
-          </div>
-          <div className="text-lg font-semibold text-[#007cc0] mt-1 font-mono">
-            {formatNumber(totalDeliveredProducts)} / {formatNumber(totalCommittedProducts)}
-          </div>
-          <div className="text-[11px] text-[#666666] mt-1">
-            مانده تحویل به مشتری: {formatNumber(Math.max(0, totalCommittedProducts - totalDeliveredProducts))} عدد
-          </div>
-        </div>
-      </div>
-
-      {/* Filter Bar */}
-      <div className="sap-card p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="relative">
-          <Search className="w-4 h-4 text-[#666666] absolute right-3 top-2" />
-          <input
-            type="text"
-            value={searchTerm}
-            onChange={e => setSearchTerm(e.target.value)}
-            placeholder="جستجوی شماره قرارداد، مشتری، قطعه، کویل‌پک..."
-            className="w-full bg-[#ffffff] border border-[#d9d9d9] rounded pr-9 pl-3 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
-          />
-        </div>
-
-        <select
-          value={selectedCustomer}
-          onChange={e => setSelectedCustomer(e.target.value)}
-          className="bg-[#ffffff] border border-[#d9d9d9] rounded px-3 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
-        >
-          <option value="ALL">همه مشتریان / طرف‌حساب‌ها</option>
-          {customers.map(cust => (
-            <option key={cust} value={cust}>
-              {cust}
-            </option>
-          ))}
-        </select>
-
-        <select
-          value={selectedType}
-          onChange={e => setSelectedType(e.target.value)}
-          className="bg-[#ffffff] border border-[#d9d9d9] rounded px-3 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
-        >
-          <option value="ALL">همه انواع قرارداد</option>
-          <option value="HYBRID">ترکیبی (دریافت مواد + تحویل محصول)</option>
-          <option value="CONSIGNMENT_MATERIAL">فقط دریافت مواد و ورق امانی</option>
-          <option value="SALES_DELIVERY">فقط فروش و تحویل محصول نهایی</option>
-        </select>
-
-        <select
-          value={selectedStatus}
-          onChange={e => setSelectedStatus(e.target.value)}
-          className="bg-[#ffffff] border border-[#d9d9d9] rounded px-3 py-1.5 text-xs text-[#333333] font-semibold focus:outline-none focus:border-[#007cc0]"
-        >
-          <option value="ALL">همه وضعیت‌ها (فعال / معلق / خاتمه‌یافته)</option>
-          <option value="ACTIVE">فعال (Active)</option>
-          <option value="SUSPENDED">معلق (Suspended)</option>
-          <option value="TERMINATED">خاتمه‌یافته (Terminated)</option>
-        </select>
-      </div>
-
+      }
+    >
       {/* Contracts List */}
-      <div className="space-y-4">
+      <div className="space-y-3">
         {filteredContracts.length === 0 ? (
-          <div className="p-8 text-center text-slate-500 text-xs bg-white border border-slate-200 rounded-xl">
+          <div className="sap-card p-8 text-center text-[var(--fiori-text-secondary)] text-xs">
             قراردادی با شرایط فیلتر انتخاب شده یافت نشد.
           </div>
         ) : (
@@ -739,32 +751,28 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
             return (
               <div
                 key={contract.id}
-                className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-2xs transition-all"
+                className="sap-card overflow-hidden transition-all"
               >
                 {/* Contract Summary Bar */}
-                <div className="p-4 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 border-b border-[#e8e8e8]">
-                  <div className="space-y-1.5">
+                <div className="p-4 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 border-b border-[var(--fiori-border-subtle)]">
+                  <div className="space-y-1.5 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <button
                         type="button"
                         onClick={() => openContractDrawer(contract, 'EDIT')}
-                        className="font-mono text-xs font-semibold px-2.5 py-0.5 bg-[#007cc0] hover:bg-[#006299] text-white rounded transition-colors cursor-pointer"
+                        className="fiori-ltr-code font-mono text-xs font-semibold px-2.5 py-0.5 bg-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-hover)] text-white rounded-[var(--fiori-radius-sm)] transition-colors cursor-pointer"
                         title="کلیک جهت باز کردن کشوی جزئیات، ویرایش و تاریخچه تیراژ"
                       >
                         {contract.contractNumber}
                       </button>
-                      <h3 className="text-sm font-semibold text-[#333333]">{contract.title}</h3>
-                      <span className={`px-2 py-0.5 text-[10px] font-medium border rounded ${badge.color}`}>
-                        {badge.label}
-                      </span>
-                      <span className={`px-2.5 py-0.5 text-[10px] font-semibold rounded ${statusBadge.cls}`}>
-                        {statusBadge.label}
-                      </span>
+                      <h3 className="text-sm font-semibold text-[var(--fiori-text-primary)]">{contract.title}</h3>
+                      <FioriObjectStatus tone={badge.tone} size="sm" label={badge.label} />
+                      <FioriObjectStatus tone={statusBadge.tone} icon size="sm" label={statusBadge.label} />
                       {revCount > 0 && (
                         <button
                           type="button"
                           onClick={() => openContractDrawer(contract, 'REVISIONS')}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#e5f3fa] hover:bg-[#d5ecfa] text-[#007cc0] border border-[#b3ddf2] text-[10px] font-semibold cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)] hover:bg-[var(--fiori-bg-selected)] text-[var(--fiori-brand)] border border-[var(--fiori-brand-border)] text-[10px] font-semibold cursor-pointer"
                         >
                           <History className="w-3 h-3" />
                           <span>{toPersianDigits(revCount)} ویرایش تیراژ (Rev)</span>
@@ -772,33 +780,33 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                       )}
                     </div>
 
-                    <div className="flex items-center gap-4 text-xs text-[#666666] flex-wrap">
+                    <div className="flex items-center gap-4 text-xs text-[var(--fiori-text-secondary)] flex-wrap">
                       <div className="flex items-center gap-1.5">
-                        <Building2 className="w-3.5 h-3.5 text-[#666666]" />
-                        <span>طرف حساب: <strong className="text-[#333333]">{contract.customerName || 'شرکت ساپکو'}</strong></span>
+                        <Building2 className="w-3.5 h-3.5 text-[var(--fiori-text-muted)]" />
+                        <span>طرف حساب: <strong className="text-[var(--fiori-text-primary)]">{contract.customerName || 'شرکت ساپکو'}</strong></span>
                       </div>
                       <div className="flex items-center gap-1.5">
-                        <Calendar className="w-3.5 h-3.5 text-[#666666]" />
+                        <Calendar className="w-3.5 h-3.5 text-[var(--fiori-text-muted)]" />
                         <span>
                           دوره: {formatDate(contract.startDate)} الی {formatDate(contract.endDate)}
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5">
-                        <Scale className="w-3.5 h-3.5 text-[#666666]" />
-                        <span>گرید اصلی: <strong className="font-mono text-[#333333]">{contract.materialGrade}</strong></span>
+                        <Scale className="w-3.5 h-3.5 text-[var(--fiori-text-muted)]" />
+                        <span>گرید اصلی: <strong className="fiori-ltr-code font-mono text-[var(--fiori-text-primary)]">{contract.materialGrade}</strong></span>
                       </div>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-3 w-full lg:w-auto justify-between lg:justify-end flex-wrap">
                     {/* Quota Progress */}
-                    <div className="text-left font-mono">
-                      <div className="text-[11px] text-[#666666]">
-                        مانده سهمیه: <strong className="text-[#333333]">{formatNumber(contract.closingBalanceKg)}</strong> / {formatNumber(contract.allocatedWeightKg)} kg
+                    <div className="text-left font-mono tabular-nums">
+                      <div className="text-[11px] text-[var(--fiori-text-secondary)]">
+                        مانده سهمیه: <strong className="text-[var(--fiori-text-primary)]">{formatNumber(contract.closingBalanceKg)}</strong> / {formatNumber(contract.allocatedWeightKg)} kg
                       </div>
-                      <div className="w-36 h-2 bg-[#f0f0f0] border border-[#d9d9d9] rounded-full mt-1 overflow-hidden">
+                      <div className="w-36 h-1.5 bg-[var(--fiori-neutral-bg)] border border-[var(--fiori-border-default)] rounded-full mt-1 overflow-hidden">
                         <div
-                          className="h-full bg-[#007cc0] rounded-full"
+                          className="h-full bg-[var(--fiori-brand)] rounded-full"
                           style={{ width: `${quotaProgress}%` }}
                         />
                       </div>
@@ -826,6 +834,7 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                       </button>
 
                       <button
+                        type="button"
                         onClick={() => {
                           setAllocatingContract(contract);
                           setAllocateWeight(1000);
@@ -838,6 +847,7 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                       </button>
 
                       <button
+                        type="button"
                         onClick={() =>
                           onViewContractLedger
                             ? onViewContractLedger(contract.contractNumber)
@@ -851,8 +861,11 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                       </button>
 
                       <button
+                        type="button"
                         onClick={() => setExpandedContractId(isExpanded ? null : contract.id)}
-                        className="p-1.5 bg-[#f5f5f5] hover:bg-[#e5f3fa] text-[#333333] border border-[#d9d9d9] rounded transition-colors cursor-pointer"
+                        className="sap-btn-standard p-1.5 cursor-pointer"
+                        aria-expanded={isExpanded}
+                        aria-label={isExpanded ? 'بستن جزئیات قرارداد' : 'باز کردن جزئیات قرارداد'}
                       >
                         {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                       </button>
@@ -862,27 +875,27 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
 
                 {/* Expanded Details Sections */}
                 {isExpanded && (
-                  <div className="p-4 bg-[#f5f5f5] space-y-4 border-t border-[#d9d9d9]">
+                  <div className="p-4 bg-[var(--fiori-bg-subtle)] space-y-4 border-t border-[var(--fiori-border-default)]">
                     {/* SECTION 1: INCOMING MATERIALS */}
                     <div>
                       <div className="flex items-center justify-between mb-2">
-                        <h4 className="text-xs font-semibold text-[#333333] flex items-center gap-1.5">
-                          <Package className="w-4 h-4 text-[#007cc0]" />
+                        <h4 className="text-xs font-semibold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
+                          <Package className="w-4 h-4 text-[var(--fiori-brand)]" />
                           مواد و قطعات دریافتی از مشتری / تأمین‌کننده (سهمیه ورق، پیچ و مهره، لاستیک)
                         </h4>
-                        <span className="text-[11px] text-[#666666]">
+                        <span className="text-[11px] text-[var(--fiori-text-secondary)]">
                           {toPersianDigits(incomingMaterials.length)} ردیف تعریف شده
                         </span>
                       </div>
 
                       {incomingMaterials.length === 0 ? (
-                        <div className="p-3 text-center text-xs text-[#666666] bg-white border border-[#d9d9d9] rounded">
+                        <div className="p-3 text-center text-xs text-[var(--fiori-text-secondary)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)]">
                           ردیف تفکیک شده ماده‌ای برای این قرارداد ثبت نشده است (سهمیه کلی: {formatNumber(contract.allocatedWeightKg)} kg).
                         </div>
                       ) : (
-                        <div className="overflow-x-auto border border-[#d9d9d9] rounded bg-white">
+                        <div className="overflow-x-auto border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)]">
                           <table className="w-full text-xs text-right sap-table-compact">
-                            <thead className="bg-[#ffffff] text-[#333333] border-b border-[#d9d9d9]">
+                            <thead className="bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-b border-[var(--fiori-border-default)]">
                               <tr>
                                 <th className="px-2.5 py-1.5">کد قطعه/ماده</th>
                                 <th className="px-2.5 py-1.5">شرح کالا</th>
@@ -893,30 +906,30 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                                 <th className="px-2.5 py-1.5">توضیحات</th>
                               </tr>
                             </thead>
-                            <tbody className="divide-y divide-[#e8e8e8]">
+                            <tbody className="divide-y divide-[var(--fiori-border-subtle)]">
                               {incomingMaterials.map(mat => (
-                                <tr key={mat.id} className="hover:bg-[#e5f3fa]">
+                                <tr key={mat.id} className="hover:bg-[var(--fiori-bg-hover)]">
                                   <td className="px-2.5 py-1.5 font-mono">
                                     <button
                                       type="button"
                                       onClick={() => traceDocument(mat.partCode, 'INVENTORY_LEDGER')}
-                                      className="sap-doc-link"
+                                      className="sap-doc-link fiori-ltr-code"
                                     >
                                       {mat.partCode}
                                     </button>
                                   </td>
-                                  <td className="px-2.5 py-1.5 font-medium text-[#333333]">{mat.partName}</td>
-                                  <td className="px-2.5 py-1.5 text-[#666666]">{mat.unit === 'KG' ? 'کیلوگرم' : 'عدد'}</td>
-                                  <td className="px-2.5 py-1.5 text-left font-mono text-[#333333] font-semibold">
+                                  <td className="px-2.5 py-1.5 font-medium text-[var(--fiori-text-primary)]">{mat.partName}</td>
+                                  <td className="px-2.5 py-1.5 text-[var(--fiori-text-secondary)]">{mat.unit === 'KG' ? 'کیلوگرم' : 'عدد'}</td>
+                                  <td className="px-2.5 py-1.5 text-left font-mono tabular-nums text-[var(--fiori-text-primary)] font-semibold">
                                     {formatNumber(mat.contractQty)}
                                   </td>
-                                  <td className="px-2.5 py-1.5 text-left font-mono text-[#107e3e]">
+                                  <td className="px-2.5 py-1.5 text-left font-mono tabular-nums text-[var(--fiori-positive)]">
                                     {formatNumber(mat.deliveredOrReceivedQty || 0)}
                                   </td>
-                                  <td className="px-2.5 py-1.5 text-left font-mono text-[#e9730c] font-semibold">
+                                  <td className="px-2.5 py-1.5 text-left font-mono tabular-nums text-[var(--fiori-critical)] font-semibold">
                                     {formatNumber(mat.remainingQty || mat.contractQty)}
                                   </td>
-                                  <td className="px-2.5 py-1.5 text-[#666666] text-[11px]">{mat.notes || '—'}</td>
+                                  <td className="px-2.5 py-1.5 text-[var(--fiori-text-secondary)] text-[11px]">{mat.notes || '—'}</td>
                                 </tr>
                               ))}
                             </tbody>
@@ -928,23 +941,23 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                     {/* SECTION 2: PRODUCT DELIVERY COMMITMENTS */}
                     <div>
                       <div className="flex items-center justify-between mb-2">
-                        <h4 className="text-xs font-semibold text-[#333333] flex items-center gap-1.5">
-                          <PackageCheck className="w-4 h-4 text-[#107e3e]" />
+                        <h4 className="text-xs font-semibold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
+                          <PackageCheck className="w-4 h-4 text-[var(--fiori-positive)]" />
                           تعهدات تجاری تحویل محصول نهایی به مشتری (ارسال جنس طبق قرارداد)
                         </h4>
-                        <span className="text-[11px] text-[#666666]">
+                        <span className="text-[11px] text-[var(--fiori-text-secondary)]">
                           {toPersianDigits(productDeliveries.length)} تعهد محصول
                         </span>
                       </div>
 
                       {productDeliveries.length === 0 ? (
-                        <div className="p-3 text-center text-xs text-[#666666] bg-white border border-[#d9d9d9] rounded">
+                        <div className="p-3 text-center text-xs text-[var(--fiori-text-secondary)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)]">
                           تعهد محصول نهایی به صورت مجزا در این قرارداد درج نشده است.
                         </div>
                       ) : (
-                        <div className="overflow-x-auto border border-[#d9d9d9] rounded bg-white">
+                        <div className="overflow-x-auto border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)]">
                           <table className="w-full text-xs text-right sap-table-compact">
-                            <thead className="bg-[#ffffff] text-[#333333] border-b border-[#d9d9d9]">
+                            <thead className="bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-b border-[var(--fiori-border-default)]">
                               <tr>
                                 <th className="px-2.5 py-1.5">کد محصول</th>
                                 <th className="px-2.5 py-1.5">عنوان قطعه نهایی</th>
@@ -955,45 +968,45 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                                 <th className="px-2.5 py-1.5">ملاحظات تحویل</th>
                               </tr>
                             </thead>
-                            <tbody className="divide-y divide-[#e8e8e8]">
+                            <tbody className="divide-y divide-[var(--fiori-border-subtle)]">
                               {productDeliveries.map(prod => {
                                 const progress = prod.contractQty > 0
                                   ? Math.min(100, Math.round(((prod.deliveredOrReceivedQty || 0) / prod.contractQty) * 100))
                                   : 0;
 
                                 return (
-                                  <tr key={prod.id} className="hover:bg-[#e5f3fa]">
+                                  <tr key={prod.id} className="hover:bg-[var(--fiori-bg-hover)]">
                                     <td className="px-2.5 py-1.5 font-mono">
                                       <button
                                         type="button"
                                         onClick={() => traceDocument(prod.partCode, 'WIP_TRACEABILITY')}
-                                        className="sap-doc-link"
+                                        className="sap-doc-link fiori-ltr-code"
                                       >
                                         {prod.partCode}
                                       </button>
                                     </td>
-                                    <td className="px-2.5 py-1.5 font-medium text-[#333333]">{prod.partName}</td>
-                                    <td className="px-2.5 py-1.5 text-left font-mono text-[#333333] font-semibold">
+                                    <td className="px-2.5 py-1.5 font-medium text-[var(--fiori-text-primary)]">{prod.partName}</td>
+                                    <td className="px-2.5 py-1.5 text-left font-mono tabular-nums text-[var(--fiori-text-primary)] font-semibold">
                                       {formatNumber(prod.contractQty)} عدد
                                     </td>
-                                    <td className="px-2.5 py-1.5 text-left font-mono text-[#107e3e] font-semibold">
+                                    <td className="px-2.5 py-1.5 text-left font-mono tabular-nums text-[var(--fiori-positive)] font-semibold">
                                       {formatNumber(prod.deliveredOrReceivedQty || 0)} عدد
                                     </td>
-                                    <td className="px-2.5 py-1.5 text-left font-mono text-[#007cc0] font-semibold">
+                                    <td className="px-2.5 py-1.5 text-left font-mono tabular-nums text-[var(--fiori-brand)] font-semibold">
                                       {formatNumber(prod.remainingQty || prod.contractQty)} عدد
                                     </td>
                                     <td className="px-2.5 py-1.5 text-center">
-                                      <div className="flex items-center justify-center gap-1.5 font-mono text-[11px]">
-                                        <div className="w-16 h-1.5 bg-[#f0f0f0] rounded-full overflow-hidden border border-[#d9d9d9]">
+                                      <div className="flex items-center justify-center gap-1.5 font-mono text-[11px] tabular-nums">
+                                        <div className="w-16 h-1.5 bg-[var(--fiori-neutral-bg)] rounded-full overflow-hidden border border-[var(--fiori-border-default)]">
                                           <div
-                                            className="h-full bg-[#107e3e] rounded-full"
+                                            className="h-full bg-[var(--fiori-positive)] rounded-full"
                                             style={{ width: `${progress}%` }}
                                           />
                                         </div>
                                         <span>{progress}%</span>
                                       </div>
                                     </td>
-                                    <td className="px-2.5 py-1.5 text-[#666666] text-[11px]">{prod.notes || 'تحویل ماهیانه'}</td>
+                                    <td className="px-2.5 py-1.5 text-[var(--fiori-text-secondary)] text-[11px]">{prod.notes || 'تحویل ماهیانه'}</td>
                                   </tr>
                                 );
                               })}
@@ -1006,17 +1019,17 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                     {/* SECTION 3: CONNECTED COILS & PACKS */}
                     <div>
                       <div className="flex items-center justify-between mb-2">
-                        <h4 className="text-xs font-semibold text-[#333333] flex items-center gap-1.5">
-                          <Layers className="w-4 h-4 text-[#007cc0]" />
+                        <h4 className="text-xs font-semibold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
+                          <Layers className="w-4 h-4 text-[var(--fiori-brand)]" />
                           کلاف‌های ورق و کویل‌پک‌های متصل به این قرارداد
                         </h4>
-                        <span className="text-[11px] text-[#666666]">
+                        <span className="text-[11px] text-[var(--fiori-text-secondary)]">
                           {toPersianDigits(connectedCoils.length)} کلاف متصل
                         </span>
                       </div>
 
                       {connectedCoils.length === 0 ? (
-                        <div className="p-3 text-center text-xs text-[#666666] bg-white border border-[#d9d9d9] rounded">
+                        <div className="p-3 text-center text-xs text-[var(--fiori-text-secondary)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)]">
                           کلافی به صورت مستقیم به این قرارداد لینک نشده است. با دکمه «تخصیص کلاف» می‌توانید کلاف‌های موجود در انبار را متصل کنید.
                         </div>
                       ) : (
@@ -1024,28 +1037,30 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                           {connectedCoils.map((coil, idx) => (
                             <div
                               key={idx}
-                              className="p-3 bg-white border border-[#d9d9d9] rounded flex flex-col justify-between gap-2"
+                              className="p-3 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] flex flex-col justify-between gap-2"
                             >
-                              <div className="flex items-center justify-between">
+                              <div className="flex items-center justify-between gap-2">
                                 <button
                                   type="button"
                                   onClick={() => traceDocument(coil.coilId, 'COILS')}
-                                  className="sap-doc-link text-xs"
+                                  className="sap-doc-link fiori-ltr-code text-xs"
                                   title="مشاهده شناسنامه کلاف در انبار رول‌ها"
                                 >
                                   {coil.coilId}
                                 </button>
-                                <span className="px-1.5 py-0.5 bg-[#f5f5f5] border border-[#d9d9d9] text-[10px] text-[#333333] font-mono rounded">
-                                  پکینگ: {coil.coilPackNumber || '—'}
-                                </span>
+                                <FioriObjectStatus
+                                  tone="neutral"
+                                  size="sm"
+                                  label={`پکینگ: ${coil.coilPackNumber || '—'}`}
+                                />
                               </div>
-                              <div className="text-[11px] text-[#666666] space-y-0.5">
-                                <div>گرید: {coil.materialGrade || contract.materialGrade}</div>
-                                {coil.thicknessMm && <div>ضخامت: {coil.thicknessMm}mm | عرض: {coil.widthMm}mm</div>}
+                              <div className="text-[11px] text-[var(--fiori-text-secondary)] space-y-0.5">
+                                <div>گرید: <span className="fiori-ltr-code font-mono">{coil.materialGrade || contract.materialGrade}</span></div>
+                                {coil.thicknessMm && <div>ضخامت: <span className="fiori-ltr-code font-mono">{coil.thicknessMm}mm</span> | عرض: <span className="fiori-ltr-code font-mono">{coil.widthMm}mm</span></div>}
                               </div>
-                              <div className="pt-2 border-t border-[#e8e8e8] flex items-center justify-between text-xs font-mono">
-                                <span className="text-[#666666]">سهم تخصیصی:</span>
-                                <span className="font-semibold text-[#333333]">{formatNumber(coil.allocatedWeightKg)} kg</span>
+                              <div className="pt-2 border-t border-[var(--fiori-border-subtle)] flex items-center justify-between text-xs font-mono tabular-nums">
+                                <span className="text-[var(--fiori-text-secondary)] font-sans">سهم تخصیصی:</span>
+                                <span className="font-semibold text-[var(--fiori-text-primary)]">{formatNumber(coil.allocatedWeightKg)} kg</span>
                               </div>
                             </div>
                           ))}
@@ -1065,76 +1080,74 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
       {/* ==================================================================== */}
       {activeDrawerContract && (
         <div
-          className="fixed inset-0 z-50 flex justify-end bg-[#333333]/40 backdrop-blur-[1px] animate-in fade-in duration-150"
+          className="fixed inset-0 z-50 flex justify-end bg-[#1d2d3e]/45 backdrop-blur-[1px]"
           dir="rtl"
           onClick={() => setDrawerContractId(null)}
         >
           <div
-            className="w-full max-w-2xl bg-[#ffffff] h-full shadow-2xl border-r border-[#d9d9d9] flex flex-col overflow-hidden"
+            className="w-full max-w-2xl bg-[var(--fiori-bg-surface)] h-full shadow-[var(--fiori-shadow-dialog)] border-r border-[var(--fiori-border-default)] flex flex-col overflow-hidden"
             onClick={e => e.stopPropagation()}
           >
             {/* Sticky Header */}
-            <div className="sticky top-0 z-20 bg-[#ffffff] text-[#333333] px-5 py-3.5 flex items-center justify-between border-b border-[#d9d9d9]">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="px-2 py-0.5 rounded bg-[#e5f3fa] text-[#007cc0] border border-[#b3ddf2] font-mono text-xs font-semibold">
-                    {activeDrawerContract.contractNumber}
-                  </span>
-                  <h3 className="text-sm font-semibold text-[#333333]">{activeDrawerContract.title}</h3>
+            <div className="sticky top-0 z-20 bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] px-5 py-3.5 flex items-center justify-between border-b border-[var(--fiori-border-subtle)]">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <FioriObjectStatus tone="brand" size="sm" ltrCode label={activeDrawerContract.contractNumber} />
+                  <h3 className="text-sm font-semibold text-[var(--fiori-text-primary)] truncate">{activeDrawerContract.title}</h3>
                 </div>
-                <p className="text-[11px] text-[#666666] mt-1">
-                  طرف حساب: {activeDrawerContract.customerName || 'شرکت ساپکو'} · گرید پایه: {activeDrawerContract.materialGrade}
+                <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-1">
+                  طرف حساب: {activeDrawerContract.customerName || 'شرکت ساپکو'} · گرید پایه:{' '}
+                  <span className="fiori-ltr-code font-mono">{activeDrawerContract.materialGrade}</span>
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setDrawerContractId(null)}
-                className="p-1.5 rounded bg-[#f5f5f5] hover:bg-[#e5f3fa] text-[#333333] border border-[#d9d9d9] cursor-pointer"
+                aria-label="بستن کشو"
+                className="sap-btn-standard p-1.5 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             {/* Drawer Sub-Tabs */}
-            <div className="sap-icon-tab-bar px-5">
-              <button
-                type="button"
-                onClick={() => setDrawerTab('EDIT')}
-                className={`sap-icon-tab ${drawerTab === 'EDIT' ? 'sap-icon-tab-active' : ''}`}
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>۱. ویرایش مشخصات، تیراژ و وضعیت قرارداد</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setDrawerTab('REVISIONS')}
-                className={`sap-icon-tab ${drawerTab === 'REVISIONS' ? 'sap-icon-tab-active' : ''}`}
-              >
-                <History className="w-3.5 h-3.5" />
-                <span>
-                  ۲. تاریخچه تغییرات تیراژ (Revisions) ({toPersianDigits((activeDrawerContract.revisions || []).length)})
-                </span>
-              </button>
-            </div>
+            <FioriIconTabBar
+              className="border-t-0 border-b border-[var(--fiori-border-subtle)]"
+              activeTab={drawerTab}
+              onChange={id => setDrawerTab(id as 'EDIT' | 'REVISIONS')}
+              tabs={[
+                {
+                  id: 'EDIT',
+                  label: '۱. ویرایش مشخصات، تیراژ و وضعیت قرارداد',
+                  icon: <Edit3 className="w-3.5 h-3.5" />,
+                },
+                {
+                  id: 'REVISIONS',
+                  label: '۲. تاریخچه تغییرات تیراژ (Revisions)',
+                  icon: <History className="w-3.5 h-3.5" />,
+                  count: (activeDrawerContract.revisions || []).length,
+                  badgeTone: 'brand',
+                },
+              ]}
+            />
 
             {/* Drawer Body */}
-            <div className="flex-1 overflow-y-auto p-6 space-y-5">
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
               {drawerTab === 'EDIT' ? (
                 <>
                   {/* Status Selector Banner */}
-                  <div className="p-4 rounded bg-[#f7f7f7] border border-[#d9d9d9] space-y-2.5">
-                    <label className="block text-xs font-semibold text-[#333333]">
+                  <div className="p-3.5 rounded-[var(--fiori-radius-md)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] space-y-2.5">
+                    <label className="block text-xs font-semibold text-[var(--fiori-text-primary)]">
                       وضعیت اجرایی قرارداد (Contract Status):
                     </label>
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                       <button
                         type="button"
                         onClick={() => setEditStatus('ACTIVE')}
-                        className={`p-2.5 rounded border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                        className={`p-2.5 rounded-[var(--fiori-radius-sm)] border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
                           editStatus === 'ACTIVE'
-                            ? 'bg-[#107e3e] text-white border-[#107e3e]'
-                            : 'bg-white text-[#333333] border-[#d9d9d9] hover:bg-[#eef8f2]'
+                            ? 'bg-[var(--fiori-positive)] text-white border-[var(--fiori-positive)]'
+                            : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-positive-bg)]'
                         }`}
                       >
                         <CheckCircle2 className="w-4 h-4" />
@@ -1144,10 +1157,10 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                       <button
                         type="button"
                         onClick={() => setEditStatus('SUSPENDED')}
-                        className={`p-2.5 rounded border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                        className={`p-2.5 rounded-[var(--fiori-radius-sm)] border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
                           editStatus === 'SUSPENDED'
-                            ? 'bg-[#e9730c] text-white border-[#e9730c]'
-                            : 'bg-white text-[#333333] border-[#d9d9d9] hover:bg-[#fff5eb]'
+                            ? 'bg-[var(--fiori-critical)] text-white border-[var(--fiori-critical)]'
+                            : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-critical-bg)]'
                         }`}
                       >
                         <PauseCircle className="w-4 h-4" />
@@ -1157,10 +1170,10 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                       <button
                         type="button"
                         onClick={() => setEditStatus('TERMINATED')}
-                        className={`p-2.5 rounded border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                        className={`p-2.5 rounded-[var(--fiori-radius-sm)] border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
                           editStatus === 'TERMINATED'
-                            ? 'bg-[#666666] text-white border-[#666666]'
-                            : 'bg-white text-[#333333] border-[#d9d9d9] hover:bg-[#f5f5f5]'
+                            ? 'bg-[var(--fiori-neutral)] text-white border-[var(--fiori-neutral)]'
+                            : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-neutral-bg)]'
                         }`}
                       >
                         <Ban className="w-4 h-4" />
@@ -1172,264 +1185,268 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
                   {/* General Fields */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                     <div className="sm:col-span-2">
-                      <label className="block text-[#333333] font-semibold mb-1">عنوان قرارداد:</label>
+                      <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">عنوان قرارداد:</label>
                       <input
                         type="text"
                         value={editTitle}
                         onChange={e => setEditTitle(e.target.value)}
-                        className="w-full px-3 py-2 rounded border border-[#bfbfbf] bg-white text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                        className="fiori-input w-full px-3 py-2 text-xs"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-[#333333] font-semibold mb-1">مشتری / طرف حساب:</label>
+                      <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">مشتری / طرف حساب:</label>
                       <input
                         type="text"
                         value={editCustomerName}
                         onChange={e => setEditCustomerName(e.target.value)}
-                        className="w-full px-3 py-2 rounded border border-[#bfbfbf] bg-white text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                        className="fiori-input w-full px-3 py-2 text-xs"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-[#333333] font-semibold mb-1">گرید ورق پایه:</label>
+                      <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">گرید ورق پایه:</label>
                       <input
                         type="text"
                         value={editMaterialGrade}
                         onChange={e => setEditMaterialGrade(e.target.value)}
-                        className="w-full px-3 py-2 rounded border border-[#bfbfbf] bg-white font-mono text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                        className="fiori-input w-full px-3 py-2 text-xs font-mono text-left"
+                        dir="ltr"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-slate-700 font-bold mb-1">
+                      <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
                         سهمیه وزنی کل قرارداد (کیلوگرم):
                       </label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={editAllocatedWeightKg}
-                          onChange={e => setEditAllocatedWeightKg(Number(e.target.value))}
-                          className="w-full px-3 py-2 rounded border border-[#007cc0] bg-[#e5f3fa]/40 font-mono font-semibold text-[#333333] focus:outline-none focus:border-[#006299]"
-                        />
-                        <span className="text-[10px] text-[#666666] mt-1 block">
-                          مقدار قبلی: {formatNumber(activeDrawerContract.allocatedWeightKg)} kg (هرگونه تغییر در Revisions ثبت می‌شود)
-                        </span>
-                      </div>
-
-                      <div>
-                        <label className="block text-[#333333] font-semibold mb-1">بازه زمانی قرارداد:</label>
-                        <div className="grid grid-cols-2 gap-2">
-                          <input
-                            type="date"
-                            value={editStartDate}
-                            onChange={e => setEditStartDate(e.target.value)}
-                            className="px-2 py-2 rounded border border-[#d9d9d9] bg-white font-mono text-[11px]"
-                          />
-                          <input
-                            type="date"
-                            value={editEndDate}
-                            onChange={e => setEditEndDate(e.target.value)}
-                            className="px-2 py-2 rounded border border-[#d9d9d9] bg-white font-mono text-[11px]"
-                          />
-                        </div>
-                      </div>
+                      <input
+                        type="number"
+                        min={0}
+                        value={editAllocatedWeightKg}
+                        onChange={e => setEditAllocatedWeightKg(Number(e.target.value))}
+                        className="fiori-input w-full px-3 py-2 text-xs font-mono font-semibold text-left border-[var(--fiori-brand)] bg-[var(--fiori-brand-bg)]/35"
+                        dir="ltr"
+                      />
+                      <span className="text-[10px] text-[var(--fiori-text-secondary)] mt-1 block">
+                        مقدار قبلی: {formatNumber(activeDrawerContract.allocatedWeightKg)} kg (هرگونه تغییر در Revisions ثبت می‌شود)
+                      </span>
                     </div>
 
-                    {/* Commercial Lines Quantity Editor */}
-                    {editCommercialLines.length > 0 && (
-                      <div className="space-y-2">
-                        <label className="block text-xs font-semibold text-[#333333]">
-                          ویرایش تیراژ ردیف‌های تعهد محصول و مواد قرارداد:
-                        </label>
-                        <div className="border border-[#d9d9d9] rounded overflow-hidden">
-                          <table className="w-full text-right text-xs sap-table-compact">
-                            <thead className="bg-[#ffffff] border-b border-[#d9d9d9] text-[#333333]">
-                              <tr>
-                                <th className="py-1.5 px-2.5">کد و نام کالا</th>
-                                <th className="py-1.5 px-2.5">نوع ردیف</th>
-                                <th className="py-1.5 px-2.5">تیراژ تعهد شده</th>
-                                <th className="py-1.5 px-2.5">تحویل/دریافت شده</th>
+                    <div>
+                      <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">بازه زمانی قرارداد:</label>
+                      <div className="grid grid-cols-2 gap-2">
+                        <JalaliDatePicker
+                          value={editStartDate}
+                          onChange={(_, iso) => iso && setEditStartDate(iso)}
+                          placeholder="تاریخ شروع"
+                          popupDirection="auto"
+                        />
+                        <JalaliDatePicker
+                          value={editEndDate}
+                          onChange={(_, iso) => iso && setEditEndDate(iso)}
+                          placeholder="تاریخ پایان"
+                          popupDirection="auto"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Commercial Lines Quantity Editor */}
+                  {editCommercialLines.length > 0 && (
+                    <div className="space-y-2">
+                      <label className="block text-xs font-semibold text-[var(--fiori-text-primary)]">
+                        ویرایش تیراژ ردیف‌های تعهد محصول و مواد قرارداد:
+                      </label>
+                      <div className="border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-x-auto">
+                        <table className="w-full text-right text-xs sap-table-compact">
+                          <thead className="bg-[var(--fiori-bg-subtle)] border-b border-[var(--fiori-border-default)] text-[var(--fiori-text-primary)]">
+                            <tr>
+                              <th className="py-1.5 px-2.5">کد و نام کالا</th>
+                              <th className="py-1.5 px-2.5">نوع ردیف</th>
+                              <th className="py-1.5 px-2.5">تیراژ تعهد شده</th>
+                              <th className="py-1.5 px-2.5">تحویل/دریافت شده</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[var(--fiori-border-subtle)]">
+                            {editCommercialLines.map((line, idx) => (
+                              <tr key={line.id || idx}>
+                                <td className="py-1.5 px-2.5">
+                                  <div className="font-semibold text-[var(--fiori-text-primary)]">{line.partName}</div>
+                                  <div className="fiori-ltr-code text-[10px] font-mono text-[var(--fiori-text-secondary)]">{line.partCode}</div>
+                                </td>
+                                <td className="py-1.5 px-2.5 text-[11px] text-[var(--fiori-text-secondary)]">
+                                  {line.lineType === 'CUSTOMER_SUPPLIED_MATERIAL' ? 'سهمیه ورق/ماده' : 'تعهد تحویل قطعه'}
+                                </td>
+                                <td className="py-1.5 px-2.5">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={line.contractQty}
+                                    onChange={e => {
+                                      const val = Number(e.target.value) || 0;
+                                      setEditCommercialLines(prev =>
+                                        prev.map((item, i) => (i === idx ? { ...item, contractQty: val } : item))
+                                      );
+                                    }}
+                                    className="fiori-input w-28 px-2.5 py-1 text-xs font-mono font-semibold text-left"
+                                    dir="ltr"
+                                  />
+                                </td>
+                                <td className="py-1.5 px-2.5 font-mono tabular-nums text-[var(--fiori-positive)]">
+                                  {formatNumber(line.deliveredOrReceivedQty || 0)} {line.unit === 'KG' ? 'kg' : 'عدد'}
+                                </td>
                               </tr>
-                            </thead>
-                            <tbody className="divide-y divide-[#e8e8e8]">
-                              {editCommercialLines.map((line, idx) => (
-                                <tr key={line.id || idx}>
-                                  <td className="py-1.5 px-2.5">
-                                    <div className="font-semibold text-[#333333]">{line.partName}</div>
-                                    <div className="text-[10px] font-mono text-[#666666]">{line.partCode}</div>
-                                  </td>
-                                  <td className="py-1.5 px-2.5 text-[11px] text-[#666666]">
-                                    {line.lineType === 'CUSTOMER_SUPPLIED_MATERIAL' ? 'سهمیه ورق/ماده' : 'تعهد تحویل قطعه'}
-                                  </td>
-                                  <td className="py-1.5 px-2.5">
-                                    <input
-                                      type="number"
-                                      min={0}
-                                      value={line.contractQty}
-                                      onChange={e => {
-                                        const val = Number(e.target.value) || 0;
-                                        setEditCommercialLines(prev =>
-                                          prev.map((item, i) => (i === idx ? { ...item, contractQty: val } : item))
-                                        );
-                                      }}
-                                      className="w-28 px-2.5 py-1 rounded border border-[#d9d9d9] font-mono font-semibold text-[#333333]"
-                                    />
-                                  </td>
-                                  <td className="py-1.5 px-2.5 font-mono text-[#107e3e]">
-                                    {formatNumber(line.deliveredOrReceivedQty || 0)} {line.unit === 'KG' ? 'kg' : 'عدد'}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Revision Reason & Notes */}
-                    <div className="space-y-3 text-xs">
-                      <div>
-                        <label className="block text-[#333333] font-semibold mb-1">
-                          علت بازنگری تیراژ / شماره الحاقیه (جهت ثبت در تاریخچه Revisions):
-                        </label>
-                        <input
-                          type="text"
-                          value={editRevisionReason}
-                          onChange={e => setEditRevisionReason(e.target.value)}
-                          placeholder="مثلاً: ابلاغ الحاقیه شماره ۳ ساپکو و افزایش سهمیه ورق کششی..."
-                          className="w-full px-3 py-2 rounded border border-[#d9d9d9] bg-[#fffcf5] text-[#333333] focus:outline-none focus:border-[#007cc0]"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-[#333333] font-semibold mb-1">توضیحات کلی قرارداد:</label>
-                        <textarea
-                          rows={2}
-                          value={editNotes}
-                          onChange={e => setEditNotes(e.target.value)}
-                          className="w-full px-3 py-2 rounded border border-[#d9d9d9] bg-white text-[#333333] focus:outline-none focus:border-[#007cc0]"
-                        />
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
                     </div>
-                  </>
-                ) : (
-                  /* TAB 2: QUANTITY REVISIONS HISTORY TIMELINE */
-                  <div className="space-y-4">
-                    <div className="p-3.5 rounded bg-[#e5f3fa] border border-[#b3ddf2] flex items-center justify-between text-xs">
-                      <div>
-                        <div className="font-semibold text-[#333333]">
-                          تاریخچه رسمی تغییرات تیراژ و وضعیت قرارداد (Contract Revisions Log)
-                        </div>
-                        <div className="text-[11px] text-[#666666] mt-0.5">
-                          تمامی اصلاحیه‌های سهمیه ورق، تیراژ قطعات و تغییرات وضعیت به صورت تغییرناپذیر ثبت می‌شوند.
-                        </div>
-                      </div>
+                  )}
+
+                  {/* Revision Reason & Notes */}
+                  <div className="space-y-3 text-xs">
+                    <div>
+                      <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+                        علت بازنگری تیراژ / شماره الحاقیه (جهت ثبت در تاریخچه Revisions):
+                      </label>
+                      <input
+                        type="text"
+                        value={editRevisionReason}
+                        onChange={e => setEditRevisionReason(e.target.value)}
+                        placeholder="مثلاً: ابلاغ الحاقیه شماره ۳ ساپکو و افزایش سهمیه ورق کششی..."
+                        className="fiori-input w-full px-3 py-2 text-xs bg-[var(--fiori-critical-bg)]/35"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">توضیحات کلی قرارداد:</label>
+                      <textarea
+                        rows={2}
+                        value={editNotes}
+                        onChange={e => setEditNotes(e.target.value)}
+                        className="fiori-input w-full px-3 py-2 text-xs"
+                      />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                /* TAB 2: QUANTITY REVISIONS HISTORY TIMELINE */
+                <div className="space-y-4">
+                  <FioriMessageStrip
+                    tone="info"
+                    title="تاریخچه رسمی تغییرات تیراژ و وضعیت قرارداد (Contract Revisions Log)"
+                    actions={
                       <button
                         type="button"
                         onClick={() => setDrawerTab('EDIT')}
-                        className="sap-btn-emphasized px-3 py-1.5 cursor-pointer shrink-0"
+                        className="sap-btn-emphasized px-3 py-1.5 text-xs cursor-pointer shrink-0"
                       >
                         + ثبت ویرایش جدید
                       </button>
+                    }
+                  >
+                    تمامی اصلاحیه‌های سهمیه ورق، تیراژ قطعات و تغییرات وضعیت به صورت تغییرناپذیر ثبت می‌شوند.
+                  </FioriMessageStrip>
+
+                  {(activeDrawerContract.revisions || []).length === 0 ? (
+                    <div className="p-8 text-center text-xs text-[var(--fiori-text-secondary)] bg-[var(--fiori-bg-subtle)] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
+                      هنوز هیچ تغییر تیراژی روی این قرارداد ثبت نشده است.
                     </div>
-
-                    {(activeDrawerContract.revisions || []).length === 0 ? (
-                      <div className="p-8 text-center text-xs text-[#666666] bg-[#f5f5f5] rounded border border-[#d9d9d9]">
-                        هنوز هیچ تغییر تیراژی روی این قرارداد ثبت نشده است.
-                      </div>
-                    ) : (
-                      <div className="relative pr-6 border-r-2 border-[#b3ddf2] space-y-4 mr-2">
-                        {(activeDrawerContract.revisions || []).map((rev, index) => {
-                          const delta = (rev.newQty || 0) - (rev.oldQty || 0);
-                          return (
-                            <div
-                              key={rev.id || index}
-                              className="relative bg-white border border-[#d9d9d9] rounded p-3.5 shadow-2xs space-y-2"
-                            >
-                              <span className="absolute -right-[31px] top-4 w-4 h-4 rounded-full bg-[#007cc0] border-2 border-white shadow" />
-                              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e8e8e8] pb-2">
-                                <div className="flex items-center gap-2">
-                                  <span className="px-2 py-0.5 rounded bg-[#007cc0] text-white font-mono text-[11px] font-semibold">
-                                    Rev #{toPersianDigits(rev.revisionNumber || index + 1)}
-                                  </span>
-                                  <span className="text-xs font-semibold text-[#333333]">{rev.fieldLabelFa}</span>
-                                </div>
-                                <span className="text-[11px] font-mono text-[#666666]">{rev.timestamp}</span>
+                  ) : (
+                    <div className="relative pr-6 border-r-2 border-[var(--fiori-brand-border)] space-y-4 mr-2">
+                      {(activeDrawerContract.revisions || []).map((rev, index) => {
+                        const delta = (rev.newQty || 0) - (rev.oldQty || 0);
+                        return (
+                          <div
+                            key={rev.id || index}
+                            className="relative bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] p-3.5 shadow-[var(--fiori-shadow-card)] space-y-2"
+                          >
+                            <span className="absolute -right-[31px] top-4 w-4 h-4 rounded-full bg-[var(--fiori-brand)] border-2 border-white shadow" />
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fiori-border-subtle)] pb-2">
+                              <div className="flex items-center gap-2">
+                                <FioriObjectStatus
+                                  tone="brand"
+                                  size="sm"
+                                  ltrCode
+                                  label={`Rev #${toPersianDigits(rev.revisionNumber || index + 1)}`}
+                                />
+                                <span className="text-xs font-semibold text-[var(--fiori-text-primary)]">{rev.fieldLabelFa}</span>
                               </div>
+                              <span className="text-[11px] font-mono text-[var(--fiori-text-secondary)]">{rev.timestamp}</span>
+                            </div>
 
-                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-[#f5f5f5] p-2.5 rounded text-xs font-mono">
-                                <div>
-                                  <span className="text-[10px] text-[#666666] block font-sans">تیراژ / سهمیه قبلی:</span>
-                                  <strong className="text-[#333333]">
-                                    {formatNumber(rev.oldQty)} {rev.unit}
-                                  </strong>
-                                </div>
-                                <div>
-                                  <span className="text-[10px] text-[#666666] block font-sans">تیراژ / سهمیه جدید:</span>
-                                  <strong className="text-[#333333]">
-                                    {formatNumber(rev.newQty)} {rev.unit}
-                                  </strong>
-                                </div>
-                                <div>
-                                  <span className="text-[10px] text-[#666666] block font-sans">میزان تغییرات (Delta):</span>
-                                  <strong
-                                    className={
-                                      delta > 0
-                                        ? 'text-[#107e3e]'
-                                        : delta < 0
-                                        ? 'text-[#bb0000]'
-                                        : 'text-[#666666]'
-                                    }
-                                  >
-                                    {delta > 0 ? `+${formatNumber(delta)}` : formatNumber(delta)} {rev.unit}
-                                  </strong>
-                                </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 bg-[var(--fiori-bg-subtle)] p-2.5 rounded-[var(--fiori-radius-sm)] text-xs font-mono tabular-nums">
+                              <div>
+                                <span className="text-[10px] text-[var(--fiori-text-secondary)] block font-sans">تیراژ / سهمیه قبلی:</span>
+                                <strong className="text-[var(--fiori-text-primary)]">
+                                  {formatNumber(rev.oldQty)} {rev.unit}
+                                </strong>
                               </div>
-
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#666666] pt-1">
-                                <div>
-                                  <strong>علت بازنگری: </strong>
-                                  <span>{rev.reasonFa}</span>
-                                </div>
-                                <div className="text-[#666666]">
-                                  ثبت‌کننده: <strong className="text-[#333333]">{rev.actor}</strong>
-                                </div>
+                              <div>
+                                <span className="text-[10px] text-[var(--fiori-text-secondary)] block font-sans">تیراژ / سهمیه جدید:</span>
+                                <strong className="text-[var(--fiori-text-primary)]">
+                                  {formatNumber(rev.newQty)} {rev.unit}
+                                </strong>
+                              </div>
+                              <div>
+                                <span className="text-[10px] text-[var(--fiori-text-secondary)] block font-sans">میزان تغییرات (Delta):</span>
+                                <strong
+                                  className={
+                                    delta > 0
+                                      ? 'text-[var(--fiori-positive)]'
+                                      : delta < 0
+                                      ? 'text-[var(--fiori-negative)]'
+                                      : 'text-[var(--fiori-text-secondary)]'
+                                  }
+                                >
+                                  {delta > 0 ? `+${formatNumber(delta)}` : formatNumber(delta)} {rev.unit}
+                                </strong>
                               </div>
                             </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
 
-              {/* Sticky Footer */}
-              <div className="bg-[#f5f5f5] border-t border-[#d9d9d9] px-5 py-3 flex items-center justify-between">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--fiori-text-secondary)] pt-1">
+                              <div>
+                                <strong>علت بازنگری: </strong>
+                                <span>{rev.reasonFa}</span>
+                              </div>
+                              <div>
+                                ثبت‌کننده: <strong className="text-[var(--fiori-text-primary)]">{rev.actor}</strong>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Sticky Footer */}
+            <div className="bg-[var(--fiori-bg-subtle)] border-t border-[var(--fiori-border-default)] px-5 py-3 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setDrawerContractId(null)}
+                className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+              >
+                بستن کشو
+              </button>
+
+              {drawerTab === 'EDIT' && (
                 <button
                   type="button"
-                  onClick={() => setDrawerContractId(null)}
-                  className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+                  disabled={savingEdit}
+                  onClick={handleSaveContractEdit}
+                  className="sap-btn-emphasized px-5 py-1.5 text-xs flex items-center gap-2 cursor-pointer disabled:opacity-50"
                 >
-                  بستن کشو
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{savingEdit ? 'در حال ثبت تغییرات...' : 'ذخیره تغییرات و ثبت در تاریخچه تیراژ (Revisions)'}</span>
                 </button>
-
-                {drawerTab === 'EDIT' && (
-                  <button
-                    type="button"
-                    disabled={savingEdit}
-                    onClick={handleSaveContractEdit}
-                    className="sap-btn-emphasized px-5 py-1.5 text-xs flex items-center gap-2 cursor-pointer"
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>{savingEdit ? 'در حال ثبت تغییرات...' : 'ذخیره تغییرات و ثبت در تاریخچه تیراژ (Revisions)'}</span>
-                  </button>
-                )}
-              </div>
+              )}
             </div>
           </div>
-        )}
+        </div>
+      )}
 
       {/* Contract Create Modal */}
       <ContractCreateModal
@@ -1444,89 +1461,91 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
       />
 
       {/* Quick Allocate Coil Modal */}
-      {allocatingContract && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#333333]/40 backdrop-blur-[1px]" dir="rtl">
-          <div className="w-full max-w-md bg-[#ffffff] border border-[#d9d9d9] rounded p-5 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-[#e8e8e8] pb-3">
-              <div>
-                <h3 className="text-xs font-bold text-[#333333]">تخصیص کلاف به قرارداد</h3>
-                <span className="text-[11px] font-mono text-[#007cc0]">{allocatingContract.contractNumber}</span>
-              </div>
-              <button
-                onClick={() => setAllocatingContract(null)}
-                className="text-[#666666] hover:text-[#333333] cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
+      <FioriDialog
+        isOpen={Boolean(allocatingContract)}
+        onClose={() => setAllocatingContract(null)}
+        title="تخصیص کلاف به قرارداد"
+        subtitle={
+          allocatingContract ? (
+            <span className="fiori-ltr-code font-mono text-[var(--fiori-brand)]">
+              {allocatingContract.contractNumber}
+            </span>
+          ) : undefined
+        }
+        icon={<LinkIcon className="w-4 h-4" />}
+        tone="brand"
+        size="sm"
+        disableClose={allocateLoading}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setAllocatingContract(null)}
+              disabled={allocateLoading}
+              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              انصراف
+            </button>
+            <button
+              type="button"
+              disabled={!selectedCoilToAllocate || allocateLoading}
+              onClick={handleConfirmAllocateCoil}
+              className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              {allocateLoading ? 'در حال ثبت...' : 'تأیید و اتصال کلاف'}
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          {allocateError && (
+            <FioriMessageStrip tone="error" compact>
+              {allocateError}
+            </FioriMessageStrip>
+          )}
 
-            {allocateError && (
-              <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded">
-                {allocateError}
-              </div>
-            )}
+          <div>
+            <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">
+              انتخاب کلاف موجود در انبار
+            </label>
+            <select
+              value={selectedCoilToAllocate}
+              onChange={e => {
+                setSelectedCoilToAllocate(e.target.value);
+                const selected = coils.find(c => c.coilId === e.target.value || c.id === e.target.value);
+                if (selected) {
+                  setAllocateWeight(selected.remainingWeightKg);
+                }
+              }}
+              className="fiori-input w-full px-3 py-1.5 text-xs"
+            >
+              <option value="">-- انتخاب کلاف و کویل‌پک --</option>
+              {coils.map(c => (
+                <option key={c.id} value={c.coilId}>
+                  [{c.coilId}] پکینگ: {c.coilPackNumber} | {c.materialGrade} {c.thicknessMm}mm | مانده: {formatNumber(c.remainingWeightKg)} kg
+                </option>
+              ))}
+            </select>
+          </div>
 
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">انتخاب کلاف موجود در انبار</label>
-                <select
-                  value={selectedCoilToAllocate}
-                  onChange={e => {
-                    setSelectedCoilToAllocate(e.target.value);
-                    const selected = coils.find(c => c.coilId === e.target.value || c.id === e.target.value);
-                    if (selected) {
-                      setAllocateWeight(selected.remainingWeightKg);
-                    }
-                  }}
-                  className="w-full px-3 py-1.5 bg-[#ffffff] border border-[#d9d9d9] rounded text-xs text-[#333333] focus:outline-none focus:border-[#007cc0]"
-                >
-                  <option value="">-- انتخاب کلاف و کویل‌پک --</option>
-                  {coils.map(c => (
-                    <option key={c.id} value={c.coilId}>
-                      [{c.coilId}] پکینگ: {c.coilPackNumber} | {c.materialGrade} {c.thicknessMm}mm | مانده: {formatNumber(c.remainingWeightKg)} kg
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#333333] mb-1">
-                  وزن تخصیصی به این قرارداد (کیلوگرم)
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  value={allocateWeight}
-                  onChange={e => setAllocateWeight(Number(e.target.value))}
-                  className="w-full px-3 py-1.5 bg-[#ffffff] border border-[#d9d9d9] rounded text-xs text-[#333333] font-mono text-left focus:outline-none focus:border-[#007cc0]"
-                  dir="ltr"
-                />
-                <span className="text-[10px] text-[#666666] mt-1 block">
-                  می‌توانید کل وزن کلاف یا بخشی از آن (تخصیص چندقراردادی) را به این قرارداد متصل نمایید.
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#e8e8e8]">
-              <button
-                type="button"
-                onClick={() => setAllocatingContract(null)}
-                className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
-              >
-                انصراف
-              </button>
-              <button
-                type="button"
-                disabled={!selectedCoilToAllocate || allocateLoading}
-                onClick={handleConfirmAllocateCoil}
-                className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
-              >
-                {allocateLoading ? 'در حال ثبت...' : 'تأیید و اتصال کلاف'}
-              </button>
-            </div>
+          <div>
+            <label className="block text-xs font-medium text-[var(--fiori-text-primary)] mb-1">
+              وزن تخصیصی به این قرارداد (کیلوگرم)
+            </label>
+            <input
+              type="number"
+              min="1"
+              value={allocateWeight}
+              onChange={e => setAllocateWeight(Number(e.target.value))}
+              className="fiori-input w-full px-3 py-1.5 text-xs font-mono text-left"
+              dir="ltr"
+            />
+            <span className="text-[10px] text-[var(--fiori-text-secondary)] mt-1 block">
+              می‌توانید کل وزن کلاف یا بخشی از آن (تخصیص چندقراردادی) را به این قرارداد متصل نمایید.
+            </span>
           </div>
         </div>
-      )}
-    </div>
+      </FioriDialog>
+    </FioriDynamicPage>
   );
 };

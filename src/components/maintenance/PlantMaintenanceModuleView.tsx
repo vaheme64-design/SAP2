@@ -20,6 +20,7 @@ import { Machine, DieMold, Operator } from '../../types/inventory';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import {
   FioriDynamicPage,
+  FioriIconTabBar,
   FioriDataTable,
   FioriToolbar,
   FioriObjectStatus,
@@ -35,6 +36,7 @@ interface PlantMaintenanceModuleViewProps {
   dies?: DieMold[];
   operators?: Operator[];
   onRefreshGlobalData?: () => Promise<void>;
+  embedded?: boolean;
 }
 
 type MaintenanceSubTab =
@@ -75,6 +77,7 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
   dies = [],
   operators = [],
   onRefreshGlobalData,
+  embedded = false,
 }) => {
   const [activeTab, setActiveTab] = useState<MaintenanceSubTab>('WORK_ORDERS');
   const [loading, setLoading] = useState(false);
@@ -332,9 +335,10 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
 
   return (
     <FioriDynamicPage
+      embedded={embedded}
       title="مدیریت نگهداری و تعمیرات، قابلیت اطمینان و TPM تجهیزات"
-      subtitle="ثبت درخواست‌های تعمیرات شکست، پایش توقفات، تقویم سرویس‌های دوره‌ای (PM)، شمارنده ضرب قالب‌ها و قطعات یدکی"
-      status={<FioriObjectStatus tone="brand" label="SAP PM / TPM Reliability Workbench" ltrCode />}
+      subtitle="ثبت درخواست‌های تعمیرات اضطراری (CM)، پایش توقفات، تقویم سرویس‌های دوره‌ای (PM)، شمارنده ضرب قالب‌ها و قطعات یدکی"
+      status={<FioriObjectStatus tone="brand" label="نگهداری پیشگیرانه و تعمیرات (TPM)" />}
       collapsibleFilters={activeTab === 'WORK_ORDERS'}
       activeFiltersCount={activeTab === 'WORK_ORDERS' ? activeWorkOrderFiltersCount : 0}
       onResetFilters={activeTab === 'WORK_ORDERS' ? handleResetWorkOrderFilters : undefined}
@@ -356,7 +360,7 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
             className="sap-btn-emphasized inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>ثبت درخواست تعمیرات (Breakdown/CM)</span>
+            <span>ثبت درخواست تعمیرات اضطراری (CM)</span>
           </button>
         </>
       }
@@ -407,40 +411,27 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
           </div>
         ) : undefined
       }
-      toolbar={
-        <div className="fiori-surface-card overflow-hidden">
-          <div className="sap-icon-tab-bar px-2">
-            {[
-              { id: 'WORK_ORDERS', label: 'دستورکارهای تعمیرات (CM)', count: requests.length },
-              { id: 'PREVENTIVE_PLANS', label: 'سرویس‌های دوره‌ای (PM)', count: pmPlans.length },
-              { id: 'EQUIPMENT_LEDGER', label: 'شناسنامه خطوط و پرس‌ها', count: machines.length },
-              { id: 'DIE_TOOLING', label: 'نت و ضرب قالب‌های سنبه‌ماتریس', count: dies.length },
-              { id: 'SPARE_PARTS', label: 'انبار قطعات یدکی نت', count: spareParts.length },
-              { id: 'TPM_ANALYTICS', label: 'شاخص‌های TPM و قابلیت اطمینان (MTBF/MTTR)' },
-            ].map(tab => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id as MaintenanceSubTab)}
-                className={`sap-icon-tab ${activeTab === tab.id ? 'sap-icon-tab-active' : ''}`}
-              >
-                <span>{tab.label}</span>
-                {tab.count !== undefined && (
-                  <span className="font-mono tabular-nums text-[10px] px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-neutral-bg)] text-[var(--fiori-text-primary)] border border-[var(--fiori-neutral-border)]">
-                    {toPersianDigits(tab.count)}
-                  </span>
-                )}
-              </button>
-            ))}
-          </div>
-          <div className="px-3.5 py-2 bg-[var(--fiori-bg-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--fiori-text-secondary)] font-mono tabular-nums">
-            <span>
-              توقفات ثبت‌شده: <strong className="text-[var(--fiori-text-primary)]">{toPersianDigits(tpmMetrics?.totalDowntimeHours || 0)} ساعت</strong>
-              <span className="mx-2 text-[var(--fiori-border-default)]">·</span>
-              MTBF: <strong className="text-[var(--fiori-text-primary)]">{toPersianDigits(tpmMetrics?.mtbfHours || 0)} ساعت</strong>
-            </span>
-          </div>
-        </div>
+      tabs={
+        <FioriIconTabBar
+          ariaLabel="بخش‌های نگهداری و تعمیرات"
+          activeTab={activeTab}
+          onChange={id => setActiveTab(id as MaintenanceSubTab)}
+          tabs={[
+            { id: 'WORK_ORDERS', label: 'دستورکارهای تعمیرات (CM)', count: requests.length },
+            { id: 'PREVENTIVE_PLANS', label: 'سرویس‌های دوره‌ای (PM)', count: pmPlans.length },
+            { id: 'EQUIPMENT_LEDGER', label: 'شناسنامه خطوط و پرس‌ها', count: machines.length },
+            { id: 'DIE_TOOLING', label: 'نت و ضرب قالب‌ها', count: dies.length },
+            { id: 'SPARE_PARTS', label: 'قطعات یدکی نت', count: spareParts.length },
+            { id: 'TPM_ANALYTICS', label: 'شاخص‌های TPM (MTBF/MTTR)' },
+          ]}
+          endContent={
+            <div className="text-[11px] text-[var(--fiori-text-secondary)] font-mono tabular-nums whitespace-nowrap">
+              توقفات: <strong className="text-[var(--fiori-text-primary)]">{toPersianDigits(tpmMetrics?.totalDowntimeHours || 0)}</strong> ساعت
+              <span className="mx-1.5 text-[var(--fiori-border-default)]">|</span>
+              MTBF: <strong className="text-[var(--fiori-text-primary)]">{toPersianDigits(tpmMetrics?.mtbfHours || 0)}</strong> س
+            </div>
+          }
+        />
       }
       className="font-sans"
     >

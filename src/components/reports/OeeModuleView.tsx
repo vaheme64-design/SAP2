@@ -44,9 +44,11 @@ import {
   type FioriStatusTone,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 
 export interface OeeModuleViewProps {
   machines?: any[];
+  embedded?: boolean;
 }
 
 type AnalyticsTabKey = 'machines' | 'shifts' | 'operations' | 'daily' | 'sources';
@@ -77,6 +79,16 @@ const DATA_QUALITY_META: Record<
     labelFa: 'داده ناکافی (عدم محاسبه)',
     tone: 'neutral',
   },
+};
+
+const MISSING_INPUT_LABELS_FA: Record<string, string> = {
+  NO_ACTIVITY_OR_SCHEDULE: 'گزارش تولید یا برنامه شیفتی در بازه انتخاب‌شده ثبت نشده است',
+  NO_PRODUCTION_REPORTS: 'گزارش عملکرد شیفتی برای محاسبه OEE ثبت نشده است',
+  MISSING_CYCLE_TIME: 'زمان چرخه استاندارد (Cycle Time) برای محاسبه عملکرد ثبت نشده است',
+  MISSING_SHIFT_SCHEDULE: 'برنامه شیفتی و زمان در دسترس برای محاسبه دسترس‌پذیری تعریف نشده است',
+  MISSING_DOWNTIME_DURATION: 'مدت زمان توقف در برخی رویدادها ثبت نشده است',
+  MISSING_PLANNED_QTY: 'تیراژ برنامه‌ریزی‌شده عملیات ثبت نشده است',
+  UNBALANCED_TIME_RECONCILIATION: 'موازنه زمانی شیفت و توقفات هم‌تراز نیست',
 };
 
 const DOWNTIME_CATEGORY_META: Record<
@@ -132,7 +144,7 @@ function getOeeValueColor(value: number | null): string {
   return 'text-[var(--fiori-negative)]';
 }
 
-export const OeeModuleView: React.FC<OeeModuleViewProps> = () => {
+export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
   const router = useErpRouter();
   const [data, setData] = useState<OeeAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -1094,8 +1106,9 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = () => {
 
   return (
     <FioriDynamicPage
-      title="تحلیل OEE، عملکرد ماشین‌آلات و بهره‌وری تولید (KPIMS P4 Analytics)"
-      subtitle="محاسبه یکپارچه دسترس‌پذیری (Availability)، عملکرد (Performance)، کیفیت (Quality) و OEE مستقیماً از سوابق واقعی کارگاه، تخصیص ماشین‌آلات و توقفات ثبت‌شده (بدون مقادیر ساختگی)"
+      embedded={Boolean(embedded)}
+      title="تحلیل OEE، عملکرد ماشین‌آلات و بهره‌وری تولید"
+      subtitle="محاسبه یکپارچه دسترس‌پذیری (Availability)، عملکرد (Performance)، کیفیت (Quality) و OEE مستقیماً از سوابق واقعی کارگاه، تخصیص ماشین‌آلات و توقفات ثبت‌شده"
       status={
         <div className="flex flex-wrap items-center gap-1.5">
           {summary && <FioriObjectStatus tone={dqMeta.tone} label={`کیفیت داده: ${dqMeta.labelFa}`} icon />}
@@ -1166,23 +1179,25 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = () => {
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-1.5">
-              <label className="text-[var(--fiori-text-secondary)]">از تاریخ:</label>
-              <input
-                type="date"
-                value={startDate}
-                onChange={e => setStartDate(e.target.value)}
-                className="fiori-input fiori-ltr-code px-2 py-1 text-xs font-mono"
-              />
+              <label className="text-[var(--fiori-text-secondary)] whitespace-nowrap">از تاریخ:</label>
+              <div className="w-40">
+                <JalaliDatePicker
+                  value={startDate}
+                  onChange={(_, iso) => setStartDate(iso)}
+                  placeholder="از تاریخ..."
+                />
+              </div>
             </div>
 
             <div className="flex items-center gap-1.5">
-              <label className="text-[var(--fiori-text-secondary)]">تا تاریخ:</label>
-              <input
-                type="date"
-                value={endDate}
-                onChange={e => setEndDate(e.target.value)}
-                className="fiori-input fiori-ltr-code px-2 py-1 text-xs font-mono"
-              />
+              <label className="text-[var(--fiori-text-secondary)] whitespace-nowrap">تا تاریخ:</label>
+              <div className="w-40">
+                <JalaliDatePicker
+                  value={endDate}
+                  onChange={(_, iso) => setEndDate(iso)}
+                  placeholder="تا تاریخ..."
+                />
+              </div>
             </div>
 
             <select
@@ -1339,9 +1354,9 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = () => {
                 {summary.missingInputs.map(mi => (
                   <span
                     key={mi}
-                    className="fiori-ltr-code px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] font-mono text-[10px] text-[var(--fiori-text-primary)]"
+                    className="px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] text-[11px] text-[var(--fiori-text-primary)]"
                   >
-                    {mi}
+                    {MISSING_INPUT_LABELS_FA[mi] || mi}
                   </span>
                 ))}
               </div>

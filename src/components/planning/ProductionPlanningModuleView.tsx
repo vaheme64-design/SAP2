@@ -44,6 +44,7 @@ import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter } from '../../context/RouterContext';
 import { InlinePageGuideButton } from '../common/PageGuideSystem';
 import {
+  FioriIconTabBar,
   FioriMessageStrip,
   FioriObjectStatus,
   FioriToolbar,
@@ -555,25 +556,19 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
           </div>
         </div>
 
-        <div className="sap-icon-tab-bar px-2 border-b-0">
-          {[
+        <FioriIconTabBar
+          ariaLabel="تب‌های برنامه‌ریزی تولید"
+          activeTab={activeSubTab}
+          onChange={id => handleSelectSubTab(id as PlanningSubTabKey)}
+          tabs={[
             { id: 'mrp', label: '۱. انفجار BOM و نیاز ورق (MRP)' },
-            { id: 'capacity_planning', label: '۲. تقویم ظرفیت ماشین‌آلات (Capacity Planning)' },
-            { id: 'orders', label: `۳. سفارشات مشتریان (${toPersianDigits(customerOrders.length)})` },
-            { id: 'recommendations', label: `۴. پیشنهاد برنامه و پرس (${toPersianDigits(proposalCount)})` },
+            { id: 'capacity_planning', label: '۲. تقویم ظرفیت ماشین‌آلات' },
+            { id: 'orders', label: '۳. سفارشات مشتریان', count: customerOrders.length },
+            { id: 'recommendations', label: '۴. پیشنهاد برنامه و پرس', count: proposalCount },
             { id: 'daily_schedule', label: '۵. تقویم روزانه سالن‌ها' },
             { id: 'dashboard', label: '۶. موازنه تقاضا و ظرفیت' },
-          ].map(item => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => handleSelectSubTab(item.id as any)}
-              className={`sap-icon-tab ${activeSubTab === item.id ? 'sap-icon-tab-active' : ''}`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
+          ]}
+        />
       </div>
 
       {planToast && (
@@ -588,11 +583,12 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
       )}
 
       {/* Sub-Tab: SAP PP Production Workflow Documentation */}
-      {activeSubTab === 'workflow_doc' && <ProductionWorkflowDocumentationView />}
+      {activeSubTab === 'workflow_doc' && <ProductionWorkflowDocumentationView embedded />}
 
       {/* 1. Dashboard Sub-Tab */}
       {activeSubTab === 'dashboard' && (
         <PlanningDashboardView
+          embedded
           metrics={metrics}
           netRequirements={netRequirements}
           machines={machines}
@@ -610,12 +606,13 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
 
       {/* 1.0. Daily Production Schedule Sub-Tab (برنامه روزانه شرکت به تفکیک سالن) */}
       {activeSubTab === 'daily_schedule' && (
-        <DailyProductionScheduleView />
+        <DailyProductionScheduleView embedded />
       )}
 
       {/* 1.05. Machine Capacity Timeline Sub-Tab (تقویم ظرفیت ماشین‌آلات - Capacity Planning) */}
       {activeSubTab === 'capacity_planning' && (
         <MachineCapacityTimelineView
+          embedded
           suggestions={suggestions}
           parts={parts}
           machines={machines}
@@ -625,17 +622,18 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
 
       {/* 1.1. MRP & Material Requirements Forecast Sub-Tab */}
       {activeSubTab === 'mrp' && (
-        <MrpModuleView onRefreshGlobal={onGlobalRefresh} />
+        <MrpModuleView embedded onRefreshGlobal={onGlobalRefresh} />
       )}
 
       {/* 1.2. Consumables & Shop-Floor Supplies Forecast Sub-Tab */}
       {activeSubTab === 'consumables' && (
-        <ConsumablesForecastView />
+        <ConsumablesForecastView embedded />
       )}
 
       {/* 2. Machine Recommendations Sub-Tab */}
       {activeSubTab === 'recommendations' && (
         <RelationalPlanProposalView
+          embedded
           onReleased={async () => {
             await loadPlanningData();
             if (onGlobalRefresh) await onGlobalRefresh();
@@ -649,15 +647,15 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
           <FioriToolbar
             variant="page"
             startContent={
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <div className="relative">
+              <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
+                <div className="relative w-full sm:w-64">
                   <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-2" />
                   <input
                     type="text"
                     placeholder="جستجو در سفارشات ساپکو، قطعات..."
                     value={orderSearchTerm}
                     onChange={e => setOrderSearchTerm(e.target.value)}
-                    className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] pr-8 pl-3 py-1 text-xs text-[var(--fiori-text-primary)] w-64 focus:bg-[var(--fiori-bg-surface)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
+                    className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] pr-8 pl-3 py-1 text-xs text-[var(--fiori-text-primary)] w-full focus:bg-[var(--fiori-bg-surface)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
                   />
                 </div>
 
@@ -669,8 +667,8 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
                   <option value="ALL">همه وضعیت‌ها</option>
                   <option value="OPEN">سفارشات باز (در حال برنامه‌ریزی)</option>
                   <option value="PARTIALLY_FULFILLED">تحویل بخشی</option>
-                  <option value="FULFILLED">تکمیل شده</option>
-                  <option value="CANCELLED">ابطال شده (Reversed)</option>
+                  <option value="FULFILLED">تکمیل‌شده</option>
+                  <option value="CANCELLED">ابطال‌شده (برگشتی)</option>
                 </select>
               </div>
             }
@@ -804,7 +802,7 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
                             size="sm"
                           />
                           {currentOrder.status === 'CANCELLED' && (
-                            <FioriObjectStatus tone="negative" label="ابطال شده (Reversed)" size="sm" />
+                            <FioriObjectStatus tone="negative" label="ابطال‌شده" size="sm" />
                           )}
                         </div>
                         <p className="text-xs text-[var(--fiori-text-secondary)] mt-1 flex items-center gap-2">
@@ -891,7 +889,7 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
                             className="px-3 py-1.5 text-[var(--fiori-negative)] bg-[var(--fiori-negative-bg)] hover:bg-[var(--fiori-negative)] hover:text-white rounded-[var(--fiori-radius-sm)] transition cursor-pointer flex items-center gap-1.5 font-semibold border border-[var(--fiori-negative-border)]"
                           >
                             <RotateCcw className="w-3.5 h-3.5" />
-                            <span>ابطال سند (Reversal)</span>
+                            <span>ابطال سند سفارش</span>
                           </button>
                         )}
                       </div>

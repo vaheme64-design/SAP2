@@ -93,7 +93,9 @@ const SAP_PP_MAPPING_ROWS: SapPpMappingRow[] = [
   },
 ];
 
-export const ProductionWorkflowDocumentationView: React.FC = () => {
+export const ProductionWorkflowDocumentationView: React.FC<{ embedded?: boolean }> = ({
+  embedded = false,
+}) => {
   const { navigate } = useErpRouter();
   const [selectedPhaseId, setSelectedPhaseId] = useState<string>('PHASE-BOM');
   const [activeStandardTab, setActiveStandardTab] = useState<
@@ -328,7 +330,8 @@ export const ProductionWorkflowDocumentationView: React.FC = () => {
 
   return (
     <FioriDynamicPage
-      title="مستند فنی و نمودار جریان کار (Workflow) سیستم برنامه‌ریزی تولید بر اساس استانداردهای جهانی (SAP PP / MES)"
+      embedded={embedded}
+      title="مستند فنی و نمودار جریان کار (Workflow) سیستم برنامه‌ریزی تولید"
       subtitle="توصیف چرخه کامل بسته تولید در صنایع قطعه‌سازی خودرو: از دریافت سفارش مشتری ← انفجار مواد درختی (BOM) ← زمان‌بندی پله‌ای عملیات (Routing) ← رهگیری برخط موجودی نیمه‌ساخته (WIP) ← صدور خودکار رسید محصول نهایی در انبار."
       status={
         <FioriObjectStatus

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ArrowLeftRight, CheckCircle2, Loader2, X } from 'lucide-react';
+import { ArrowLeftRight, Loader2 } from 'lucide-react';
+import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
 
 interface MaterialIssueModalProps {
   isOpen: boolean;
@@ -120,152 +121,212 @@ export const MaterialIssueModal: React.FC<MaterialIssueModalProps> = ({ isOpen, 
     }
   };
 
-  const selectClass = 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-800 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100';
+  const selectClass = 'fiori-input w-full';
   const inputClass = selectClass;
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/55 p-4" dir="rtl">
-      <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
-          <div>
-            <h2 className="text-lg font-bold text-slate-900">حواله مواد غیرکلافی به عملیات تولید</h2>
-            <p className="mt-1 text-xs text-slate-500">انتقال پیچ‌ومهره، لاستیک و سایر اقلام از انبار به محل پای‌کار</p>
+    <FioriDialog
+      isOpen={isOpen}
+      onClose={onClose}
+      title="حواله مواد غیرکلافی به عملیات تولید"
+      subtitle="انتقال پیچ‌ومهره، لاستیک و سایر اقلام از انبار به محل پای‌کار"
+      icon={<ArrowLeftRight className="w-4 h-4" />}
+      tone="brand"
+      size="lg"
+      disableClose={submitting}
+      footer={
+        <div className="w-full flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11px] leading-5 text-[var(--fiori-text-secondary)]">
+            ثبت حواله (MvT 261) فقط از موجودی آزاد (Unrestricted) کسر می‌کند و موجودی قرنطینه را دستکاری نمی‌کند.
+          </p>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={submitting}
+              className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="material-issue-mvt261-form"
+              disabled={
+                submitting ||
+                loadingOptions ||
+                !options.stockBalances.length ||
+                !options.operations.length ||
+                !locations.length ||
+                !options.users.length ||
+                isQtyInvalid ||
+                isKgOverdraft
+              }
+              className="sap-btn-emphasized px-4 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {submitting ? <Loader2 className="animate-spin w-4 h-4" /> : <ArrowLeftRight className="w-4 h-4" />}
+              <span>ثبت حواله (MvT 261)</span>
+            </button>
           </div>
-          <button type="button" onClick={onClose} className="rounded-lg p-2 text-slate-500 hover:bg-slate-100" aria-label="بستن">
-            <X size={20} />
-          </button>
         </div>
-
-        {loadingOptions ? (
-          <div className="flex items-center justify-center gap-2 p-12 text-slate-500"><Loader2 className="animate-spin" size={18} /> در حال دریافت موجودی و عملیات...</div>
-        ) : (
-          <form onSubmit={submit} className="space-y-5 p-6">
-            {options.stockBalances.length === 0 && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">موجودی آزاد مواد غیرکلافی برای حواله پیدا نشد.</div>
-            )}
-            {options.operations.length === 0 && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">دستور ساخت صادرشده‌ای که پیوند معتبر WIP داشته باشد پیدا نشد.</div>
-            )}
-            <div className="grid gap-4 md:grid-cols-2">
-              <label className="block space-y-1.5">
-                <span className="text-sm font-semibold text-slate-700">قلم و موجودی مبدا</span>
-                <select className={selectClass} value={sourceStockBalanceId} onChange={e => setSourceStockBalanceId(e.target.value)} required>
-                  {options.stockBalances.map((item: any) => (
-                    <option key={item.id} value={item.id}>
-                      {item.part.partNumber} — {item.part.name} | آزاد: {Number(item.quantityAvailable).toLocaleString('fa-IR')} {item.part.unit.symbol} | {item.warehouse.code}{item.location ? ` / ${item.location.code}` : ''}
-                    </option>
-                  ))}
-                </select>
-                {selectedStock && <span className="block text-xs text-slate-500">قرارداد: {selectedStock.contractNumber || '—'} | بچ: {selectedStock.materialLot?.lotNumber || 'بدون بچ'} | مالکیت: {selectedStock.ownership}</span>}
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-sm font-semibold text-slate-700">دستور ساخت و عملیات مقصد</span>
-                <select className={selectClass} value={productionOperationId} onChange={e => setProductionOperationId(e.target.value)} required>
-                  {options.operations.map((item: any) => (
-                    <option key={item.id} value={item.id}>
-                      {item.manufacturingOrder.moNumber} — {item.manufacturingOrder.part.partNumber} | مرحله {item.stepNumber}: {item.operation.name}
-                    </option>
-                  ))}
-                </select>
-                {selectedOperation && <span className="block text-xs text-slate-500">قطعه تولیدی: {selectedOperation.manufacturingOrder.part.name} | مرحله {selectedOperation.stepNumber}</span>}
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-sm font-semibold text-slate-700">انبار پای‌کار مقصد</span>
-                <select className={selectClass} value={targetWarehouseId} onChange={e => setTargetWarehouseId(e.target.value)} required>
-                  {options.warehouses.map((item: any) => <option key={item.id} value={item.id}>{item.code} — {item.name}</option>)}
-                </select>
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-sm font-semibold text-slate-700">تحویل‌گیرنده / ثبت‌کننده حواله</span>
-                <select className={selectClass} value={createdByUserId} onChange={e => { setCreatedByUserId(e.target.value); requestKeyRef.current = ''; }} required>
-                  {options.users.map((user: any) => <option key={user.id} value={user.id}>{user.fullName}{user.personnelCode ? ` — ${user.personnelCode}` : ''}</option>)}
-                </select>
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-sm font-semibold text-slate-700">موقعیت مقصد</span>
-                <select className={selectClass} value={targetLocationId} onChange={e => setTargetLocationId(e.target.value)} required>
-                  {locations.map((item: any) => <option key={item.id} value={item.id}>{item.code}</option>)}
-                </select>
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-sm font-semibold text-slate-700">مقدار حواله {selectedStock ? `(${selectedStock.part.unit.symbol})` : ''}</span>
-                <input
-                  className={`${inputClass} ${isQtyOverdraft ? 'border-[#bb0000] bg-[#ffecec]/50 text-[#bb0000]' : ''}`}
-                  type="number"
-                  min="0.001"
-                  step="0.001"
-                  value={quantity}
-                  onChange={e => {
-                    setQuantity(e.target.value);
-                    if (error) setError('');
-                  }}
-                  required
-                />
-                {isQtyOverdraft ? (
-                  <span className="block text-xs font-semibold text-[#bb0000]">
-                    خطا: مقدار واردشده از سقف موجودی آزاد (Unrestricted: {maxFreeQty.toLocaleString('fa-IR')}) بیشتر است. موجودی قرنطینه قابل صدور نیست.
-                  </span>
-                ) : selectedStock ? (
-                  <span className="block text-xs text-[#107e3e]">
-                    سقف موجودی آزاد (Unrestricted): {maxFreeQty.toLocaleString('fa-IR')} {selectedStock.part.unit.symbol}
-                  </span>
-                ) : null}
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-sm font-semibold text-slate-700">وزن حواله (کیلوگرم)</span>
-                <input
-                  className={`${inputClass} ${isKgOverdraft ? 'border-[#bb0000] bg-[#ffecec]/50 text-[#bb0000]' : ''}`}
-                  type="number"
-                  min="0"
-                  step="0.001"
-                  value={selectedStock?.part.unit.code === 'KG' ? quantity : weightKg}
-                  onChange={e => {
-                    setWeightKg(e.target.value);
-                    if (error) setError('');
-                  }}
-                  disabled={selectedStock?.part.unit.code === 'KG'}
-                />
-                {isKgOverdraft ? (
-                  <span className="block text-xs font-semibold text-[#bb0000]">
-                    وزن واردشده از سقف آزاد ({maxFreeKg.toLocaleString('fa-IR')} kg) بیشتر است.
-                  </span>
-                ) : (
-                  <span className="block text-xs text-slate-500">برای اقلام عددی، در صورت نداشتن وزن ثبت‌شده صفر باقی بماند.</span>
-                )}
-              </label>
-            </div>
-
-            <label className="block space-y-1.5">
-              <span className="text-sm font-semibold text-slate-700">توضیحات</span>
-              <textarea className={inputClass} rows={2} value={notes} onChange={e => setNotes(e.target.value)} placeholder="اختیاری" />
+      }
+    >
+      {loadingOptions ? (
+        <div className="flex items-center justify-center gap-2 p-10 text-xs text-[var(--fiori-text-secondary)]">
+          <Loader2 className="animate-spin w-4 h-4" />
+          <span>در حال دریافت موجودی و عملیات...</span>
+        </div>
+      ) : (
+        <form id="material-issue-mvt261-form" onSubmit={submit} className="space-y-4 text-xs">
+          {options.stockBalances.length === 0 && (
+            <FioriMessageStrip tone="warning" compact>
+              موجودی آزاد مواد غیرکلافی برای حواله پیدا نشد.
+            </FioriMessageStrip>
+          )}
+          {options.operations.length === 0 && (
+            <FioriMessageStrip tone="warning" compact>
+              دستور ساخت صادرشده‌ای که پیوند معتبر WIP داشته باشد پیدا نشد.
+            </FioriMessageStrip>
+          )}
+          <div className="grid gap-3.5 md:grid-cols-2">
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">قلم و موجودی مبدا</span>
+              <select className={selectClass} value={sourceStockBalanceId} onChange={e => setSourceStockBalanceId(e.target.value)} required>
+                {options.stockBalances.map((item: any) => (
+                  <option key={item.id} value={item.id}>
+                    {item.part.partNumber} — {item.part.name} | آزاد: {Number(item.quantityAvailable).toLocaleString('fa-IR')} {item.part.unit.symbol} | {item.warehouse.code}{item.location ? ` / ${item.location.code}` : ''}
+                  </option>
+                ))}
+              </select>
+              {selectedStock && (
+                <span className="block text-[11px] text-[var(--fiori-text-secondary)]">
+                  قرارداد: {selectedStock.contractNumber || '—'} | بچ: {selectedStock.materialLot?.lotNumber || 'بدون بچ'} | مالکیت: {selectedStock.ownership}
+                </span>
+              )}
             </label>
 
-            {error && <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700"><AlertCircle size={17} className="mt-0.5 shrink-0" />{error}</div>}
-            {success && <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700"><CheckCircle2 size={17} />{success}</div>}
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">دستور ساخت و عملیات مقصد</span>
+              <select className={selectClass} value={productionOperationId} onChange={e => setProductionOperationId(e.target.value)} required>
+                {options.operations.map((item: any) => (
+                  <option key={item.id} value={item.id}>
+                    {item.manufacturingOrder.moNumber} — {item.manufacturingOrder.part.partNumber} | مرحله {item.stepNumber}: {item.operation.name}
+                  </option>
+                ))}
+              </select>
+              {selectedOperation && (
+                <span className="block text-[11px] text-[var(--fiori-text-secondary)]">
+                  قطعه تولیدی: {selectedOperation.manufacturingOrder.part.name} | مرحله {selectedOperation.stepNumber}
+                </span>
+              )}
+            </label>
 
-            <div className="flex items-center justify-between border-t border-slate-100 pt-4">
-              <p className="max-w-sm text-xs leading-5 text-slate-500">ثبت حواله (MvT 261) فقط از موجودی آزاد (Unrestricted) کسر می‌کند و موجودی قرنطینه را دستکاری نمی‌کند.</p>
-              <div className="flex gap-2">
-                <button type="button" onClick={onClose} className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">انصراف</button>
-                <button
-                  type="submit"
-                  disabled={submitting || loadingOptions || !options.stockBalances.length || !options.operations.length || !locations.length || !options.users.length || isQtyInvalid || isKgOverdraft}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#007cc0] px-4 py-2 text-sm font-semibold text-white hover:bg-[#00649b] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {submitting ? <Loader2 className="animate-spin" size={16} /> : <ArrowLeftRight size={16} />}
-                  ثبت حواله (MvT 261)
-                </button>
-              </div>
-            </div>
-          </form>
-        )}
-      </div>
-    </div>
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">انبار پای‌کار مقصد</span>
+              <select className={selectClass} value={targetWarehouseId} onChange={e => setTargetWarehouseId(e.target.value)} required>
+                {options.warehouses.map((item: any) => (
+                  <option key={item.id} value={item.id}>
+                    {item.code} — {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">تحویل‌گیرنده / ثبت‌کننده حواله</span>
+              <select
+                className={selectClass}
+                value={createdByUserId}
+                onChange={e => {
+                  setCreatedByUserId(e.target.value);
+                  requestKeyRef.current = '';
+                }}
+                required
+              >
+                {options.users.map((user: any) => (
+                  <option key={user.id} value={user.id}>
+                    {user.fullName}{user.personnelCode ? ` — ${user.personnelCode}` : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">موقعیت مقصد</span>
+              <select className={selectClass} value={targetLocationId} onChange={e => setTargetLocationId(e.target.value)} required>
+                {locations.map((item: any) => (
+                  <option key={item.id} value={item.id}>
+                    {item.code}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">
+                مقدار حواله {selectedStock ? `(${selectedStock.part.unit.symbol})` : ''}
+              </span>
+              <input
+                className={`${inputClass} font-mono font-bold ${
+                  isQtyOverdraft ? '!border-[var(--fiori-negative)] !bg-[var(--fiori-negative-bg)] !text-[var(--fiori-negative)]' : ''
+                }`}
+                type="number"
+                min="0.001"
+                step="0.001"
+                value={quantity}
+                onChange={e => {
+                  setQuantity(e.target.value);
+                  if (error) setError('');
+                }}
+                required
+              />
+              {isQtyOverdraft ? (
+                <span className="block text-[11px] font-semibold text-[var(--fiori-negative)]">
+                  خطا: مقدار واردشده از سقف موجودی آزاد (Unrestricted: {maxFreeQty.toLocaleString('fa-IR')}) بیشتر است. موجودی قرنطینه قابل صدور نیست.
+                </span>
+              ) : selectedStock ? (
+                <span className="block text-[11px] text-[var(--fiori-positive)]">
+                  سقف موجودی آزاد (Unrestricted): {maxFreeQty.toLocaleString('fa-IR')} {selectedStock.part.unit.symbol}
+                </span>
+              ) : null}
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">وزن حواله (کیلوگرم)</span>
+              <input
+                className={`${inputClass} font-mono ${
+                  isKgOverdraft ? '!border-[var(--fiori-negative)] !bg-[var(--fiori-negative-bg)] !text-[var(--fiori-negative)]' : ''
+                }`}
+                type="number"
+                min="0"
+                step="0.001"
+                value={selectedStock?.part.unit.code === 'KG' ? quantity : weightKg}
+                onChange={e => {
+                  setWeightKg(e.target.value);
+                  if (error) setError('');
+                }}
+                disabled={selectedStock?.part.unit.code === 'KG'}
+              />
+              {isKgOverdraft ? (
+                <span className="block text-[11px] font-semibold text-[var(--fiori-negative)]">
+                  وزن واردشده از سقف آزاد ({maxFreeKg.toLocaleString('fa-IR')} kg) بیشتر است.
+                </span>
+              ) : (
+                <span className="block text-[11px] text-[var(--fiori-text-secondary)]">
+                  برای اقلام عددی، در صورت نداشتن وزن ثبت‌شده صفر باقی بماند.
+                </span>
+              )}
+            </label>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">توضیحات</span>
+            <textarea className={inputClass} rows={2} value={notes} onChange={e => setNotes(e.target.value)} placeholder="اختیاری" />
+          </label>
+
+          {error && <FioriMessageStrip tone="error">{error}</FioriMessageStrip>}
+          {success && <FioriMessageStrip tone="success">{success}</FioriMessageStrip>}
+        </form>
+      )}
+    </FioriDialog>
   );
 };

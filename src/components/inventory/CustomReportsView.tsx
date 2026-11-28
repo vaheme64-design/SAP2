@@ -156,7 +156,9 @@ const resolveCellValue = (row: CustomReportRow, col: string): unknown => {
   return undefined;
 };
 
-export const CustomReportsView: React.FC = () => {
+export const CustomReportsView: React.FC<{ embedded?: boolean }> = ({
+  embedded = false,
+}) => {
   const { traceDocument } = useErpRouter();
   const [reportType, setReportType] = useState<string>('THREE_TIER_STOCK');
   const [materialGrade, setMaterialGrade] = useState('');
@@ -476,7 +478,8 @@ export const CustomReportsView: React.FC = () => {
 
   return (
     <FioriDynamicPage
-      title="گزارش‌ساز پویا و سفارشی (کنترل موجودی پس از مصرف و رهگیری سرتاسری اسناد)"
+      embedded={embedded}
+      title="گزارش‌ساز پویا و سفارشی"
       subtitle="انتخاب منبع داده، شخصی‌سازی ستون‌های گزارش، مرتب‌سازی، فیلتر زنده، ذخیره قالب گزارش و خروجی اکسل/چاپ"
       status={<FioriObjectStatus tone="brand" label={activeReportMeta.badge} />}
       collapsibleFilters={false}

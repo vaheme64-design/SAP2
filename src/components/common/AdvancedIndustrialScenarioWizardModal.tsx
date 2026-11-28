@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { Part } from '../../types/inventory';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
+import { JalaliDatePicker } from './JalaliDatePicker';
 
 export type WizardScenarioId =
   | 'PART_LIFECYCLE_PRODUCTION'
@@ -1004,12 +1005,12 @@ export const AdvancedIndustrialScenarioWizardModal: React.FC<AdvancedIndustrialS
                   </div>
 
                   <div className="space-y-1">
-                    <label className="font-semibold text-[#333333] block">تاریخ تحویل هدف (میلادی - اختیاری):</label>
-                    <input
-                      type="date"
+                    <JalaliDatePicker
+                      label="تاریخ تحویل هدف (اختیاری):"
                       value={simTargetDueDate}
-                      onChange={e => setSimTargetDueDate(e.target.value)}
-                      className="w-full bg-white border border-[#bfbfbf] rounded px-2.5 py-2 text-xs font-mono text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                      onChange={(_, iso) => setSimTargetDueDate(iso || '')}
+                      placeholder="انتخاب تاریخ شمسی..."
+                      popupDirection="auto"
                     />
                   </div>
                 </div>

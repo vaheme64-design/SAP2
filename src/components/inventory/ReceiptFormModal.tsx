@@ -1,9 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
-  X,
   ArrowDownLeft,
   CheckCircle2,
-  AlertCircle,
   Layers,
   Plus,
   Trash2,
@@ -13,8 +11,6 @@ import {
   Sparkles,
   Building2,
   Tag,
-  Hash,
-  Scale,
 } from 'lucide-react';
 import {
   Part,
@@ -26,6 +22,7 @@ import {
 } from '../../types/inventory';
 import { formatNumber, formatWeightKg, toPersianDigits } from '../../utils/formatters';
 import { ContextualHelp } from '../common/ContextualHelp';
+import { FioriDialog, FioriMessageStrip, FioriObjectStatus } from '../fiori/ui';
 
 export type GuidedReceiptSubType =
   | 'SAPCO_MATERIAL'
@@ -736,34 +733,89 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
   ];
 
   return (
-    <div className="fixed inset-0 z-50 bg-white backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white border border-slate-200 w-full max-w-4xl rounded-2xl shadow-xl overflow-hidden my-6">
-        {/* Header */}
-        <div className="p-5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <span className="p-2.5 bg-emerald-600 text-white rounded-xl">
-              <ArrowDownLeft className="w-5 h-5" />
-            </span>
-            <div>
-              <h3 className="text-sm lg:text-base font-bold text-slate-900">
-                ثبت رسید ورود کالا، رول ورق و قطعات به انبار
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                ثبت بدون وقفه محموله‌ها، تعریف سریع قرارداد/کالا/انبار درجا، و پشتیبانی از ورود همزمان چند رول
-              </p>
+    <>
+      <FioriDialog
+        isOpen={isOpen}
+        onClose={onClose}
+        title="ثبت رسید ورود کالا، رول ورق و قطعات به انبار"
+        subtitle="ثبت بدون وقفه محموله‌ها، تعریف سریع قرارداد/کالا/انبار درجا، و پشتیبانی از ورود همزمان چند رول"
+        icon={<ArrowDownLeft className="w-4 h-4" />}
+        tone="positive"
+        size="xl"
+        disableClose={loading}
+        footer={
+          <div className="w-full flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={loading}
+                className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+              >
+                انصراف
+              </button>
+              {step > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setStep((step - 1) as 1 | 2)}
+                  disabled={loading}
+                  className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+                >
+                  بازگشت
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {step === 1 && (
+                <button
+                  type="button"
+                  onClick={() => setStep(2)}
+                  className="sap-btn-emphasized px-5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>ادامه: انتخاب کالا و مقدار</span>
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+              )}
+
+              {step === 2 && (
+                <button
+                  type="button"
+                  onClick={handleProceedToReview}
+                  className="sap-btn-emphasized px-5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>پیش‌نمایش سند</span>
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+              )}
+
+              {step === 3 && (
+                <>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => handleFinalSubmit(false)}
+                    className="px-4 py-1.5 bg-[var(--fiori-critical-bg)] hover:opacity-90 text-[var(--fiori-critical)] border border-[var(--fiori-critical-border)] rounded-[var(--fiori-radius-sm)] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    ثبت موقت (پیش‌نویس)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => handleFinalSubmit(true)}
+                    className="fiori-btn-positive px-5 py-1.5 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{loading ? 'در حال ثبت...' : 'ثبت قطعی در کاردکس'}</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-200/60 transition-colors cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
+        }
+      >
         {/* Guided Stepper Bar */}
-        <div className="px-6 py-3 bg-white border-b border-slate-200 flex items-center justify-between text-xs overflow-x-auto gap-3">
+        <div className="-mx-4 -mt-3.5 px-4 py-2.5 bg-[var(--fiori-bg-subtle)] border-b border-[var(--fiori-border-subtle)] flex items-center justify-between text-xs overflow-x-auto gap-3 mb-3">
           {[
             { num: 1, label: '۱. نوع رسید و انبار مقصد' },
             { num: 2, label: '۲. انتخاب کالا، وزن، محموله رول و قرارداد' },
@@ -777,19 +829,19 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
               }}
               className={`flex items-center gap-2 font-semibold whitespace-nowrap cursor-pointer ${
                 step === s.num
-                  ? 'text-slate-900'
+                  ? 'text-[var(--fiori-brand)]'
                   : step > s.num
-                  ? 'text-emerald-700'
-                  : 'text-slate-400'
+                  ? 'text-[var(--fiori-positive)]'
+                  : 'text-[var(--fiori-text-muted)]'
               }`}
             >
               <span
                 className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] ${
                   step === s.num
-                    ? 'bg-white text-slate-900'
+                    ? 'bg-[var(--fiori-brand)] text-white'
                     : step > s.num
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-slate-100 text-slate-500'
+                    ? 'bg-[var(--fiori-positive)] text-white'
+                    : 'bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)]'
                 }`}
               >
                 {toPersianDigits(s.num)}
@@ -799,37 +851,28 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
           ))}
         </div>
 
-        <div className="p-6 space-y-5 text-xs max-h-[78vh] overflow-y-auto">
+        <div className="space-y-4 text-xs">
           {isAiPrefilled && (
-            <div className="p-3.5 bg-emerald-50 border border-emerald-300 rounded-xl flex items-center justify-between text-emerald-950 shadow-xs">
-              <div className="flex items-center gap-2.5">
-                <Sparkles className="w-5 h-5 text-emerald-600 shrink-0 animate-pulse" />
-                <div>
-                  <p className="font-bold text-xs text-emerald-800">تکمیل هوشمند توسط دستیار هوش مصنوعی کارخانه</p>
-                  <p className="text-[11px] text-emerald-700 mt-0.5">
-                    فیلدهای رسید کالا با مشخصات دریافتی از دستور صوتی/متنی شما پر شده‌اند.
-                  </p>
-                </div>
-              </div>
-              <span className="hidden sm:inline-block px-2.5 py-1 rounded-lg bg-emerald-200/80 text-emerald-900 font-bold text-[11px]">
-                آماده تایید
-              </span>
-            </div>
+            <FioriMessageStrip
+              tone="success"
+              icon={<Sparkles className="w-4 h-4 shrink-0" />}
+              title="تکمیل هوشمند توسط دستیار کارخانه"
+              actions={<FioriObjectStatus tone="positive" label="آماده تایید" />}
+            >
+              فیلدهای رسید کالا با مشخصات دریافتی از دستور شما پر شده‌اند.
+            </FioriMessageStrip>
           )}
 
           {errorMessage && (
-            <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2 text-rose-700">
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-              <span>{errorMessage}</span>
-            </div>
+            <FioriMessageStrip tone="error">{errorMessage}</FioriMessageStrip>
           )}
 
           {/* STEP 1: Receipt Type & Warehouse */}
           {step === 1 && (
-            <div className="space-y-5">
+            <div className="space-y-4">
               <div>
-                <label className="block text-slate-800 font-bold mb-2">
-                  گام اول: نوع عملیات ورود کالا را انتخاب کنید <span className="text-rose-500">*</span>
+                <label className="block text-[var(--fiori-text-primary)] font-semibold mb-2">
+                  گام اول: نوع عملیات ورود کالا را انتخاب کنید <span className="text-[var(--fiori-negative)]">*</span>
                 </label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                   {receiptTypes.map(rt => {
@@ -839,14 +882,14 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                         key={rt.id}
                         type="button"
                         onClick={() => setReceiptSubType(rt.id)}
-                        className={`p-3.5 rounded-xl border text-right transition-all cursor-pointer ${
+                        className={`p-3 rounded-[var(--fiori-radius-md)] border text-right transition-all cursor-pointer ${
                           active
-                            ? 'bg-white text-slate-900 border-slate-900 shadow-xs'
-                            : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200'
+                            ? 'bg-[var(--fiori-brand-bg)] text-[var(--fiori-text-primary)] border-[var(--fiori-brand)] shadow-xs'
+                            : 'bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-bg-hover)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)]'
                         }`}
                       >
-                        <div className="font-bold text-xs">{rt.title}</div>
-                        <div className={`text-[11px] mt-1 ${active ? 'text-slate-700' : 'text-slate-500'}`}>
+                        <div className={`font-semibold text-xs ${active ? 'text-[var(--fiori-brand)]' : ''}`}>{rt.title}</div>
+                        <div className="text-[11px] mt-1 text-[var(--fiori-text-secondary)]">
                           {rt.subtitle}
                         </div>
                       </button>
@@ -855,19 +898,19 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 pt-3 border-t border-[var(--fiori-border-subtle)]">
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-slate-700 font-semibold">
-                      انبار تحویل‌گیرنده <span className="text-rose-500">*</span>
+                    <label className="text-[var(--fiori-text-secondary)] font-semibold">
+                      انبار تحویل‌گیرنده <span className="text-[var(--fiori-negative)]">*</span>
                     </label>
                     <button
                       type="button"
                       onClick={() => setIsQuickWarehouseOpen(true)}
-                      className="text-emerald-700 hover:text-emerald-800 font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
+                      className="text-[var(--fiori-positive)] hover:underline font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
                     >
                       <Plus className="w-3 h-3" />
-                      <span>+ انبار جدید</span>
+                      <span>انبار جدید</span>
                     </button>
                   </div>
                   <select
@@ -877,7 +920,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                       const wh = localWarehouses.find(w => w.id === e.target.value);
                       if (wh && wh.locations.length > 0) setLocationCode(wh.locations[0]);
                     }}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 focus:outline-none focus:bg-white focus:border-slate-900"
+                    className="fiori-input w-full"
                   >
                     {localWarehouses.map(w => (
                       <option key={w.id} value={w.id}>
@@ -888,7 +931,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-slate-700 font-semibold mb-1.5">
+                  <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1.5">
                     جایگاه / پالت انبارش
                     <ContextualHelp
                       title="جایگاه انبارش"
@@ -899,7 +942,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   <select
                     value={locationCode}
                     onChange={e => setLocationCode(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 font-mono focus:outline-none focus:bg-white focus:border-slate-900"
+                    className="fiori-input w-full fiori-ltr-code font-mono"
                   >
                     {availableLocations.map(loc => (
                       <option key={loc} value={loc}>
@@ -910,7 +953,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-slate-700 font-semibold mb-1.5">
+                  <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1.5">
                     شماره بارنامه / قبض باسکول
                   </label>
                   <input
@@ -918,7 +961,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                     value={referenceNumber}
                     onChange={e => setReferenceNumber(e.target.value)}
                     placeholder="مثلاً WB-1403-8821"
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 font-mono focus:outline-none focus:bg-white focus:border-slate-900"
+                    className="fiori-input w-full fiori-ltr-code font-mono"
                   />
                 </div>
               </div>
@@ -927,11 +970,11 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
 
           {/* STEP 2: Item Selection, Smart Progressive Disclosure & Multi-Contract Split */}
           {step === 2 && (
-            <div className="space-y-5">
+            <div className="space-y-4">
               {/* Item Search & Select + Quick Create Part Button */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-slate-700 font-semibold mb-1.5">
+                  <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1.5">
                     جستجوی سریع کالا / ورق
                   </label>
                   <input
@@ -939,28 +982,28 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                     value={partSearch}
                     onChange={e => setPartSearch(e.target.value)}
                     placeholder="جستجو با نام، کد یا گرید ST12..."
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 focus:outline-none focus:bg-white focus:border-slate-900"
+                    className="fiori-input w-full"
                   />
                 </div>
 
                 <div className="md:col-span-2">
                   <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-slate-700 font-semibold">
-                      انتخاب کالا از فهرست کاتالوگ <span className="text-rose-500">*</span>
+                    <label className="text-[var(--fiori-text-secondary)] font-semibold">
+                      انتخاب کالا از فهرست کاتالوگ <span className="text-[var(--fiori-negative)]">*</span>
                     </label>
                     <button
                       type="button"
                       onClick={() => setIsQuickPartOpen(true)}
-                      className="text-emerald-700 hover:text-emerald-800 font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
+                      className="text-[var(--fiori-positive)] hover:underline font-semibold text-[11px] flex items-center gap-0.5 cursor-pointer"
                     >
                       <Plus className="w-3 h-3" />
-                      <span>+ تعریف سریع کالا / ورق جدید</span>
+                      <span>تعریف سریع کالا / ورق جدید</span>
                     </button>
                   </div>
                   <select
                     value={selectedPartId}
                     onChange={e => setSelectedPartId(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 font-semibold focus:outline-none focus:bg-white focus:border-slate-900"
+                    className="fiori-input w-full font-semibold"
                   >
                     {eligibleParts.map(p => (
                       <option key={p.id} value={p.id}>
@@ -973,14 +1016,14 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
 
               {/* Automatic Read-Only Item Master Specification Banner */}
               {selectedPart && (
-                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <Info className="w-4 h-4 text-blue-600 shrink-0" />
-                    <span className="text-slate-600">مشخصات فنی کالا:</span>
-                    <strong className="text-slate-900">{selectedPart.name}</strong>
+                    <Info className="w-4 h-4 text-[var(--fiori-brand)] shrink-0" />
+                    <span className="text-[var(--fiori-text-secondary)]">مشخصات فنی کالا:</span>
+                    <strong className="text-[var(--fiori-text-primary)]">{selectedPart.name}</strong>
                   </div>
-                  <div className="flex items-center gap-3 text-[11px] text-slate-600 font-mono">
-                    <span>کد: {selectedPart.code}</span>
+                  <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--fiori-text-secondary)] font-mono">
+                    <span className="fiori-ltr-code">کد: {selectedPart.code}</span>
                     {selectedPart.materialGrade && (
                       <>
                         <span>·</span>
@@ -1001,22 +1044,22 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
 
               {/* PROGRESSIVE DISCLOSURE: Sheet Metal Specific Tracking & Multi-Coil Consignment */}
               {isSheetMetal ? (
-                <div className="space-y-4 bg-blue-50/40 border border-blue-200/80 rounded-xl p-4">
+                <div className="space-y-4 bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] rounded-[var(--fiori-radius-md)] p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-bold text-slate-900 flex items-center gap-2">
-                      <Layers className="w-4 h-4 text-blue-600" />
+                    <div className="font-semibold text-[var(--fiori-text-primary)] flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-[var(--fiori-brand)]" />
                       <span>نحوه ورود رول/کلاف‌های ورق</span>
                     </div>
 
                     {/* Mode Toggle: Single Coil vs Multi-Coils (Batch) */}
-                    <div className="flex items-center bg-white p-1 rounded-xl border border-blue-200">
+                    <div className="flex items-center bg-[var(--fiori-bg-surface)] p-1 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
                       <button
                         type="button"
                         onClick={() => setCoilEntryMode('SINGLE')}
-                        className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                        className={`px-3 py-1 rounded-[var(--fiori-radius-sm)] text-xs font-semibold transition-all cursor-pointer ${
                           coilEntryMode === 'SINGLE'
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
+                            ? 'bg-[var(--fiori-brand)] text-white'
+                            : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
                         }`}
                       >
                         ثبت تک‌رول
@@ -1024,10 +1067,10 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                       <button
                         type="button"
                         onClick={() => setCoilEntryMode('MULTI')}
-                        className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                        className={`px-3 py-1 rounded-[var(--fiori-radius-sm)] text-xs font-semibold transition-all cursor-pointer ${
                           coilEntryMode === 'MULTI'
-                            ? 'bg-blue-600 text-white shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
+                            ? 'bg-[var(--fiori-brand)] text-white'
+                            : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
                         }`}
                       >
                         ورود دسته‌ای چند رول همزمان (مثلاً ۳ رول)
@@ -1036,22 +1079,22 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   </div>
 
                   {/* Explicit Sheet-Metal Specifications (Grade, Thickness, Width — required, no silent defaults) */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-white p-3 rounded-xl border border-blue-200/80">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-[var(--fiori-bg-surface)] p-3 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
                     <div>
-                      <label className="block text-slate-700 font-semibold mb-1">
-                        گرید متریال ورق <span className="text-rose-500">*</span>
+                      <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                        گرید متریال ورق <span className="text-[var(--fiori-negative)]">*</span>
                       </label>
                       <input
                         type="text"
                         value={sheetMaterialGrade}
                         onChange={e => setSheetMaterialGrade(e.target.value)}
                         placeholder="مثلاً DC04 یا ST12"
-                        className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-slate-900 font-mono focus:outline-none focus:border-blue-600"
+                        className="fiori-input w-full fiori-ltr-code font-mono"
                       />
                     </div>
                     <div>
-                      <label className="block text-slate-700 font-semibold mb-1">
-                        ضخامت ورق (mm) <span className="text-rose-500">*</span>
+                      <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                        ضخامت ورق (mm) <span className="text-[var(--fiori-negative)]">*</span>
                       </label>
                       <input
                         type="number"
@@ -1060,12 +1103,12 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                         value={sheetThicknessMm}
                         onChange={e => setSheetThicknessMm(e.target.value)}
                         placeholder="مثلاً 0.8"
-                        className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-slate-900 font-mono focus:outline-none focus:border-blue-600"
+                        className="fiori-input w-full font-mono"
                       />
                     </div>
                     <div>
-                      <label className="block text-slate-700 font-semibold mb-1">
-                        عرض رول ورق (mm) <span className="text-rose-500">*</span>
+                      <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                        عرض رول ورق (mm) <span className="text-[var(--fiori-negative)]">*</span>
                       </label>
                       <input
                         type="number"
@@ -1074,7 +1117,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                         value={sheetWidthMm}
                         onChange={e => setSheetWidthMm(e.target.value)}
                         placeholder="مثلاً 1250"
-                        className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-slate-900 font-mono focus:outline-none focus:border-blue-600"
+                        className="fiori-input w-full font-mono"
                       />
                     </div>
                   </div>
@@ -1083,20 +1126,20 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                     /* Single Coil Fields */
                     <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                       <div>
-                        <label className="block text-slate-700 font-semibold mb-1">
-                          شماره کویل‌پک (Coil-Pack) <span className="text-rose-500">*</span>
+                        <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                          شماره کویل‌پک (Coil-Pack) <span className="text-[var(--fiori-negative)]">*</span>
                         </label>
                         <input
                           type="text"
                           value={coilPackNumber}
                           onChange={e => setCoilPackNumber(e.target.value)}
                           placeholder="مثلاً PK-ST12-1403-09"
-                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono focus:outline-none focus:border-blue-600"
+                          className="fiori-input w-full fiori-ltr-code font-mono"
                         />
                       </div>
 
                       <div>
-                        <label className="block text-slate-700 font-semibold mb-1">
+                        <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                           شناسه رول در کارخانه (اختیاری)
                         </label>
                         <input
@@ -1104,13 +1147,13 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                           value={physicalCoilCode}
                           onChange={e => setPhysicalCoilCode(e.target.value)}
                           placeholder="مثلاً COIL-01"
-                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono focus:outline-none focus:border-blue-600"
+                          className="fiori-input w-full fiori-ltr-code font-mono"
                         />
                       </div>
 
                       <div>
-                        <label className="block text-slate-700 font-semibold mb-1">
-                          وزن باسکول (کیلوگرم) <span className="text-rose-500">*</span>
+                        <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                          وزن باسکول (کیلوگرم) <span className="text-[var(--fiori-negative)]">*</span>
                         </label>
                         <input
                           type="number"
@@ -1124,12 +1167,12 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                             }
                           }}
                           placeholder="مثلاً 2000"
-                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono font-bold focus:outline-none focus:border-blue-600"
+                          className="fiori-input w-full font-mono font-bold"
                         />
                       </div>
 
                       <div>
-                        <label className="block text-slate-700 font-semibold mb-1">
+                        <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                           شماره ذوب (Heat No)
                         </label>
                         <input
@@ -1137,21 +1180,21 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                           value={heatNumber}
                           onChange={e => setHeatNumber(e.target.value)}
                           placeholder="مثلاً HT-MOB-9921"
-                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono focus:outline-none focus:border-blue-600"
+                          className="fiori-input w-full fiori-ltr-code font-mono"
                         />
                       </div>
                     </div>
                   ) : (
                     /* Multi-Coil Consignment Table (3 coils scenario) */
-                    <div className="space-y-3 bg-white p-3.5 rounded-xl border border-blue-200">
+                    <div className="space-y-3 bg-[var(--fiori-bg-surface)] p-3.5 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
                       <div className="flex items-center justify-between">
-                        <span className="font-semibold text-slate-800 text-xs">
+                        <span className="font-semibold text-[var(--fiori-text-primary)] text-xs">
                           فهرست رول‌های محموله (تعداد: {batchCoils.length} حلقه رول)
                         </span>
                         <button
                           type="button"
                           onClick={handleAddBatchCoilRow}
-                          className="flex items-center gap-1 px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg font-semibold text-[11px] cursor-pointer"
+                          className="sap-btn-standard px-2.5 py-1 text-[11px] flex items-center gap-1 cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5" />
                           <span>افزودن رول دیگر به محموله</span>
@@ -1160,7 +1203,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
 
                       <div className="overflow-x-auto">
                         <table className="w-full text-right text-xs sap-table-compact">
-                          <thead className="bg-[#ffffff] text-[#333333] border-b border-[#d9d9d9]">
+                          <thead>
                             <tr>
                               <th>ردیف</th>
                               <th>شماره کویل‌پک (پلاک ساپکو)</th>
@@ -1170,52 +1213,52 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                               <th className="text-center">حذف</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-slate-100">
+                          <tbody>
                             {batchCoils.map((coil, idx) => (
-                              <tr key={coil.id} className="hover:bg-slate-50/50">
-                                <td className="py-2 px-2.5 font-mono text-slate-400">{idx + 1}</td>
-                                <td className="py-2 px-2.5">
+                              <tr key={coil.id}>
+                                <td className="font-mono text-[var(--fiori-text-muted)]">{idx + 1}</td>
+                                <td>
                                   <input
                                     type="text"
                                     value={coil.coilPackNumber}
                                     onChange={e => handleUpdateBatchCoil(coil.id, 'coilPackNumber', e.target.value)}
                                     placeholder="CP-1403-..."
-                                    className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1 text-slate-900 font-mono text-xs"
+                                    className="fiori-input w-full fiori-ltr-code font-mono text-xs !py-1"
                                   />
                                 </td>
-                                <td className="py-2 px-2.5">
+                                <td>
                                   <input
                                     type="text"
                                     value={coil.physicalCoilCode}
                                     onChange={e => handleUpdateBatchCoil(coil.id, 'physicalCoilCode', e.target.value)}
                                     placeholder="COIL-..."
-                                    className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1 text-slate-900 font-mono text-xs"
+                                    className="fiori-input w-full fiori-ltr-code font-mono text-xs !py-1"
                                   />
                                 </td>
-                                <td className="py-2 px-2.5">
+                                <td>
                                   <input
                                     type="number"
                                     value={coil.weightKg}
                                     onChange={e => handleUpdateBatchCoil(coil.id, 'weightKg', e.target.value)}
                                     placeholder="2000"
-                                    className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1 text-slate-900 font-mono font-bold text-xs"
+                                    className="fiori-input w-full font-mono font-bold text-xs !py-1"
                                   />
                                 </td>
-                                <td className="py-2 px-2.5">
+                                <td>
                                   <input
                                     type="text"
                                     value={coil.heatNumber}
                                     onChange={e => handleUpdateBatchCoil(coil.id, 'heatNumber', e.target.value)}
                                     placeholder="HT-..."
-                                    className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1 text-slate-900 font-mono text-xs"
+                                    className="fiori-input w-full fiori-ltr-code font-mono text-xs !py-1"
                                   />
                                 </td>
-                                <td className="py-2 px-2.5 text-center">
+                                <td className="text-center">
                                   {batchCoils.length > 1 && (
                                     <button
                                       type="button"
                                       onClick={() => handleRemoveBatchCoilRow(coil.id)}
-                                      className="p-1 text-rose-500 hover:bg-rose-50 rounded cursor-pointer"
+                                      className="p-1 text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] rounded-[var(--fiori-radius-sm)] cursor-pointer"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
                                     </button>
@@ -1227,9 +1270,9 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                         </table>
                       </div>
 
-                      <div className="flex items-center justify-between pt-2 border-t border-slate-100 font-semibold text-xs">
-                        <span className="text-slate-600">مجموع وزن باسکول محموله ({batchCoils.length} رول):</span>
-                        <span className="font-mono text-blue-700 font-bold text-sm">
+                      <div className="flex items-center justify-between pt-2 border-t border-[var(--fiori-border-subtle)] font-semibold text-xs">
+                        <span className="text-[var(--fiori-text-secondary)]">مجموع وزن باسکول محموله ({batchCoils.length} رول):</span>
+                        <span className="font-mono text-[var(--fiori-brand)] font-bold text-sm tabular-nums">
                           {formatWeightKg(totalBatchWeightKg)}
                         </span>
                       </div>
@@ -1237,13 +1280,13 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   )}
 
                   {/* Multi-Contract Split Section + Quick Create Contract Button */}
-                  <div className="pt-3 border-t border-blue-200/60 space-y-2.5">
+                  <div className="pt-3 border-t border-[var(--fiori-brand-border)] space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="font-semibold text-slate-800">
+                      <div className="font-semibold text-[var(--fiori-text-primary)]">
                         تخصیص وزن رول به قراردادها
                         <ContextualHelp
                           title="تخصیص قرارداد"
-                          description="اگر این رول‌ها برای قرارداد خاصی هستند، آن را انتخاب کنید. اگر هنوز قراردادی ثبت نشده، با کلیک بر روی «+ قرارداد جدید» درجا آن را بسازید."
+                          description="اگر این رول‌ها برای قرارداد خاصی هستند، آن را انتخاب کنید. اگر هنوز قراردادی ثبت نشده، با کلیک بر روی «تعریف سریع قرارداد جدید» درجا آن را بسازید."
                         />
                       </div>
 
@@ -1251,15 +1294,15 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                         <button
                           type="button"
                           onClick={() => setIsQuickContractOpen(true)}
-                          className="flex items-center gap-1 px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          className="sap-btn-standard px-2.5 py-1 text-[11px] flex items-center gap-1 cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5" />
-                          <span>+ تعریف سریع قرارداد جدید</span>
+                          <span>تعریف سریع قرارداد جدید</span>
                         </button>
                         <button
                           type="button"
                           onClick={handleAddContractRow}
-                          className="flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-slate-50 text-blue-700 border border-blue-300 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          className="sap-btn-standard px-2.5 py-1 text-[11px] flex items-center gap-1 cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5" />
                           <span>تسهیم چند قراردادی</span>
@@ -1268,19 +1311,24 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                     </div>
 
                     {localContracts.length === 0 ? (
-                      <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg flex items-center justify-between text-amber-900 text-xs">
-                        <span>هنوز هیچ قراردادی در سیستم تعریف نشده است. جهت ثبت سهمیه، دکمه «+ تعریف سریع قرارداد جدید» را بزنید.</span>
-                        <button
-                          type="button"
-                          onClick={() => setIsQuickContractOpen(true)}
-                          className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded text-[11px] font-bold cursor-pointer"
-                        >
-                          ثبت فوری قرارداد
-                        </button>
-                      </div>
+                      <FioriMessageStrip
+                        tone="warning"
+                        compact
+                        actions={
+                          <button
+                            type="button"
+                            onClick={() => setIsQuickContractOpen(true)}
+                            className="sap-btn-emphasized px-2.5 py-1 text-[11px] cursor-pointer"
+                          >
+                            ثبت فوری قرارداد
+                          </button>
+                        }
+                      >
+                        هنوز هیچ قراردادی در سیستم تعریف نشده است. جهت ثبت سهمیه، قرارداد جدید تعریف کنید.
+                      </FioriMessageStrip>
                     ) : (
                       contractAllocations.map((row, index) => (
-                        <div key={index} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2.5 rounded-lg border border-slate-200">
+                        <div key={index} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-[var(--fiori-bg-surface)] p-2.5 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
                           <div className="sm:col-span-7">
                             <select
                               value={row.contractId}
@@ -1289,7 +1337,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                                 next[index].contractId = e.target.value;
                                 setContractAllocations(next);
                               }}
-                              className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900"
+                              className="fiori-input w-full"
                             >
                               {localContracts.map(c => (
                                 <option key={c.id} value={c.id}>
@@ -1309,16 +1357,16 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                                 setContractAllocations(next);
                               }}
                               placeholder="وزن سهم (kg)"
-                              className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900 font-mono font-bold"
+                              className="fiori-input w-full font-mono font-bold"
                             />
-                            <span className="text-slate-500 font-mono">kg</span>
+                            <span className="text-[var(--fiori-text-secondary)] font-mono">kg</span>
                           </div>
                           <div className="sm:col-span-1 flex justify-end">
                             {contractAllocations.length > 1 && (
                               <button
                                 type="button"
                                 onClick={() => handleRemoveContractRow(index)}
-                                className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg cursor-pointer"
+                                className="p-1.5 text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] rounded-[var(--fiori-radius-sm)] cursor-pointer"
                                 title="حذف این ردیف قرارداد"
                               >
                                 <Trash2 className="w-4 h-4" />
@@ -1329,18 +1377,18 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                       ))
                     )}
 
-                    <div className="flex flex-wrap items-center justify-between text-[11px] pt-1 text-slate-600">
+                    <div className="flex flex-wrap items-center justify-between text-[11px] pt-1 text-[var(--fiori-text-secondary)]">
                       <span>
                         مجموع تخصیص‌یافته به قراردادها:{' '}
-                        <strong className="font-mono text-slate-900">{formatWeightKg(totalAllocatedKg)}</strong>
+                        <strong className="font-mono text-[var(--fiori-text-primary)]">{formatWeightKg(totalAllocatedKg)}</strong>
                       </span>
                       <span
                         className={`font-mono font-semibold ${
                           allocationDiffKg < 0
-                            ? 'text-rose-600'
+                            ? 'text-[var(--fiori-negative)]'
                             : allocationDiffKg === 0
-                            ? 'text-emerald-700'
-                            : 'text-amber-700'
+                            ? 'text-[var(--fiori-positive)]'
+                            : 'text-[var(--fiori-critical)]'
                         }`}
                       >
                         {allocationDiffKg === 0
@@ -1354,21 +1402,21 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                 </div>
               ) : (
                 /* Screws, Nuts, or Finished Goods */
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 bg-[var(--fiori-bg-subtle)] p-3.5 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
                   <div>
-                    <label className="block text-slate-700 font-semibold mb-1">
-                      مقدار دریافتی ({selectedPart?.unit === 'KG' ? 'کیلوگرم' : 'عدد'}) <span className="text-rose-500">*</span>
+                    <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                      مقدار دریافتی ({selectedPart?.unit === 'KG' ? 'کیلوگرم' : 'عدد'}) <span className="text-[var(--fiori-negative)]">*</span>
                     </label>
                     <input
                       type="number"
                       value={quantity}
                       onChange={e => setQuantity(e.target.value)}
                       placeholder="مثلاً 500"
-                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono font-bold"
+                      className="fiori-input w-full font-mono font-bold"
                     />
                   </div>
                   <div>
-                    <label className="block text-slate-700 font-semibold mb-1">
+                    <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                       شماره بچ / ردیابی
                     </label>
                     <input
@@ -1376,11 +1424,11 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                       value={coilPackNumber}
                       onChange={e => setCoilPackNumber(e.target.value)}
                       placeholder="BATCH-..."
-                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono"
+                      className="fiori-input w-full fiori-ltr-code font-mono"
                     />
                   </div>
                   <div>
-                    <label className="block text-slate-700 font-semibold mb-1">
+                    <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                       قرارداد مرتبط
                     </label>
                     <select
@@ -1390,7 +1438,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                           e.target.value ? [{ contractId: e.target.value, allocatedWeightKg: String(calculatedWeightKg) }] : []
                         )
                       }
-                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
+                      className="fiori-input w-full"
                     >
                       <option value="">بدون قرارداد (عمومی)</option>
                       {localContracts.map(c => (
@@ -1404,15 +1452,15 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
               )}
 
               {/* Quality Status & Notes */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 <div>
-                  <label className="block text-slate-700 font-semibold mb-1">
+                  <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                     وضعیت تایید کنترل کیفیت (QC)
                   </label>
                   <select
                     value={qualityStatus}
                     onChange={e => setQualityStatus(e.target.value as StockQualityStatus)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-slate-900 focus:outline-none focus:bg-white focus:border-slate-900"
+                    className="fiori-input w-full"
                   >
                     <option value="AVAILABLE">سالم و قابل مصرف در خطوط پرس</option>
                     <option value="QUARANTINE">در انتظار آزمایشگاه / قرنطینه</option>
@@ -1421,7 +1469,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-slate-700 font-semibold mb-1">
+                  <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                     توضیحات و یادداشت سند
                   </label>
                   <input
@@ -1429,7 +1477,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                     value={notes}
                     onChange={e => setNotes(e.target.value)}
                     placeholder="نام راننده، شماره پلاک خودرو، توضیحات تخلیه..."
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-slate-900"
+                    className="fiori-input w-full"
                   />
                 </div>
               </div>
@@ -1438,421 +1486,330 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
 
           {/* STEP 3: Review & Confirm */}
           {step === 3 && (
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4">
-              <div className="flex items-center gap-2 text-slate-900 font-bold text-sm border-b border-slate-200 pb-3">
-                <FileText className="w-4 h-4 text-emerald-600" />
+            <div className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-4 space-y-3.5">
+              <div className="flex items-center gap-2 text-[var(--fiori-text-primary)] font-semibold text-sm border-b border-[var(--fiori-border-subtle)] pb-2.5">
+                <FileText className="w-4 h-4 text-[var(--fiori-positive)]" />
                 <span>پیش‌نمایش اطلاعات سند پیش از ثبت نهایی</span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <span className="text-slate-500 block">نوع رسید و انبار:</span>
-                  <strong className="text-slate-900 mt-1 block">
+                <div className="sap-card p-3">
+                  <span className="text-[var(--fiori-text-secondary)] block">نوع رسید و انبار:</span>
+                  <strong className="text-[var(--fiori-text-primary)] mt-1 block">
                     {receiptTypes.find(r => r.id === receiptSubType)?.title} — {currentWarehouse?.name} ({locationCode})
                   </strong>
                 </div>
 
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <span className="text-slate-500 block">کالا / متریال انتخابی:</span>
-                  <strong className="text-slate-900 mt-1 block">
+                <div className="sap-card p-3">
+                  <span className="text-[var(--fiori-text-secondary)] block">کالا / متریال انتخابی:</span>
+                  <strong className="text-[var(--fiori-text-primary)] mt-1 block">
                     {selectedPart?.name} ({selectedPart?.code})
                   </strong>
                 </div>
 
-                <div className="bg-emerald-50 p-3 rounded-lg border border-emerald-200">
-                  <span className="text-emerald-700 block">وزن / مقدار کل ورودی:</span>
-                  <strong className="text-emerald-900 font-mono text-sm mt-1 block">
+                <div className="bg-[var(--fiori-positive-bg)] p-3 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-positive-border)]">
+                  <span className="text-[var(--fiori-positive)] block">وزن / مقدار کل ورودی:</span>
+                  <strong className="text-[var(--fiori-positive)] font-mono text-sm mt-1 block">
                     {formatWeightKg(calculatedWeightKg)} ({formatNumber(enteredQty)} {selectedPart?.unit})
                   </strong>
                 </div>
               </div>
 
               {isSheetMetal && coilEntryMode === 'MULTI' && (
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <span className="text-slate-500 block mb-1.5 font-semibold">
+                <div className="sap-card p-3">
+                  <span className="text-[var(--fiori-text-secondary)] block mb-1.5 font-semibold">
                     کلاف‌های ثبت‌شده در این محموله ({batchCoils.length} رول):
                   </span>
                   <div className="flex flex-wrap gap-2">
                     {batchCoils.map((c, i) => (
-                      <span key={i} className="inline-flex items-center gap-1.5 bg-slate-100 px-2.5 py-1 rounded text-slate-800 font-mono text-[11px]">
-                        <strong>{c.coilPackNumber}</strong> ({formatNumber(Number(c.weightKg))} kg)
-                      </span>
+                      <FioriObjectStatus
+                        key={i}
+                        tone="neutral"
+                        ltrCode
+                        label={`${c.coilPackNumber} (${formatNumber(Number(c.weightKg))} kg)`}
+                      />
                     ))}
                   </div>
                 </div>
               )}
             </div>
           )}
-
-          {/* Footer Navigation */}
-          <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                disabled={loading}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-medium transition-colors cursor-pointer"
-              >
-                انصراف
-              </button>
-              {step > 1 && (
-                <button
-                  type="button"
-                  onClick={() => setStep((step - 1) as 1 | 2)}
-                  disabled={loading}
-                  className="px-4 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-xl font-medium transition-colors cursor-pointer"
-                >
-                  بازگشت
-                </button>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              {step === 1 && (
-                <button
-                  type="button"
-                  onClick={() => setStep(2)}
-                  className="px-5 py-2 bg-white hover:bg-slate-100 text-slate-900 rounded-xl font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
-                >
-                  <span>ادامه: انتخاب کالا و مقدار</span>
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-              )}
-
-              {step === 2 && (
-                <button
-                  type="button"
-                  onClick={handleProceedToReview}
-                  className="px-5 py-2 bg-white hover:bg-slate-100 text-slate-900 rounded-xl font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
-                >
-                  <span>پیش‌نمایش سند</span>
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-              )}
-
-              {step === 3 && (
-                <>
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleFinalSubmit(false)}
-                    className="px-4 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl font-semibold transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    ثبت موقت (پیش‌نویس)
-                  </button>
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleFinalSubmit(true)}
-                    className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-semibold transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>{loading ? 'در حال ثبت...' : 'ثبت قطعی در کاردکس'}</span>
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
         </div>
-      </div>
+      </FioriDialog>
 
       {/* QUICK CONTRACT CREATION MODAL */}
-      {isQuickContractOpen && (
-        <div className="fixed inset-0 z-60 bg-white backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 text-right shadow-2xl">
-            <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-3">
-              <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <Tag className="w-4 h-4 text-emerald-600" />
-                <span>تعریف سریع قرارداد و سهمیه جدید (درجا)</span>
-              </h4>
-              <button
-                type="button"
-                onClick={() => setIsQuickContractOpen(false)}
-                className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleQuickCreateContract} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">
-                  شماره قرارداد <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً CNT-1403-SAPCO-12"
-                  value={qContractNumber}
-                  onChange={e => setQContractNumber(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono focus:border-slate-200 focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">
-                  طرف حساب / مشتری
-                </label>
-                <input
-                  type="text"
-                  placeholder="ساپکو / شرکت سازه‌گستر..."
-                  value={qContractCustomer}
-                  onChange={e => setQContractCustomer(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:border-slate-200 focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-700 font-semibold mb-1">سهمیه وزنی (kg)</label>
-                  <input
-                    type="number"
-                    value={qContractWeight}
-                    onChange={e => setQContractWeight(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-semibold mb-1">گرید متریال</label>
-                  <input
-                    type="text"
-                    value={qContractGrade}
-                    onChange={e => setQContractGrade(e.target.value)}
-                    placeholder="DC04"
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono"
-                  />
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsQuickContractOpen(false)}
-                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg cursor-pointer"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingQuick}
-                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg cursor-pointer disabled:opacity-50 shadow-xs"
-                >
-                  {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب قرارداد'}
-                </button>
-              </div>
-            </form>
+      <FioriDialog
+        isOpen={isQuickContractOpen}
+        onClose={() => setIsQuickContractOpen(false)}
+        title="تعریف سریع قرارداد و سهمیه جدید (درجا)"
+        icon={<Tag className="w-4 h-4" />}
+        tone="positive"
+        size="sm"
+        disableClose={submittingQuick}
+        footer={
+          <div className="w-full flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setIsQuickContractOpen(false)}
+              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="quick-receipt-contract-form"
+              disabled={submittingQuick}
+              className="fiori-btn-positive px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب قرارداد'}
+            </button>
           </div>
-        </div>
-      )}
+        }
+      >
+        <form id="quick-receipt-contract-form" onSubmit={handleQuickCreateContract} className="space-y-3 text-xs">
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+              شماره قرارداد <span className="text-[var(--fiori-negative)]">*</span>
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً CNT-1403-SAPCO-12"
+              value={qContractNumber}
+              onChange={e => setQContractNumber(e.target.value)}
+              className="fiori-input w-full fiori-ltr-code font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+              طرف حساب / مشتری
+            </label>
+            <input
+              type="text"
+              placeholder="ساپکو / شرکت سازه‌گستر..."
+              value={qContractCustomer}
+              onChange={e => setQContractCustomer(e.target.value)}
+              className="fiori-input w-full"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">سهمیه وزنی (kg)</label>
+              <input
+                type="number"
+                value={qContractWeight}
+                onChange={e => setQContractWeight(e.target.value)}
+                className="fiori-input w-full font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">گرید متریال</label>
+              <input
+                type="text"
+                value={qContractGrade}
+                onChange={e => setQContractGrade(e.target.value)}
+                placeholder="DC04"
+                className="fiori-input w-full fiori-ltr-code font-mono"
+              />
+            </div>
+          </div>
+        </form>
+      </FioriDialog>
 
       {/* QUICK PART CREATION MODAL */}
-      {isQuickPartOpen && (
-        <div className="fixed inset-0 z-60 bg-white backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 text-right shadow-2xl">
-            <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-3">
-              <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <Layers className="w-4 h-4 text-emerald-600" />
-                <span>تعریف سریع کالا / ورق در کاتالوگ (درجا)</span>
-              </h4>
-              <button
-                type="button"
-                onClick={() => setIsQuickPartOpen(false)}
-                className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleQuickCreatePart} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">
-                  کد کالا / رول <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً PRT-RAW-DC04-08"
-                  value={qPartCode}
-                  onChange={e => setQPartCode(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono focus:border-slate-200 focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">
-                  نام کالا / شرح ورق <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="ورق رول DC04 ضخامت ۰.۸ میلیمتر عرض ۱۲۵۰"
-                  value={qPartName}
-                  onChange={e => setQPartName(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:border-slate-200 focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-700 font-semibold mb-1">گروه کالا</label>
-                  <select
-                    value={qPartCategory}
-                    onChange={e => setQPartCategory(e.target.value as any)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
-                  >
-                    <option value="RAW_MATERIAL">ماده اولیه (ورق و رول)</option>
-                    <option value="WIP_PART">نیم‌ساخته (WIP)</option>
-                    <option value="FINISHED_GOOD">محصول نهایی</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-semibold mb-1">واحد سنجش</label>
-                  <select
-                    value={qPartUnit}
-                    onChange={e => setQPartUnit(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
-                  >
-                    <option value="KG">کیلوگرم (KG)</option>
-                    <option value="PCS">عدد (PCS)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="block text-slate-700 font-semibold mb-1">گرید</label>
-                  <input
-                    type="text"
-                    value={qPartGrade}
-                    onChange={e => setQPartGrade(e.target.value)}
-                    placeholder="DC04"
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-semibold mb-1">ضخامت (mm)</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={qPartThickness}
-                    onChange={e => setQPartThickness(e.target.value)}
-                    placeholder="0.8"
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-700 font-semibold mb-1">عرض (mm)</label>
-                  <input
-                    type="number"
-                    value={qPartWidth}
-                    onChange={e => setQPartWidth(e.target.value)}
-                    placeholder="1250"
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900 font-mono"
-                  />
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsQuickPartOpen(false)}
-                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg cursor-pointer"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingQuick}
-                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg cursor-pointer disabled:opacity-50 shadow-xs"
-                >
-                  {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب کالا'}
-                </button>
-              </div>
-            </form>
+      <FioriDialog
+        isOpen={isQuickPartOpen}
+        onClose={() => setIsQuickPartOpen(false)}
+        title="تعریف سریع کالا / ورق در کاتالوگ (درجا)"
+        icon={<Layers className="w-4 h-4" />}
+        tone="positive"
+        size="sm"
+        disableClose={submittingQuick}
+        footer={
+          <div className="w-full flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setIsQuickPartOpen(false)}
+              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="quick-receipt-part-form"
+              disabled={submittingQuick}
+              className="fiori-btn-positive px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب کالا'}
+            </button>
           </div>
-        </div>
-      )}
+        }
+      >
+        <form id="quick-receipt-part-form" onSubmit={handleQuickCreatePart} className="space-y-3 text-xs">
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+              کد کالا / رول <span className="text-[var(--fiori-negative)]">*</span>
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً PRT-RAW-DC04-08"
+              value={qPartCode}
+              onChange={e => setQPartCode(e.target.value)}
+              className="fiori-input w-full fiori-ltr-code font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+              نام کالا / شرح ورق <span className="text-[var(--fiori-negative)]">*</span>
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="ورق رول DC04 ضخامت ۰.۸ میلیمتر عرض ۱۲۵۰"
+              value={qPartName}
+              onChange={e => setQPartName(e.target.value)}
+              className="fiori-input w-full"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">گروه کالا</label>
+              <select
+                value={qPartCategory}
+                onChange={e => setQPartCategory(e.target.value as any)}
+                className="fiori-input w-full"
+              >
+                <option value="RAW_MATERIAL">ماده اولیه (ورق و رول)</option>
+                <option value="WIP_PART">نیم‌ساخته (WIP)</option>
+                <option value="FINISHED_GOOD">محصول نهایی</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">واحد سنجش</label>
+              <select
+                value={qPartUnit}
+                onChange={e => setQPartUnit(e.target.value)}
+                className="fiori-input w-full"
+              >
+                <option value="KG">کیلوگرم (KG)</option>
+                <option value="PCS">عدد (PCS)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">گرید</label>
+              <input
+                type="text"
+                value={qPartGrade}
+                onChange={e => setQPartGrade(e.target.value)}
+                placeholder="DC04"
+                className="fiori-input w-full fiori-ltr-code font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">ضخامت (mm)</label>
+              <input
+                type="number"
+                step="0.1"
+                value={qPartThickness}
+                onChange={e => setQPartThickness(e.target.value)}
+                placeholder="0.8"
+                className="fiori-input w-full font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">عرض (mm)</label>
+              <input
+                type="number"
+                value={qPartWidth}
+                onChange={e => setQPartWidth(e.target.value)}
+                placeholder="1250"
+                className="fiori-input w-full font-mono"
+              />
+            </div>
+          </div>
+        </form>
+      </FioriDialog>
 
       {/* QUICK WAREHOUSE CREATION MODAL */}
-      {isQuickWarehouseOpen && (
-        <div className="fixed inset-0 z-60 bg-white backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 text-right shadow-2xl">
-            <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-3">
-              <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <Building2 className="w-4 h-4 text-emerald-600" />
-                <span>تعریف سریع انبار جدید (درجا)</span>
-              </h4>
-              <button
-                type="button"
-                onClick={() => setIsQuickWarehouseOpen(false)}
-                className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleQuickCreateWarehouse} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">
-                  کد انبار <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً WH-RAW-NEW"
-                  value={qWhCode}
-                  onChange={e => setQWhCode(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono focus:border-slate-200 focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">
-                  نام انبار <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="مثلاً انبار مرکزی رول و ورق شماره ۲"
-                  value={qWhName}
-                  onChange={e => setQWhName(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:border-slate-200 focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-semibold mb-1">
-                  جایگاه‌های فیزیکی (با کاما جدا کنید)
-                </label>
-                <input
-                  type="text"
-                  placeholder="LOC-A1, LOC-A2, LOC-B1"
-                  value={qWhLocations}
-                  onChange={e => setQWhLocations(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono focus:border-slate-200 focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsQuickWarehouseOpen(false)}
-                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg cursor-pointer"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingQuick}
-                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg cursor-pointer disabled:opacity-50 shadow-xs"
-                >
-                  {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب انبار'}
-                </button>
-              </div>
-            </form>
+      <FioriDialog
+        isOpen={isQuickWarehouseOpen}
+        onClose={() => setIsQuickWarehouseOpen(false)}
+        title="تعریف سریع انبار جدید (درجا)"
+        icon={<Building2 className="w-4 h-4" />}
+        tone="positive"
+        size="sm"
+        disableClose={submittingQuick}
+        footer={
+          <div className="w-full flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setIsQuickWarehouseOpen(false)}
+              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="quick-receipt-wh-form"
+              disabled={submittingQuick}
+              className="fiori-btn-positive px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+            >
+              {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب انبار'}
+            </button>
           </div>
-        </div>
-      )}
-    </div>
+        }
+      >
+        <form id="quick-receipt-wh-form" onSubmit={handleQuickCreateWarehouse} className="space-y-3 text-xs">
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+              کد انبار <span className="text-[var(--fiori-negative)]">*</span>
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً WH-RAW-NEW"
+              value={qWhCode}
+              onChange={e => setQWhCode(e.target.value)}
+              className="fiori-input w-full fiori-ltr-code font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+              نام انبار <span className="text-[var(--fiori-negative)]">*</span>
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="مثلاً انبار مرکزی رول و ورق شماره ۲"
+              value={qWhName}
+              onChange={e => setQWhName(e.target.value)}
+              className="fiori-input w-full"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+              جایگاه‌های فیزیکی (با کاما جدا کنید)
+            </label>
+            <input
+              type="text"
+              placeholder="LOC-A1, LOC-A2, LOC-B1"
+              value={qWhLocations}
+              onChange={e => setQWhLocations(e.target.value)}
+              className="fiori-input w-full fiori-ltr-code font-mono"
+            />
+          </div>
+        </form>
+      </FioriDialog>
+    </>
   );
 };
