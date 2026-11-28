@@ -16,6 +16,9 @@ import {
   Plus,
   History,
   CheckCircle2,
+  Eye,
+  FilterX,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   DetailedStockBalance,
@@ -53,6 +56,8 @@ import {
   FioriMessageStrip,
   FioriDialog,
   FioriStatusTone,
+  FioriKpiStrip,
+  FioriFilterBar,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
 
@@ -140,6 +145,14 @@ const REWORK_STATUS_LABELS_FA: Record<string, string> = {
   IN_PROGRESS: 'در حال انجام',
   COMPLETED: 'تکمیل شده',
   CANCELLED: 'لغو شده',
+};
+
+const NCR_SOURCE_LABELS_FA: Record<string, string> = {
+  INCOMING_MATERIAL: 'ورودی انبار / کلاف',
+  IN_PROCESS: 'حین فرآیند تولید',
+  FINAL_PRODUCT: 'محصول نهایی',
+  WAREHOUSE_AUDIT: 'ممیزی انبار',
+  CUSTOMER_COMPLAINT: 'شکایت مشتری / ساپکو',
 };
 
 function buildSafeHeaders(
@@ -236,6 +249,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
 
   // Inspections Tab State
   const [showNewInspectionForm, setShowNewInspectionForm] = useState(false);
+  const [inspectingDetail, setInspectingDetail] = useState<QualityInspectionRecord | null>(null);
   const [inspTypeFilter, setInspTypeFilter] = useState<string>('ALL');
   const [inspDecisionFilter, setInspDecisionFilter] = useState<string>('ALL');
   const [inspSearch, setInspSearch] = useState<string>('');
@@ -267,8 +281,10 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
 
   // NCR Tab State
   const [showNewNcrForm, setShowNewNcrForm] = useState(false);
+  const [inspectingNcrDetail, setInspectingNcrDetail] = useState<NonconformanceRecord | null>(null);
   const [ncrStatusFilter, setNcrStatusFilter] = useState<string>('ALL');
   const [ncrSeverityFilter, setNcrSeverityFilter] = useState<string>('ALL');
+  const [ncrSearch, setNcrSearch] = useState<string>('');
 
   const [newNcrSource, setNewNcrSource] = useState<NcrSourceType>('IN_PROCESS');
   const [newNcrPartId, setNewNcrPartId] = useState<string>('');
@@ -917,9 +933,23 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
       if (ncrStatusFilter === 'ACTIVE' && n.status === 'CLOSED') return false;
       if (ncrStatusFilter !== 'ALL' && ncrStatusFilter !== 'ACTIVE' && n.status !== ncrStatusFilter) return false;
       if (ncrSeverityFilter !== 'ALL' && n.severity !== ncrSeverityFilter) return false;
+      if (ncrSearch.trim()) {
+        const q = ncrSearch.trim().toLowerCase();
+        return (
+          n.ncrNumber.toLowerCase().includes(q) ||
+          n.partCode.toLowerCase().includes(q) ||
+          n.partName.toLowerCase().includes(q) ||
+          (n.lotNumber || '').toLowerCase().includes(q) ||
+          (n.coilId || '').toLowerCase().includes(q) ||
+          (n.moNumber || '').toLowerCase().includes(q) ||
+          (n.inspectionNumber || '').toLowerCase().includes(q) ||
+          n.defectCode.toLowerCase().includes(q) ||
+          n.defectLabelFa.toLowerCase().includes(q)
+        );
+      }
       return true;
     });
-  }, [ncrs, ncrStatusFilter, ncrSeverityFilter]);
+  }, [ncrs, ncrStatusFilter, ncrSeverityFilter, ncrSearch]);
 
   const selectedMoForNewInsp = manufacturingOrders.find(m => m.id === newInspMoId);
   const defectOptions = catalog?.defectCodes || [];
@@ -1211,7 +1241,11 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
       sortable: true,
       sortValue: insp => DECISION_LABELS_FA[insp.decision],
       render: insp => (
-        <FioriObjectStatus tone={decisionTone(insp.decision)} label={DECISION_LABELS_FA[insp.decision]} />
+        <FioriObjectStatus
+          tone={decisionTone(insp.decision)}
+          label={DECISION_LABELS_FA[insp.decision]}
+          icon
+        />
       ),
     },
     {
@@ -1237,18 +1271,27 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
       header: 'عملیات',
       align: 'center',
       render: insp => (
-        <div className="flex items-center justify-center gap-1.5">
+        <div className="flex items-center justify-center gap-1.5 flex-wrap">
           {(insp.status !== 'COMPLETED' ||
             insp.decision === 'QUARANTINED' ||
             insp.decision === 'PENDING') && (
             <button
               type="button"
               onClick={() => openDecidePanel(insp)}
-              className="sap-btn-emphasized px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
+              className="sap-btn-emphasized px-2.5 py-1 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
             >
               تصمیم‌گیری
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setInspectingDetail(insp)}
+            className="sap-btn-standard px-2 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+            title="مشاهده جزئیات برگه بازرسی و چک‌لیست"
+          >
+            <Eye className="w-3 h-3" />
+            <span>جزئیات</span>
+          </button>
           <button
             type="button"
             onClick={() =>
@@ -1259,7 +1302,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 partCode: !insp.lotNumber && !insp.coilId && !insp.moNumber ? insp.partCode : undefined,
               })
             }
-            className="sap-btn-standard px-2 py-1 text-[11px] cursor-pointer"
+            className="sap-btn-standard px-2 py-1 text-[11px] cursor-pointer whitespace-nowrap"
           >
             ردیابی
           </button>
@@ -1321,7 +1364,11 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
       render: ncr => (
         <div>
           <div className="flex items-center gap-1.5">
-            <FioriObjectStatus tone={severityTone(ncr.severity)} label={SEVERITY_LABELS_FA[ncr.severity]} />
+            <FioriObjectStatus
+              tone={severityTone(ncr.severity)}
+              label={SEVERITY_LABELS_FA[ncr.severity]}
+              icon
+            />
             <span className="fiori-ltr-code font-mono text-[var(--fiori-text-primary)] font-semibold">
               {ncr.defectCode}
             </span>
@@ -1361,6 +1408,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
           <FioriObjectStatus
             tone={ncrStatusTone(ncr.status)}
             label={NCR_STATUS_LABELS_FA[ncr.status] || ncr.status}
+            icon
           />
           <span className="text-[10px] text-[var(--fiori-text-secondary)]">
             {DISPOSITION_LABELS_FA[ncr.disposition] || ncr.disposition}
@@ -1378,7 +1426,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
             <button
               type="button"
               onClick={() => setContainingNcr(ncr)}
-              className="px-2 py-1 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-critical)] text-white text-[11px] font-semibold cursor-pointer hover:opacity-90"
+              className="px-2 py-1 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-critical)] text-white text-[11px] font-semibold cursor-pointer hover:opacity-90 whitespace-nowrap"
             >
               مهار فوری
             </button>
@@ -1387,7 +1435,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
             <button
               type="button"
               onClick={() => openDispositionPanel(ncr)}
-              className="sap-btn-emphasized px-2 py-1 text-[11px] font-semibold cursor-pointer"
+              className="sap-btn-emphasized px-2 py-1 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
             >
               تعیین تکلیف
             </button>
@@ -1396,11 +1444,20 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
             <button
               type="button"
               onClick={() => setActiveTab('REWORK')}
-              className="px-2 py-1 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] border border-[var(--fiori-brand-border)] text-[11px] font-semibold cursor-pointer"
+              className="sap-btn-standard px-2 py-1 text-[11px] font-semibold text-[var(--fiori-brand)] border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] cursor-pointer whitespace-nowrap"
             >
               مشاهده دوباره‌کاری
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setInspectingNcrDetail(ncr)}
+            className="sap-btn-standard px-2 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+            title="مشاهده جزئیات و سوابق NCR"
+          >
+            <Eye className="w-3 h-3" />
+            <span>جزئیات</span>
+          </button>
         </div>
       ),
     },
@@ -1509,7 +1566,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
           <button
             type="button"
             onClick={() => openCompleteRework(rew)}
-            className="px-2.5 py-1 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-positive)] text-white text-[11px] font-semibold cursor-pointer hover:opacity-90"
+            className="fiori-btn-positive px-2.5 py-1 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
           >
             ثبت نتیجه
           </button>
@@ -1524,9 +1581,18 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
     },
   ];
 
+  const hasDashFilters = dashTypeFilter !== 'ALL' || Boolean(dashSupplierFilter.trim());
   const hasInspFilters =
     inspTypeFilter !== 'ALL' || inspDecisionFilter !== 'ALL' || Boolean(inspSearch.trim());
-  const hasNcrFilters = ncrStatusFilter !== 'ALL' || ncrSeverityFilter !== 'ALL';
+  const hasNcrFilters =
+    ncrStatusFilter !== 'ALL' || ncrSeverityFilter !== 'ALL' || Boolean(ncrSearch.trim());
+  const hasActiveFormModalOpen =
+    showNewInspectionForm ||
+    Boolean(decidingInspection) ||
+    showNewNcrForm ||
+    Boolean(containingNcr) ||
+    Boolean(disposingNcr) ||
+    Boolean(completingRework);
 
   return (
     <FioriDynamicPage
@@ -1599,8 +1665,8 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
         />
       }
     >
-      {/* Toast Notification */}
-      {toast && (
+      {/* Toast Notification (suppress duplicate error toast when an action modal shows its own strip) */}
+      {toast && !(toast.type === 'error' && hasActiveFormModalOpen) && (
         <FioriMessageStrip
           tone={toast.type === 'success' ? 'success' : 'error'}
           onClose={() => setToast(null)}
@@ -1618,12 +1684,15 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
           <FioriToolbar
             variant="page"
             startContent={
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <label className="text-[var(--fiori-text-secondary)] font-medium">مرحله بازرسی:</label>
+              <div className="flex flex-wrap items-center gap-2 text-xs w-full sm:w-auto">
+                <label htmlFor="qm-dash-stage" className="text-[var(--fiori-text-secondary)] font-medium">
+                  مرحله بازرسی:
+                </label>
                 <select
+                  id="qm-dash-stage"
                   value={dashTypeFilter}
                   onChange={e => setDashTypeFilter(e.target.value)}
-                  className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1 text-xs bg-white text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
+                  className="fiori-input w-full sm:w-auto"
                 >
                   <option value="ALL">همه مراحل (ورودی، حین فرآیند، نهایی)</option>
                   <option value="INCOMING_MATERIAL">بازرسی ورودی مواد و کلاف (IQC)</option>
@@ -1631,23 +1700,41 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   <option value="FINAL_PRODUCT">بازرسی محصول نهایی (FQC)</option>
                 </select>
 
-                <label className="text-[var(--fiori-text-secondary)] font-medium mr-2">
+                <label
+                  htmlFor="qm-dash-supplier"
+                  className="text-[var(--fiori-text-secondary)] font-medium sm:mr-1"
+                >
                   تامین‌کننده:
                 </label>
                 <input
+                  id="qm-dash-supplier"
                   type="text"
                   value={dashSupplierFilter}
                   onChange={e => setDashSupplierFilter(e.target.value)}
                   placeholder="فیلتر نام تامین‌کننده..."
-                  className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1 text-xs bg-white text-[var(--fiori-text-primary)] w-44 focus:outline-none focus:border-[var(--fiori-border-focus)]"
+                  className="fiori-input w-full sm:w-44"
                 />
+
+                {hasDashFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDashTypeFilter('ALL');
+                      setDashSupplierFilter('');
+                    }}
+                    className="sap-btn-standard px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  >
+                    <FilterX className="w-3.5 h-3.5" />
+                    <span>حذف فیلتر</span>
+                  </button>
+                )}
               </div>
             }
             endContent={
               <button
                 type="button"
                 onClick={handleExportCsv}
-                className="px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-semibold bg-[var(--fiori-positive)] text-white hover:opacity-90 cursor-pointer flex items-center gap-1.5"
+                className="fiori-btn-positive px-3 py-1.5 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>خروجی گزارش کیفیت (CSV)</span>
@@ -1661,58 +1748,71 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
             </FioriMessageStrip>
           )}
 
-          {/* KPI Cards */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 tabular-nums">
-            <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] p-3.5 space-y-1">
-              <div className="text-xs text-[var(--fiori-text-secondary)]">کل بازرسی‌های ثبت‌شده</div>
-              <div className="text-xl font-bold text-[var(--fiori-brand)] font-mono">
-                {toPersianDigits(dashboard?.summary.totalInspections ?? 0)}
-              </div>
-              <div className="text-[11px] text-[var(--fiori-text-secondary)]">
-                تکمیل‌شده: {toPersianDigits(dashboard?.summary.completedInspections ?? 0)} | در انتظار:{' '}
-                {toPersianDigits(dashboard?.summary.pendingInspections ?? 0)}
-              </div>
-            </div>
-
-            <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] p-3.5 space-y-1">
-              <div className="text-xs text-[var(--fiori-text-secondary)]">نرخ رد کیفی کل</div>
-              <div className="text-xl font-bold text-[var(--fiori-negative)] font-mono">
-                {formatRate(dashboard?.summary.overallRejectionRatePercent)}
-              </div>
-              <div className="text-[11px] text-[var(--fiori-text-secondary)]">
-                قبولی ورودی: {formatRate(dashboard?.summary.incomingAcceptanceRatePercent)} | نهایی:{' '}
-                {formatRate(dashboard?.summary.finalPassRatePercent)}
-              </div>
-            </div>
-
-            <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] p-3.5 space-y-1">
-              <div className="text-xs text-[var(--fiori-text-secondary)]">عدم انطباق‌های باز (NCR)</div>
-              <div className="text-xl font-bold text-[var(--fiori-critical)] font-mono">
-                {toPersianDigits(dashboard?.summary.openNcrCount ?? 0)}
-              </div>
-              <div className="text-[11px] text-[var(--fiori-negative)]">
-                بحرانی باز: {toPersianDigits(dashboard?.summary.criticalOpenNcrCount ?? 0)} از کل{' '}
-                {toPersianDigits(dashboard?.summary.totalNcrCount ?? 0)}
-              </div>
-            </div>
-
-            <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] p-3.5 space-y-1">
-              <div className="text-xs text-[var(--fiori-text-secondary)]">
-                موجودی قفل‌شده در انبار (غیرقابل مصرف)
-              </div>
-              <div className="text-xl font-bold text-[var(--fiori-text-primary)] font-mono">
-                {formatNumber(
+          {/* KPI Strip */}
+          <FioriKpiStrip
+            columns={4}
+            loading={loading && !dashboard}
+            items={[
+              {
+                id: 'qm-total-insp',
+                label: 'کل بازرسی‌های ثبت‌شده',
+                value: toPersianDigits(dashboard?.summary.totalInspections ?? 0),
+                unit: 'پرونده',
+                tone: 'brand',
+                icon: <ClipboardCheck className="w-4 h-4" />,
+                subtext: `تکمیل‌شده: ${toPersianDigits(dashboard?.summary.completedInspections ?? 0)} | در انتظار: ${toPersianDigits(dashboard?.summary.pendingInspections ?? 0)}`,
+                onClick: () => setActiveTab('INSPECTIONS'),
+                title: 'مشاهده فهرست برگه‌های بازرسی',
+              },
+              {
+                id: 'qm-rejection-rate',
+                label: 'نرخ رد کیفی کل',
+                value: formatRate(dashboard?.summary.overallRejectionRatePercent),
+                tone:
+                  (dashboard?.summary.overallRejectionRatePercent ?? 0) > 5
+                    ? 'negative'
+                    : (dashboard?.summary.overallRejectionRatePercent ?? 0) > 0
+                    ? 'critical'
+                    : 'positive',
+                icon: <ShieldAlert className="w-4 h-4" />,
+                subtext: `قبولی ورودی: ${formatRate(dashboard?.summary.incomingAcceptanceRatePercent)} | نهایی: ${formatRate(dashboard?.summary.finalPassRatePercent)}`,
+              },
+              {
+                id: 'qm-open-ncr',
+                label: 'عدم انطباق‌های باز (NCR)',
+                value: toPersianDigits(dashboard?.summary.openNcrCount ?? 0),
+                unit: 'مورد',
+                tone:
+                  (dashboard?.summary.criticalOpenNcrCount ?? 0) > 0
+                    ? 'negative'
+                    : (dashboard?.summary.openNcrCount ?? 0) > 0
+                    ? 'critical'
+                    : 'positive',
+                icon: <AlertTriangle className="w-4 h-4" />,
+                subtext: `بحرانی باز: ${toPersianDigits(dashboard?.summary.criticalOpenNcrCount ?? 0)} از کل ${toPersianDigits(dashboard?.summary.totalNcrCount ?? 0)}`,
+                onClick: () => setActiveTab('NCR'),
+                title: 'مشاهده فهرست گزارش‌های NCR',
+              },
+              {
+                id: 'qm-locked-stock',
+                label: 'موجودی قفل‌شده در انبار',
+                value: formatNumber(
                   (dashboard?.summary.quarantinedStockQty ?? 0) +
                     (dashboard?.summary.blockedStockQty ?? 0)
-                )}
-              </div>
-              <div className="text-[11px] text-[var(--fiori-text-secondary)]">
-                قرنطینه QI: {formatNumber(dashboard?.summary.quarantinedStockQty ?? 0)} | مسدود:{' '}
-                {formatNumber(dashboard?.summary.blockedStockQty ?? 0)} | دوباره‌کاری فعال:{' '}
-                {toPersianDigits(dashboard?.summary.activeReworkOrdersCount ?? 0)}
-              </div>
-            </div>
-          </div>
+                ),
+                tone:
+                  (dashboard?.summary.quarantinedStockQty ?? 0) +
+                    (dashboard?.summary.blockedStockQty ?? 0) >
+                  0
+                    ? 'critical'
+                    : 'neutral',
+                icon: <Lock className="w-4 h-4" />,
+                subtext: `قرنطینه QI: ${formatNumber(dashboard?.summary.quarantinedStockQty ?? 0)} | مسدود: ${formatNumber(dashboard?.summary.blockedStockQty ?? 0)} | دوباره‌کاری: ${toPersianDigits(dashboard?.summary.activeReworkOrdersCount ?? 0)}`,
+                onClick: () => setActiveTab('UD_AND_HISTORY'),
+                title: 'رفتن به میزکار تعیین تکلیف و ردیابی کیفی',
+              },
+            ]}
+          />
 
           {/* Stage Performance & Defect Pareto */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1824,54 +1924,49 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
       {/* ================================================================= */}
       {activeTab === 'INSPECTIONS' && (
         <div className="space-y-3">
-          <FioriToolbar
-            variant="page"
-            startContent={
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <select
-                  value={inspTypeFilter}
-                  onChange={e => setInspTypeFilter(e.target.value)}
-                  className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1.5 text-xs bg-white text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-                >
-                  <option value="ALL">همه انواع بازرسی</option>
-                  <option value="INCOMING_MATERIAL">بازرسی ورودی (IQC)</option>
-                  <option value="IN_PROCESS">بازرسی حین فرآیند (IPQC)</option>
-                  <option value="FINAL_PRODUCT">بازرسی محصول نهایی (FQC)</option>
-                </select>
+          <div className="sap-card p-3">
+            <FioriFilterBar
+              searchValue={inspSearch}
+              onSearchChange={setInspSearch}
+              searchPlaceholder="جستجو شماره بازرسی، قطعه، بچ، کلاف، MO..."
+              searchAriaLabel="جستجو در برگه‌های بازرسی"
+              hasActiveFilters={hasInspFilters}
+              onReset={() => {
+                setInspTypeFilter('ALL');
+                setInspDecisionFilter('ALL');
+                setInspSearch('');
+              }}
+              extraControls={
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                  <select
+                    aria-label="فیلتر نوع بازرسی"
+                    value={inspTypeFilter}
+                    onChange={e => setInspTypeFilter(e.target.value)}
+                    className="fiori-input w-full sm:w-auto"
+                  >
+                    <option value="ALL">همه انواع بازرسی</option>
+                    <option value="INCOMING_MATERIAL">بازرسی ورودی (IQC)</option>
+                    <option value="IN_PROCESS">بازرسی حین فرآیند (IPQC)</option>
+                    <option value="FINAL_PRODUCT">بازرسی محصول نهایی (FQC)</option>
+                  </select>
 
-                <select
-                  value={inspDecisionFilter}
-                  onChange={e => setInspDecisionFilter(e.target.value)}
-                  className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1.5 text-xs bg-white text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-                >
-                  <option value="ALL">همه تصمیم‌ها</option>
-                  <option value="PENDING">در انتظار تصمیم</option>
-                  <option value="ACCEPTED">تایید و ترخیص</option>
-                  <option value="ACCEPTED_WITH_CONCESSION">تایید ارفاقی</option>
-                  <option value="QUARANTINED">قرنطینه</option>
-                  <option value="REJECTED">رد کیفی</option>
-                </select>
-
-                <input
-                  type="text"
-                  value={inspSearch}
-                  onChange={e => setInspSearch(e.target.value)}
-                  placeholder="جستجو شماره بازرسی، بچ، کلاف، MO..."
-                  className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-xs bg-white text-[var(--fiori-text-primary)] w-56 focus:outline-none focus:border-[var(--fiori-border-focus)]"
-                />
-              </div>
-            }
-            endContent={
-              <button
-                type="button"
-                onClick={() => setShowNewInspectionForm(true)}
-                className="sap-btn-emphasized px-3.5 py-1.5 text-xs font-semibold cursor-pointer flex items-center gap-1.5"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>ثبت برگه بازرسی جدید</span>
-              </button>
-            }
-          />
+                  <select
+                    aria-label="فیلتر تصمیم بازرسی"
+                    value={inspDecisionFilter}
+                    onChange={e => setInspDecisionFilter(e.target.value)}
+                    className="fiori-input w-full sm:w-auto"
+                  >
+                    <option value="ALL">همه تصمیم‌ها</option>
+                    <option value="PENDING">در انتظار تصمیم</option>
+                    <option value="ACCEPTED">تایید و ترخیص</option>
+                    <option value="ACCEPTED_WITH_CONCESSION">تایید ارفاقی</option>
+                    <option value="QUARANTINED">قرنطینه</option>
+                    <option value="REJECTED">رد کیفی</option>
+                  </select>
+                </div>
+              }
+            />
+          </div>
 
           {/* Inspections Table */}
           <FioriDataTable
@@ -1885,6 +1980,16 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 title="فهرست برگه‌های بازرسی کیفی (IQC / IPQC / FQC)"
                 count={filteredInspections.length}
                 countLabel="برگه بازرسی"
+                endContent={
+                  <button
+                    type="button"
+                    onClick={() => setShowNewInspectionForm(true)}
+                    className="sap-btn-emphasized px-3.5 py-1.5 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>ثبت برگه بازرسی جدید</span>
+                  </button>
+                }
               />
             }
             emptyState={
@@ -1914,46 +2019,49 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
       {/* ================================================================= */}
       {activeTab === 'NCR' && (
         <div className="space-y-3">
-          <FioriToolbar
-            variant="page"
-            startContent={
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <select
-                  value={ncrStatusFilter}
-                  onChange={e => setNcrStatusFilter(e.target.value)}
-                  className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1.5 text-xs bg-white text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-                >
-                  <option value="ALL">همه وضعیت‌های NCR</option>
-                  <option value="ACTIVE">فقط NCRهای باز / فعال</option>
-                  <option value="OPEN">باز (بدون مهار)</option>
-                  <option value="CONTAINED">مهار شده</option>
-                  <option value="IN_REWORK">در حال دوباره‌کاری</option>
-                  <option value="CLOSED">بسته شده</option>
-                </select>
+          <div className="sap-card p-3">
+            <FioriFilterBar
+              searchValue={ncrSearch}
+              onSearchChange={setNcrSearch}
+              searchPlaceholder="جستجو شماره NCR، قطعه، کد عیب، بچ، کلاف یا MO..."
+              searchAriaLabel="جستجو در گزارش‌های عدم انطباق"
+              hasActiveFilters={hasNcrFilters}
+              onReset={() => {
+                setNcrStatusFilter('ALL');
+                setNcrSeverityFilter('ALL');
+                setNcrSearch('');
+              }}
+              extraControls={
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                  <select
+                    aria-label="فیلتر وضعیت عدم انطباق"
+                    value={ncrStatusFilter}
+                    onChange={e => setNcrStatusFilter(e.target.value)}
+                    className="fiori-input w-full sm:w-auto"
+                  >
+                    <option value="ALL">همه وضعیت‌های NCR</option>
+                    <option value="ACTIVE">فقط NCRهای باز / فعال</option>
+                    <option value="OPEN">باز (بدون مهار)</option>
+                    <option value="CONTAINED">مهار شده</option>
+                    <option value="IN_REWORK">در حال دوباره‌کاری</option>
+                    <option value="CLOSED">بسته شده</option>
+                  </select>
 
-                <select
-                  value={ncrSeverityFilter}
-                  onChange={e => setNcrSeverityFilter(e.target.value)}
-                  className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1.5 text-xs bg-white text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-                >
-                  <option value="ALL">همه سطوح شدت</option>
-                  <option value="CRITICAL">بحرانی (Critical)</option>
-                  <option value="MAJOR">عمده (Major)</option>
-                  <option value="MINOR">جزئی (Minor)</option>
-                </select>
-              </div>
-            }
-            endContent={
-              <button
-                type="button"
-                onClick={() => setShowNewNcrForm(true)}
-                className="px-3.5 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-semibold bg-[var(--fiori-negative)] text-white hover:opacity-90 cursor-pointer flex items-center gap-1.5"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>ثبت عدم انطباق جدید (NCR)</span>
-              </button>
-            }
-          />
+                  <select
+                    aria-label="فیلتر شدت عدم انطباق"
+                    value={ncrSeverityFilter}
+                    onChange={e => setNcrSeverityFilter(e.target.value)}
+                    className="fiori-input w-full sm:w-auto"
+                  >
+                    <option value="ALL">همه سطوح شدت</option>
+                    <option value="CRITICAL">بحرانی (Critical)</option>
+                    <option value="MAJOR">عمده (Major)</option>
+                    <option value="MINOR">جزئی (Minor)</option>
+                  </select>
+                </div>
+              }
+            />
+          </div>
 
           {/* NCR Table */}
           <FioriDataTable
@@ -1967,6 +2075,16 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 title="فهرست گزارش‌های عدم انطباق (NCR)"
                 count={filteredNcrs.length}
                 countLabel="گزارش NCR"
+                endContent={
+                  <button
+                    type="button"
+                    onClick={() => setShowNewNcrForm(true)}
+                    className="fiori-btn-danger px-3.5 py-1.5 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>ثبت عدم انطباق جدید (NCR)</span>
+                  </button>
+                }
               />
             }
             emptyState={
@@ -1981,6 +2099,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                     ? () => {
                         setNcrStatusFilter('ALL');
                         setNcrSeverityFilter('ALL');
+                        setNcrSearch('');
                       }
                     : undefined
                 }
@@ -2039,43 +2158,89 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               startContent={<Search className="w-4 h-4 text-[var(--fiori-brand)]" />}
             />
 
-            <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 text-xs">
-              <input
-                type="text"
-                value={historyLot}
-                onChange={e => setHistoryLot(e.target.value)}
-                placeholder="شماره بچ / لات (Lot)"
-                className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 font-mono bg-white text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-              />
-              <input
-                type="text"
-                value={historyCoil}
-                onChange={e => setHistoryCoil(e.target.value)}
-                placeholder="شماره کلاف (Coil ID)"
-                className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 font-mono bg-white text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-              />
-              <input
-                type="text"
-                value={historyMo}
-                onChange={e => setHistoryMo(e.target.value)}
-                placeholder="شماره دستور کار (MO)"
-                className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 font-mono bg-white text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-              />
-              <input
-                type="text"
-                value={historyPartCode}
-                onChange={e => setHistoryPartCode(e.target.value)}
-                placeholder="کد قطعه (Part Code)"
-                className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 font-mono bg-white text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-              />
-              <button
-                type="button"
-                disabled={historyLoading}
-                onClick={() => loadHistory()}
-                className="sap-btn-emphasized px-4 py-2 text-xs font-semibold cursor-pointer"
-              >
-                {historyLoading ? 'در حال جستجو...' : 'جستجوی تاریخچه کیفی'}
-              </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs items-end">
+              <div className="space-y-1">
+                <label htmlFor="qm-hist-lot" className="text-[11px] font-medium text-[var(--fiori-text-secondary)]">
+                  شماره بچ / لات (Lot)
+                </label>
+                <input
+                  id="qm-hist-lot"
+                  type="text"
+                  dir="ltr"
+                  value={historyLot}
+                  onChange={e => setHistoryLot(e.target.value)}
+                  placeholder="LOT-..."
+                  className="fiori-input w-full font-mono text-left"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="qm-hist-coil" className="text-[11px] font-medium text-[var(--fiori-text-secondary)]">
+                  شماره کلاف (Coil ID)
+                </label>
+                <input
+                  id="qm-hist-coil"
+                  type="text"
+                  dir="ltr"
+                  value={historyCoil}
+                  onChange={e => setHistoryCoil(e.target.value)}
+                  placeholder="COIL-..."
+                  className="fiori-input w-full font-mono text-left"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="qm-hist-mo" className="text-[11px] font-medium text-[var(--fiori-text-secondary)]">
+                  شماره دستور کار (MO)
+                </label>
+                <input
+                  id="qm-hist-mo"
+                  type="text"
+                  dir="ltr"
+                  value={historyMo}
+                  onChange={e => setHistoryMo(e.target.value)}
+                  placeholder="MO-..."
+                  className="fiori-input w-full font-mono text-left"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="qm-hist-part" className="text-[11px] font-medium text-[var(--fiori-text-secondary)]">
+                  کد قطعه (Part Code)
+                </label>
+                <input
+                  id="qm-hist-part"
+                  type="text"
+                  dir="ltr"
+                  value={historyPartCode}
+                  onChange={e => setHistoryPartCode(e.target.value)}
+                  placeholder="PART-..."
+                  className="fiori-input w-full font-mono text-left"
+                />
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={historyLoading}
+                  onClick={() => loadHistory()}
+                  className="sap-btn-emphasized flex-1 px-3 py-1.5 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  {historyLoading ? 'در حال جستجو...' : 'جستجوی تاریخچه'}
+                </button>
+                {(historyLot || historyCoil || historyMo || historyPartCode || historyData) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHistoryLot('');
+                      setHistoryCoil('');
+                      setHistoryMo('');
+                      setHistoryPartCode('');
+                      setHistoryData(null);
+                    }}
+                    title="پاک‌کردن فیلتر ردیابی"
+                    className="sap-btn-standard px-2.5 py-1.5 text-xs cursor-pointer"
+                  >
+                    <FilterX className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
 
             {historyData && (
@@ -2219,9 +2384,9 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 />
               ) : (
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between border-b border-[var(--fiori-border-subtle)] pb-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[var(--fiori-border-subtle)] pb-3">
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <h3 className="text-base font-bold text-[var(--fiori-text-primary)] font-mono fiori-ltr-code">
                           {selectedPart.code}
                         </h3>
@@ -2229,13 +2394,14 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                           tone={selectedPart.hasHeldStock ? 'critical' : 'positive'}
                           label={selectedPart.hasHeldStock ? 'قرنطینه / مسدود کیفی' : 'موجودی آزاد'}
                           size="md"
+                          icon
                         />
                       </div>
                       <p className="text-xs text-[var(--fiori-text-secondary)] mt-1 font-medium">
                         {selectedPart.name}
                       </p>
                     </div>
-                    <div className="text-left font-mono tabular-nums">
+                    <div className="sm:text-left font-mono tabular-nums">
                       <div className="text-xs text-[var(--fiori-text-secondary)]">
                         مقدار قابل تصمیم‌گیری:
                       </div>
@@ -2294,7 +2460,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                       onChange={e => setInspectionNotes(e.target.value)}
                       rows={2}
                       placeholder="یادداشت و نظریه بازرس کنترل کیفیت..."
-                      className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
+                      className="fiori-input w-full"
                     />
                   </div>
 
@@ -2302,12 +2468,12 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                     <div className="text-xs text-[var(--fiori-text-secondary)]">
                       صدور سند UD به صورت تراکنشی و یکتا سند حرکت انبار (۳۲۱ / ۳۲۲ / ۳۴۴) را ثبت می‌کند.
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         disabled={loading}
                         onClick={() => handleUsageDecision('BLOCK_SCRAP')}
-                        className="px-3.5 py-1.5 text-xs font-semibold text-[var(--fiori-negative)] bg-[var(--fiori-negative-bg)] hover:opacity-90 border border-[var(--fiori-negative-border)] rounded-[var(--fiori-radius-sm)] cursor-pointer flex items-center gap-1.5"
+                        className="fiori-btn-danger-outline px-3.5 py-1.5 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap"
                       >
                         <Lock className="w-3.5 h-3.5" />
                         <span>
@@ -2321,7 +2487,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                         type="button"
                         disabled={loading || !selectedPart.hasHeldStock || !cmmPassed || !visualPassed}
                         onClick={() => handleUsageDecision('RELEASE_AVAILABLE')}
-                        className="sap-btn-emphasized px-4 py-1.5 text-xs font-semibold cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                        className="sap-btn-emphasized px-4 py-1.5 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
                       >
                         <Unlock className="w-3.5 h-3.5" />
                         <span>تایید و ترخیص به آزاد (کد ۳۲۱)</span>
@@ -2381,7 +2547,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               <select
                 value={newInspType}
                 onChange={e => setNewInspType(e.target.value as QualityInspectionType)}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
               >
                 <option value="INCOMING_MATERIAL">بازرسی ورودی مواد و کلاف (IQC)</option>
                 <option value="IN_PROCESS">بازرسی حین فرآیند تولید (IPQC)</option>
@@ -2396,7 +2562,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               <select
                 value={newInspPartId}
                 onChange={e => setNewInspPartId(e.target.value)}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
               >
                 {parts.map(p => (
                   <option key={p.id} value={p.id}>
@@ -2416,7 +2582,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 step="any"
                 value={newInspQty}
                 onChange={e => setNewInspQty(e.target.value)}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                className="fiori-input w-full font-mono text-left"
                 required
               />
             </div>
@@ -2439,7 +2605,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                         setNewInspQty(String(c.remainingWeightKg));
                       }
                     }}
-                    className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                    className="fiori-input w-full"
                   >
                     <option value="">-- انتخاب کلاف --</option>
                     {coils.map(c => (
@@ -2458,7 +2624,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                     value={newInspSupplier}
                     onChange={e => setNewInspSupplier(e.target.value)}
                     placeholder="مثلاً: ساپکو / فولاد مبارکه"
-                    className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                    className="fiori-input w-full"
                   />
                 </div>
               </>
@@ -2478,7 +2644,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                       const mo = manufacturingOrders.find(m => m.id === e.target.value);
                       if (mo?.partId) setNewInspPartId(mo.partId);
                     }}
-                    className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                    className="fiori-input w-full"
                   >
                     <option value="">-- انتخاب دستور ساخت --</option>
                     {manufacturingOrders.map(mo => (
@@ -2496,7 +2662,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   <select
                     value={newInspOpCode}
                     onChange={e => setNewInspOpCode(e.target.value)}
-                    className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                    className="fiori-input w-full"
                   >
                     <option value="">-- کل دستور کار / انتخاب عملیات --</option>
                     {(selectedMoForNewInsp?.operations || []).map((op, idx) => {
@@ -2527,7 +2693,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                     if (bal.lotNumber) setNewInspLotNumber(bal.lotNumber);
                   }
                 }}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
               >
                 <option value="">-- تطبیق خودکار با انبار --</option>
                 {balances
@@ -2551,7 +2717,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 value={newInspLotNumber}
                 onChange={e => setNewInspLotNumber(e.target.value)}
                 placeholder="LOT-..."
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                className="fiori-input w-full font-mono text-left"
               />
             </div>
 
@@ -2562,7 +2728,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               <select
                 value={newInspImmediateDecision}
                 onChange={e => setNewInspImmediateDecision(e.target.value as QualityDecision | '')}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
               >
                 <option value="">ثبت در وضعیت «در انتظار تصمیم»</option>
                 <option value="ACCEPTED">تایید و ترخیص فوری (۳۲۱)</option>
@@ -2579,7 +2745,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 <select
                   value={newInspDefectCode}
                   onChange={e => setNewInspDefectCode(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 >
                   {defectOptions.map(d => (
                     <option key={d.code} value={d.code}>
@@ -2646,7 +2812,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               value={newInspNotes}
               onChange={e => setNewInspNotes(e.target.value)}
               placeholder="یادداشت بازرس..."
-              className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-xs w-64 bg-white"
+              className="fiori-input w-full sm:w-64"
             />
           </div>
         </form>
@@ -2715,7 +2881,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                       setDecideRejectedQty(String(decidingInspection.inspectedQty));
                     }
                   }}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 >
                   <option value="ACCEPTED">تایید و ترخیص (۳۲۱)</option>
                   <option value="ACCEPTED_WITH_CONCESSION">تایید ارفاقی (۳۲۱)</option>
@@ -2732,7 +2898,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   step="any"
                   value={decideAcceptedQty}
                   onChange={e => setDecideAcceptedQty(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                  className="fiori-input w-full font-mono text-left"
                 />
               </div>
 
@@ -2744,7 +2910,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   step="any"
                   value={decideReworkQty}
                   onChange={e => setDecideReworkQty(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                  className="fiori-input w-full font-mono text-left"
                 />
               </div>
 
@@ -2756,7 +2922,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   step="any"
                   value={decideRejectedQty}
                   onChange={e => setDecideRejectedQty(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                  className="fiori-input w-full font-mono text-left"
                 />
               </div>
 
@@ -2765,7 +2931,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 <select
                   value={decideDefectCode}
                   onChange={e => setDecideDefectCode(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 >
                   {defectOptions.map(d => (
                     <option key={d.code} value={d.code}>
@@ -2780,7 +2946,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 <select
                   value={decideSeverity}
                   onChange={e => setDecideSeverity(e.target.value as NonconformanceSeverity)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 >
                   <option value="MINOR">جزئی</option>
                   <option value="MAJOR">عمده</option>
@@ -2795,7 +2961,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   value={decideNotes}
                   onChange={e => setDecideNotes(e.target.value)}
                   placeholder="علت تایید، قرنطینه یا رد کیفی..."
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 />
               </div>
             </div>
@@ -2825,7 +2991,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               type="submit"
               form="new-ncr-form"
               disabled={loading}
-              className="px-4 py-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-negative)] text-white text-xs font-semibold hover:opacity-90 cursor-pointer"
+              className="fiori-btn-danger px-4 py-1.5 text-xs font-semibold cursor-pointer"
             >
               ثبت گزارش عدم انطباق
             </button>
@@ -2845,7 +3011,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               <select
                 value={newNcrSource}
                 onChange={e => setNewNcrSource(e.target.value as NcrSourceType)}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
               >
                 <option value="INCOMING_MATERIAL">ورودی انبار / کلاف</option>
                 <option value="IN_PROCESS">حین فرآیند تولید</option>
@@ -2860,7 +3026,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               <select
                 value={newNcrPartId}
                 onChange={e => setNewNcrPartId(e.target.value)}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
               >
                 {parts.map(p => (
                   <option key={p.id} value={p.id}>
@@ -2875,7 +3041,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               <select
                 value={newNcrDefectCode}
                 onChange={e => setNewNcrDefectCode(e.target.value)}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
               >
                 {defectOptions.map(d => (
                   <option key={d.code} value={d.code}>
@@ -2890,7 +3056,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               <select
                 value={newNcrSeverity}
                 onChange={e => setNewNcrSeverity(e.target.value as NonconformanceSeverity)}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
               >
                 <option value="MINOR">جزئی (Minor)</option>
                 <option value="MAJOR">عمده (Major)</option>
@@ -2906,7 +3072,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 step="any"
                 value={newNcrQty}
                 onChange={e => setNewNcrQty(e.target.value)}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                className="fiori-input w-full font-mono text-left"
                 required
               />
             </div>
@@ -2920,7 +3086,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   const bal = balances.find(b => b.id === e.target.value);
                   if (bal?.lotNumber) setNewNcrLotNumber(bal.lotNumber);
                 }}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
               >
                 <option value="">-- تطبیق خودکار --</option>
                 {balances
@@ -2942,7 +3108,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 value={newNcrLotNumber}
                 onChange={e => setNewNcrLotNumber(e.target.value)}
                 placeholder="LOT-... یا COIL-..."
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                className="fiori-input w-full font-mono text-left"
               />
             </div>
 
@@ -2953,7 +3119,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 value={newNcrMoNumber}
                 onChange={e => setNewNcrMoNumber(e.target.value)}
                 placeholder="MO-..."
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                className="fiori-input w-full font-mono text-left"
               />
             </div>
 
@@ -2964,7 +3130,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 value={newNcrDescription}
                 onChange={e => setNewNcrDescription(e.target.value)}
                 placeholder="توضیح دقیق عیب مشاهده‌شده..."
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                className="fiori-input w-full"
                 required
               />
             </div>
@@ -2986,7 +3152,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 type="text"
                 value={newNcrContainmentAction}
                 onChange={e => setNewNcrContainmentAction(e.target.value)}
-                className="border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1 text-xs w-64 bg-white"
+                className="fiori-input w-full sm:w-64"
                 placeholder="شرح اقدام مهار فوری..."
               />
             )}
@@ -3047,7 +3213,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   onChange={e =>
                     setContainHoldType(e.target.value as 'BLOCKED' | 'QUALITY_INSPECTION')
                   }
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 >
                   <option value="BLOCKED">مسدود کامل (کد ۳۴۴ — غیرقابل مصرف)</option>
                   <option value="QUALITY_INSPECTION">قرنطینه بازرسی (کد ۳۲۲)</option>
@@ -3059,7 +3225,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   type="text"
                   value={containActionText}
                   onChange={e => setContainActionText(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                   required
                 />
               </div>
@@ -3119,7 +3285,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                 <select
                   value={dispAction}
                   onChange={e => setDispAction(e.target.value as NcrDispositionAction)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 >
                   <option value="REWORK">دوباره‌کاری (ایجاد دستور Rework)</option>
                   <option value="SCRAP">ضایعات و کسر از موجودی (انبار ضایعات)</option>
@@ -3136,7 +3302,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   value={dispRootCause}
                   onChange={e => setDispRootCause(e.target.value)}
                   placeholder="تحلیل علت بروز عیب..."
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 />
               </div>
 
@@ -3147,7 +3313,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   value={dispCorrective}
                   onChange={e => setDispCorrective(e.target.value)}
                   placeholder="اقدام پیشگیرانه برای جلوگیری از تکرار..."
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 />
               </div>
 
@@ -3158,7 +3324,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                     type="text"
                     value={dispReworkInstructions}
                     onChange={e => setDispReworkInstructions(e.target.value)}
-                    className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                    className="fiori-input w-full"
                     required
                   />
                 </div>
@@ -3174,7 +3340,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                       step="any"
                       value={dispSortedGoodQty}
                       onChange={e => setDispSortedGoodQty(e.target.value)}
-                      className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                      className="fiori-input w-full font-mono text-left"
                     />
                   </div>
                   <div className="space-y-1">
@@ -3185,7 +3351,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                       step="any"
                       value={dispSortedDefectQty}
                       onChange={e => setDispSortedDefectQty(e.target.value)}
-                      className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                      className="fiori-input w-full font-mono text-left"
                     />
                   </div>
                 </>
@@ -3198,7 +3364,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   value={dispNotes}
                   onChange={e => setDispNotes(e.target.value)}
                   placeholder="توضیحات تکمیلی..."
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 />
               </div>
             </div>
@@ -3262,7 +3428,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   step="any"
                   value={reworkGoodQty}
                   onChange={e => setReworkGoodQty(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                  className="fiori-input w-full font-mono text-left"
                 />
               </div>
               <div className="space-y-1">
@@ -3275,7 +3441,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   step="any"
                   value={reworkScrapQty}
                   onChange={e => setReworkScrapQty(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white font-mono"
+                  className="fiori-input w-full font-mono text-left"
                 />
               </div>
               <div className="md:col-span-2 space-y-1">
@@ -3285,7 +3451,7 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
                   value={reworkNotes}
                   onChange={e => setReworkNotes(e.target.value)}
                   placeholder="گزارش بازرسی مجدد پس از اصلاح..."
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] p-2 bg-white"
+                  className="fiori-input w-full"
                 />
               </div>
             </div>

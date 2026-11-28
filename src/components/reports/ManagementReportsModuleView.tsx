@@ -5,6 +5,7 @@ import {
   Search,
   Printer,
   Filter,
+  X,
 } from 'lucide-react';
 import {
   ReportFilterParams,
@@ -119,6 +120,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
   const [reportMeta, setReportMeta] = useState<ReportMeta | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [tableSearchQuery, setTableSearchQuery] = useState<string>(route.docQuery || '');
+  const [quickPeriod, setQuickPeriod] = useState<'TODAY' | 'WEEK' | 'MONTH' | '3MONTH' | 'ALL' | null>(null);
 
   useEffect(() => {
     if (initialReportType && initialReportType !== activeReport) {
@@ -637,6 +639,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
   );
 
   const applyQuickPeriod = (period: 'TODAY' | 'WEEK' | 'MONTH' | '3MONTH' | 'ALL') => {
+    setQuickPeriod(period);
     const now = new Date();
     const todayStr = now.toISOString().slice(0, 10);
     if (period === 'ALL') {
@@ -720,16 +723,28 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
       count={reportMeta?.totalRecordsCount}
       countLabel="سطر"
       endContent={
-        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--fiori-text-secondary)]">
-          <div className="relative">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--fiori-text-secondary)] w-full sm:w-auto">
+          <div className="relative flex-1 sm:flex-initial min-w-[180px]">
             <Search className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={tableSearchQuery}
               onChange={e => setTableSearchQuery(e.target.value)}
               placeholder="فیلتر سریع در سطرهای جدول..."
-              className="fiori-input pr-8 pl-2.5 py-1 text-[11px] w-48 sm:w-56"
+              aria-label="فیلتر سریع در سطرهای جدول"
+              className="fiori-input pr-8 pl-7 py-1 text-[11px] w-full sm:w-56"
             />
+            {tableSearchQuery && (
+              <button
+                type="button"
+                onClick={() => setTableSearchQuery('')}
+                aria-label="پاک‌کردن جستجوی جدول"
+                title="پاک‌کردن جستجو"
+                className="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
           <FioriObjectStatus tone="positive" variant="dot" label="مقادیر قطعی" />
           <FioriObjectStatus tone="critical" variant="dot" label="مقادیر تخمینی" />
@@ -794,16 +809,17 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
 
         {/* Unified Report & Module Selector Bar */}
         <div className="pt-2.5 border-t border-[var(--fiori-border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs no-print">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center gap-2 fiori-input px-2.5 py-1 bg-[var(--fiori-bg-subtle)]">
+          <div className="w-full lg:w-auto flex flex-wrap items-center gap-2 min-w-0">
+            <div className="w-full sm:w-auto max-w-full flex items-center gap-2 fiori-input px-2.5 py-1 bg-[var(--fiori-bg-subtle)]">
               <Filter className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0" />
-              <span className="text-[var(--fiori-text-secondary)] font-medium whitespace-nowrap">
+              <span className="text-[var(--fiori-text-secondary)] font-medium whitespace-nowrap shrink-0">
                 انتخاب گزارش / ماژول:
               </span>
               <select
                 value={activeReport}
                 onChange={e => handleSelectReport(e.target.value as ReportTypeKey)}
-                className="bg-transparent font-semibold text-[var(--fiori-text-primary)] focus:outline-none cursor-pointer max-w-xs sm:max-w-md truncate"
+                aria-label="انتخاب گزارش یا ماژول"
+                className="min-w-0 flex-1 bg-transparent font-semibold text-[var(--fiori-text-primary)] focus:outline-none cursor-pointer sm:max-w-xs md:max-w-md truncate"
               >
                 {filteredReports.map(r => (
                   <option key={r.id} value={r.id}>
@@ -825,7 +841,8 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
                   handleSelectReport(firstInCat.id);
                 }
               }}
-              className="fiori-input px-2.5 py-1 text-xs font-medium cursor-pointer"
+              aria-label="فیلتر دسته‌بندی گزارش"
+              className="fiori-input px-2.5 py-1 text-xs font-medium cursor-pointer w-full sm:w-auto"
             >
               {categories.map(cat => (
                 <option key={cat.id} value={cat.id}>
@@ -834,7 +851,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
               ))}
             </select>
 
-            <div className="flex items-center gap-1 overflow-x-auto">
+            <div className="w-full sm:w-auto max-w-full flex items-center gap-1 overflow-x-auto pb-0.5">
               {[
                 { id: 'custom_builder', label: '★ گزارش‌ساز پویا و سفارشی' },
                 { id: 'comprehensive_production', label: 'گزارش جامع OEE و توقفات' },
@@ -852,7 +869,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
                     setSelectedCategory('ALL');
                     handleSelectReport(item.id as ReportTypeKey);
                   }}
-                  className={`px-2 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer border ${
+                  className={`px-2 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer border shrink-0 ${
                     activeReport === item.id
                       ? 'bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] border-[var(--fiori-brand)] font-semibold'
                       : 'bg-[var(--fiori-bg-surface)] hover:bg-[var(--fiori-bg-hover)] text-[var(--fiori-text-secondary)] border-[var(--fiori-border-default)]'
@@ -865,7 +882,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
           </div>
 
           {!isStandaloneModule && (
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {[
                 { id: 'TODAY', label: 'امروز' },
                 { id: 'WEEK', label: '۷ روز' },
@@ -876,7 +893,11 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
                   key={p.id}
                   type="button"
                   onClick={() => applyQuickPeriod(p.id as 'TODAY' | 'WEEK' | 'MONTH' | 'ALL')}
-                  className="px-2 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-brand-bg)] hover:text-[var(--fiori-brand)] text-[var(--fiori-text-primary)] text-[11px] transition-colors cursor-pointer"
+                  className={`px-2 py-1 rounded-[var(--fiori-radius-sm)] border text-[11px] transition-colors cursor-pointer ${
+                    quickPeriod === p.id
+                      ? 'bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] border-[var(--fiori-brand)] font-semibold'
+                      : 'border-[var(--fiori-border-default)] bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-brand-bg)] hover:text-[var(--fiori-brand)] text-[var(--fiori-text-primary)]'
+                  }`}
                 >
                   {p.label}
                 </button>
@@ -902,7 +923,10 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
           parts={parts}
           machines={machines}
           filters={filters}
-          onFilterChange={setFilters}
+          onFilterChange={next => {
+            setQuickPeriod(null);
+            setFilters(next);
+          }}
           onExportCsv={handleExportCsv}
           isExporting={loading}
         />

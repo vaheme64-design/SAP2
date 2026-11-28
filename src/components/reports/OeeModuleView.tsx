@@ -32,6 +32,7 @@ import type {
   OeeDowntimeCategory,
 } from '../../types/oeeAndConsumables';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
+import { formatToJalali } from '../../utils/jalali';
 import { ReportModuleSkeleton } from '../common/Skeleton';
 import { useErpRouter } from '../../context/RouterContext';
 import {
@@ -40,6 +41,7 @@ import {
   FioriToolbar,
   FioriObjectStatus,
   FioriMessageStrip,
+  FioriDialog,
   type FioriTableColumn,
   type FioriStatusTone,
 } from '../fiori/ui';
@@ -119,6 +121,22 @@ const CYCLE_SOURCE_LABELS: Record<string, string> = {
   MISSING: 'ثبت نشده (ناموجود)',
 };
 
+const MACHINE_STATUS_FA: Record<string, string> = {
+  ACTIVE: 'فعال',
+  MAINTENANCE: 'در حال تعمیر / PM',
+  IDLE: 'آماده‌بکار',
+  DOWN: 'متوقف / خراب',
+  RETIRED: 'از رده خارج',
+};
+
+const ASSIGNMENT_STATUS_FA: Record<string, string> = {
+  PLANNED: 'برنامه‌ریزی‌شده',
+  SCHEDULED: 'زمان‌بندی‌شده',
+  IN_PROGRESS: 'در حال اجرا',
+  COMPLETED: 'تکمیل‌شده',
+  CANCELLED: 'لغوشده',
+};
+
 function formatPercentOrNull(value: number | null | undefined): string {
   if (value === null || value === undefined || Number.isNaN(value)) {
     return 'ناموجود';
@@ -142,6 +160,14 @@ function getOeeValueColor(value: number | null): string {
   if (value >= 70) return 'text-[var(--fiori-brand)]';
   if (value >= 55) return 'text-[var(--fiori-critical)]';
   return 'text-[var(--fiori-negative)]';
+}
+
+function getOeeBarColor(value: number | null): string {
+  if (value === null) return 'bg-[var(--fiori-border-default)]';
+  if (value >= 85) return 'bg-[var(--fiori-positive)]';
+  if (value >= 70) return 'bg-[var(--fiori-brand)]';
+  if (value >= 55) return 'bg-[var(--fiori-critical)]';
+  return 'bg-[var(--fiori-negative)]';
 }
 
 export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
@@ -306,8 +332,8 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
             <div>
               <FioriObjectStatus tone={rowDq.tone} label={rowDq.labelFa} icon />
               {m.missingInputs.length > 0 && (
-                <div className="text-[10px] text-[var(--fiori-critical)] mt-1">
-                  مفقود: {m.missingInputs.join('، ')}
+                <div className="text-[10px] text-[var(--fiori-critical)] mt-1 leading-relaxed">
+                  مفقود: {m.missingInputs.map(mi => MISSING_INPUT_LABELS_FA[mi] || mi).join('، ')}
                 </div>
               )}
             </div>
@@ -439,11 +465,9 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
         hideBelow: 'md',
         render: m => (
           <div className="text-[11px]">
-            <div>
-              {m.idealCycleTimeSec != null ? `${toPersianDigits(m.idealCycleTimeSec.toFixed(1))}s` : 'ناموجود'}
-            </div>
+            <div>{formatSecondsFa(m.idealCycleTimeSec)}</div>
             <div className="text-[var(--fiori-text-muted)]">
-              {m.actualCycleTimeSec != null ? `${toPersianDigits(m.actualCycleTimeSec.toFixed(1))}s` : '—'}
+              {m.actualCycleTimeSec != null ? formatSecondsFa(m.actualCycleTimeSec) : '—'}
             </div>
           </div>
         ),
@@ -716,9 +740,9 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
         hideBelow: 'lg',
         render: op => (
           <span className="text-[11px]">
-            {op.idealCycleTimeSec != null ? `${toPersianDigits(op.idealCycleTimeSec.toFixed(1))}s` : 'ناموجود'}
+            {formatSecondsFa(op.idealCycleTimeSec)}
             {' / '}
-            {op.actualCycleTimeSec != null ? `${toPersianDigits(op.actualCycleTimeSec.toFixed(1))}s` : '—'}
+            {op.actualCycleTimeSec != null ? formatSecondsFa(op.actualCycleTimeSec) : '—'}
           </span>
         ),
       },
@@ -748,11 +772,17 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
     () => [
       {
         key: 'date',
-        header: 'تاریخ (میلادی)',
+        header: 'تاریخ (شمسی)',
         sortable: true,
         sortValue: d => d.date,
-        isLtrCode: true,
-        render: d => <span className="font-semibold text-[var(--fiori-text-primary)]">{d.date}</span>,
+        render: d => (
+          <span
+            title={d.date}
+            className="font-semibold font-mono tabular-nums text-[var(--fiori-text-primary)]"
+          >
+            {formatToJalali(d.date)}
+          </span>
+        ),
       },
       {
         key: 'activeMachines',
@@ -872,7 +902,9 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
         render: r => (
           <div>
             <div className="fiori-ltr-code font-semibold text-[var(--fiori-text-primary)]">{r.reportNumber}</div>
-            <div className="fiori-ltr-code text-[10px] text-[var(--fiori-text-muted)]">{r.dateKey}</div>
+            <div title={r.dateKey} className="text-[10px] text-[var(--fiori-text-muted)] tabular-nums">
+              {formatToJalali(r.dateKey)}
+            </div>
           </div>
         ),
       },
@@ -976,8 +1008,8 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
         header: 'تاریخ',
         sortable: true,
         sortValue: d => d.dateKey,
-        isLtrCode: true,
-        render: d => d.dateKey,
+        isMono: true,
+        render: d => <span title={d.dateKey}>{formatToJalali(d.dateKey)}</span>,
       },
       {
         key: 'category',
@@ -1046,8 +1078,8 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
         header: 'تاریخ تخصیص',
         sortable: true,
         sortValue: a => a.assignedDate,
-        isLtrCode: true,
-        render: a => a.assignedDate,
+        isMono: true,
+        render: a => <span title={a.assignedDate}>{formatToJalali(a.assignedDate)}</span>,
       },
       {
         key: 'machine',
@@ -1084,7 +1116,12 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
         key: 'status',
         header: 'وضعیت',
         align: 'center',
-        render: a => <FioriObjectStatus tone="neutral" label={a.status} ltrCode />,
+        render: a => (
+          <FioriObjectStatus
+            tone={a.status === 'COMPLETED' ? 'positive' : a.status === 'IN_PROGRESS' ? 'brand' : 'neutral'}
+            label={ASSIGNMENT_STATUS_FA[a.status] || a.status}
+          />
+        ),
       },
     ],
     [],
@@ -1176,11 +1213,11 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
         </>
       }
       filterBar={
-        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap lg:items-center gap-2.5 flex-1">
             <div className="flex items-center gap-1.5">
-              <label className="text-[var(--fiori-text-secondary)] whitespace-nowrap">از تاریخ:</label>
-              <div className="w-40">
+              <label className="text-[var(--fiori-text-secondary)] whitespace-nowrap shrink-0">از تاریخ:</label>
+              <div className="w-full sm:w-40">
                 <JalaliDatePicker
                   value={startDate}
                   onChange={(_, iso) => setStartDate(iso)}
@@ -1190,8 +1227,8 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
             </div>
 
             <div className="flex items-center gap-1.5">
-              <label className="text-[var(--fiori-text-secondary)] whitespace-nowrap">تا تاریخ:</label>
-              <div className="w-40">
+              <label className="text-[var(--fiori-text-secondary)] whitespace-nowrap shrink-0">تا تاریخ:</label>
+              <div className="w-full sm:w-40">
                 <JalaliDatePicker
                   value={endDate}
                   onChange={(_, iso) => setEndDate(iso)}
@@ -1201,9 +1238,10 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
             </div>
 
             <select
+              aria-label="فیلتر ماشین‌آلات"
               value={machineFilter}
               onChange={e => setMachineFilter(e.target.value)}
-              className="fiori-input px-2.5 py-1 text-xs"
+              className="fiori-input w-full lg:w-auto text-xs"
             >
               <option value="ALL">همه ماشین‌آلات</option>
               {data?.masterData.machines.map(m => (
@@ -1214,9 +1252,10 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
             </select>
 
             <select
+              aria-label="فیلتر شیفت کاری"
               value={shiftFilter}
               onChange={e => setShiftFilter(e.target.value)}
-              className="fiori-input px-2.5 py-1 text-xs"
+              className="fiori-input w-full lg:w-auto text-xs"
             >
               <option value="ALL">همه شیفت‌ها</option>
               {data?.masterData.shifts.map(s => (
@@ -1227,9 +1266,10 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
             </select>
 
             <select
+              aria-label="فیلتر سالن تولید"
               value={hallFilter}
               onChange={e => setHallFilter(e.target.value)}
-              className="fiori-input px-2.5 py-1 text-xs"
+              className="fiori-input w-full lg:w-auto text-xs"
             >
               <option value="ALL">همه سالن‌ها</option>
               {data?.masterData.halls.map(h => (
@@ -1241,7 +1281,7 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
           </div>
 
           {data && (
-            <div className="flex items-center gap-2.5 text-[11px] text-[var(--fiori-text-secondary)]">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--fiori-text-secondary)] shrink-0">
               <FioriObjectStatus
                 tone="positive"
                 variant="text"
@@ -1377,96 +1417,177 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
         </FioriMessageStrip>
       )}
 
-      {/* Top Production-Level KPI Cards */}
+      {/* Top Production-Level KPI Cards & A × P × Q Visual Distinction */}
       {data && summary && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-          {/* OEE */}
-          <div className="fiori-surface-card p-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--fiori-text-primary)]">OEE کل تولید (وزنی)</span>
-              <Gauge className="w-4 h-4 text-[var(--fiori-brand)]" />
-            </div>
-            <div className={`text-2xl font-semibold font-mono tabular-nums mt-1.5 ${getOeeValueColor(summary.oeePercent)}`}>
-              {formatPercentOrNull(summary.oeePercent)}
-            </div>
-            <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 flex items-center justify-between">
-              <span>TEEP: {formatPercentOrNull(summary.teepPercent)}</span>
-              <span>هدف جهانی: {toPersianDigits(summary.worldClassBenchmarkOee)}٪</span>
-            </div>
-            {!summary.oeeCalculable && (
-              <div className="mt-1.5">
-                <FioriObjectStatus tone="critical" label="محاسبه نشد — ورودی‌های A/P/Q ناقص است" />
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            {/* OEE */}
+            <div className="fiori-surface-card p-3.5 border-t-2 border-t-[var(--fiori-brand)]">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--fiori-text-primary)]">
+                  شاخص کل OEE (وزنی)
+                </span>
+                <Gauge className="w-4 h-4 text-[var(--fiori-brand)]" />
               </div>
-            )}
-          </div>
-
-          {/* Availability */}
-          <div className="fiori-surface-card p-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--fiori-brand)]">دسترس‌پذیری (Availability)</span>
-              <Clock className="w-4 h-4 text-[var(--fiori-brand)]" />
-            </div>
-            <div className={`text-2xl font-semibold font-mono tabular-nums mt-1.5 ${getOeeValueColor(summary.availabilityPercent)}`}>
-              {formatPercentOrNull(summary.availabilityPercent)}
-            </div>
-            <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 space-y-0.5">
-              <div>کارکرد خالص: <strong>{formatMinutesFa(summary.time.operatingTimeMinutes)}</strong></div>
-              <div>زمان برنامه‌ریزی‌شده: <strong>{formatMinutesFa(summary.time.effectivePlannedProductionTimeMinutes)}</strong></div>
-            </div>
-          </div>
-
-          {/* Performance */}
-          <div className="fiori-surface-card p-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--fiori-critical)]">عملکرد سرعت (Performance)</span>
-              <Zap className="w-4 h-4 text-[var(--fiori-critical)]" />
-            </div>
-            <div className={`text-2xl font-semibold font-mono tabular-nums mt-1.5 ${getOeeValueColor(summary.performancePercent)}`}>
-              {formatPercentOrNull(summary.performancePercent)}
-            </div>
-            <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 space-y-0.5">
-              <div>سیکل استاندارد: <strong>{formatSecondsFa(summary.idealCycleTimeSec)}</strong></div>
-              <div>سیکل واقعی: <strong>{formatSecondsFa(summary.actualCycleTimeSec)}</strong></div>
-              {summary.rawPerformancePercent !== null && summary.rawPerformancePercent > 100.5 && (
-                <div className="text-[var(--fiori-negative)] font-semibold">
-                  خام: {formatPercentOrNull(summary.rawPerformancePercent)} (بررسی سیکل!)
+              <div className={`text-2xl font-semibold font-mono tabular-nums mt-1.5 ${getOeeValueColor(summary.oeePercent)}`}>
+                {formatPercentOrNull(summary.oeePercent)}
+              </div>
+              <div className="w-full h-1.5 bg-[var(--fiori-neutral-bg)] rounded-full overflow-hidden mt-2">
+                <div
+                  className={`h-full transition-all ${getOeeBarColor(summary.oeePercent)}`}
+                  style={{
+                    width: `${summary.oeePercent !== null ? Math.min(100, Math.max(0, summary.oeePercent)) : 0}%`,
+                  }}
+                />
+              </div>
+              <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1.5 flex items-center justify-between">
+                <span>TEEP: {formatPercentOrNull(summary.teepPercent)}</span>
+                <span>هدف جهانی: {toPersianDigits(summary.worldClassBenchmarkOee)}٪</span>
+              </div>
+              {!summary.oeeCalculable && (
+                <div className="mt-1.5">
+                  <FioriObjectStatus tone="critical" label="محاسبه نشد — ورودی‌های A/P/Q ناقص است" />
                 </div>
               )}
             </div>
+
+            {/* Availability */}
+            <div className="fiori-surface-card p-3.5 border-t-2 border-t-[var(--fiori-info)]">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--fiori-brand)]">
+                  ۱. دسترس‌پذیری (Availability)
+                </span>
+                <Clock className="w-4 h-4 text-[var(--fiori-brand)]" />
+              </div>
+              <div className={`text-2xl font-semibold font-mono tabular-nums mt-1.5 ${getOeeValueColor(summary.availabilityPercent)}`}>
+                {formatPercentOrNull(summary.availabilityPercent)}
+              </div>
+              <div className="w-full h-1.5 bg-[var(--fiori-neutral-bg)] rounded-full overflow-hidden mt-2">
+                <div
+                  className="h-full bg-[var(--fiori-brand)] transition-all"
+                  style={{
+                    width: `${summary.availabilityPercent !== null ? Math.min(100, Math.max(0, summary.availabilityPercent)) : 0}%`,
+                  }}
+                />
+              </div>
+              <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1.5 space-y-0.5">
+                <div>کارکرد خالص: <strong>{formatMinutesFa(summary.time.operatingTimeMinutes)}</strong></div>
+                <div>زمان برنامه‌ریزی‌شده: <strong>{formatMinutesFa(summary.time.effectivePlannedProductionTimeMinutes)}</strong></div>
+              </div>
+            </div>
+
+            {/* Performance */}
+            <div className="fiori-surface-card p-3.5 border-t-2 border-t-[var(--fiori-critical)]">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--fiori-critical)]">
+                  ۲. عملکرد سرعت (Performance)
+                </span>
+                <Zap className="w-4 h-4 text-[var(--fiori-critical)]" />
+              </div>
+              <div className={`text-2xl font-semibold font-mono tabular-nums mt-1.5 ${getOeeValueColor(summary.performancePercent)}`}>
+                {formatPercentOrNull(summary.performancePercent)}
+              </div>
+              <div className="w-full h-1.5 bg-[var(--fiori-neutral-bg)] rounded-full overflow-hidden mt-2">
+                <div
+                  className="h-full bg-[var(--fiori-critical)] transition-all"
+                  style={{
+                    width: `${summary.performancePercent !== null ? Math.min(100, Math.max(0, summary.performancePercent)) : 0}%`,
+                  }}
+                />
+              </div>
+              <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1.5 space-y-0.5">
+                <div>سیکل استاندارد: <strong>{formatSecondsFa(summary.idealCycleTimeSec)}</strong></div>
+                <div>سیکل واقعی: <strong>{formatSecondsFa(summary.actualCycleTimeSec)}</strong></div>
+                {summary.rawPerformancePercent !== null && summary.rawPerformancePercent > 100.5 && (
+                  <div className="text-[var(--fiori-negative)] font-semibold">
+                    خام: {formatPercentOrNull(summary.rawPerformancePercent)} (بررسی سیکل!)
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Quality */}
+            <div className="fiori-surface-card p-3.5 border-t-2 border-t-[var(--fiori-positive)]">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--fiori-positive)]">
+                  ۳. کیفیت (Quality)
+                </span>
+                <ShieldCheck className="w-4 h-4 text-[var(--fiori-positive)]" />
+              </div>
+              <div className={`text-2xl font-semibold font-mono tabular-nums mt-1.5 ${getOeeValueColor(summary.qualityPercent)}`}>
+                {formatPercentOrNull(summary.qualityPercent)}
+              </div>
+              <div className="w-full h-1.5 bg-[var(--fiori-neutral-bg)] rounded-full overflow-hidden mt-2">
+                <div
+                  className="h-full bg-[var(--fiori-positive)] transition-all"
+                  style={{
+                    width: `${summary.qualityPercent !== null ? Math.min(100, Math.max(0, summary.qualityPercent)) : 0}%`,
+                  }}
+                />
+              </div>
+              <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1.5 space-y-0.5">
+                <div>
+                  سالم: <strong className="text-[var(--fiori-positive)]">{formatNumber(summary.goodQty)}</strong> • ضایعات:{' '}
+                  <strong className="text-[var(--fiori-negative)]">{formatNumber(summary.scrapQty + summary.rejectedQty)}</strong>
+                </div>
+                <div>نرخ ضایعات: <strong>{formatPercentOrNull(summary.scrapRatePercent)}</strong></div>
+              </div>
+            </div>
+
+            {/* Plan vs Actual */}
+            <div className="fiori-surface-card p-3.5 border-t-2 border-t-[var(--fiori-neutral)]">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--fiori-text-primary)]">
+                  تولید واقعی در برابر برنامه
+                </span>
+                <Activity className="w-4 h-4 text-[var(--fiori-text-secondary)]" />
+              </div>
+              <div className="text-2xl font-semibold font-mono tabular-nums mt-1.5 text-[var(--fiori-text-primary)]">
+                {formatPercentOrNull(summary.planAdherencePercent)}
+              </div>
+              <div className="w-full h-1.5 bg-[var(--fiori-neutral-bg)] rounded-full overflow-hidden mt-2">
+                <div
+                  className="h-full bg-[var(--fiori-brand)] transition-all"
+                  style={{
+                    width: `${summary.planAdherencePercent !== null ? Math.min(100, Math.max(0, summary.planAdherencePercent)) : 0}%`,
+                  }}
+                />
+              </div>
+              <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1.5 space-y-0.5">
+                <div>تولید سالم: <strong>{formatNumber(summary.goodQty)}</strong> / برنامه: <strong>{formatNumber(summary.plannedQty)}</strong></div>
+                <div className={summary.planVarianceQty < 0 ? 'text-[var(--fiori-negative)]' : 'text-[var(--fiori-positive)]'}>
+                  انحراف: <strong>{summary.planVarianceQty > 0 ? '+' : ''}{formatNumber(summary.planVarianceQty)}</strong>
+                </div>
+              </div>
+            </div>
           </div>
 
-          {/* Quality */}
-          <div className="fiori-surface-card p-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--fiori-positive)]">کیفیت (Quality)</span>
-              <ShieldCheck className="w-4 h-4 text-[var(--fiori-positive)]" />
-            </div>
-            <div className={`text-2xl font-semibold font-mono tabular-nums mt-1.5 ${getOeeValueColor(summary.qualityPercent)}`}>
-              {formatPercentOrNull(summary.qualityPercent)}
-            </div>
-            <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 space-y-0.5">
-              <div>
-                سالم: <strong className="text-[var(--fiori-positive)]">{formatNumber(summary.goodQty)}</strong> • ضایعات:{' '}
-                <strong className="text-[var(--fiori-negative)]">{formatNumber(summary.scrapQty + summary.rejectedQty)}</strong>
-              </div>
-              <div>نرخ ضایعات: <strong>{formatPercentOrNull(summary.scrapRatePercent)}</strong></div>
-            </div>
-          </div>
-
-          {/* Plan vs Actual */}
-          <div className="fiori-surface-card p-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[var(--fiori-text-primary)]">تولید واقعی در برابر برنامه</span>
-              <Activity className="w-4 h-4 text-[var(--fiori-text-secondary)]" />
-            </div>
-            <div className="text-2xl font-semibold font-mono tabular-nums mt-1.5 text-[var(--fiori-text-primary)]">
-              {formatPercentOrNull(summary.planAdherencePercent)}
-            </div>
-            <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 space-y-0.5">
-              <div>تولید سالم: <strong>{formatNumber(summary.goodQty)}</strong> / برنامه: <strong>{formatNumber(summary.plannedQty)}</strong></div>
-              <div className={summary.planVarianceQty < 0 ? 'text-[var(--fiori-negative)]' : 'text-[var(--fiori-positive)]'}>
-                انحراف: <strong>{summary.planVarianceQty > 0 ? '+' : ''}{formatNumber(summary.planVarianceQty)}</strong>
-              </div>
+          {/* OEE = A × P × Q Equation Strip */}
+          <div className="fiori-surface-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs bg-[var(--fiori-bg-subtle)]">
+            <span className="font-semibold text-[var(--fiori-text-primary)]">
+              تجزیه محاسبه OEE بر اساس سه رکن اصلی:
+            </span>
+            <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+              <FioriObjectStatus
+                tone="brand"
+                label={`A (دسترس‌پذیری): ${formatPercentOrNull(summary.availabilityPercent)}`}
+              />
+              <span className="text-[var(--fiori-text-muted)] font-bold">×</span>
+              <FioriObjectStatus
+                tone="critical"
+                label={`P (عملکرد): ${formatPercentOrNull(summary.performancePercent)}`}
+              />
+              <span className="text-[var(--fiori-text-muted)] font-bold">×</span>
+              <FioriObjectStatus
+                tone="positive"
+                label={`Q (کیفیت): ${formatPercentOrNull(summary.qualityPercent)}`}
+              />
+              <span className="text-[var(--fiori-text-muted)] font-bold">=</span>
+              <FioriObjectStatus
+                tone={summary.oeeCalculable ? 'info' : 'neutral'}
+                size="md"
+                label={`OEE: ${formatPercentOrNull(summary.oeePercent)}`}
+              />
             </div>
           </div>
         </div>
@@ -1821,64 +1942,63 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
         </div>
       )}
 
-      {/* Drill-Down Drawer for Machine or Operation */}
-      {drilldown && (
-        <div
-          className="fixed inset-0 z-50 bg-[#1d2d3e]/45 backdrop-blur-[1px] flex justify-end no-print"
-          onClick={() => setDrilldown(null)}
-        >
-          <div
-            className="w-full max-w-2xl bg-[var(--fiori-bg-surface)] border-r border-[var(--fiori-border-default)] h-full shadow-[var(--fiori-shadow-dialog)] overflow-y-auto p-5 space-y-4"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between border-b border-[var(--fiori-border-subtle)] pb-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <BarChart3 className="w-4 h-4 text-[var(--fiori-brand)]" />
-                  <h3 className="text-sm font-semibold text-[var(--fiori-text-primary)]">
-                    {drilldown.kind === 'MACHINE'
-                      ? `ریز سوابق عملکرد ماشین ${drilldown.row.machineCode} — ${drilldown.row.machineName}`
-                      : `ریز سوابق عملیات ${drilldown.row.moNumber} / ${drilldown.row.stepCode}`}
-                  </h3>
-                </div>
-                <p className="text-xs text-[var(--fiori-text-secondary)] mt-0.5">
-                  {drilldown.kind === 'MACHINE'
-                    ? `${drilldown.row.hallLocation} • وضعیت: ${drilldown.row.status}`
-                    : `${drilldown.row.partName} (${drilldown.row.partCode})`}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDrilldown(null)}
-                aria-label="بستن جزئیات"
-                className="p-1.5 rounded-[var(--fiori-radius-sm)] hover:bg-[var(--fiori-bg-hover)] text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
+      {/* Drill-Down Dialog for Machine or Operation */}
+      <FioriDialog
+        isOpen={Boolean(drilldown)}
+        onClose={() => setDrilldown(null)}
+        title={
+          drilldown
+            ? drilldown.kind === 'MACHINE'
+              ? `ریز سوابق عملکرد ماشین ${drilldown.row.machineCode} — ${drilldown.row.machineName}`
+              : `ریز سوابق عملیات ${drilldown.row.moNumber} / ${drilldown.row.stepCode}`
+            : 'ریز سوابق عملکرد'
+        }
+        subtitle={
+          drilldown
+            ? drilldown.kind === 'MACHINE'
+              ? `${drilldown.row.hallLocation} • وضعیت: ${MACHINE_STATUS_FA[drilldown.row.status] || drilldown.row.status}`
+              : `${drilldown.row.partName} (${drilldown.row.partCode})`
+            : undefined
+        }
+        icon={<BarChart3 className="w-4 h-4" />}
+        tone="brand"
+        size="xl"
+        footer={
+          <div className="flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => setDrilldown(null)}
+              className="sap-btn-standard px-3.5 py-1.5 text-xs cursor-pointer"
+            >
+              بستن
+            </button>
+          </div>
+        }
+      >
+        {drilldown && (
+          <div className="space-y-4">
             {/* Drilldown KPIs */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
               <div className="p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)]">
-                <span className="text-[var(--fiori-text-secondary)] block">Availability</span>
+                <span className="text-[var(--fiori-text-secondary)] block">دسترس‌پذیری (A)</span>
                 <strong className={`font-mono text-base tabular-nums ${getOeeValueColor(drilldown.row.availabilityPercent)}`}>
                   {formatPercentOrNull(drilldown.row.availabilityPercent)}
                 </strong>
               </div>
               <div className="p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)]">
-                <span className="text-[var(--fiori-text-secondary)] block">Performance</span>
+                <span className="text-[var(--fiori-text-secondary)] block">عملکرد (P)</span>
                 <strong className={`font-mono text-base tabular-nums ${getOeeValueColor(drilldown.row.performancePercent)}`}>
                   {formatPercentOrNull(drilldown.row.performancePercent)}
                 </strong>
               </div>
               <div className="p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)]">
-                <span className="text-[var(--fiori-text-secondary)] block">Quality</span>
+                <span className="text-[var(--fiori-text-secondary)] block">کیفیت (Q)</span>
                 <strong className={`font-mono text-base tabular-nums ${getOeeValueColor(drilldown.row.qualityPercent)}`}>
                   {formatPercentOrNull(drilldown.row.qualityPercent)}
                 </strong>
               </div>
               <div className="p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)]">
-                <span className="text-[var(--fiori-text-secondary)] block">OEE</span>
+                <span className="text-[var(--fiori-text-secondary)] block">شاخص OEE</span>
                 <strong className={`font-mono text-base tabular-nums ${getOeeValueColor(drilldown.row.oeePercent)}`}>
                   {formatPercentOrNull(drilldown.row.oeePercent)}
                 </strong>
@@ -1921,8 +2041,8 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
                     >
                       <div className="flex items-center justify-between font-mono">
                         <strong className="fiori-ltr-code text-[var(--fiori-brand)]">{r.reportNumber}</strong>
-                        <span className="text-[var(--fiori-text-secondary)]">
-                          <span className="fiori-ltr-code">{r.dateKey}</span> • {r.shiftName}
+                        <span title={r.dateKey} className="text-[var(--fiori-text-secondary)] tabular-nums">
+                          {formatToJalali(r.dateKey)} • {r.shiftName}
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -1968,7 +2088,7 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
                             <span className="font-medium text-[var(--fiori-text-primary)]">{d.reason}</span>
                           </div>
                           <div className="text-[10px] text-[var(--fiori-text-muted)] font-mono">
-                            <span className="fiori-ltr-code">{d.dateKey}</span> •{' '}
+                            <span title={d.dateKey}>{formatToJalali(d.dateKey)}</span> •{' '}
                             <span className="fiori-ltr-code">{d.source}</span> • {d.recordedBy}
                           </div>
                         </div>
@@ -1982,8 +2102,8 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
               )}
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </FioriDialog>
     </FioriDynamicPage>
   );
 };

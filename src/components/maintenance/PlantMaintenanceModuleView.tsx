@@ -6,6 +6,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Eye,
 } from 'lucide-react';
 import {
   MaintenanceRequest,
@@ -30,6 +31,7 @@ import {
   type FioriStatusTone,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import { ReportModuleSkeleton } from '../common/Skeleton';
 
 interface PlantMaintenanceModuleViewProps {
   machines: Machine[];
@@ -100,6 +102,7 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
   const [selectedRequestDetails, setSelectedRequestDetails] = useState<MaintenanceRequest | null>(null);
   const [selectedPmForExecution, setSelectedPmForExecution] = useState<PreventiveMaintenancePlan | null>(null);
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Form States for New Request
   const [newReqTitle, setNewReqTitle] = useState('');
@@ -112,9 +115,16 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
   const [newReqReporter, setNewReqReporter] = useState('سرپرست سالن پرس');
   const [newReqTeam, setNewReqTeam] = useState('تیم مکانیک و هیدرولیک');
 
+  useEffect(() => {
+    if (machines.length > 0 && !machines.some(m => m.id === newReqMachineId)) {
+      setNewReqMachineId(machines[0].id);
+    }
+  }, [machines, newReqMachineId]);
+
   // Load All Data from Server
   const loadData = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [reqRes, pmRes, sparesRes, metricsRes] = await Promise.all([
         fetch('/api/maintenance/requests').then(r => r.json()),
@@ -127,8 +137,11 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
       if (pmRes.success) setPmPlans(pmRes.data);
       if (sparesRes.success) setSpareParts(sparesRes.data);
       if (metricsRes.success) setTpmMetrics(metricsRes.data);
+      if (!reqRes.success && !pmRes.success && !sparesRes.success && !metricsRes.success) {
+        setLoadError('خطا در دریافت اطلاعات نگهداری و تعمیرات از سرور');
+      }
     } catch (err) {
-      console.error('Failed to load maintenance data:', err);
+      setLoadError(err instanceof Error ? err.message : 'خطا در برقراری ارتباط با سرویس نگهداری و تعمیرات');
     } finally {
       setLoading(false);
     }
@@ -143,6 +156,7 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
     e.preventDefault();
     const selMachine = machines.find(m => m.id === newReqMachineId);
     const selDie = dies.find(d => d.id === newReqDieId);
+    setLoadError(null);
 
     try {
       const res = await fetch('/api/maintenance/requests', {
@@ -165,40 +179,45 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
           downtimeMinutes: newReqPriority === 'CRITICAL' || newReqPriority === 'HIGH' ? 45 : 0,
         }),
       });
-      const data = await res.json();
-      if (data.success) {
-        setIsNewRequestModalOpen(false);
-        setNewReqTitle('');
-        setNewReqDescription('');
-        setFeedbackNotice(data.message || 'درخواست با موفقیت ثبت شد.');
-        await loadData();
-        if (onRefreshGlobalData) await onRefreshGlobalData();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'خطا در ثبت درخواست تعمیرات');
       }
+      setIsNewRequestModalOpen(false);
+      setNewReqTitle('');
+      setNewReqDescription('');
+      setFeedbackNotice(data.message || 'درخواست با موفقیت ثبت شد.');
+      await loadData();
+      if (onRefreshGlobalData) await onRefreshGlobalData();
     } catch (err) {
-      console.error(err);
+      setLoadError(err instanceof Error ? err.message : 'خطا در ثبت درخواست تعمیرات');
     }
   };
 
   // Change Request Stage
   const handleUpdateStage = async (id: string, nextStage: MaintenanceStage) => {
+    setLoadError(null);
     try {
       const res = await fetch(`/api/maintenance/requests/${id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stage: nextStage }),
       });
-      const data = await res.json();
-      if (data.success) {
-        setFeedbackNotice(`وضعیت درخواست به «${STAGE_LABELS[nextStage].label}» تغییر یافت.`);
-        await loadData();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'خطا در تغییر وضعیت درخواست نت');
       }
+      setFeedbackNotice(`وضعیت درخواست به «${STAGE_LABELS[nextStage].label}» تغییر یافت.`);
+      setSelectedRequestDetails(prev => (prev && prev.id === id ? { ...prev, stage: nextStage } : prev));
+      await loadData();
     } catch (err) {
-      console.error(err);
+      setLoadError(err instanceof Error ? err.message : 'خطا در تغییر وضعیت درخواست نت');
     }
   };
 
   // Mark PM Complete
   const handleCompletePm = async (planId: string) => {
+    setLoadError(null);
     try {
       const res = await fetch(`/api/maintenance/pm-plans/${planId}/complete`, {
         method: 'POST',
@@ -209,14 +228,15 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
           technician: 'تیم کشیک نت',
         }),
       });
-      const data = await res.json();
-      if (data.success) {
-        setSelectedPmForExecution(null);
-        setFeedbackNotice(data.message || 'سرویس نت پیشگیرانه ثبت شد.');
-        await loadData();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'خطا در ثبت اجرای سرویس PM');
       }
+      setSelectedPmForExecution(null);
+      setFeedbackNotice(data.message || 'سرویس نت پیشگیرانه ثبت شد.');
+      await loadData();
     } catch (err) {
-      console.error(err);
+      setLoadError(err instanceof Error ? err.message : 'خطا در ثبت اجرای سرویس PM');
     }
   };
 
@@ -367,11 +387,12 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
       filterBar={
         activeTab === 'WORK_ORDERS' ? (
           <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-2 flex-1">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
               <div className="relative min-w-[200px] flex-1 max-w-xs">
                 <Search className="w-3.5 h-3.5 absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--fiori-text-muted)]" />
                 <input
                   type="text"
+                  aria-label="جستجو در دستور کارهای نت"
                   placeholder="جستجو در کد، عنوان، ماشین یا شرح عیب..."
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
@@ -380,9 +401,10 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
               </div>
 
               <select
+                aria-label="فیلتر تجهیز یا پرس"
                 value={selectedMachineFilter}
                 onChange={e => setSelectedMachineFilter(e.target.value)}
-                className="fiori-input px-2.5 py-1.5 font-medium"
+                className="fiori-input w-full sm:w-auto px-2.5 py-1.5 font-medium"
               >
                 <option value="ALL">همه پرس‌ها و ماشین‌آلات</option>
                 {machines.map(m => (
@@ -393,9 +415,10 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
               </select>
 
               <select
+                aria-label="فیلتر اولویت دستور کار"
                 value={selectedPriorityFilter}
                 onChange={e => setSelectedPriorityFilter(e.target.value)}
-                className="fiori-input px-2.5 py-1.5 font-medium"
+                className="fiori-input w-full sm:w-auto px-2.5 py-1.5 font-medium"
               >
                 <option value="ALL">همه اولویت‌ها</option>
                 <option value="CRITICAL">بحرانی / خطر ایمنی</option>
@@ -403,11 +426,33 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
                 <option value="MEDIUM">متوسط</option>
                 <option value="LOW">عادی</option>
               </select>
+
+              <select
+                aria-label="فیلتر مرحله دستور کار"
+                value={selectedStageFilter}
+                onChange={e => setSelectedStageFilter(e.target.value)}
+                className="fiori-input w-full sm:w-auto px-2.5 py-1.5 font-medium"
+              >
+                <option value="ALL">همه مراحل</option>
+                {(Object.keys(STAGE_LABELS) as MaintenanceStage[]).map(st => (
+                  <option key={st} value={st}>
+                    {STAGE_LABELS[st].label}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            <span className="text-[11px] font-mono tabular-nums text-[var(--fiori-text-secondary)]">
-              تعداد دستور کارها: {toPersianDigits(filteredRequests.length)}
-            </span>
+            <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-[var(--fiori-text-secondary)]">
+              <span>تعداد دستور کارها: {toPersianDigits(filteredRequests.length)}</span>
+              <span className="text-[var(--fiori-border-default)]">|</span>
+              <span>
+                توقفات: <strong className="text-[var(--fiori-text-primary)]">{toPersianDigits(tpmMetrics?.totalDowntimeHours || 0)}</strong> س
+              </span>
+              <span className="hidden sm:inline text-[var(--fiori-border-default)]">|</span>
+              <span className="hidden sm:inline">
+                MTBF: <strong className="text-[var(--fiori-text-primary)]">{toPersianDigits(tpmMetrics?.mtbfHours || 0)}</strong> س
+              </span>
+            </div>
           </div>
         ) : undefined
       }
@@ -417,24 +462,36 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
           activeTab={activeTab}
           onChange={id => setActiveTab(id as MaintenanceSubTab)}
           tabs={[
-            { id: 'WORK_ORDERS', label: 'دستورکارهای تعمیرات (CM)', count: requests.length },
-            { id: 'PREVENTIVE_PLANS', label: 'سرویس‌های دوره‌ای (PM)', count: pmPlans.length },
-            { id: 'EQUIPMENT_LEDGER', label: 'شناسنامه خطوط و پرس‌ها', count: machines.length },
-            { id: 'DIE_TOOLING', label: 'نت و ضرب قالب‌ها', count: dies.length },
-            { id: 'SPARE_PARTS', label: 'قطعات یدکی نت', count: spareParts.length },
-            { id: 'TPM_ANALYTICS', label: 'شاخص‌های TPM (MTBF/MTTR)' },
+            { id: 'WORK_ORDERS', label: 'دستورکارهای نت (CM)', count: requests.length },
+            { id: 'PREVENTIVE_PLANS', label: 'سرویس دوره‌ای (PM)', count: pmPlans.length },
+            { id: 'EQUIPMENT_LEDGER', label: 'شناسنامه تجهیزات', count: machines.length },
+            { id: 'DIE_TOOLING', label: 'نت قالب‌ها', count: dies.length },
+            { id: 'SPARE_PARTS', label: 'قطعات یدکی', count: spareParts.length },
+            { id: 'TPM_ANALYTICS', label: 'تحلیل TPM' },
           ]}
-          endContent={
-            <div className="text-[11px] text-[var(--fiori-text-secondary)] font-mono tabular-nums whitespace-nowrap">
-              توقفات: <strong className="text-[var(--fiori-text-primary)]">{toPersianDigits(tpmMetrics?.totalDowntimeHours || 0)}</strong> ساعت
-              <span className="mx-1.5 text-[var(--fiori-border-default)]">|</span>
-              MTBF: <strong className="text-[var(--fiori-text-primary)]">{toPersianDigits(tpmMetrics?.mtbfHours || 0)}</strong> س
-            </div>
-          }
         />
       }
       className="font-sans"
     >
+      {/* Error Strip */}
+      {loadError && (
+        <FioriMessageStrip
+          tone="error"
+          onClose={() => setLoadError(null)}
+          actions={
+            <button
+              type="button"
+              onClick={loadData}
+              className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer"
+            >
+              تلاش مجدد
+            </button>
+          }
+        >
+          {loadError}
+        </FioriMessageStrip>
+      )}
+
       {/* Feedback Notice */}
       {feedbackNotice && (
         <FioriMessageStrip tone="success" onClose={() => setFeedbackNotice(null)}>
@@ -442,12 +499,17 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
         </FioriMessageStrip>
       )}
 
+      {/* Initial Loading Skeleton */}
+      {loading && requests.length === 0 && pmPlans.length === 0 && spareParts.length === 0 && (
+        <ReportModuleSkeleton kpiCount={4} showChart={false} tableRows={5} tableColumns={5} />
+      )}
+
       {/* ==================================================================== */}
       {/* TAB 1: KANBAN & WORK ORDERS (MAINTENANCE WORK ORDERS)                */}
       {/* ==================================================================== */}
       {activeTab === 'WORK_ORDERS' && (
         <div className="space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-5 gap-3 overflow-x-auto pb-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
             {(['NEW', 'IN_PROGRESS', 'WAITING_SPARES', 'REPAIRED', 'CLOSED'] as MaintenanceStage[]).map(stageKey => {
               const stageRequests = filteredRequests.filter(r => r.stage === stageKey);
               const meta = STAGE_LABELS[stageKey];
@@ -455,7 +517,7 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
               return (
                 <div
                   key={stageKey}
-                  className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 flex flex-col min-w-[240px] space-y-2.5"
+                  className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 flex flex-col min-w-0 space-y-2.5"
                 >
                   <div className="flex items-center justify-between border-b border-[var(--fiori-border-default)] pb-2">
                     <FioriObjectStatus tone={meta.tone} label={meta.label} variant="dot" size="md" />
@@ -473,17 +535,31 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
                       stageRequests.map(item => (
                         <div
                           key={item.id}
-                          className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] rounded-[var(--fiori-radius-sm)] p-3 space-y-2 transition-colors"
+                          onClick={() => setSelectedRequestDetails(item)}
+                          className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] rounded-[var(--fiori-radius-sm)] p-3 space-y-2 transition-colors cursor-pointer"
                         >
-                          <div className="flex items-center justify-between gap-1.5">
-                            <span className="fiori-ltr-code font-mono text-[10px] text-[var(--fiori-text-primary)] font-semibold bg-[var(--fiori-bg-subtle)] px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)]">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="fiori-ltr-code font-mono text-[10px] text-[var(--fiori-text-primary)] font-semibold bg-[var(--fiori-bg-subtle)] px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)] whitespace-nowrap shrink-0">
                               {item.requestCode}
                             </span>
-                            <FioriObjectStatus
-                              tone={PRIORITY_BADGES[item.priority].tone}
-                              label={PRIORITY_BADGES[item.priority].label}
-                              size="sm"
-                            />
+                            <div className="flex items-center gap-1 min-w-0 max-w-full">
+                              <FioriObjectStatus
+                                tone={PRIORITY_BADGES[item.priority].tone}
+                                label={PRIORITY_BADGES[item.priority].label}
+                                size="sm"
+                              />
+                              <button
+                                type="button"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setSelectedRequestDetails(item);
+                                }}
+                                aria-label={`جزئیات ${item.requestCode}`}
+                                className="p-1 rounded text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-brand)] hover:bg-[var(--fiori-bg-hover)] cursor-pointer shrink-0"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
 
                           <h4 className="font-semibold text-xs text-[var(--fiori-text-primary)] leading-snug line-clamp-2">
@@ -493,7 +569,7 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
                           <div className="space-y-1 text-[10px] text-[var(--fiori-text-secondary)] bg-[var(--fiori-bg-subtle)] p-2 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)]">
                             <div className="flex items-center justify-between gap-1">
                               <span>تجهیز:</span>
-                              <strong className="text-[var(--fiori-text-primary)]">{item.machineName}</strong>
+                              <strong className="text-[var(--fiori-text-primary)] truncate">{item.machineName}</strong>
                             </div>
                             {item.dieMoldName && (
                               <div className="flex items-center justify-between gap-1">
@@ -511,17 +587,20 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
                             </div>
                             <div className="flex items-center justify-between gap-1">
                               <span>تیم فنی:</span>
-                              <span>{item.team}</span>
+                              <span className="truncate">{item.team}</span>
                             </div>
                           </div>
 
                           {/* Quick Stage Transitions */}
-                          <div className="pt-2 border-t border-[var(--fiori-border-subtle)] flex items-center justify-between gap-1 text-[10px]">
+                          <div
+                            onClick={e => e.stopPropagation()}
+                            className="pt-2 border-t border-[var(--fiori-border-subtle)] flex items-center justify-between gap-1 text-[10px]"
+                          >
                             {stageKey === 'NEW' && (
                               <button
                                 type="button"
                                 onClick={() => handleUpdateStage(item.id, 'IN_PROGRESS')}
-                                className="w-full py-1 bg-[var(--fiori-critical)] hover:opacity-90 text-white rounded-[var(--fiori-radius-sm)] font-semibold cursor-pointer transition text-center"
+                                className="sap-btn-emphasized w-full py-1 font-semibold cursor-pointer text-center"
                               >
                                 شروع اقدام نت
                               </button>
@@ -531,14 +610,14 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
                                 <button
                                   type="button"
                                   onClick={() => handleUpdateStage(item.id, 'WAITING_SPARES')}
-                                  className="py-1 bg-[var(--fiori-critical-bg)] hover:opacity-90 text-[var(--fiori-critical)] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-critical-border)] font-semibold cursor-pointer transition"
+                                  className="sap-btn-standard py-1 text-[var(--fiori-critical)] border-[var(--fiori-critical-border)] bg-[var(--fiori-critical-bg)] font-semibold cursor-pointer"
                                 >
                                   انتظار قطعه
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => handleUpdateStage(item.id, 'REPAIRED')}
-                                  className="py-1 bg-[var(--fiori-positive)] hover:opacity-90 text-white rounded-[var(--fiori-radius-sm)] font-semibold cursor-pointer transition"
+                                  className="fiori-btn-positive py-1 font-semibold cursor-pointer"
                                 >
                                   تعمیر شد
                                 </button>
@@ -548,7 +627,7 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
                               <button
                                 type="button"
                                 onClick={() => handleUpdateStage(item.id, 'IN_PROGRESS')}
-                                className="w-full py-1 bg-[var(--fiori-info-bg)] hover:opacity-90 text-[var(--fiori-info)] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-info-border)] font-semibold cursor-pointer transition"
+                                className="sap-btn-standard w-full py-1 text-[var(--fiori-info)] border-[var(--fiori-info-border)] bg-[var(--fiori-info-bg)] font-semibold cursor-pointer"
                               >
                                 دریافت قطعه و ادامه
                               </button>
@@ -589,8 +668,16 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
             icon={<Calendar className="w-4 h-4 shrink-0" />}
             actions={
               <FioriObjectStatus
-                tone="brand"
-                label={`نرخ اجرای به موقع PM: ${toPersianDigits(tpmMetrics?.preventiveComplianceRate || 92)}٪`}
+                tone={
+                  tpmMetrics && typeof tpmMetrics.preventiveComplianceRate === 'number'
+                    ? 'brand'
+                    : 'neutral'
+                }
+                label={
+                  tpmMetrics && typeof tpmMetrics.preventiveComplianceRate === 'number'
+                    ? `نرخ اجرای به موقع PM: ${toPersianDigits(tpmMetrics.preventiveComplianceRate)}٪`
+                    : 'نرخ اجرای PM: ناموجود'
+                }
               />
             }
           >
@@ -1059,7 +1146,7 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
         tone="brand"
         size="md"
         footer={
-          <>
+          <div className="flex items-center justify-end gap-2">
             <button
               type="button"
               onClick={() => setIsNewRequestModalOpen(false)}
@@ -1074,7 +1161,7 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
             >
               ثبت دستور کار نت و اعزام تکنیسین
             </button>
-          </>
+          </div>
         }
       >
         <form id="pm-new-request-form" onSubmit={handleCreateRequest} className="space-y-3 text-xs">
@@ -1166,6 +1253,98 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
             />
           </div>
         </form>
+      </FioriDialog>
+
+      {/* Read-only Maintenance Request Detail Dialog */}
+      <FioriDialog
+        isOpen={Boolean(selectedRequestDetails)}
+        onClose={() => setSelectedRequestDetails(null)}
+        title={
+          selectedRequestDetails
+            ? `جزئیات دستور کار نت ${selectedRequestDetails.requestCode}`
+            : 'جزئیات دستور کار نت'
+        }
+        subtitle={
+          selectedRequestDetails
+            ? `${selectedRequestDetails.machineName} (${selectedRequestDetails.machineCode})`
+            : undefined
+        }
+        icon={<Wrench className="w-4 h-4" />}
+        tone="brand"
+        size="lg"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedRequestDetails(null)}
+              className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+            >
+              بستن
+            </button>
+          </div>
+        }
+      >
+        {selectedRequestDetails && (
+          <div className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--fiori-border-subtle)]">
+              <div className="flex items-center gap-2 flex-wrap">
+                <FioriObjectStatus
+                  tone={STAGE_LABELS[selectedRequestDetails.stage].tone}
+                  label={STAGE_LABELS[selectedRequestDetails.stage].label}
+                  size="md"
+                  icon
+                />
+                <FioriObjectStatus
+                  tone={PRIORITY_BADGES[selectedRequestDetails.priority].tone}
+                  label={PRIORITY_BADGES[selectedRequestDetails.priority].label}
+                  size="md"
+                />
+              </div>
+              <span className="font-mono text-[11px] text-[var(--fiori-text-secondary)] tabular-nums">
+                تاریخ ثبت: {selectedRequestDetails.requestedDate || '—'}
+              </span>
+            </div>
+
+            <div className="font-semibold text-sm text-[var(--fiori-text-primary)]">
+              {selectedRequestDetails.title}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)]">
+              <div>
+                <span className="text-[var(--fiori-text-secondary)]">دسته‌بندی خرابی: </span>
+                <span className="font-semibold">
+                  {FAILURE_CATEGORY_LABELS[selectedRequestDetails.failureCategory] ||
+                    selectedRequestDetails.failureCategory}
+                </span>
+              </div>
+              <div>
+                <span className="text-[var(--fiori-text-secondary)]">توقف خط ثبت‌شده: </span>
+                <span className="font-mono font-bold text-[var(--fiori-negative)] tabular-nums">
+                  {formatNumber(selectedRequestDetails.downtimeMinutes)} دقیقه
+                </span>
+              </div>
+              <div>
+                <span className="text-[var(--fiori-text-secondary)]">قالب مرتبط: </span>
+                <span className="font-semibold">{selectedRequestDetails.dieMoldName || '—'}</span>
+              </div>
+              <div>
+                <span className="text-[var(--fiori-text-secondary)]">تیم فنی / گزارش‌دهنده: </span>
+                <span className="font-semibold">
+                  {selectedRequestDetails.team} • {selectedRequestDetails.reportedBy}
+                </span>
+              </div>
+            </div>
+
+            {selectedRequestDetails.description && (
+              <div className="p-2.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-white">
+                <div className="font-semibold text-[var(--fiori-text-secondary)] mb-0.5">
+                  شرح فنی عیب و نشانه‌ها:
+                </div>
+                <div className="leading-relaxed">{selectedRequestDetails.description}</div>
+              </div>
+            )}
+          </div>
+        )}
       </FioriDialog>
     </FioriDynamicPage>
   );

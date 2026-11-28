@@ -55,20 +55,23 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
   const [hallFilter, setHallFilter] = useState<string>('ALL');
   const [selectedMachine, setSelectedMachine] = useState<MachineUtilizationItem | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const loadUtilization = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const q = new URLSearchParams();
       if (shiftFilter !== 'ALL') q.append('shift', shiftFilter);
       if (hallFilter !== 'ALL') q.append('hall', hallFilter);
       const res = await fetch(`/api/machines/utilization-report?${q.toString()}`);
-      const json = await res.json();
-      if (json.success && json.data) {
-        setData(json.data);
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success || !json.data) {
+        throw new Error(json.error || 'خطا در دریافت گزارش بهره ماشین‌آلات');
       }
+      setData(json.data);
     } catch (err) {
-      console.error('Failed to load machine utilization:', err);
+      setError(err instanceof Error ? err.message : 'خطا در برقراری ارتباط با سرویس بهره‌وری ماشین‌آلات');
     } finally {
       setLoading(false);
     }
@@ -86,6 +89,7 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
   const activeFiltersCount = (shiftFilter !== 'ALL' ? 1 : 0) + (hallFilter !== 'ALL' ? 1 : 0);
 
   const handleExportCsv = async () => {
+    setError(null);
     try {
       const q = new URLSearchParams();
       q.set('dataset', 'machines');
@@ -104,7 +108,7 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     } catch (err) {
-      console.error('Failed to export machine utilization CSV:', err);
+      setError(err instanceof Error ? err.message : 'خطا در خروجی اکسل');
     }
   };
 
@@ -113,13 +117,15 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
       {
         key: 'machine',
         header: 'کد و نام دستگاه',
+        width: '180px',
         sortable: true,
         sortValue: m => m.machineCode,
         render: m => (
-          <div>
-            <div className="font-semibold text-[var(--fiori-text-primary)]">{m.machineName}</div>
-            <div className="text-[11px] text-[var(--fiori-text-secondary)] font-mono">
-              <span className="fiori-ltr-code">{m.machineCode}</span> • {toPersianDigits(m.tonnage)}T
+          <div className="min-w-[140px] max-w-[180px]">
+            <div className="font-semibold text-[var(--fiori-text-primary)] leading-snug">{m.machineName}</div>
+            <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
+              <span className="fiori-ltr-code font-mono">{m.machineCode}</span> •{' '}
+              <span className="font-mono tabular-nums">{toPersianDigits(m.tonnage)}</span> تن
             </div>
           </div>
         ),
@@ -152,62 +158,67 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
       },
       {
         key: 'calendarHours',
-        header: 'ساعت تقویمی',
+        header: 'تقویمی',
         align: 'center',
         sortable: true,
         sortValue: m => m.calendarAvailableHours,
         isMono: true,
+        hideBelow: 'lg',
         render: m => (
           <span className="text-[var(--fiori-text-primary)]">
-            {toPersianDigits(m.calendarAvailableHours)}h
+            {toPersianDigits(m.calendarAvailableHours)} <span className="text-[10px] font-sans">س</span>
           </span>
         ),
       },
       {
         key: 'netOperating',
-        header: 'کارکرد خالص',
+        header: 'کارکرد',
         align: 'center',
         sortable: true,
         sortValue: m => m.netOperatingHours,
         isMono: true,
         render: m => (
           <span className="font-semibold text-[var(--fiori-positive)]">
-            {toPersianDigits(m.netOperatingHours)}h
+            {toPersianDigits(m.netOperatingHours)} <span className="text-[10px] font-sans font-normal">س</span>
           </span>
         ),
       },
       {
         key: 'plannedDowntime',
-        header: 'تعویض قالب (SMED)',
+        header: 'SMED',
         align: 'center',
         sortable: true,
         sortValue: m => m.plannedDowntimeHours,
         isMono: true,
         render: m => (
           <div className="text-[var(--fiori-brand)]">
-            <div>{toPersianDigits(m.plannedDowntimeHours)}h</div>
-            <span className="block text-[10px] text-[var(--fiori-text-muted)]">
-              ({toPersianDigits(m.avgDieChangeoverMinutes)}m/قالب)
+            <div>
+              {toPersianDigits(m.plannedDowntimeHours)}{' '}
+              <span className="text-[10px] font-sans">س</span>
+            </div>
+            <span className="block text-[10px] font-sans text-[var(--fiori-text-muted)]">
+              ({toPersianDigits(m.avgDieChangeoverMinutes)} د)
             </span>
           </div>
         ),
       },
       {
         key: 'unplannedDowntime',
-        header: 'توقف اضطراری',
+        header: 'اضطراری',
         align: 'center',
         sortable: true,
         sortValue: m => m.unplannedDowntimeHours,
         isMono: true,
         render: m => (
           <span className="font-semibold text-[var(--fiori-negative)]">
-            {toPersianDigits(m.unplannedDowntimeHours)}h
+            {toPersianDigits(m.unplannedDowntimeHours)}{' '}
+            <span className="text-[10px] font-sans font-normal">س</span>
           </span>
         ),
       },
       {
         key: 'grossUtilization',
-        header: 'بهره زمانی کل',
+        header: 'بهره کل',
         align: 'center',
         sortable: true,
         sortValue: m => m.grossUtilizationPercent,
@@ -221,7 +232,7 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
       },
       {
         key: 'spm',
-        header: 'ضرب در دقیقه (SPM)',
+        header: 'SPM',
         align: 'center',
         isMono: true,
         hideBelow: 'md',
@@ -256,7 +267,7 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
       },
       {
         key: 'totalStrokes',
-        header: 'کل ضرب ثبت‌شده',
+        header: 'کل ضرب',
         align: 'center',
         sortable: true,
         sortValue: m => m.totalStrokesCount,
@@ -270,7 +281,7 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
       },
       {
         key: 'status',
-        header: 'وضعیت ظرفیت',
+        header: 'وضعیت',
         align: 'center',
         sortable: true,
         sortValue: m => m.utilizationStatus,
@@ -381,12 +392,16 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="text-[var(--fiori-text-secondary)]">فیلتر سالن:</span>
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <label htmlFor="mch-util-hall" className="text-[var(--fiori-text-secondary)] whitespace-nowrap">
+              فیلتر سالن:
+            </label>
             <select
+              id="mch-util-hall"
+              aria-label="فیلتر سالن"
               value={hallFilter}
               onChange={e => setHallFilter(e.target.value)}
-              className="fiori-input px-3 py-1 text-xs"
+              className="fiori-input w-full sm:w-auto px-3 py-1 text-xs"
             >
               <option value="ALL">همه سالن‌های کارخانه</option>
               <option value="پرس">سالن پرس سنگین و متوسط</option>
@@ -397,6 +412,24 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
         </div>
       }
     >
+      {error && (
+        <FioriMessageStrip
+          tone="error"
+          onClose={() => setError(null)}
+          actions={
+            <button
+              type="button"
+              onClick={loadUtilization}
+              className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer"
+            >
+              تلاش مجدد
+            </button>
+          }
+        >
+          <span className="font-semibold">{error}</span>
+        </FioriMessageStrip>
+      )}
+
       {notice && (
         <FioriMessageStrip tone="success" onClose={() => setNotice(null)}>
           <span className="font-semibold">{notice}</span>
@@ -555,16 +588,16 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
                       </div>
                       <div className="flex items-center gap-3 font-mono text-[11px] tabular-nums flex-wrap">
                         <span className="text-[var(--fiori-positive)] font-semibold">
-                          کارکرد: {toPersianDigits(m.netOperatingHours)}h
+                          کارکرد: {toPersianDigits(m.netOperatingHours)} س
                         </span>
                         <span className="text-[var(--fiori-brand)]">
-                          قالب/PM: {toPersianDigits(m.plannedDowntimeHours)}h
+                          قالب/PM: {toPersianDigits(m.plannedDowntimeHours)} س
                         </span>
                         <span className="text-[var(--fiori-negative)]">
-                          خرابی: {toPersianDigits(m.unplannedDowntimeHours)}h
+                          خرابی: {toPersianDigits(m.unplannedDowntimeHours)} س
                         </span>
                         <span className="text-[var(--fiori-text-secondary)]">
-                          آزاد: {toPersianDigits(m.idleNoOrderHours)}h
+                          آزاد: {toPersianDigits(m.idleNoOrderHours)} س
                         </span>
                         <span className="px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] text-[var(--fiori-text-primary)] font-semibold">
                           بهره: {toPersianDigits(m.grossUtilizationPercent)}٪
@@ -659,6 +692,7 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
           rowKey={m => m.machineId}
           onRowClick={m => setSelectedMachine(m)}
           loading={loading}
+          compact
           toolbar={
             <FioriToolbar
               title={
@@ -757,7 +791,7 @@ export const MachineUtilizationView: React.FC<MachineUtilizationViewProps> = ({
       >
         {selectedMachine && (
           <div className="space-y-4">
-            <div className="grid grid-cols-3 gap-2.5 text-center font-mono text-xs tabular-nums">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-center font-mono text-xs tabular-nums">
               <div className="p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)]">
                 <span className="text-[10px] text-[var(--fiori-text-secondary)] block font-sans">
                   بهره زمانی کل
