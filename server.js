@@ -47131,7 +47131,7 @@ apiRouter.get("/inventory/coils/:id/genealogy", async (req, res) => {
             part: { select: { id: true, partNumber: true, name: true } },
             productionOperation: { include: { operation: { select: { code: true, name: true } }, plannedMachine: { select: { code: true, name: true } } } }
           },
-          orderBy: [{ issuedAt: "asc" }, { createdAt: "asc" }]
+          orderBy: [{ issuedAt: "asc" }]
         },
         inventoryTransactions: {
           include: {
