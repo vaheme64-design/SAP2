@@ -23,6 +23,8 @@ import {
 } from './inventoryEngine';
 import { buildDocumentRequestFingerprint } from './services/inventoryLedgerService';
 import { getAllBoms } from './bomAndParallelEngine';
+import { calculateBomComponentDemand } from './bomDemandCalculator';
+import { AdvancedBomDefinition } from '../types/bomAndParallelFlow';
 import {
   manufacturingOrdersStore,
   productionLogsStore,
@@ -127,12 +129,105 @@ const getGrossWeightKgForPart = (partCode: string, parts: Part[] = [], fallbackW
   const part = parts.find(p => p.code === partCode || p.id === partCode);
   const bom = getAllBoms().find(b => b.assemblyPartCode === partCode || b.assemblyPartId === part?.id);
   const bomSheetWeight = bom?.components
-    ?.filter(c => c.componentType === 'RAW_SHEET' || c.grossWeightKg)
-    ?.reduce((s, c) => s + Number(c.grossWeightKg || 0) * Number(c.quantityPerAssembly || 1), 0);
+    ?.filter(c => c.componentType === 'RAW_SHEET' || (Number(c.grossWeightKg) > 0))
+    ?.reduce((s, c) => {
+      const cmpPart = parts.find(p => p.id === c.componentPartId || p.code === c.componentPartCode);
+      return s + calculateBomComponentDemand(c, 1, cmpPart).requiredWeightKg;
+    }, 0);
   if (bomSheetWeight && bomSheetWeight > 0) return Number(bomSheetWeight.toFixed(3));
   if (part?.weightPerUnitKg && part.weightPerUnitKg > 0) return part.weightPerUnitKg;
   return fallbackWeight && fallbackWeight > 0 ? fallbackWeight : 0;
 };
+
+export interface FallbackBackflushRequirement {
+  partId: string;
+  partCode: string;
+  partName: string;
+  isSheet: boolean;
+  unit: 'KG' | 'PCS' | 'M';
+  quantity: number;
+  quantityKg: number;
+  supplierSource?: string;
+}
+
+/**
+ * Canonical fallback backflush requirement calculator shared with BOM tests.
+ * Uses `calculateBomComponentDemand` so fallback and PostgreSQL/MRP paths
+ * obey identical BOM weight/PCS/scrap semantics without double-multiplication
+ * or fabricated fallback weights.
+ */
+export function calculateFallbackBackflushRequirements(params: {
+  bom?: AdvancedBomDefinition;
+  matchedPart?: Part;
+  goodQty: number;
+  scrapQty: number;
+  parts: Part[];
+}): FallbackBackflushRequirement[] {
+  const { bom, matchedPart, goodQty, scrapQty, parts } = params;
+  const totalProducedQty = Math.max(0, Number(goodQty || 0)) + Math.max(0, Number(scrapQty || 0));
+  const goodOnlyQty = Math.max(0, Number(goodQty || 0));
+  const result: FallbackBackflushRequirement[] = [];
+
+  if (bom && bom.components.length > 0) {
+    for (const cmp of bom.components) {
+      const cmpPart = parts.find(p => p.id === cmp.componentPartId || p.code === cmp.componentPartCode);
+      const isSheet = cmp.componentType === 'RAW_SHEET' || cmpPart?.unit === 'KG';
+      const baseAssemblyQty = isSheet ? totalProducedQty : goodOnlyQty;
+      if (baseAssemblyQty <= 0) continue;
+
+      const demand = calculateBomComponentDemand(cmp, baseAssemblyQty, cmpPart);
+      const reqQty = isSheet
+        ? Number(demand.requiredWeightKg.toFixed(3))
+        : Math.ceil(demand.requiredQuantity);
+      if (reqQty <= 0) continue;
+
+      const quantityKg = isSheet
+        ? reqQty
+        : Number(demand.requiredWeightKg.toFixed(3));
+
+      result.push({
+        partId: cmpPart?.id || cmp.componentPartId,
+        partCode: cmpPart?.code || cmp.componentPartCode,
+        partName: cmpPart?.name || cmp.componentPartName,
+        isSheet,
+        unit: isSheet ? 'KG' : ((cmp.unit as 'KG' | 'PCS' | 'M') || 'PCS'),
+        quantity: reqQty,
+        quantityKg,
+        supplierSource: cmp.supplierSource,
+      });
+    }
+    return result;
+  }
+
+  if (matchedPart && matchedPart.materialGrade && totalProducedQty > 0) {
+    // WP-MRP-1C: Never fabricate a 1.1 kg weight or silent 10% scrap when no BOM exists.
+    const explicitUnitWeight =
+      typeof matchedPart.weightPerUnitKg === 'number' &&
+      Number.isFinite(matchedPart.weightPerUnitKg) &&
+      matchedPart.weightPerUnitKg > 0
+        ? matchedPart.weightPerUnitKg
+        : 0;
+    if (explicitUnitWeight <= 0) return result;
+    const consumedKg = Number((totalProducedQty * explicitUnitWeight).toFixed(3));
+    const rawPart = parts.find(
+      p => p.category === 'RAW_MATERIAL' && p.unit === 'KG' && p.materialGrade === matchedPart.materialGrade
+    );
+    if (rawPart && consumedKg > 0) {
+      result.push({
+        partId: rawPart.id,
+        partCode: rawPart.code,
+        partName: rawPart.name,
+        isSheet: true,
+        unit: 'KG',
+        quantity: consumedKg,
+        quantityKg: consumedKg,
+        supplierSource: 'SAPCO_CONSIGNMENT',
+      });
+    }
+  }
+
+  return result;
+}
 
 export function getFallbackPlanningReadModel(
   parts: Part[],
@@ -1650,75 +1745,49 @@ export async function postFallbackWipOperationProduction(
           notes: `مصرف قطعه مکمل در مونتاژ ${mo.moNumber}`,
         },
       );
-    } else {
-      // Dynamic fallback BOM backflush for any custom assembly/part defined via Advanced BOM or Part Master
+    } else if (isFirstOp) {
+      // Dynamic fallback BOM backflush using shared canonical BOM calculation (WP-MRP-1C Workstream C)
       const dynamicBom = getAllBoms().find(b => b.assemblyPartId === mo.partId || b.assemblyPartCode === mo.partCode);
       const matchedPart = parts.find(p => p.code === mo.partCode || p.id === mo.partId);
-      if (dynamicBom && dynamicBom.components.length > 0 && isFirstOp) {
-        dynamicBom.components.forEach((cmp, cIdx) => {
-          const cmpPart = parts.find(p => p.id === cmp.componentPartId || p.code === cmp.componentPartCode);
-          const isSheet = cmp.componentType === 'RAW_SHEET' || cmpPart?.unit === 'KG';
-          const scrapMultiplier = 1 + (cmp.scrapAllowancePercent || 0) / 100;
-          const reqQty = isSheet
-            ? Number(((goodQty + scrapQty) * cmp.quantityPerAssembly * (cmp.grossWeightKg || 1) * scrapMultiplier).toFixed(2))
-            : Math.ceil(goodQty * cmp.quantityPerAssembly * scrapMultiplier);
-          if (reqQty <= 0) return;
-          if (isSheet && hasExplicitRawCoilIssueForMo(cmpPart?.id || cmp.componentPartId)) return;
-          const meta = pickLotMeta(
-            cmpPart?.id || cmp.componentPartId,
-            sourceWhId,
-            isSheet ? coilNumber : `LOT-${cmp.componentPartCode}`,
-            'LOC-RAW-A1',
-            cmp.supplierSource === 'SAPCO_CONSIGNMENT' ? 'SAPCO_SUPPLIER_OWNED' : 'COMPANY_OWNED',
-          );
-          issueLines.push({
-            id: `LN-WIP-BF-${suffix}-${cIdx + 1}`,
-            documentId: `DOC-WIP-BF-${suffix}`,
-            lineNumber: cIdx + 1,
-            partId: cmpPart?.id || cmp.componentPartId,
-            partCode: cmpPart?.code || cmp.componentPartCode,
-            partName: cmpPart?.name || cmp.componentPartName,
-            lotNumber: meta.lotNumber,
-            heatNumber: meta.heatNumber,
-            ownership: meta.ownership,
-            contractId: meta.contractId,
-            contractNumber: meta.contractNumber,
-            locationCode: meta.locationCode,
-            quantity: reqQty,
-            unit: isSheet ? 'KG' : cmp.unit || 'PCS',
-            quantityKg: isSheet ? reqQty : Number((reqQty * (cmpPart?.weightPerUnitKg || 0.05)).toFixed(3)),
-            qualityStatus: 'AVAILABLE',
-            notes: `مصرف خودکار BOM در ${op.stepCode} دستور ${mo.moNumber}`,
-          });
-        });
-      } else if (isFirstOp && matchedPart && matchedPart.materialGrade) {
-        const consumedKg = Number(((goodQty + scrapQty) * (matchedPart.weightPerUnitKg || 1.1) * 1.1).toFixed(2));
-        const rawPart = parts.find(
-          p => p.category === 'RAW_MATERIAL' && p.unit === 'KG' && p.materialGrade === matchedPart.materialGrade
+      const backflushReqs = calculateFallbackBackflushRequirements({
+        bom: dynamicBom,
+        matchedPart,
+        goodQty,
+        scrapQty,
+        parts,
+      });
+
+      backflushReqs.forEach((req, cIdx) => {
+        if (req.isSheet && hasExplicitRawCoilIssueForMo(req.partId)) return;
+        const meta = pickLotMeta(
+          req.partId,
+          sourceWhId,
+          req.isSheet ? coilNumber : `LOT-${req.partCode}`,
+          'LOC-RAW-A1',
+          req.supplierSource === 'SAPCO_CONSIGNMENT' ? 'SAPCO_SUPPLIER_OWNED' : 'COMPANY_OWNED',
         );
-        if (rawPart && consumedKg > 0 && !hasExplicitRawCoilIssueForMo(rawPart.id)) {
-          const meta = pickLotMeta(rawPart.id, sourceWhId, coilNumber, 'LOC-RAW-A1', 'SAPCO_SUPPLIER_OWNED');
-          issueLines.push({
-            id: `LN-WIP-BF-${suffix}-RAW`,
-            documentId: `DOC-WIP-BF-${suffix}`,
-            lineNumber: 1,
-            partId: rawPart.id,
-            partCode: rawPart.code,
-            partName: rawPart.name,
-            lotNumber: meta.lotNumber,
-            heatNumber: meta.heatNumber,
-            ownership: meta.ownership,
-            contractId: meta.contractId,
-            contractNumber: meta.contractNumber,
-            locationCode: meta.locationCode,
-            quantity: consumedKg,
-            unit: 'KG',
-            quantityKg: consumedKg,
-            qualityStatus: 'AVAILABLE',
-            notes: `مصرف خودکار ورق بر اساس گرید ${matchedPart.materialGrade} در ${op.stepCode}`,
-          });
-        }
-      }
+        issueLines.push({
+          id: `LN-WIP-BF-${suffix}-${cIdx + 1}`,
+          documentId: `DOC-WIP-BF-${suffix}`,
+          lineNumber: cIdx + 1,
+          partId: req.partId,
+          partCode: req.partCode,
+          partName: req.partName,
+          lotNumber: meta.lotNumber,
+          heatNumber: meta.heatNumber,
+          ownership: meta.ownership,
+          contractId: meta.contractId,
+          contractNumber: meta.contractNumber,
+          locationCode: meta.locationCode,
+          quantity: req.quantity,
+          unit: req.unit,
+          quantityKg: req.quantityKg,
+          qualityStatus: 'AVAILABLE',
+          notes: dynamicBom
+            ? `مصرف خودکار BOM در ${op.stepCode} دستور ${mo.moNumber}`
+            : `مصرف خودکار ورق بر اساس گرید ${matchedPart?.materialGrade || ''} در ${op.stepCode}`,
+        });
+      });
     }
 
     if (issueLines.length > 0) {
@@ -1782,7 +1851,8 @@ export async function postFallbackWipOperationProduction(
       const isWip = matchedPart?.category === 'WIP_PART';
       const targetWhId = isWip ? 'WH-WIP-WELD' : 'WH-FINISHED';
       const targetWhName = isWip ? 'انبار پای کار جوش و مونتاژ (WIP)' : 'انبار محصولات نهایی آماده تحویل';
-      const recWeight = Number((goodQty * (matchedPart?.weightPerUnitKg || 1.0)).toFixed(2));
+      const unitWeightForReceipt = getGrossWeightKgForPart(mo.partCode, parts, 0);
+      const recWeight = Number((goodQty * unitWeightForReceipt).toFixed(3));
       const rcvDocNumber = isWip ? `RCV-WIP-${suffix}` : `RCV-FG-${suffix}`;
       const rcvDoc: InventoryDocument = {
         id: `DOC-WIP-RCV-${suffix}`,

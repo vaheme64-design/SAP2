@@ -15,7 +15,7 @@ import {
 } from '../types/mrp';
 import { INITIAL_PARTS, INITIAL_SAPCO_COILS, INITIAL_ROUTINGS } from './sampleData';
 import { customerOrdersStore } from './productionPlanningEngine';
-import { manufacturingOrdersStore } from './productionWipEngine';
+import { manufacturingOrdersStore, wipTransfersStore } from './productionWipEngine';
 import {
   INITIAL_SAPCO_CONTRACTS,
   INITIAL_INVENTORY_RESERVATIONS,
@@ -32,10 +32,48 @@ import {
   InventoryReservation,
   CoilIssueReturnRecord,
   StockOwnership,
+  DetailedStockBalance,
+  StockQualityStatus,
 } from '../types/inventory';
+import { CustomerOrder } from '../types/productionPlanning';
+import { ManufacturingOrder, WipTransfer } from '../types/productionWip';
+import { AdvancedBomDefinition } from '../types/bomAndParallelFlow';
 import { toPersianDigits } from '../utils/formatters';
 import { formatToJalali } from '../utils/jalali';
 import { getAllBoms } from './bomAndParallelEngine';
+import {
+  calculateBomComponentDemand,
+  validateBomContract,
+} from './bomDemandCalculator';
+
+export class MrpValidationError extends Error {
+  public readonly statusCode = 400;
+  public readonly code: string;
+
+  constructor(message: string, code: string = 'MRP_VALIDATION_ERROR') {
+    super(message);
+    this.name = 'MrpValidationError';
+    this.code = code;
+  }
+}
+
+export interface MrpProductionFgReceiptRecord {
+  sourceId: string;
+  sourceType: 'INVENTORY_DOCUMENT' | 'PRODUCTION_TRANSACTION';
+  documentId?: string;
+  documentNumber?: string;
+  transactionId?: string;
+  manufacturingOrderId?: string;
+  moNumber?: string;
+  partId: string;
+  partCode: string;
+  warehouseId: string;
+  quantity: number;
+  qualityStatus: StockQualityStatus | string;
+  isReversed?: boolean;
+  reversalDisposition?: 'PENDING_RERECEIPT' | 'REJECTED_OR_SCRAP' | 'PHYSICAL_REVERSAL';
+  reversalReason?: string;
+}
 
 // Fallback reservations store if apiRouter hasn't registered its live provider yet
 export const activeReservationsStore: InventoryReservation[] = JSON.parse(
@@ -51,6 +89,22 @@ export interface MrpRuntimeStoresSnapshot {
   inventoryDocs: InventoryDocument[];
   reservations: InventoryReservation[];
   coilIssueRecords: CoilIssueReturnRecord[];
+  /**
+   * Authoritative stock balances loaded directly from PostgreSQL `stock_balances` when PG is active.
+   * When omitted (in-memory fallback mode), MRP computes balances via `calculateDetailedStockBalances`.
+   */
+  stockBalances?: DetailedStockBalance[];
+  customerOrders?: CustomerOrder[];
+  manufacturingOrders?: ManufacturingOrder[];
+  wipTransfers?: WipTransfer[];
+  boms?: AdvancedBomDefinition[];
+  qcHolds?: Record<string, ServerQcHoldOverride>;
+  /**
+   * Authoritative production-to-FG inbound ledger entries (e.g. final-operation completions posted
+   * directly into `stock_balances` + `inventory_transactions` in PostgreSQL without a separate document).
+   */
+  productionFgReceipts?: MrpProductionFgReceiptRecord[];
+  dataSource?: 'POSTGRESQL' | 'IN_MEMORY_FALLBACK';
 }
 
 let runtimeStoresProvider: (() => MrpRuntimeStoresSnapshot) | null = null;
@@ -125,8 +179,10 @@ export interface ServerQcHoldOverride {
   key: string;
   partId?: string;
   partCode?: string;
+  warehouseId?: string;
   materialGrade?: string;
   lotNumber?: string;
+  backedByDocumentNumber?: string;
   isHeld: boolean;
   heldQty: number;
   heldWeightKg: number;
@@ -215,15 +271,41 @@ function resolveRawMaterialForSheetComponent(
   };
 }
 
+export function isFinishedGoodsWarehouseId(warehouseId?: string | null): boolean {
+  const normalized = String(warehouseId || '').trim().toUpperCase();
+  return normalized === 'WH-FINISHED' || normalized === 'WH-FIN';
+}
+
+export function isWipWarehouseId(warehouseId?: string | null): boolean {
+  const normalized = String(warehouseId || '').trim().toUpperCase();
+  return normalized.startsWith('WH-WIP');
+}
+
+export function isRawOrWipWarehouseId(warehouseId?: string | null): boolean {
+  const normalized = String(warehouseId || '').trim().toUpperCase();
+  return normalized === 'WH-RAW' || normalized.startsWith('WH-WIP');
+}
+
 function getQcHoldForMaterial(
   materialCode: string,
   partId: string | undefined,
   matchingLotNumbers: Set<string>,
-  unitCode: string = 'KG'
+  unitCode: string = 'KG',
+  qcHoldsStore: Record<string, ServerQcHoldOverride> = serverQcHoldStore,
+  alreadyAppliedHoldKeys: Set<string> = new Set()
 ): number {
-  return Object.values(serverQcHoldStore).reduce((sum, hold: any) => {
-    // Entries with backedByDocumentNumber are already reflected in calculateDetailedStockBalances via STOCK_STATUS_TRANSFER
-    if (!hold.isHeld || hold.backedByDocumentNumber) return sum;
+  return Object.entries(qcHoldsStore).reduce((sum, [holdKey, hold]: [string, any]) => {
+    // Entries with backedByDocumentNumber or already reflected in balance rows must not be double-counted
+    if (!hold || !hold.isHeld || hold.backedByDocumentNumber || alreadyAppliedHoldKeys.has(holdKey)) {
+      return sum;
+    }
+    // Strictly scope raw/WIP material holds away from finished-goods warehouse holds
+    if (hold.warehouseId && !isRawOrWipWarehouseId(hold.warehouseId)) {
+      return sum;
+    }
+    if (!hold.warehouseId && isFinishedGoodsWarehouseId(holdKey.split('-').slice(-2).join('-'))) {
+      return sum;
+    }
     const matchesPart =
       (hold.partCode && hold.partCode === materialCode) ||
       (partId && hold.partId && hold.partId === partId);
@@ -240,6 +322,542 @@ function getQcHoldForMaterial(
   }, 0);
 }
 
+export const KPIMS_FACTORY_TIMEZONE = 'Asia/Tehran';
+
+const MS_PER_CALENDAR_DAY = 86_400_000;
+
+function isValidGregorianCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() + 1 === month &&
+    check.getUTCDate() === day
+  );
+}
+
+/**
+ * Converts a YYYY-MM-DD date-only string, ISO timestamp, or Date instance into an integer
+ * Gregorian calendar day number anchored to the KPIMS business timezone (Asia/Tehran).
+ * Date-only strings (YYYY-MM-DD) are parsed directly as calendar dates without UTC/local midnight shifts.
+ */
+export function parseCalendarDayInFactoryTimezone(
+  input: string | Date,
+  timeZone: string = KPIMS_FACTORY_TIMEZONE
+): number {
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return NaN;
+    const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (dateOnlyMatch) {
+      const year = parseInt(dateOnlyMatch[1], 10);
+      const month = parseInt(dateOnlyMatch[2], 10);
+      const day = parseInt(dateOnlyMatch[3], 10);
+      if (!isValidGregorianCalendarDate(year, month, day)) {
+        return NaN;
+      }
+      return Math.floor(Date.UTC(year, month - 1, day) / MS_PER_CALENDAR_DAY);
+    }
+
+    // Reject ISO datetime strings with impossible calendar dates (e.g. 2026-02-30T10:00:00Z)
+    const isoPrefixMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T\s]/);
+    if (isoPrefixMatch) {
+      const year = parseInt(isoPrefixMatch[1], 10);
+      const month = parseInt(isoPrefixMatch[2], 10);
+      const day = parseInt(isoPrefixMatch[3], 10);
+      if (!isValidGregorianCalendarDate(year, month, day)) {
+        return NaN;
+      }
+    }
+
+    const parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) return NaN;
+    return extractCalendarDayFromInstant(parsed, timeZone);
+  }
+
+  if (input instanceof Date) {
+    if (Number.isNaN(input.getTime())) return NaN;
+    return extractCalendarDayFromInstant(input, timeZone);
+  }
+
+  return NaN;
+}
+
+/**
+ * Strict validator for `horizonDays` across API routes and engine calls.
+ * Accepts only a positive integer number or a trimmed positive integer numeric string.
+ * Rejects booleans, arrays, objects, empty strings, decimals, zero, negative numbers, NaN, and Infinity.
+ */
+export function parseStrictHorizonDays(
+  raw: unknown,
+  options?: { defaultValue?: number }
+): number | undefined {
+  if (raw === undefined || raw === null) {
+    return options?.defaultValue;
+  }
+  if (typeof raw === 'boolean' || Array.isArray(raw) || typeof raw === 'object') {
+    throw new MrpValidationError(
+      `افق زمانی برنامه‌ریزی (horizonDays) نامعتبر است؛ مقدار باید عدد صحیح و بزرگ‌تر از صفر باشد.`,
+      'INVALID_HORIZON_DAYS'
+    );
+  }
+
+  let numericValue: number;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^[+-]?\d+$/.test(trimmed)) {
+      throw new MrpValidationError(
+        `افق زمانی برنامه‌ریزی (horizonDays="${raw}") نامعتبر است؛ مقدار باید یک عدد صحیح و بزرگ‌تر از صفر باشد.`,
+        'INVALID_HORIZON_DAYS'
+      );
+    }
+    numericValue = Number(trimmed);
+  } else if (typeof raw === 'number') {
+    numericValue = raw;
+  } else {
+    throw new MrpValidationError(
+      `افق زمانی برنامه‌ریزی (horizonDays) نامعتبر است؛ مقدار باید یک عدد صحیح و بزرگ‌تر از صفر باشد.`,
+      'INVALID_HORIZON_DAYS'
+    );
+  }
+
+  if (!Number.isFinite(numericValue) || !Number.isInteger(numericValue) || numericValue <= 0) {
+    throw new MrpValidationError(
+      `افق زمانی برنامه‌ریزی (horizonDays=${String(raw)}) نامعتبر است؛ مقدار باید یک عدد صحیح و بزرگ‌تر از صفر باشد.`,
+      'INVALID_HORIZON_DAYS'
+    );
+  }
+
+  return numericValue;
+}
+
+/**
+ * Strict validator for `demandGrowthPercent` across API routes and engine calls.
+ * Rejects booleans, arrays, objects, empty strings, NaN, Infinity, non-numeric strings, and negative values.
+ */
+export function parseStrictDemandGrowthPercent(
+  raw: unknown,
+  options?: { defaultValue?: number }
+): number {
+  if (raw === undefined || raw === null) {
+    return options?.defaultValue ?? 0;
+  }
+  if (typeof raw === 'boolean' || Array.isArray(raw) || typeof raw === 'object') {
+    throw new MrpValidationError(
+      `درصد رشد تقاضا (demandGrowthPercent) نامعتبر است؛ مقدار باید یک عدد غیرمنفی معتبر باشد.`,
+      'INVALID_DEMAND_GROWTH_PERCENT'
+    );
+  }
+
+  let numericValue: number;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^[+-]?(\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+      throw new MrpValidationError(
+        `درصد رشد تقاضا (demandGrowthPercent="${raw}") نامعتبر است؛ مقدار باید یک عدد غیرمنفی معتبر باشد.`,
+        'INVALID_DEMAND_GROWTH_PERCENT'
+      );
+    }
+    numericValue = Number(trimmed);
+  } else if (typeof raw === 'number') {
+    numericValue = raw;
+  } else {
+    throw new MrpValidationError(
+      `درصد رشد تقاضا (demandGrowthPercent) نامعتبر است؛ مقدار باید یک عدد غیرمنفی معتبر باشد.`,
+      'INVALID_DEMAND_GROWTH_PERCENT'
+    );
+  }
+
+  if (!Number.isFinite(numericValue) || numericValue < 0) {
+    throw new MrpValidationError(
+      `درصد رشد تقاضا (demandGrowthPercent=${String(raw)}) نامعتبر است؛ مقادیر منفی یا غیرعددی پشتیبانی نمی‌شوند.`,
+      'INVALID_DEMAND_GROWTH_PERCENT'
+    );
+  }
+
+  return numericValue;
+}
+
+/**
+ * Strict validator for `referenceDate` across API routes and engine calls.
+ */
+export function parseStrictReferenceDate(raw: unknown): string | Date | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (raw instanceof Date) {
+    if (Number.isNaN(raw.getTime())) {
+      throw new MrpValidationError(
+        'تاریخ مرجع برنامه‌ریزی (referenceDate) نامعتبر است.',
+        'INVALID_REFERENCE_DATE'
+      );
+    }
+    return raw;
+  }
+  if (typeof raw !== 'string') {
+    throw new MrpValidationError(
+      'تاریخ مرجع برنامه‌ریزی (referenceDate) باید رشته تاریخ معتبر (ISO / YYYY-MM-DD) باشد.',
+      'INVALID_REFERENCE_DATE'
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new MrpValidationError(
+      'تاریخ مرجع برنامه‌ریزی (referenceDate) نمی‌تواند خالی باشد.',
+      'INVALID_REFERENCE_DATE'
+    );
+  }
+  const dayNum = parseCalendarDayInFactoryTimezone(trimmed, KPIMS_FACTORY_TIMEZONE);
+  if (!Number.isFinite(dayNum)) {
+    throw new MrpValidationError(
+      `تاریخ مرجع برنامه‌ریزی (referenceDate="${raw}") نامعتبر است.`,
+      'INVALID_REFERENCE_DATE'
+    );
+  }
+  return trimmed;
+}
+
+function extractCalendarDayFromInstant(instant: Date, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(instant);
+
+  const yearStr = parts.find(p => p.type === 'year')?.value;
+  const monthStr = parts.find(p => p.type === 'month')?.value;
+  const dayStr = parts.find(p => p.type === 'day')?.value;
+  if (!yearStr || !monthStr || !dayStr) return NaN;
+
+  const year = parseInt(yearStr, 10);
+  const month = parseInt(monthStr, 10);
+  const day = parseInt(dayStr, 10);
+  return Math.floor(Date.UTC(year, month - 1, day) / MS_PER_CALENDAR_DAY);
+}
+
+export function calendarDayNumberToIsoDate(dayNum: number): string {
+  return new Date(dayNum * MS_PER_CALENDAR_DAY).toISOString().slice(0, 10);
+}
+
+export {
+  calculateBomComponentDemand,
+  validateBomContract,
+  type BomComponentDemandCalculation,
+  type BomContractValidationIssue,
+} from './bomDemandCalculator';
+
+const NON_PRODUCTION_RECEIPT_REF_TYPES = new Set([
+  'CUSTOMER_RETURN',
+  'CUSTOMER_ORDER',
+  'SALES_RETURN',
+  'RETURN_FROM_CUSTOMER',
+  'SUPPLIER_RETURN',
+  'PHYSICAL_COUNT',
+  'SAPCO_COIL',
+  'MANUAL',
+  'ADJUSTMENT',
+  'OPENING_BALANCE',
+]);
+
+function isCustomerReturnReceiptDocument(doc: InventoryDocument): boolean {
+  const refType = String(doc.referenceType || '').trim().toUpperCase();
+  if (
+    refType === 'CUSTOMER_RETURN' ||
+    refType === 'CUSTOMER_ORDER' ||
+    refType === 'SALES_RETURN' ||
+    refType === 'RETURN_FROM_CUSTOMER'
+  ) {
+    return true;
+  }
+  const docMov = String(doc.movementType || '').trim();
+  if (docMov === '651' || docMov === '602') {
+    return true;
+  }
+  if ((doc.lines || []).some(l => String(l.movementType || '').trim() === '651' || String(l.movementType || '').trim() === '602')) {
+    return true;
+  }
+  return false;
+}
+
+export interface MoFgReconciliationResult {
+  completedAwaitingReceipt: number;
+  reconciledAvailableQty: number;
+  reconciledQuarantinedOrBlockedQty: number;
+  reversedReceiptsBlockedQty: number;
+  unlinkedProductionReceiptsQty: number;
+  perMoBreakdown: Array<{
+    moId: string;
+    moNumber: string;
+    completedQuantity: number;
+    reconciledAvailableQty: number;
+    reconciledQuarantinedOrBlockedQty: number;
+    reversedBlockedQty: number;
+    awaitingReceiptQty: number;
+  }>;
+  warnings: string[];
+}
+
+/**
+ * Deterministic Production-to-Finished-Goods Receipt Reconciliation (WP-MRP-1C Workstream B).
+ *
+ * Rules enforced:
+ * 1. Customer returns (referenceType=CUSTOMER_RETURN/CUSTOMER_ORDER or movement 651/602) NEVER reconcile MO output.
+ * 2. Only POSTED (or explicitly tracked REVERSED) production receipts into WH-FINISHED with a valid
+ *    structured MO reference (manufacturingOrderId or referenceType=MANUFACTURING_ORDER + exact MO match)
+ *    reconcile an MO. Free-text substring matching on auditNote/line notes is completely prohibited.
+ * 3. Unlinked receipts (missing/invalid MO reference) are NEVER arbitrarily allocated across MOs.
+ * 4. Each receipt source (document line or PG production transaction) can reconcile at most one MO once.
+ * 5. Partial receipts reconcile per MO independently.
+ * 6. Quarantined / quality-blocked / rejected / scrap production receipts reduce unreceipted MO output
+ *    (goods left shop floor into QC/quarantine) while never becoming unrestricted FG supply.
+ * 7. Reversed production receipts do NOT silently resurrect phantom `completedAwaitingReceipt` supply
+ *    unless the compensating reversal document explicitly carries `reversalDisposition === 'PENDING_RERECEIPT'`.
+ * 8. `mo.completedQuantity` is NEVER mutated by reconciliation.
+ */
+export function reconcileMoCompletedOutputWithFgReceipts(params: {
+  part: Pick<Part, 'id' | 'code'>;
+  mosWithCompletedOutput: Array<Pick<ManufacturingOrder, 'id' | 'moNumber' | 'completedQuantity'>>;
+  inventoryDocs: InventoryDocument[];
+  productionFgReceipts?: MrpProductionFgReceiptRecord[];
+}): MoFgReconciliationResult {
+  const { part, mosWithCompletedOutput, inventoryDocs, productionFgReceipts = [] } = params;
+  const warnings: string[] = [];
+
+  if (mosWithCompletedOutput.length === 0) {
+    return {
+      completedAwaitingReceipt: 0,
+      reconciledAvailableQty: 0,
+      reconciledQuarantinedOrBlockedQty: 0,
+      reversedReceiptsBlockedQty: 0,
+      unlinkedProductionReceiptsQty: 0,
+      perMoBreakdown: [],
+      warnings,
+    };
+  }
+
+  // Index reversal documents by the target document they reversed so we can inspect reversalDisposition
+  const reversalDocByTargetId = new Map<string, InventoryDocument>();
+  const reversalDocByTargetNum = new Map<string, InventoryDocument>();
+  for (const doc of inventoryDocs) {
+    if (doc.documentStatus === 'CANCELLED' || doc.postingStatus !== 'POSTED') continue;
+    if (doc.reversalOfDocumentId) {
+      reversalDocByTargetId.set(doc.reversalOfDocumentId, doc);
+    }
+    const revNum = doc.reversalOfDocNumber || doc.reversalOfDocumentNumber;
+    if (revNum) {
+      reversalDocByTargetNum.set(revNum, doc);
+    }
+  }
+
+  // Track reconciled totals per MO
+  const moStats = new Map<
+    string,
+    {
+      mo: Pick<ManufacturingOrder, 'id' | 'moNumber' | 'completedQuantity'>;
+      reconciledAvailableQty: number;
+      reconciledQuarantinedOrBlockedQty: number;
+      reversedBlockedQty: number;
+    }
+  >();
+  for (const mo of mosWithCompletedOutput) {
+    moStats.set(mo.id, {
+      mo,
+      reconciledAvailableQty: 0,
+      reconciledQuarantinedOrBlockedQty: 0,
+      reversedBlockedQty: 0,
+    });
+  }
+
+  const findExactMoMatch = (
+    explicitMoId?: string | null,
+    explicitRefNumber?: string | null
+  ): Pick<ManufacturingOrder, 'id' | 'moNumber' | 'completedQuantity'> | undefined => {
+    const cleanMoId = String(explicitMoId || '').trim();
+    if (cleanMoId) {
+      const byId = mosWithCompletedOutput.find(m => m.id === cleanMoId || m.moNumber === cleanMoId);
+      if (byId) return byId;
+    }
+    const cleanRef = String(explicitRefNumber || '').trim();
+    if (cleanRef) {
+      return mosWithCompletedOutput.find(m => m.moNumber === cleanRef || m.id === cleanRef);
+    }
+    return undefined;
+  };
+
+  const consumedSourceIds = new Set<string>();
+  const seenDocumentIds = new Set<string>();
+  let unlinkedProductionReceiptsQty = 0;
+
+  // Step 1: Process InventoryDocument records (RECEIPT_FINISHED_GOODS into WH-FINISHED)
+  for (const doc of inventoryDocs) {
+    if (doc.documentStatus === 'CANCELLED') continue;
+    if (doc.postingStatus !== 'POSTED' && doc.postingStatus !== 'REVERSED') continue;
+    if (doc.documentType !== 'RECEIPT_FINISHED_GOODS') continue;
+    if (isCustomerReturnReceiptDocument(doc)) continue;
+
+    seenDocumentIds.add(doc.id);
+    const refTypeUpper = String(doc.referenceType || '').trim().toUpperCase();
+    const isNonProductionRefType = Boolean(refTypeUpper) && NON_PRODUCTION_RECEIPT_REF_TYPES.has(refTypeUpper);
+    const isExplicitProductionRefType =
+      !refTypeUpper || refTypeUpper === 'MANUFACTURING_ORDER' || refTypeUpper === 'PRODUCTION_REPORT';
+    const docTargetWh = doc.warehouseId || doc.targetWarehouseId;
+
+    const compensatingRevDoc =
+      doc.postingStatus === 'REVERSED'
+        ? reversalDocByTargetId.get(doc.id) || reversalDocByTargetNum.get(doc.documentNumber)
+        : undefined;
+    const effectiveDisposition =
+      doc.reversalDisposition || compensatingRevDoc?.reversalDisposition;
+
+    for (const line of doc.lines || []) {
+      const lineTargetWh = (line as any).targetWarehouseId || docTargetWh;
+      if (!isFinishedGoodsWarehouseId(lineTargetWh)) continue;
+      if (line.partId !== part.id && line.partCode !== part.code) continue;
+
+      const qty = Number(line.quantity) || 0;
+      if (qty <= 0) continue;
+
+      const sourceKey = `DOC:${doc.id}:LINE:${line.id || line.lineNumber}`;
+      if (consumedSourceIds.has(sourceKey)) continue;
+
+      if (isNonProductionRefType) {
+        // Explicit non-production receipt (e.g. MANUAL / PHYSICAL_COUNT) cannot reconcile MO output
+        continue;
+      }
+
+      const matchedMo = isExplicitProductionRefType
+        ? findExactMoMatch(
+            line.manufacturingOrderId || doc.manufacturingOrderId,
+            doc.referenceNumber
+          )
+        : undefined;
+
+      if (!matchedMo) {
+        if (doc.postingStatus === 'POSTED') {
+          unlinkedProductionReceiptsQty = Math.round((unlinkedProductionReceiptsQty + qty) * 1000) / 1000;
+        }
+        continue;
+      }
+
+      consumedSourceIds.add(sourceKey);
+      const stat = moStats.get(matchedMo.id)!;
+
+      if (doc.postingStatus === 'REVERSED') {
+        // Only allow reversed receipt quantity back into awaiting-receipt supply if explicitly marked PENDING_RERECEIPT
+        if (effectiveDisposition !== 'PENDING_RERECEIPT') {
+          stat.reversedBlockedQty = Math.round((stat.reversedBlockedQty + qty) * 1000) / 1000;
+        }
+        continue;
+      }
+
+      const qStatus = String(line.qualityStatus || 'AVAILABLE').toUpperCase();
+      if (qStatus === 'AVAILABLE' || qStatus === 'UNRESTRICTED') {
+        stat.reconciledAvailableQty = Math.round((stat.reconciledAvailableQty + qty) * 1000) / 1000;
+      } else {
+        // QUARANTINE / QUALITY_BLOCKED / REJECTED / SCRAP / REWORK:
+        // Output left shop floor into QC/quarantine -> reconciles MO completed output, NEVER becomes unrestricted stock
+        stat.reconciledQuarantinedOrBlockedQty =
+          Math.round((stat.reconciledQuarantinedOrBlockedQty + qty) * 1000) / 1000;
+      }
+    }
+  }
+
+  // Step 2: Process direct PostgreSQL production-to-FG ledger transactions (e.g. postWipProductionDb / approveOperationTransferDb)
+  for (const rec of productionFgReceipts) {
+    if (!isFinishedGoodsWarehouseId(rec.warehouseId)) continue;
+    if (rec.partId !== part.id && rec.partCode !== part.code) continue;
+    const qty = Number(rec.quantity) || 0;
+    if (qty <= 0) continue;
+    // Never double-consume transactions that belong to an InventoryDocument already reconciled above
+    if (rec.documentId && seenDocumentIds.has(rec.documentId)) continue;
+
+    const sourceKey = `TX:${rec.sourceId}`;
+    if (consumedSourceIds.has(sourceKey)) continue;
+
+    const matchedMo = findExactMoMatch(rec.manufacturingOrderId, rec.moNumber);
+    if (!matchedMo) {
+      if (!rec.isReversed) {
+        unlinkedProductionReceiptsQty = Math.round((unlinkedProductionReceiptsQty + qty) * 1000) / 1000;
+      }
+      continue;
+    }
+
+    consumedSourceIds.add(sourceKey);
+    const stat = moStats.get(matchedMo.id)!;
+
+    if (rec.isReversed) {
+      if (rec.reversalDisposition !== 'PENDING_RERECEIPT') {
+        stat.reversedBlockedQty = Math.round((stat.reversedBlockedQty + qty) * 1000) / 1000;
+      }
+      continue;
+    }
+
+    const qStatus = String(rec.qualityStatus || 'AVAILABLE').toUpperCase();
+    if (qStatus === 'AVAILABLE' || qStatus === 'UNRESTRICTED') {
+      stat.reconciledAvailableQty = Math.round((stat.reconciledAvailableQty + qty) * 1000) / 1000;
+    } else {
+      stat.reconciledQuarantinedOrBlockedQty =
+        Math.round((stat.reconciledQuarantinedOrBlockedQty + qty) * 1000) / 1000;
+    }
+  }
+
+  let completedAwaitingReceipt = 0;
+  let reconciledAvailableQty = 0;
+  let reconciledQuarantinedOrBlockedQty = 0;
+  let reversedReceiptsBlockedQty = 0;
+  const perMoBreakdown: MoFgReconciliationResult['perMoBreakdown'] = [];
+
+  for (const stat of moStats.values()) {
+    const completed = Math.max(0, Number(stat.mo.completedQuantity) || 0);
+    const totalAccountedForMo =
+      stat.reconciledAvailableQty +
+      stat.reconciledQuarantinedOrBlockedQty +
+      stat.reversedBlockedQty;
+    const awaiting = Math.max(0, Math.round((completed - totalAccountedForMo) * 1000) / 1000);
+
+    completedAwaitingReceipt = Math.round((completedAwaitingReceipt + awaiting) * 1000) / 1000;
+    reconciledAvailableQty =
+      Math.round((reconciledAvailableQty + stat.reconciledAvailableQty) * 1000) / 1000;
+    reconciledQuarantinedOrBlockedQty =
+      Math.round((reconciledQuarantinedOrBlockedQty + stat.reconciledQuarantinedOrBlockedQty) * 1000) / 1000;
+    reversedReceiptsBlockedQty =
+      Math.round((reversedReceiptsBlockedQty + stat.reversedBlockedQty) * 1000) / 1000;
+
+    perMoBreakdown.push({
+      moId: stat.mo.id,
+      moNumber: stat.mo.moNumber,
+      completedQuantity: completed,
+      reconciledAvailableQty: stat.reconciledAvailableQty,
+      reconciledQuarantinedOrBlockedQty: stat.reconciledQuarantinedOrBlockedQty,
+      reversedBlockedQty: stat.reversedBlockedQty,
+      awaitingReceiptQty: awaiting,
+    });
+  }
+
+  if (unlinkedProductionReceiptsQty > 0) {
+    warnings.push(
+      `مقدار ${unlinkedProductionReceiptsQty} عدد رسید محصول نهایی بدون ارجاع معتبر دستور کار ثبت شده است و به صورت خودکار به دستور کارها تخصیص داده نشد.`
+    );
+  }
+  if (reversedReceiptsBlockedQty > 0) {
+    warnings.push(
+      `مقدار ${reversedReceiptsBlockedQty} عدد رسید محصول نهایی ابطال‌شده (REVERSED) بدون تأییدیه انتظار رسید مجدد بوده و برای جلوگیری از ایجاد موجودی موهوم از عرضه آزاد خارج شده است.`
+    );
+  }
+
+  return {
+    completedAwaitingReceipt,
+    reconciledAvailableQty,
+    reconciledQuarantinedOrBlockedQty,
+    reversedReceiptsBlockedQty,
+    unlinkedProductionReceiptsQty,
+    perMoBreakdown,
+    warnings,
+  };
+}
+
 /**
  * Run a full MRP calculation across open demand exploded through live BOMs, Stock Ledger, Coils & WIP
  */
@@ -249,7 +867,17 @@ export function runFullMrp(options?: {
   demandGrowthPercent?: number;
   includeWip?: boolean;
   includeConsignment?: boolean;
+  referenceDate?: string | Date;
+  runtimeSnapshot?: MrpRuntimeStoresSnapshot;
 }): MrpRunResult {
+  // Explicit strict validation of horizonDays, demandGrowthPercent, and referenceDate
+  const validatedHorizonDays = parseStrictHorizonDays(options?.horizonDays);
+  const validatedGrowthPercent = parseStrictDemandGrowthPercent(options?.demandGrowthPercent, {
+    defaultValue: 0,
+  });
+  const validatedReferenceDate = parseStrictReferenceDate(options?.referenceDate);
+
+  const liveSnapshot = options?.runtimeSnapshot ?? getLiveStores();
   const {
     parts,
     routings,
@@ -258,73 +886,259 @@ export function runFullMrp(options?: {
     contracts,
     inventoryDocs,
     reservations,
-  } = getLiveStores();
-  const orders = customerOrdersStore;
-  const boms = getAllBoms();
-  const mos = manufacturingOrdersStore;
+  } = liveSnapshot;
+  const orders = liveSnapshot.customerOrders ?? customerOrdersStore;
+  const boms = liveSnapshot.boms ?? getAllBoms();
+  const mos = liveSnapshot.manufacturingOrders ?? manufacturingOrdersStore;
+  const wipTransfers = liveSnapshot.wipTransfers ?? wipTransfersStore;
+  const qcHoldsStore = liveSnapshot.qcHolds ?? serverQcHoldStore;
+  const productionFgReceipts = liveSnapshot.productionFgReceipts ?? [];
+  const dataSource: 'POSTGRESQL' | 'IN_MEMORY_FALLBACK' =
+    liveSnapshot.dataSource ?? (liveSnapshot.stockBalances ? 'POSTGRESQL' : 'IN_MEMORY_FALLBACK');
 
-  const demandGrowthMultiplier = 1 + Math.max(0, options?.demandGrowthPercent || 0) / 100;
+  const demandGrowthMultiplier = 1 + validatedGrowthPercent / 100;
   const includeWip = options?.includeWip ?? true;
   const includeConsignment = options?.includeConsignment ?? true;
 
-  // 1. Gather all open customer orders
+  // Horizon filtering boundary setup in KPIMS factory business timezone (Asia/Tehran).
+  // A 30-day horizon covers exactly 30 calendar dates including today: [todayDayNum, todayDayNum + 29].
+  const hasHorizonFilter = typeof validatedHorizonDays === 'number';
+  const horizonDays = hasHorizonFilter ? validatedHorizonDays : undefined;
+  const todayDayNum = parseCalendarDayInFactoryTimezone(
+    validatedReferenceDate ?? new Date(),
+    KPIMS_FACTORY_TIMEZONE
+  );
+  if (!Number.isFinite(todayDayNum)) {
+    throw new MrpValidationError(
+      'تاریخ مرجع برنامه‌ریزی (referenceDate) نامعتبر است.',
+      'INVALID_REFERENCE_DATE'
+    );
+  }
+  const horizonCutoffDayNum =
+    horizonDays !== undefined ? todayDayNum + horizonDays - 1 : Infinity;
+  const todayDateIso = calendarDayNumberToIsoDate(todayDayNum);
+  const horizonCutoffDateIso =
+    horizonDays !== undefined ? calendarDayNumberToIsoDate(horizonCutoffDayNum) : undefined;
+
+  // 1. Gather all open customer orders with explicit horizon, overdue, and undated segregation
   const openOrders = orders.filter(o => o.status === 'OPEN' || o.status === 'PARTIALLY_FULFILLED');
-  const grossDemandByPart = new Map<string, { totalDemand: number; orderCount: number }>();
+  interface DemandBreakdown {
+    totalDemand: number;
+    overdueDemand: number;
+    futureDemand: number;
+    beyondHorizonDemand: number;
+    undatedDemand: number;
+    totalOpenDemand: number;
+    orderCount: number;
+  }
+  const grossDemandByPart = new Map<string, DemandBreakdown>();
 
   let totalOrderLines = 0;
+  let overdueOrderLines = 0;
+  let futureOrderLines = 0;
+  let beyondHorizonOrderLines = 0;
+  let undatedOrderLines = 0;
+
   openOrders.forEach(o => {
     o.lines.forEach(line => {
       if (options?.partIds?.length && !options.partIds.includes(line.partId) && !options.partIds.includes(line.partCode)) return;
       if (line.remainingQuantity <= 0) return;
 
-      totalOrderLines++;
+      const rawDate = line.dueDate || o.dueDate;
+      const lineDayNum = rawDate
+        ? parseCalendarDayInFactoryTimezone(rawDate, KPIMS_FACTORY_TIMEZONE)
+        : NaN;
+      const isUndated = !rawDate || Number.isNaN(lineDayNum);
+      const isOverdue = !isUndated && lineDayNum < todayDayNum;
+      const isBeyondHorizon = hasHorizonFilter && !isUndated && lineDayNum > horizonCutoffDayNum;
+
       const key = line.partId || line.partCode;
-      const current = grossDemandByPart.get(key) || { totalDemand: 0, orderCount: 0 };
-      current.totalDemand += Math.round(line.remainingQuantity * demandGrowthMultiplier);
+      const current = grossDemandByPart.get(key) || {
+        totalDemand: 0,
+        overdueDemand: 0,
+        futureDemand: 0,
+        beyondHorizonDemand: 0,
+        undatedDemand: 0,
+        totalOpenDemand: 0,
+        orderCount: 0,
+      };
+
+      const effectiveLineDemand = Math.round(line.remainingQuantity * demandGrowthMultiplier);
+      current.totalOpenDemand += effectiveLineDemand;
+
+      if (isUndated) {
+        // NEVER silently classify undated demand inside every planning horizon or invent a due date.
+        // Keep explicitly visible in undatedDemand + totalOpenDemand with a planning warning.
+        undatedOrderLines++;
+        current.undatedDemand += effectiveLineDemand;
+        current.orderCount += 1;
+        grossDemandByPart.set(key, current);
+        return;
+      }
+
+      if (isBeyondHorizon) {
+        // Excluded from current horizon requirement totals, but scaled consistently with demandGrowthMultiplier
+        beyondHorizonOrderLines++;
+        current.beyondHorizonDemand += effectiveLineDemand;
+        grossDemandByPart.set(key, current);
+        return;
+      }
+
+      totalOrderLines++;
+      if (isOverdue) {
+        overdueOrderLines++;
+        current.overdueDemand += effectiveLineDemand;
+      } else {
+        futureOrderLines++;
+        current.futureDemand += effectiveLineDemand;
+      }
+
+      current.totalDemand += effectiveLineDemand;
       current.orderCount += 1;
       grossDemandByPart.set(key, current);
     });
   });
 
-  // Calculate live stock balances from live posted documents & unified reservations (including QM QI/Blocked holds)
-  const balances = calculateDetailedStockBalances(inventoryDocs, reservations, parts, serverQcHoldStore).balances;
+  // Authoritative stock balances: use PostgreSQL StockBalance projection when active,
+  // or unified calculateDetailedStockBalances in fallback mode (single calculation contract).
+  const balances = liveSnapshot.stockBalances
+    ? liveSnapshot.stockBalances
+    : calculateDetailedStockBalances(inventoryDocs, reservations, parts, qcHoldsStore).balances;
 
   // 2. Netting at Part Level (FG stock, FG reservations, WIP, Planned MOs)
   const partRows: MrpPartRow[] = [];
   const partNetRequirementsMap = new Map<string, number>();
+  const globalPlanningWarnings: string[] = [];
 
   grossDemandByPart.forEach((demand, partId) => {
     const part = parts.find(p => p.id === partId || p.code === partId);
     if (!part) return;
 
-    // FG on-hand stock (Strictly Unrestricted stock, never QI or Blocked)
+    const partWarnings: string[] = [];
+    if (demand.undatedDemand > 0) {
+      partWarnings.push(
+        `تقاضای بدون تاریخ سررسید معتبر (${demand.undatedDemand} عدد) در افق زمانی طبقه‌بندی نشد و نیازمند تعیین تاریخ تحویل است.`
+      );
+    }
+
+    // FG on-hand stock (Strictly Unrestricted stock in WH-FINISHED, never QI, Blocked, Rework, or Scrap)
     const fgRecords = balances.filter(
-      b => (b.partId === part.id || b.partCode === part.code) && b.warehouseId === 'WH-FINISHED'
+      b => (b.partId === part.id || b.partCode === part.code) && isFinishedGoodsWarehouseId(b.warehouseId)
     );
     const fgUnrestricted = fgRecords.reduce((sum, b) => sum + b.unrestrictedQty, 0);
 
-    const fgBlockedFromStore = Object.values(serverQcHoldStore)
-      .filter((h: any) => h.isHeld && !h.backedByDocumentNumber && (h.partId === part.id || h.partCode === part.code))
-      .reduce((sum, h) => sum + (h.heldQty || 0), 0);
+    // Deduct only un-documented QC Hold overrides scoped strictly to WH-FINISHED
+    // and NOT already applied inside calculateDetailedStockBalances
+    const alreadyAppliedFgHoldKeys = new Set<string>();
+    const fgLotNumbers = new Set<string>();
+    fgRecords.forEach(b => {
+      if (b.lotNumber) fgLotNumbers.add(b.lotNumber);
+      if (qcHoldsStore[b.id]) alreadyAppliedFgHoldKeys.add(b.id);
+      if (b.lotNumber && qcHoldsStore[b.lotNumber]) {
+        const lotHold = qcHoldsStore[b.lotNumber];
+        if (!lotHold.warehouseId || isFinishedGoodsWarehouseId(lotHold.warehouseId)) {
+          alreadyAppliedFgHoldKeys.add(b.lotNumber);
+        }
+      }
+      const partWhKey = `${b.partId}-${b.warehouseId}`;
+      if (qcHoldsStore[partWhKey]) alreadyAppliedFgHoldKeys.add(partWhKey);
+    });
 
-    // FG reservations
+    const fgBlockedFromStore = Object.entries(qcHoldsStore)
+      .filter(([holdKey, h]: [string, any]) => {
+        if (!h || !h.isHeld || h.backedByDocumentNumber || alreadyAppliedFgHoldKeys.has(holdKey)) {
+          return false;
+        }
+        const matchesPart = h.partId === part.id || h.partCode === part.code;
+        if (!matchesPart) return false;
+        // Strict warehouse scoping: WH-WIP / WH-RAW holds MUST NEVER reduce WH-FINISHED stock
+        if (h.warehouseId) {
+          return isFinishedGoodsWarehouseId(h.warehouseId);
+        }
+        return (
+          (h.lotNumber && fgLotNumbers.has(h.lotNumber)) ||
+          holdKey.toUpperCase().includes('WH-FINISHED') ||
+          holdKey.toUpperCase().includes('WH-FIN')
+        );
+      })
+      .reduce((sum, [, h]: [string, any]) => sum + (Number(h.heldQty) || 0), 0);
+
+    // FG reservations scoped to finished-goods warehouse
     const fgRes = reservations.filter(
-      r => (r.partId === part.id || r.partCode === part.code) && r.status === 'ACTIVE' && r.warehouseId === 'WH-FINISHED'
+      r =>
+        (r.partId === part.id || r.partCode === part.code) &&
+        r.status === 'ACTIVE' &&
+        isFinishedGoodsWarehouseId(r.warehouseId)
     );
     const coveredByFgReservations = fgRes.reduce((sum, r) => sum + r.quantity, 0);
     const coveredByFgStock = Math.max(0, fgUnrestricted - fgBlockedFromStore - coveredByFgReservations);
 
-    // WIP across active operations
+    // WIP across active operations + in-transit transfers + strictly reconciled completed MO output
     let coveredByWip = 0;
+    let completedAwaitingReceipt = 0;
+    let reconciledFgReceiptsQty = 0;
+    let quarantinedFgReceiptsQty = 0;
+    let unlinkedFgReceiptsQty = 0;
+    let reversedFgReceiptsBlockedQty = 0;
+
     if (includeWip) {
       const partMos = mos.filter(
         m => (m.partId === part.id || m.partCode === part.code) && (m.status === 'IN_PROGRESS' || m.status === 'RELEASED')
       );
       partMos.forEach(m => {
+        // 1. Mutually exclusive physical quantities at workstations & buffers
+        // (Strictly excludes scrapQty, reworkQty, and rejectedQty)
         m.operations.forEach(op => {
           coveredByWip += (op.waitingInputQty || 0) + (op.inProgressQty || 0) + (op.readyForTransferQty || 0);
         });
+
+        // 2. Physical in-transit transfers dispatched between operations but pending approval
+        const inTransitForMo = wipTransfers
+          .filter(
+            t =>
+              t.moId === m.id &&
+              (t.status === 'PENDING_APPROVAL' || (t.status as string) === 'DISPATCHED')
+          )
+          .reduce((sum, t) => sum + (t.quantity || 0), 0);
+        coveredByWip += inTransitForMo;
       });
+
+      // Deduct any un-documented QC holds explicitly scoped to WH-WIP* for this part
+      const wipBlockedFromStore = Object.entries(qcHoldsStore)
+        .filter(([, h]: [string, any]) => {
+          if (!h || !h.isHeld || h.backedByDocumentNumber) return false;
+          const matchesPart = h.partId === part.id || h.partCode === part.code;
+          if (!matchesPart) return false;
+          return isWipWarehouseId(h.warehouseId);
+        })
+        .reduce((sum, [, h]: [string, any]) => sum + (Number(h.heldQty) || 0), 0);
+      if (wipBlockedFromStore > 0) {
+        coveredByWip = Math.max(0, coveredByWip - wipBlockedFromStore);
+      }
+
+      // 3. Reconcile completed MO output against posted/reversed production FG receipts (never customer returns)
+      const mosWithCompletedOutput = mos.filter(
+        m =>
+          (m.partId === part.id || m.partCode === part.code) &&
+          (m.status === 'IN_PROGRESS' || m.status === 'RELEASED' || m.status === 'COMPLETED') &&
+          (m.completedQuantity || 0) > 0
+      );
+
+      if (mosWithCompletedOutput.length > 0) {
+        const recResult = reconcileMoCompletedOutputWithFgReceipts({
+          part,
+          mosWithCompletedOutput,
+          inventoryDocs,
+          productionFgReceipts,
+        });
+        completedAwaitingReceipt = recResult.completedAwaitingReceipt;
+        reconciledFgReceiptsQty = recResult.reconciledAvailableQty;
+        quarantinedFgReceiptsQty = recResult.reconciledQuarantinedOrBlockedQty;
+        unlinkedFgReceiptsQty = recResult.unlinkedProductionReceiptsQty;
+        reversedFgReceiptsBlockedQty = recResult.reversedReceiptsBlockedQty;
+        partWarnings.push(...recResult.warnings);
+        coveredByWip += completedAwaitingReceipt;
+      }
     }
 
     // Active PLANNED MOs target quantities not yet released to WIP
@@ -333,12 +1147,20 @@ export function runFullMrp(options?: {
     );
     const coveredByActiveMos = plannedMosForPart.reduce((sum, m) => sum + m.targetQuantity, 0);
 
-    // Net requirement for manufacturing this finished part
+    // Net requirement for manufacturing this finished part (within horizon / dated demand)
     const netReq = Math.max(0, demand.totalDemand - coveredByFgStock - coveredByWip - coveredByActiveMos);
     partNetRequirementsMap.set(part.id, netReq);
 
-    const hasBom = boms.some(b => b.assemblyPartId === part.id || b.assemblyPartCode === part.code);
+    const matchedBom = boms.find(b => b.assemblyPartId === part.id || b.assemblyPartCode === part.code);
+    const hasBom = Boolean(matchedBom);
     const hasRouting = routings.some(r => r.partId === part.id || r.partCode === part.code);
+    if (matchedBom) {
+      const bomIssues = validateBomContract(matchedBom, parts);
+      for (const issue of bomIssues) {
+        partWarnings.push(issue.message);
+      }
+    }
+
     const isVIP = Boolean(
       part.isVIP ||
       part.isPinned ||
@@ -353,9 +1175,19 @@ export function runFullMrp(options?: {
       carModel: part.carModel,
       isVIP,
       grossDemand: demand.totalDemand,
+      overdueDemand: demand.overdueDemand,
+      futureDemand: demand.futureDemand,
+      beyondHorizonDemand: demand.beyondHorizonDemand,
+      undatedDemand: demand.undatedDemand,
+      totalOpenDemand: demand.totalOpenDemand,
       coveredByFgStock,
       coveredByFgReservations,
       coveredByWip,
+      completedAwaitingReceipt,
+      reconciledFgReceiptsQty,
+      quarantinedFgReceiptsQty,
+      unlinkedFgReceiptsQty,
+      reversedFgReceiptsBlockedQty,
       coveredByActiveMos,
       netRequirement: netReq,
       hasBom,
@@ -363,6 +1195,7 @@ export function runFullMrp(options?: {
       missingInfo: [
         ...(!hasBom ? ['عدم ثبت درخت BOM تفصیلی'] : []),
         ...(!hasRouting ? ['عدم ثبت مسیر تولید مصوب'] : []),
+        ...partWarnings,
       ],
     });
   });
@@ -397,10 +1230,9 @@ export function runFullMrp(options?: {
     if (bom && bom.components.length > 0) {
       bom.components.forEach(cmp => {
         const cmpPart = parts.find(p => p.id === cmp.componentPartId || p.code === cmp.componentPartCode);
-        const componentQty = netQty * cmp.quantityPerAssembly;
-        const scrapFactor = 1 + (cmp.scrapAllowancePercent || 0) / 100;
-        const perUnitWeight = cmp.grossWeightKg || cmpPart?.weightPerUnitKg || 0.1;
-        const grossWeightKg = Math.round(componentQty * perUnitWeight * scrapFactor * 10) / 10;
+        const demandCalc = calculateBomComponentDemand(cmp, netQty, cmpPart);
+        const componentQty = Math.round(netQty * (Number(cmp.quantityPerAssembly) || 0) * 1000) / 1000;
+        const grossWeightKg = demandCalc.requiredWeightKg;
 
         let materialKey = cmp.componentPartCode;
         let materialName = cmp.componentPartName;
@@ -408,7 +1240,7 @@ export function runFullMrp(options?: {
         let thickness = cmpPart?.thicknessMm || partObj?.thicknessMm || 0;
         let width = 0;
 
-        if (cmp.componentType === 'RAW_SHEET' || cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit === 'KG') {
+        if (cmp.componentType === 'RAW_SHEET' || (cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit === 'KG')) {
           const resolved = resolveRawMaterialForSheetComponent(
             parts,
             cmpPart,
@@ -440,8 +1272,8 @@ export function runFullMrp(options?: {
           demandedByParts: [],
         };
 
-        existing.totalQuantity += isWeightBased ? grossWeightKg : componentQty;
-        existing.totalWeightKg += grossWeightKg;
+        existing.totalQuantity = Math.round((existing.totalQuantity + (isWeightBased ? grossWeightKg : componentQty)) * 1000) / 1000;
+        existing.totalWeightKg = Math.round((existing.totalWeightKg + grossWeightKg) * 1000) / 1000;
         existing.demandedByParts.push({
           partId: pRow.partId,
           partCode: pRow.partCode,
@@ -453,7 +1285,8 @@ export function runFullMrp(options?: {
         rawMap.set(materialKey, existing);
       });
     } else {
-      // Dynamic fallback derived from assembly part's actual specification (never hardcoded DC01A unless part is DC01A)
+      // Dynamic fallback derived strictly from assembly part's explicit specification.
+      // Never apply a silent 15% scrap allowance or fabricated weight when no BOM exists.
       const resolved = resolveRawMaterialForSheetComponent(
         parts,
         undefined,
@@ -461,8 +1294,25 @@ export function runFullMrp(options?: {
         pRow.partName,
         pRow.partCode
       );
-      const unitWeight = partObj?.weightPerUnitKg || 1.25;
-      const totalWeightKg = Math.round(netQty * unitWeight * 1.15 * 10) / 10;
+      const unitWeight =
+        typeof partObj?.weightPerUnitKg === 'number' &&
+        Number.isFinite(partObj.weightPerUnitKg) &&
+        partObj.weightPerUnitKg > 0
+          ? partObj.weightPerUnitKg
+          : 0;
+      const explicitScrapNorm = Number((partObj as any)?.scrapNormPercent ?? 0);
+      const validExplicitScrapRatio =
+        Number.isFinite(explicitScrapNorm) && explicitScrapNorm > 0 && explicitScrapNorm < 100
+          ? explicitScrapNorm / 100
+          : 0;
+      const perUnitGrossWeight =
+        unitWeight > 0
+          ? validExplicitScrapRatio > 0
+            ? unitWeight / (1 - validExplicitScrapRatio)
+            : unitWeight
+          : 0;
+      const totalWeightKg =
+        perUnitGrossWeight > 0 ? Math.round(netQty * perUnitGrossWeight * 1000) / 1000 : 0;
 
       const existing = rawMap.get(resolved.materialCode) || {
         materialCode: resolved.materialCode,
@@ -476,8 +1326,8 @@ export function runFullMrp(options?: {
         demandedByParts: [],
       };
 
-      existing.totalQuantity += totalWeightKg;
-      existing.totalWeightKg += totalWeightKg;
+      existing.totalQuantity = Math.round((existing.totalQuantity + totalWeightKg) * 1000) / 1000;
+      existing.totalWeightKg = Math.round((existing.totalWeightKg + totalWeightKg) * 1000) / 1000;
       existing.demandedByParts.push({
         partId: pRow.partId,
         partCode: pRow.partCode,
@@ -605,8 +1455,18 @@ export function runFullMrp(options?: {
       return b.warehouseId === 'WH-RAW' || b.warehouseId.startsWith('WH-WIP');
     });
 
+    const alreadyAppliedMaterialHoldKeys = new Set<string>();
     ledgerRaw.forEach(lr => {
       if (lr.lotNumber) matchingLotNumbers.add(lr.lotNumber);
+      if (qcHoldsStore[lr.id]) alreadyAppliedMaterialHoldKeys.add(lr.id);
+      if (lr.lotNumber && qcHoldsStore[lr.lotNumber]) {
+        const h = qcHoldsStore[lr.lotNumber];
+        if (!h.warehouseId || h.warehouseId === lr.warehouseId) {
+          alreadyAppliedMaterialHoldKeys.add(lr.lotNumber);
+        }
+      }
+      const partWhKey = `${lr.partId}-${lr.warehouseId}`;
+      if (qcHoldsStore[partWhKey]) alreadyAppliedMaterialHoldKeys.add(partWhKey);
     });
 
     if (matchPhysicalCoils.length === 0 && matchLegacyCoils.length === 0 && ledgerRaw.length > 0) {
@@ -624,8 +1484,15 @@ export function runFullMrp(options?: {
       });
     }
 
-    // Add un-documented QC Hold overrides if any
-    const legacyQcHold = getQcHoldForMaterial(req.materialCode, materialPart?.id, matchingLotNumbers, req.unitCode);
+    // Add un-documented QC Hold overrides scoped strictly to RAW/WIP warehouses (never double-counted)
+    const legacyQcHold = getQcHoldForMaterial(
+      req.materialCode,
+      materialPart?.id,
+      matchingLotNumbers,
+      req.unitCode,
+      qcHoldsStore,
+      alreadyAppliedMaterialHoldKeys
+    );
     onHandQuarantined += legacyQcHold;
 
     // Active Reservations for this material code from the unified reservations store
@@ -721,12 +1588,24 @@ export function runFullMrp(options?: {
     0
   );
   const totalFinishedGoodsDemandPieces = partRows.reduce((sum, p) => sum + p.grossDemand, 0);
+  const totalUndatedDemandPieces = partRows.reduce((sum, p) => sum + (p.undatedDemand || 0), 0);
+  const totalOpenDemandPieces = partRows.reduce(
+    (sum, p) => sum + (p.totalOpenDemand ?? p.grossDemand),
+    0
+  );
   const totalNetProductionPieces = partRows.reduce((sum, p) => sum + p.netRequirement, 0);
+
+  if (undatedOrderLines > 0) {
+    globalPlanningWarnings.push(
+      `هشدار برنامه‌ریزی: تعداد ${undatedOrderLines} ردیف سفارش مشتری (${totalUndatedDemandPieces} عدد) فاقد تاریخ سررسید معتبر بوده و به صورت «تقاضای بدون تاریخ (Undated)» تفکیک شدند؛ این اقلام به صورت خودکار وارد افق زمانی برنامه‌ریزی نشده‌اند.`
+    );
+  }
 
   const notes: string[] = [
     'محاسبه نیازمندی بر اساس سفارشات قطعی باز، موجودی زنده انبارها و انفجار چندسطحی درخت محصول (BOM) انجام شده است.',
     'موجودی امانی ساپکو در کنار موجودی ملکی کارخانه تفکیک شده و اقلام در قرنطینه کیفی (QC Hold) از موجودی آزاد کسر گردیده‌اند.',
     'رزروهای قطعی دستور کارها (Reservations) از سیستم واحد انبار خوانده شده و مانع از دوباره‌تخصیص موجودی می‌شوند.',
+    ...globalPlanningWarnings,
   ];
 
   return {
@@ -736,6 +1615,15 @@ export function runFullMrp(options?: {
       orderLinesCount: totalOrderLines,
       partsCount: partRows.length,
       withNetRequirementCount: partRows.filter(p => p.netRequirement > 0).length,
+      overdueOrderLinesCount: overdueOrderLines,
+      futureOrderLinesCount: futureOrderLines,
+      beyondHorizonOrderLinesCount: beyondHorizonOrderLines,
+      undatedOrderLinesCount: undatedOrderLines,
+      horizonDays,
+      todayDate: todayDateIso,
+      horizonCutoffDate: horizonCutoffDateIso,
+      businessTimezone: KPIMS_FACTORY_TIMEZONE,
+      dataSource,
     },
     parts: partRows,
     materials: materialRows,
@@ -744,9 +1632,11 @@ export function runFullMrp(options?: {
       ok: okCount,
       contractCovered: contractCoveredCount,
       hardShortages: hardShortagesCount,
-      totalGrossWeightKg: Math.round(totalGrossWeightKg * 10) / 10,
+      totalGrossWeightKg: Math.round(totalGrossWeightKg * 1000) / 1000,
       totalShortageWeightKg: Math.round(totalShortageWeightKg * 10) / 10,
       totalFinishedGoodsDemandPieces,
+      totalUndatedDemandPieces,
+      totalOpenDemandPieces,
       totalNetProductionPieces,
     },
     notes,
@@ -792,8 +1682,13 @@ function getAlreadyIssuedQtyForMoMaterial(
 /**
  * Pre-Issue Check: Verifies whether material for a specific Manufacturing Order is ready to issue
  */
-export function checkMoMaterialAvailability(moId: string): MoMaterialCheckResult | null {
-  const mo = manufacturingOrdersStore.find(m => m.id === moId || m.moNumber === moId);
+export function checkMoMaterialAvailability(
+  moId: string,
+  runtimeSnapshot?: MrpRuntimeStoresSnapshot
+): MoMaterialCheckResult | null {
+  const liveSnapshot = runtimeSnapshot ?? getLiveStores();
+  const mos = liveSnapshot.manufacturingOrders ?? manufacturingOrdersStore;
+  const mo = mos.find(m => m.id === moId || m.moNumber === moId);
   if (!mo) return null;
 
   const {
@@ -802,11 +1697,14 @@ export function checkMoMaterialAvailability(moId: string): MoMaterialCheckResult
     inventoryDocs,
     reservations,
     coilIssueRecords,
-  } = getLiveStores();
-  const boms = getAllBoms();
+  } = liveSnapshot;
+  const boms = liveSnapshot.boms ?? getAllBoms();
+  const qcHoldsStore = liveSnapshot.qcHolds ?? serverQcHoldStore;
   const bom = boms.find(b => b.assemblyPartId === mo.partId || b.assemblyPartCode === mo.partCode);
   const moPart = parts.find(p => p.id === mo.partId || p.code === mo.partCode);
-  const { balances } = calculateDetailedStockBalances(inventoryDocs, reservations, parts, serverQcHoldStore);
+  const balances = liveSnapshot.stockBalances
+    ? liveSnapshot.stockBalances
+    : calculateDetailedStockBalances(inventoryDocs, reservations, parts, qcHoldsStore).balances;
 
   const lines: MoMaterialCheckLine[] = [];
   let allReady = true;
@@ -824,10 +1722,9 @@ export function checkMoMaterialAvailability(moId: string): MoMaterialCheckResult
       const checkUnit = resolvedRaw ? 'KG' : cmp.unit;
       const catalogPart = parts.find(p => p.code === checkPartCode || p.id === cmp.componentPartId);
 
-      const scrapFactor = 1 + (cmp.scrapAllowancePercent || 0) / 100;
-      const rawPieceCount = mo.targetQuantity * cmp.quantityPerAssembly;
-      const requiredWeightKg = Math.round(rawPieceCount * (cmp.grossWeightKg || catalogPart?.weightPerUnitKg || 0.1) * scrapFactor * 10) / 10;
-      const requiredQty = checkUnit === 'KG' ? requiredWeightKg : rawPieceCount;
+      const demandCalc = calculateBomComponentDemand(cmp, mo.targetQuantity, catalogPart);
+      const requiredWeightKg = demandCalc.requiredWeightKg;
+      const requiredQty = checkUnit === 'KG' ? requiredWeightKg : demandCalc.requiredQuantity;
 
       const alreadyIssuedQuantity = getAlreadyIssuedQtyForMoMaterial(
         mo.moNumber,
@@ -864,20 +1761,37 @@ export function checkMoMaterialAvailability(moId: string): MoMaterialCheckResult
       }
 
       let heldInQiOrBlocked = 0;
+      const alreadyAppliedCheckHoldKeys = new Set<string>();
       if (onHandApproved === 0) {
         const ledgerEntries = balances.filter(b => {
           const codeMatch = b.partCode === checkPartCode || (catalogPart && b.partId === catalogPart.id);
           if (!codeMatch) return false;
-          return b.warehouseId === 'WH-RAW' || b.warehouseId.startsWith('WH-WIP');
+          return isRawOrWipWarehouseId(b.warehouseId);
         });
         ledgerEntries.forEach(le => {
           if (le.lotNumber) matchingLots.add(le.lotNumber);
+          if (qcHoldsStore[le.id]) alreadyAppliedCheckHoldKeys.add(le.id);
+          if (le.lotNumber && qcHoldsStore[le.lotNumber]) {
+            const h = qcHoldsStore[le.lotNumber];
+            if (!h.warehouseId || h.warehouseId === le.warehouseId) {
+              alreadyAppliedCheckHoldKeys.add(le.lotNumber);
+            }
+          }
+          const partWhKey = `${le.partId}-${le.warehouseId}`;
+          if (qcHoldsStore[partWhKey]) alreadyAppliedCheckHoldKeys.add(partWhKey);
           onHandApproved += Math.max(0, le.unrestrictedQty ?? ((le.physicalQty || 0) - (le.qualityBlockedQty || 0)));
           heldInQiOrBlocked += (le.qualityInspectionQty || 0) + (le.blockedQty || 0);
         });
       }
 
-      const qcHeld = getQcHoldForMaterial(checkPartCode, catalogPart?.id, matchingLots, checkUnit);
+      const qcHeld = getQcHoldForMaterial(
+        checkPartCode,
+        catalogPart?.id,
+        matchingLots,
+        checkUnit,
+        qcHoldsStore,
+        alreadyAppliedCheckHoldKeys
+      );
       onHandApproved = Math.max(0, Math.round((onHandApproved - qcHeld) * 100) / 100);
       const totalHeldForDiag = Math.round((heldInQiOrBlocked + qcHeld) * 100) / 100;
 
@@ -935,11 +1849,27 @@ export function checkMoMaterialAvailability(moId: string): MoMaterialCheckResult
       });
     });
   } else {
-    // Single-part sheet metal check resolved dynamically from the MO part's specification
+    // Single-part sheet metal check resolved dynamically from the MO part's explicit specification.
+    // Never apply an implicit 15% scrap allowance without an explicit engineering basis.
     const resolved = resolveRawMaterialForSheetComponent(parts, undefined, moPart, mo.partName, mo.partCode);
     const rawPart = parts.find(p => p.code === resolved.materialCode);
-    const unitWeight = moPart?.weightPerUnitKg || 1.25;
-    const requiredWeightKg = Math.round(mo.targetQuantity * unitWeight * 1.15 * 10) / 10;
+    const unitWeight =
+      typeof moPart?.weightPerUnitKg === 'number' && Number.isFinite(moPart.weightPerUnitKg) && moPart.weightPerUnitKg > 0
+        ? moPart.weightPerUnitKg
+        : 0;
+    const explicitScrapNorm = Number((moPart as any)?.scrapNormPercent ?? 0);
+    const validExplicitScrapRatio =
+      Number.isFinite(explicitScrapNorm) && explicitScrapNorm > 0 && explicitScrapNorm < 100
+        ? explicitScrapNorm / 100
+        : 0;
+    const perUnitGrossWeight =
+      unitWeight > 0
+        ? validExplicitScrapRatio > 0
+          ? unitWeight / (1 - validExplicitScrapRatio)
+          : unitWeight
+        : 0;
+    const requiredWeightKg =
+      perUnitGrossWeight > 0 ? Math.round(mo.targetQuantity * perUnitGrossWeight * 1000) / 1000 : 0;
 
     const alreadyIssuedQuantity = getAlreadyIssuedQtyForMoMaterial(
       mo.moNumber,
@@ -963,12 +1893,34 @@ export function checkMoMaterialAvailability(moId: string): MoMaterialCheckResult
     );
     const matchingLots = new Set(matchingPhysicalCoils.map(c => c.coilId));
     let onHandApproved = matchingPhysicalCoils.reduce((s, c) => s + Number(c.remainingWeightKg || 0), 0);
+    const alreadyAppliedRawHoldKeys = new Set<string>();
     if (onHandApproved === 0 && rawPart) {
-      onHandApproved = balances
-        .filter(b => b.partId === rawPart.id && b.warehouseId === 'WH-RAW')
-        .reduce((s, b) => s + Math.max(0, b.unrestrictedQty ?? (b.physicalQty - b.qualityBlockedQty)), 0);
+      const rawBalances = balances.filter(b => b.partId === rawPart.id && b.warehouseId === 'WH-RAW');
+      rawBalances.forEach(b => {
+        if (b.lotNumber) matchingLots.add(b.lotNumber);
+        if (qcHoldsStore[b.id]) alreadyAppliedRawHoldKeys.add(b.id);
+        if (b.lotNumber && qcHoldsStore[b.lotNumber]) {
+          const h = qcHoldsStore[b.lotNumber];
+          if (!h.warehouseId || h.warehouseId === b.warehouseId) {
+            alreadyAppliedRawHoldKeys.add(b.lotNumber);
+          }
+        }
+        const partWhKey = `${b.partId}-${b.warehouseId}`;
+        if (qcHoldsStore[partWhKey]) alreadyAppliedRawHoldKeys.add(partWhKey);
+      });
+      onHandApproved = rawBalances.reduce(
+        (s, b) => s + Math.max(0, b.unrestrictedQty ?? (b.physicalQty - b.qualityBlockedQty)),
+        0
+      );
     }
-    const qcHeld = getQcHoldForMaterial(resolved.materialCode, rawPart?.id, matchingLots, 'KG');
+    const qcHeld = getQcHoldForMaterial(
+      resolved.materialCode,
+      rawPart?.id,
+      matchingLots,
+      'KG',
+      qcHoldsStore,
+      alreadyAppliedRawHoldKeys
+    );
     onHandApproved = Math.max(0, Math.round((onHandApproved - qcHeld) * 100) / 100);
 
     const matchingReservations = reservations.filter(

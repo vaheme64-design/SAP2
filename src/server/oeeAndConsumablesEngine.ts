@@ -21,6 +21,7 @@ import { manufacturingOrdersStore } from './productionWipEngine';
 import { customerOrdersStore } from './productionPlanningEngine';
 import { toPersianDigits } from '../utils/formatters';
 import { formatToJalali } from '../utils/jalali';
+import { parseStrictDemandGrowthPercent, parseStrictHorizonDays } from './mrpEngine';
 
 export interface OeeRuntimeProviderData {
   machines: Machine[];
@@ -1033,12 +1034,15 @@ export function getOeeDashboardSummary(options?: {
 // ============================================================================
 
 export function getConsumablesForecastReport(options?: {
-  horizonDays?: number;
-  demandGrowthPercent?: number;
+  horizonDays?: unknown;
+  demandGrowthPercent?: unknown;
   category?: string;
 }): ConsumablesForecastSummary {
-  const horizonDays = Math.max(7, Math.min(180, Number(options?.horizonDays) || 30));
-  const demandGrowthPercent = Number(options?.demandGrowthPercent) || 0;
+  const horizonDays =
+    parseStrictHorizonDays(options?.horizonDays, { defaultValue: 30 }) ?? 30;
+  const demandGrowthPercent = parseStrictDemandGrowthPercent(options?.demandGrowthPercent, {
+    defaultValue: 0,
+  });
   const growthFactor = 1 + demandGrowthPercent / 100;
   const horizonRatio = horizonDays / 30;
 

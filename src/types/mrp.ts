@@ -72,9 +72,19 @@ export interface MrpPartRow {
   carModel?: string;
   isVIP?: boolean;
   grossDemand: number;
+  overdueDemand?: number;
+  futureDemand?: number;
+  beyondHorizonDemand?: number;
+  undatedDemand?: number;
+  totalOpenDemand?: number;
   coveredByFgStock: number;
   coveredByFgReservations: number;
   coveredByWip: number;
+  completedAwaitingReceipt?: number;
+  reconciledFgReceiptsQty?: number;
+  quarantinedFgReceiptsQty?: number;
+  unlinkedFgReceiptsQty?: number;
+  reversedFgReceiptsBlockedQty?: number;
   coveredByActiveMos: number;
   netRequirement: number;
   hasBom: boolean;
@@ -90,6 +100,8 @@ export interface MrpRunSummary {
   totalGrossWeightKg: number;
   totalShortageWeightKg: number;
   totalFinishedGoodsDemandPieces: number;
+  totalUndatedDemandPieces?: number;
+  totalOpenDemandPieces?: number;
   totalNetProductionPieces: number;
 }
 
@@ -100,6 +112,15 @@ export interface MrpRunResult {
     orderLinesCount: number;
     partsCount: number;
     withNetRequirementCount: number;
+    overdueOrderLinesCount?: number;
+    futureOrderLinesCount?: number;
+    beyondHorizonOrderLinesCount?: number;
+    undatedOrderLinesCount?: number;
+    horizonDays?: number;
+    todayDate?: string;
+    horizonCutoffDate?: string;
+    businessTimezone?: string;
+    dataSource?: 'POSTGRESQL' | 'IN_MEMORY_FALLBACK';
   };
   parts: MrpPartRow[];
   materials: MrpMaterialRow[];

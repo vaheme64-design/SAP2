@@ -107,8 +107,18 @@ export class MrpService {
       });
 
       for (const line of bomLines) {
-        const factor = Number(line.quantity) || 1;
-        const scrapFactor = Number(line.scrapFactor) || 0;
+        const factor = Number(line.quantity);
+        if (!Number.isFinite(factor) || factor <= 0) {
+          throw new Error(
+            `مقدار مصرف نامعتبر (${String(line.quantity)}) در BOM برای قلم «${line.childItem.code}» ثبت شده است.`
+          );
+        }
+        const scrapFactor = Number(line.scrapFactor ?? 0);
+        if (!Number.isFinite(scrapFactor) || scrapFactor < 0 || scrapFactor > 100) {
+          throw new Error(
+            `درصد ضایعات نامعتبر (${String(line.scrapFactor)}) در BOM برای قلم «${line.childItem.code}» ثبت شده است.`
+          );
+        }
         const gross = parentQuantity * factor;
         const effectiveGross = Math.ceil(gross * (1 + scrapFactor / 100));
 
@@ -207,129 +217,10 @@ export class MrpService {
         summary,
       };
     } catch (err) {
-      console.warn('⚠️ Notice: Database query in calculateMaterialRequirements failed. Serving fallback requirements:', err instanceof Error ? err.message : err);
-      return {
-        success: true,
-        workOrder: {
-          id: 'wo-ecu-asy-01',
-          orderNumber: 'WO-1404-1001',
-          plannedQuantity: 1500,
-          status: 'IN_PROGRESS',
-          item: {
-            id: 'PRT-FGD-ECU-BRK',
-            code: 'SAPCO-ASY-ECU-BRK-01',
-            name: 'مجموعه براکت ضدسرقت رایانه موتور با پوشش رنگ کاتافورز ED',
-            type: 'FINISHED_GOOD',
-            unit: 'PCS',
-          },
-        },
-        totalComponentCount: 5,
-        maxBomLevel: 2,
-        requirements: [
-          {
-            itemId: 'PRT-WIP-ECU-MAIN',
-            itemCode: 'WIP-ECU-MAIN-BRK',
-            itemName: 'صفحه براکت اصلی ضدسرقت رایانه موتور',
-            itemType: 'SEMI_FINISHED',
-            unit: 'PCS',
-            level: 1,
-            quantityPerParent: 1,
-            grossRequirement: 1500,
-            scrapAllowancePercent: 2.0,
-            effectiveGrossRequirement: 1530,
-            parentItemCode: 'SAPCO-ASY-ECU-BRK-01',
-            parentItemName: 'مجموعه براکت ضدسرقت رایانه موتور',
-          },
-          {
-            itemId: 'PRT-WIP-ECU-COMP',
-            itemCode: 'WIP-ECU-COMP-BRK',
-            itemName: 'قطعه مکمل براکت ضدسرقت رایانه موتور',
-            itemType: 'SEMI_FINISHED',
-            unit: 'PCS',
-            level: 1,
-            quantityPerParent: 1,
-            grossRequirement: 1500,
-            scrapAllowancePercent: 1.5,
-            effectiveGrossRequirement: 1523,
-            parentItemCode: 'SAPCO-ASY-ECU-BRK-01',
-            parentItemName: 'مجموعه براکت ضدسرقت رایانه موتور',
-          },
-          {
-            itemId: 'PRT-RAW-ECU-COIL',
-            itemCode: 'RM-COIL-DC01A-2.0-1140',
-            itemName: 'رول ورق روغنی DC01A ضخامت 2.0 عرض 1140 میلیمتر',
-            itemType: 'RAW_MATERIAL',
-            unit: 'KG',
-            level: 2,
-            quantityPerParent: 1.48,
-            grossRequirement: 2220,
-            scrapAllowancePercent: 2.0,
-            effectiveGrossRequirement: 2265,
-            parentItemCode: 'WIP-ECU-MAIN-BRK',
-            parentItemName: 'صفحه اصلی + مکمل براکت ضدسرقت',
-          },
-          {
-            itemId: 'PRT-FST-NUT-M6',
-            itemCode: 'FST-NUT-WELD-M6',
-            itemName: 'مهره جوشی چهارگوش M6 گرید 8.8 استاندارد DIN 928',
-            itemType: 'RAW_MATERIAL',
-            unit: 'PCS',
-            level: 1,
-            quantityPerParent: 15,
-            grossRequirement: 22500,
-            scrapAllowancePercent: 0.5,
-            effectiveGrossRequirement: 22613,
-            parentItemCode: 'WIP-ECU-MAIN-BRK',
-            parentItemName: 'صفحه براکت اصلی ضدسرقت',
-          },
-          {
-            itemId: 'PRT-FST-BLT-M6-20',
-            itemCode: 'FST-BOLT-WELD-M6-20',
-            itemName: 'پیچ جوشی پایه M6 طول 20 میلیمتر گرید 8.8',
-            itemType: 'RAW_MATERIAL',
-            unit: 'PCS',
-            level: 1,
-            quantityPerParent: 2,
-            grossRequirement: 3000,
-            scrapAllowancePercent: 0.5,
-            effectiveGrossRequirement: 3015,
-            parentItemCode: 'WIP-ECU-COMP-BRK',
-            parentItemName: 'قطعه مکمل براکت ضدسرقت',
-          },
-        ],
-        summary: [
-          {
-            itemId: 'PRT-RAW-ECU-COIL',
-            itemCode: 'RM-COIL-DC01A-2.0-1140',
-            itemName: 'رول ورق روغنی DC01A ضخامت 2.0 عرض 1140 میلیمتر',
-            itemType: 'RAW_MATERIAL',
-            unit: 'KG',
-            totalGrossRequirement: 2220,
-            totalEffectiveGrossRequirement: 2265,
-            levelsFound: [2],
-          },
-          {
-            itemId: 'PRT-FST-NUT-M6',
-            itemCode: 'FST-NUT-WELD-M6',
-            itemName: 'مهره جوشی چهارگوش M6 گرید 8.8 استاندارد DIN 928',
-            itemType: 'RAW_MATERIAL',
-            unit: 'PCS',
-            totalGrossRequirement: 22500,
-            totalEffectiveGrossRequirement: 22613,
-            levelsFound: [1],
-          },
-          {
-            itemId: 'PRT-FST-BLT-M6-20',
-            itemCode: 'FST-BOLT-WELD-M6-20',
-            itemName: 'پیچ جوشی پایه M6 طول 20 میلیمتر گرید 8.8',
-            itemType: 'RAW_MATERIAL',
-            unit: 'PCS',
-            totalGrossRequirement: 3000,
-            totalEffectiveGrossRequirement: 3015,
-            levelsFound: [1],
-          },
-        ],
-      };
+      // WP-MRP-1C: Never return fabricated demo production/BOM data when DB query fails.
+      throw err instanceof Error
+        ? err
+        : new Error('خطا در محاسبه انفجار BOM دستور کار از پایگاه داده');
     }
   }
 }

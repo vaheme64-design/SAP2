@@ -10,6 +10,17 @@ import {
 } from '../types/bomAndParallelFlow';
 import { formatToJalali } from '../utils/jalali';
 
+export class BomValidationError extends Error {
+  public readonly statusCode = 400;
+  public readonly code: string;
+
+  constructor(message: string, code = 'INVALID_BOM_CONTRACT') {
+    super(message);
+    this.name = 'BomValidationError';
+    this.code = code;
+  }
+}
+
 const todayJalali = () => formatToJalali(new Date());
 
 // =========================================================================
@@ -316,15 +327,16 @@ export function saveAdvancedBom(bomData: Partial<AdvancedBomDefinition>): Advanc
     b => b.id === bomData.id || b.assemblyPartId === bomData.assemblyPartId
   );
 
-  const totalGross = (bomData.components || []).reduce(
-    (sum, c) => sum + (c.grossWeightKg || 0),
+  const components = Array.isArray(bomData.components) ? bomData.components : [];
+  const totalGross = components.reduce(
+    (sum, c) => sum + (Number(c.grossWeightKg) || 0),
     0
   );
-  const totalNet = (bomData.components || []).reduce(
-    (sum, c) => sum + (c.netWeightKg || 0),
+  const totalNet = components.reduce(
+    (sum, c) => sum + (Number(c.netWeightKg) || 0),
     0
   );
-  const yieldEff = totalGross > 0 ? Math.round((totalNet / totalGross) * 1000) / 10 : 85;
+  const yieldEff = totalGross > 0 ? Math.round((totalNet / totalGross) * 1000) / 10 : 0;
 
   const fullBom: AdvancedBomDefinition = {
     id: bomData.id || `BOM-${Date.now()}`,
@@ -338,11 +350,40 @@ export function saveAdvancedBom(bomData: Partial<AdvancedBomDefinition>): Advanc
     totalNetWeightKg: Math.round(totalNet * 1000) / 1000,
     totalGrossWeightKg: Math.round(totalGross * 1000) / 1000,
     yieldEfficiencyPercent: yieldEff,
-    components: bomData.components || [],
+    components,
     notes: bomData.notes || '',
     approvedBy: bomData.approvedBy || 'واحد مهندسی و برنامه‌ریزی تولید',
-    subMoLinkedCount: (bomData.components || []).filter(c => c.subMoRequired).length,
+    subMoLinkedCount: components.filter(c => c.subMoRequired).length,
   };
+
+  const validationErrors: string[] = [];
+  for (const cmp of components) {
+    const label = cmp.componentPartCode || cmp.componentPartName || cmp.id;
+    const qtyPer = Number(cmp.quantityPerAssembly);
+    if (!Number.isFinite(qtyPer) || qtyPer <= 0) {
+      validationErrors.push(`ضریب مصرف جزء «${label}» باید عدد مثبت باشد.`);
+    }
+    const gross = cmp.grossWeightKg !== undefined ? Number(cmp.grossWeightKg) : 0;
+    const net = cmp.netWeightKg !== undefined ? Number(cmp.netWeightKg) : 0;
+    if (!Number.isFinite(gross) || gross < 0) {
+      validationErrors.push(`وزن ناخالص جزء «${label}» نمی‌تواند منفی یا نامعتبر باشد.`);
+    }
+    if (!Number.isFinite(net) || net < 0) {
+      validationErrors.push(`وزن خالص جزء «${label}» نمی‌تواند منفی یا نامعتبر باشد.`);
+    }
+    if (gross > 0 && net > 0 && gross + 1e-6 < net) {
+      validationErrors.push(
+        `تناقض وزن BOM برای «${label}»: وزن ناخالص (${gross} kg) نباید کمتر از وزن خالص (${net} kg) باشد.`
+      );
+    }
+    const scrap = cmp.scrapAllowancePercent !== undefined ? Number(cmp.scrapAllowancePercent) : 0;
+    if (!Number.isFinite(scrap) || scrap < 0 || scrap > 100) {
+      validationErrors.push(`درصد ضایعات جزء «${label}» باید بین ۰ تا ۱۰۰ باشد.`);
+    }
+  }
+  if (validationErrors.length > 0) {
+    throw new BomValidationError(validationErrors.join(' | '), 'INVALID_BOM_CONTRACT');
+  }
 
   if (existingIndex >= 0) {
     advancedBomsStore[existingIndex] = fullBom;

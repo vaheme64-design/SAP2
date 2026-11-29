@@ -183,6 +183,7 @@ import {
   WAREHOUSES_LIST,
   StockOwnership,
   StockQualityStatus,
+  ReversalPhysicalDisposition,
   PhysicalCoil,
   ContractCoilAllocation,
   CoilIssueReturnRecord,
@@ -305,7 +306,12 @@ import {
   MrpPurchaseRequisition,
   cascadePartUpdateInMrpEngine,
   reconcileMrpEngineWithParts,
+  MrpValidationError,
+  parseStrictHorizonDays,
+  parseStrictDemandGrowthPercent,
+  parseStrictReferenceDate,
 } from './mrpEngine';
+import { loadMrpRuntimeSnapshotFromDb } from './relationalMrpReadModel';
 import { ReportFilterParams } from '../types/managementReports';
 import {
   getAllBoms,
@@ -3368,7 +3374,9 @@ apiRouter.post('/production/boms', async (req: Request, res: Response) => {
     await persistInventoryAppState();
     res.json({ success: true, message: 'ساختار درخت محصول (BOM) با موفقیت ذخیره شد.', data: saved });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || 'خطا در ثبت BOM' });
+    const status =
+      err instanceof MrpValidationError || err?.statusCode === 400 ? 400 : 500;
+    res.status(status).json({ success: false, error: err?.message || 'خطا در ثبت BOM' });
   }
 });
 
@@ -6096,37 +6104,70 @@ function mapDbDocumentToInventoryDocument(
   auditPostedDoc?: Partial<InventoryDocument> | null
 ): InventoryDocument {
   const semantics = inferDbDocumentSemantics(dbDoc, auditPostedDoc);
-  const mappedLines: InventoryDocumentLine[] = (dbDoc.lines || []).map((l: any, idx: number) => ({
-    id: l.id,
-    documentId: dbDoc.id,
-    lineNumber: l.lineNumber || idx + 1,
-    partId: l.partId,
-    partCode: l.part?.partNumber || l.partId,
-    partName: l.part?.name || l.part?.partNumber || l.partId,
-    materialLotId: l.materialLotId || undefined,
-    physicalCoilId: l.physicalCoilId || undefined,
-    coilId: l.physicalCoil?.coilId || undefined,
-    coilPackNumber: l.physicalCoil?.coilPackNumber || undefined,
-    lotNumber: l.materialLot?.lotNumber || l.physicalCoil?.coilPackNumber || undefined,
-    heatNumber: l.materialLot?.heatNumber || l.physicalCoil?.heatNumber || undefined,
-    ownership: (l.ownership || 'COMPANY_OWNED') as StockOwnership,
-    contractId: l.contractId || undefined,
-    contractNumber: l.contractNumber || undefined,
-    locationCode: l.location?.code || undefined,
-    targetLocationCode: l.targetLocation?.code || undefined,
-    quantity: Number(l.quantity || 0),
-    unit: l.unit?.code || 'PCS',
-    quantityKg: Number(l.weightKg || 0),
-    qualityStatus: (l.qualityStatus || 'AVAILABLE') as StockQualityStatus,
-    sourceQualityStatus: semantics.sourceQualityStatus,
-    targetQualityStatus: semantics.targetQualityStatus,
-    movementType: semantics.movementType,
-    qmStatusTarget: semantics.qmStatusTarget,
-    unitCost: l.unitCost !== null && l.unitCost !== undefined ? Number(l.unitCost) : undefined,
-    notes: l.notes || undefined,
-  }));
+  const txMoByLineId = new Map<string, string>();
+  let docMoIdFromTx: string | undefined;
+  if (Array.isArray(dbDoc.transactions)) {
+    for (const trx of dbDoc.transactions) {
+      if (trx?.manufacturingOrderId) {
+        if (!docMoIdFromTx) docMoIdFromTx = String(trx.manufacturingOrderId);
+        if (trx.documentLineId) {
+          txMoByLineId.set(String(trx.documentLineId), String(trx.manufacturingOrderId));
+        }
+      }
+    }
+  }
+
+  const auditLinesByLineNumber = new Map<number, Partial<InventoryDocumentLine>>();
+  if (Array.isArray(auditPostedDoc?.lines)) {
+    for (const al of auditPostedDoc.lines) {
+      if (al && typeof al.lineNumber === 'number') {
+        auditLinesByLineNumber.set(al.lineNumber, al);
+      }
+    }
+  }
+
+  const mappedLines: InventoryDocumentLine[] = (dbDoc.lines || []).map((l: any, idx: number) => {
+    const lineNum = l.lineNumber || idx + 1;
+    const auditLine = auditLinesByLineNumber.get(lineNum);
+    return {
+      id: l.id,
+      documentId: dbDoc.id,
+      lineNumber: lineNum,
+      partId: l.partId,
+      partCode: l.part?.partNumber || l.partId,
+      partName: l.part?.name || l.part?.partNumber || l.partId,
+      materialLotId: l.materialLotId || undefined,
+      physicalCoilId: l.physicalCoilId || undefined,
+      coilId: l.physicalCoil?.coilId || undefined,
+      coilPackNumber: l.physicalCoil?.coilPackNumber || undefined,
+      lotNumber: l.materialLot?.lotNumber || l.physicalCoil?.coilPackNumber || undefined,
+      heatNumber: l.materialLot?.heatNumber || l.physicalCoil?.heatNumber || undefined,
+      ownership: (l.ownership || 'COMPANY_OWNED') as StockOwnership,
+      contractId: l.contractId || undefined,
+      contractNumber: l.contractNumber || undefined,
+      locationCode: l.location?.code || undefined,
+      targetLocationCode: l.targetLocation?.code || undefined,
+      quantity: Number(l.quantity || 0),
+      unit: l.unit?.code || 'PCS',
+      quantityKg: Number(l.weightKg || 0),
+      qualityStatus: (l.qualityStatus || 'AVAILABLE') as StockQualityStatus,
+      sourceQualityStatus: semantics.sourceQualityStatus,
+      targetQualityStatus: semantics.targetQualityStatus,
+      movementType: semantics.movementType,
+      qmStatusTarget: semantics.qmStatusTarget,
+      unitCost: l.unitCost !== null && l.unitCost !== undefined ? Number(l.unitCost) : undefined,
+      manufacturingOrderId: txMoByLineId.get(String(l.id)) || auditLine?.manufacturingOrderId || undefined,
+      notes: l.notes || undefined,
+    };
+  });
   const totalQuantity = mappedLines.reduce((s, l) => s + Number(l.quantity || 0), 0);
   const totalWeightKg = mappedLines.reduce((s, l) => s + Number(l.quantityKg || 0), 0);
+  const resolvedRefType =
+    auditPostedDoc?.referenceType ||
+    (dbDoc.referenceType ? String(dbDoc.referenceType) : undefined);
+  const resolvedReversalDocNum =
+    auditPostedDoc?.reversalOfDocNumber || auditPostedDoc?.reversalOfDocumentNumber || undefined;
+
   return {
     id: dbDoc.id,
     documentNumber: dbDoc.documentNumber,
@@ -6134,7 +6175,10 @@ function mapDbDocumentToInventoryDocument(
     movementType: semantics.movementType,
     qmStatusTarget: semantics.qmStatusTarget,
     idempotencyKey: dbDoc.idempotencyKey || undefined,
-    reversalOfDocumentId: dbDoc.reversalOfId || undefined,
+    reversalOfDocumentId: dbDoc.reversalOfId || auditPostedDoc?.reversalOfDocumentId || undefined,
+    reversalOfDocNumber: resolvedReversalDocNum,
+    reversalOfDocumentNumber: resolvedReversalDocNum,
+    reversalDisposition: auditPostedDoc?.reversalDisposition || undefined,
     documentDate: (dbDoc.documentDate instanceof Date ? dbDoc.documentDate : new Date()).toISOString(),
     documentStatus: dbDoc.documentStatus || 'DRAFT',
     postingStatus: dbDoc.postingStatus || 'UNPOSTED',
@@ -6145,7 +6189,10 @@ function mapDbDocumentToInventoryDocument(
     ownership: (mappedLines[0]?.ownership || 'COMPANY_OWNED') as StockOwnership,
     contractId: mappedLines[0]?.contractId,
     contractNumber: mappedLines[0]?.contractNumber,
+    referenceType: resolvedRefType,
     referenceNumber: dbDoc.referenceNumber || undefined,
+    manufacturingOrderId: docMoIdFromTx || auditPostedDoc?.manufacturingOrderId || undefined,
+    adjustmentReason: auditPostedDoc?.adjustmentReason || undefined,
     auditNote: dbDoc.notes || undefined,
     lines: mappedLines,
     totalQuantity: Math.round(totalQuantity * 1000) / 1000,
@@ -6705,12 +6752,29 @@ apiRouter.post('/inventory/documents/:id/reverse', async (req: Request, res: Res
       return;
     }
     const { id } = req.params;
-    const { reason, user, reversedByUid, reversedByName } = req.body || {};
+    const { reason, user, reversedByUid, reversedByName, reversalDisposition: rawDisposition } = req.body || {};
     const idempotencyKey =
       String(req.header('idempotency-key') || req.body?.idempotencyKey || '').trim() || undefined;
 
     if (!reason || !String(reason).trim()) {
       return res.status(400).json({ success: false, error: 'ذکر دلیل ابطال و اصلاح سند الزامی است.' });
+    }
+
+    const ALLOWED_DISPOSITIONS: ReadonlySet<ReversalPhysicalDisposition> = new Set([
+      'PENDING_RERECEIPT',
+      'REJECTED_OR_SCRAP',
+      'PHYSICAL_REVERSAL',
+    ]);
+    let reversalDisposition: ReversalPhysicalDisposition = 'PHYSICAL_REVERSAL';
+    if (rawDisposition !== undefined && rawDisposition !== null && String(rawDisposition).trim() !== '') {
+      const normalizedDisp = String(rawDisposition).trim().toUpperCase() as ReversalPhysicalDisposition;
+      if (!ALLOWED_DISPOSITIONS.has(normalizedDisp)) {
+        return res.status(400).json({
+          success: false,
+          error: `وضعیت فیزیکی ابطال نامعتبر است؛ مقادیر مجاز: PENDING_RERECEIPT، REJECTED_OR_SCRAP، PHYSICAL_REVERSAL.`,
+        });
+      }
+      reversalDisposition = normalizedDisp;
     }
 
     const trimmedReason = String(reason).trim();
@@ -6781,6 +6845,7 @@ apiRouter.post('/inventory/documents/:id/reverse', async (req: Request, res: Res
         reversalOfDocumentId: dbTargetDoc.id,
         reversalOfDocumentNumber: dbTargetDoc.documentNumber,
         reversalOfDocNumber: dbTargetDoc.documentNumber,
+        reversalDisposition,
         adjustmentReason: trimmedReason,
         auditNote: `ابطال و اصلاح سند ${dbTargetDoc.documentNumber} — دلیل: ${trimmedReason}`,
         lines: mappedTargetDoc.lines.map(l => ({
@@ -6871,7 +6936,9 @@ apiRouter.post('/inventory/documents/:id/reverse', async (req: Request, res: Res
 
     const targetDoc = inventoryDocsStore[docIndex];
     const { balances } = calculateDetailedStockBalances(inventoryDocsStore, reservationsStore, partsStore, serverQcHoldStore);
-    const reversalResult = createReversalDocument(targetDoc, trimmedReason, revUser, balances);
+    const reversalResult = createReversalDocument(targetDoc, trimmedReason, revUser, balances, {
+      reversalDisposition,
+    });
     if (!reversalResult.success || !reversalResult.reversalDocument) {
       return res.status(400).json({ success: false, error: reversalResult.error });
     }
@@ -17728,57 +17795,101 @@ apiRouter.post('/ai/ping', async (_req: Request, res: Response) => {
 // =========================================================================
 
 // 20.1 Run full MRP calculation (Read-only explosion over open demand)
-apiRouter.get('/mrp/run', (req: Request, res: Response) => {
+async function resolveMrpRuntimeSnapshot() {
+  if (!isDatabaseUrlConfigured()) return undefined;
+  return loadMrpRuntimeSnapshotFromDb(getPrismaClient(), {
+    mapDbDocumentToInventoryDocument,
+    fallbackParts: partsStore,
+    fallbackRoutings: routingsStore,
+    fallbackCoils: coilsStore,
+    fallbackBoms: getAllBoms(),
+  });
+}
+
+apiRouter.get('/mrp/run', async (req: Request, res: Response) => {
   try {
-    const horizonDays = req.query.horizonDays ? Number(req.query.horizonDays) : undefined;
-    const demandGrowthPercent = req.query.growth ? Number(req.query.growth) : 0;
+    const horizonDays = parseStrictHorizonDays(req.query.horizonDays);
+    const rawGrowth =
+      req.query.demandGrowthPercent !== undefined
+        ? req.query.demandGrowthPercent
+        : req.query.growth;
+    const demandGrowthPercent = parseStrictDemandGrowthPercent(rawGrowth, { defaultValue: 0 });
+    const referenceDate = parseStrictReferenceDate(req.query.referenceDate);
     const includeWip = req.query.includeWip !== 'false';
     const includeConsignment = req.query.includeConsignment !== 'false';
-    const partIds = req.query.partIds ? String(req.query.partIds).split(',') : undefined;
+    const partIds =
+      typeof req.query.partIds === 'string' && req.query.partIds.trim() !== ''
+        ? req.query.partIds.split(',').map(s => s.trim()).filter(Boolean)
+        : undefined;
 
+    const runtimeSnapshot = await resolveMrpRuntimeSnapshot();
     const result = runFullMrp({
       partIds,
       horizonDays,
       demandGrowthPercent,
       includeWip,
       includeConsignment,
+      referenceDate,
+      runtimeSnapshot,
     });
 
     res.json({ success: true, data: result });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در اجرای محاسبات MRP' });
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    const msg = error instanceof Error ? error.message : 'خطا در اجرای محاسبات MRP';
+    res.status(status).json({ success: false, error: msg });
   }
 });
 
-apiRouter.post('/mrp/run', (req: Request, res: Response) => {
+apiRouter.post('/mrp/run', async (req: Request, res: Response) => {
   try {
-    const { horizonDays, demandGrowthPercent, includeWip, includeConsignment, partIds } = req.body || {};
+    const { horizonDays, demandGrowthPercent, includeWip, includeConsignment, partIds, referenceDate } =
+      req.body || {};
+    const validatedHorizon = parseStrictHorizonDays(horizonDays);
+    const validatedGrowth = parseStrictDemandGrowthPercent(demandGrowthPercent, { defaultValue: 0 });
+    const validatedRefDate = parseStrictReferenceDate(referenceDate);
+
+    const runtimeSnapshot = await resolveMrpRuntimeSnapshot();
     const result = runFullMrp({
-      partIds,
-      horizonDays,
-      demandGrowthPercent,
+      partIds: Array.isArray(partIds) ? partIds : undefined,
+      horizonDays: validatedHorizon,
+      demandGrowthPercent: validatedGrowth,
       includeWip,
       includeConsignment,
+      referenceDate: validatedRefDate,
+      runtimeSnapshot,
     });
     res.json({ success: true, data: result });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در محاسبه MRP' });
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    const msg = error instanceof Error ? error.message : 'خطا در محاسبه MRP';
+    res.status(status).json({ success: false, error: msg });
   }
 });
 
 // 20.2 What-If MRP Simulation
-apiRouter.post('/mrp/simulate', (req: Request, res: Response) => {
+apiRouter.post('/mrp/simulate', async (req: Request, res: Response) => {
   try {
-    const { demandGrowthPercent, horizonDays, includeWip, includeConsignment } = req.body || {};
+    const { demandGrowthPercent, horizonDays, includeWip, includeConsignment, referenceDate } =
+      req.body || {};
+    const validatedHorizon = parseStrictHorizonDays(horizonDays, { defaultValue: 30 }) ?? 30;
+    const validatedGrowth = parseStrictDemandGrowthPercent(demandGrowthPercent, { defaultValue: 0 });
+    const validatedRefDate = parseStrictReferenceDate(referenceDate);
+
+    const runtimeSnapshot = await resolveMrpRuntimeSnapshot();
     const result = runFullMrp({
-      demandGrowthPercent: Number(demandGrowthPercent) || 0,
-      horizonDays: Number(horizonDays) || 30,
+      demandGrowthPercent: validatedGrowth,
+      horizonDays: validatedHorizon,
       includeWip: includeWip ?? true,
       includeConsignment: includeConsignment ?? true,
+      referenceDate: validatedRefDate,
+      runtimeSnapshot,
     });
     res.json({ success: true, data: result });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در شبیه‌سازی سناریوی تقاضا' });
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    const msg = error instanceof Error ? error.message : 'خطا در شبیه‌سازی سناریوی تقاضا';
+    res.status(status).json({ success: false, error: msg });
   }
 });
 
@@ -17804,15 +17915,17 @@ apiRouter.get('/mrp/mos', async (_req: Request, res: Response) => {
 });
 
 // 20.4 Pre-Issue Check for a single MO
-apiRouter.get('/mrp/mos/:id/check', (req: Request, res: Response) => {
+apiRouter.get('/mrp/mos/:id/check', async (req: Request, res: Response) => {
   try {
-    const check = checkMoMaterialAvailability(req.params.id);
+    const runtimeSnapshot = await resolveMrpRuntimeSnapshot();
+    const check = checkMoMaterialAvailability(req.params.id, runtimeSnapshot);
     if (!check) {
       return res.status(404).json({ success: false, error: 'دستور کار مورد نظر یافت نشد' });
     }
     res.json({ success: true, data: check });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در بررسی مواد دستور کار' });
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    res.status(status).json({ success: false, error: error instanceof Error ? error.message : 'خطا در بررسی مواد دستور کار' });
   }
 });
 
@@ -18140,13 +18253,18 @@ apiRouter.post('/oee/log-shift', async (req: Request, res: Response) => {
 // 21.5 Consumables & Shop-Floor Supplies Forecasting
 apiRouter.get('/consumables/forecast', (req: Request, res: Response) => {
   try {
-    const horizonDays = req.query.horizonDays ? Number(req.query.horizonDays) : 30;
-    const demandGrowthPercent = req.query.growth ? Number(req.query.growth) : 0;
+    const horizonDays = parseStrictHorizonDays(req.query.horizonDays, { defaultValue: 30 }) ?? 30;
+    const rawGrowth =
+      req.query.demandGrowthPercent !== undefined
+        ? req.query.demandGrowthPercent
+        : req.query.growth;
+    const demandGrowthPercent = parseStrictDemandGrowthPercent(rawGrowth, { defaultValue: 0 });
     const category = req.query.category as string | undefined;
     const data = getConsumablesForecastReport({ horizonDays, demandGrowthPercent, category });
     res.json({ success: true, data });
   } catch (error) {
-    res.status(500).json({
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    res.status(status).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در پیش‌بینی مواد مصرفی کارگاه',
     });

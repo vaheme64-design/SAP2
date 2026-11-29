@@ -2658,6 +2658,159 @@ var init_prisma = __esm({
   }
 });
 
+// src/server/bomDemandCalculator.ts
+function validateBomContract(bom, parts = []) {
+  const issues = [];
+  for (const cmp of bom.components || []) {
+    const cmpPart = parts.find(
+      (p) => p.id === cmp.componentPartId || p.code === cmp.componentPartCode
+    );
+    const qty = Number(cmp.quantityPerAssembly);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      issues.push({
+        bomId: bom.id,
+        assemblyPartCode: bom.assemblyPartCode,
+        componentId: cmp.id,
+        componentPartCode: cmp.componentPartCode,
+        severity: "ERROR",
+        code: "INVALID_QUANTITY_PER_ASSEMBLY",
+        message: `\u0636\u0631\u06CC\u0628 \u0645\u0635\u0631\u0641 (quantityPerAssembly) \u062C\u0632\u0621 \xAB${cmp.componentPartCode}\xBB \u062F\u0631 BOM \xAB${bom.assemblyPartCode}\xBB \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.`
+      });
+    }
+    const gross = Number(cmp.grossWeightKg ?? 0);
+    const net2 = Number(cmp.netWeightKg ?? 0);
+    if (!Number.isFinite(gross) || gross < 0 || !Number.isFinite(net2) || net2 < 0) {
+      issues.push({
+        bomId: bom.id,
+        assemblyPartCode: bom.assemblyPartCode,
+        componentId: cmp.id,
+        componentPartCode: cmp.componentPartCode,
+        severity: "ERROR",
+        code: "NEGATIVE_WEIGHT",
+        message: `\u0648\u0632\u0646 \u0646\u0627\u062E\u0627\u0644\u0635 \u06CC\u0627 \u062E\u0627\u0644\u0635 \u062C\u0632\u0621 \xAB${cmp.componentPartCode}\xBB \u062F\u0631 BOM \xAB${bom.assemblyPartCode}\xBB \u0645\u0646\u0641\u06CC \u06CC\u0627 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.`
+      });
+    } else if (gross > 0 && net2 > 0 && gross + 1e-6 < net2) {
+      issues.push({
+        bomId: bom.id,
+        assemblyPartCode: bom.assemblyPartCode,
+        componentId: cmp.id,
+        componentPartCode: cmp.componentPartCode,
+        severity: "ERROR",
+        code: "GROSS_LESS_THAN_NET",
+        message: `\u0648\u0632\u0646 \u0646\u0627\u062E\u0627\u0644\u0635 (${gross} kg) \u062C\u0632\u0621 \xAB${cmp.componentPartCode}\xBB \u06A9\u0645\u062A\u0631 \u0627\u0632 \u0648\u0632\u0646 \u062E\u0627\u0644\u0635 (${net2} kg) \u0627\u0633\u062A.`
+      });
+    }
+    const scrap = Number(cmp.scrapAllowancePercent ?? 0);
+    if (!Number.isFinite(scrap) || scrap < 0 || scrap >= 100) {
+      issues.push({
+        bomId: bom.id,
+        assemblyPartCode: bom.assemblyPartCode,
+        componentId: cmp.id,
+        componentPartCode: cmp.componentPartCode,
+        severity: "ERROR",
+        code: "INVALID_SCRAP_ALLOWANCE",
+        message: `\u062F\u0631\u0635\u062F \u0636\u0627\u06CC\u0639\u0627\u062A (${cmp.scrapAllowancePercent}) \u062C\u0632\u0621 \xAB${cmp.componentPartCode}\xBB \u0628\u0627\u06CC\u062F \u0628\u06CC\u0646 \u06F0 \u062A\u0627 \u06A9\u0645\u062A\u0631 \u0627\u0632 \u06F1\u06F0\u06F0 \u0628\u0627\u0634\u062F.`
+      });
+    }
+    const calc = calculateBomComponentDemand(cmp, 1, cmpPart);
+    if (calc.isLegacySinglePieceWeight) {
+      issues.push({
+        bomId: bom.id,
+        assemblyPartCode: bom.assemblyPartCode,
+        componentId: cmp.id,
+        componentPartCode: cmp.componentPartCode,
+        severity: "WARNING",
+        code: "LEGACY_SINGLE_PIECE_WEIGHT_ANOMALY",
+        message: `\u0631\u06A9\u0648\u0631\u062F BOM \u0642\u062F\u06CC\u0645\u06CC \u0628\u0631\u0627\u06CC \u062C\u0632\u0621 \xAB${cmp.componentPartCode}\xBB (\u0636\u0631\u06CC\u0628 ${qty}): \u0648\u0632\u0646 \u062B\u0628\u062A\u200C\u0634\u062F\u0647 \u0628\u0631\u0627\u0628\u0631 \u0648\u0632\u0646 \u0648\u0627\u062D\u062F \u06A9\u0627\u062A\u0627\u0644\u0648\u06AF \u0627\u0633\u062A \u0648 \u0628\u0647 \u0639\u0646\u0648\u0627\u0646 \u062C\u0645\u0639 \u0647\u0631 \u0645\u062C\u0645\u0648\u0639\u0647 (per-assembly) \u062B\u0628\u062A \u0646\u0634\u062F\u0647 \u0627\u0633\u062A.`
+      });
+    }
+    const isWeightBased = cmp.unit === "KG" || cmp.componentType === "RAW_SHEET" || cmpPart?.category === "RAW_MATERIAL" && cmpPart.unit === "KG";
+    if (isWeightBased && !calc.hasValidWeight) {
+      issues.push({
+        bomId: bom.id,
+        assemblyPartCode: bom.assemblyPartCode,
+        componentId: cmp.id,
+        componentPartCode: cmp.componentPartCode,
+        severity: "WARNING",
+        code: "MISSING_WEIGHT_FOR_WEIGHT_COMPONENT",
+        message: `\u0648\u0632\u0646 \u0645\u0647\u0646\u062F\u0633\u06CC \u0645\u0639\u062A\u0628\u0631 \u0628\u0631\u0627\u06CC \u062C\u0632\u0621 \u0648\u0632\u0646\u06CC \xAB${cmp.componentPartCode}\xBB \u062F\u0631 BOM \xAB${bom.assemblyPartCode}\xBB \u062A\u0639\u0631\u06CC\u0641 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A (\u0648\u0632\u0646 \u062C\u0639\u0644\u06CC \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0646\u0645\u06CC\u200C\u0634\u0648\u062F).`
+      });
+    }
+  }
+  return issues;
+}
+function calculateBomComponentDemand(cmp, assemblyQty, catalogPart) {
+  const warnings = [];
+  const safeAssemblyQty = typeof assemblyQty === "number" && Number.isFinite(assemblyQty) && assemblyQty > 0 ? assemblyQty : 0;
+  const rawQtyPerAssembly = Number(cmp.quantityPerAssembly);
+  const qtyPerAssembly = Number.isFinite(rawQtyPerAssembly) && rawQtyPerAssembly > 0 ? rawQtyPerAssembly : 0;
+  if (safeAssemblyQty <= 0 || qtyPerAssembly <= 0) {
+    return {
+      requiredQuantity: 0,
+      requiredWeightKg: 0,
+      perAssemblyGrossWeightKg: 0,
+      perAssemblyNetWeightKg: 0,
+      hasValidWeight: false,
+      warnings
+    };
+  }
+  const componentPieceOrUnitQty = Math.round(safeAssemblyQty * qtyPerAssembly * 1e3) / 1e3;
+  const explicitGross = typeof cmp.grossWeightKg === "number" && Number.isFinite(cmp.grossWeightKg) && cmp.grossWeightKg > 0 ? cmp.grossWeightKg : 0;
+  const explicitNet = typeof cmp.netWeightKg === "number" && Number.isFinite(cmp.netWeightKg) && cmp.netWeightKg > 0 ? cmp.netWeightKg : 0;
+  const catalogUnitWeight = typeof catalogPart?.weightPerUnitKg === "number" && Number.isFinite(catalogPart.weightPerUnitKg) && catalogPart.weightPerUnitKg > 0 ? catalogPart.weightPerUnitKg : 0;
+  if (explicitGross > 0 && explicitNet > 0 && explicitGross + 1e-6 < explicitNet) {
+    warnings.push(
+      `\u062A\u0646\u0627\u0642\u0636 \u0648\u0632\u0646 BOM: \u0648\u0632\u0646 \u0646\u0627\u062E\u0627\u0644\u0635 (${explicitGross} kg) \u06A9\u0645\u062A\u0631 \u0627\u0632 \u0648\u0632\u0646 \u062E\u0627\u0644\u0635 (${explicitNet} kg) \u0627\u0633\u062A.`
+    );
+  }
+  const rawScrapPct = typeof cmp.scrapAllowancePercent === "number" && Number.isFinite(cmp.scrapAllowancePercent) ? cmp.scrapAllowancePercent : 0;
+  const validScrapRatio = rawScrapPct > 0 && rawScrapPct < 100 ? rawScrapPct / 100 : 0;
+  let isLegacySinglePieceWeight = false;
+  let perAssemblyNetWeightKg = 0;
+  if (explicitNet > 0) {
+    const isSinglePieceCatalogNet = qtyPerAssembly > 1 && catalogUnitWeight > 0 && Math.abs(explicitNet - catalogUnitWeight) <= 1e-6 && Math.abs(explicitNet - qtyPerAssembly * catalogUnitWeight) > 1e-6;
+    if (isSinglePieceCatalogNet) {
+      isLegacySinglePieceWeight = true;
+      warnings.push(
+        `\u0648\u0632\u0646 \u062E\u0627\u0644\u0635 \u062B\u0628\u062A\u200C\u0634\u062F\u0647 (${explicitNet} kg) \u0628\u0631\u0627\u0628\u0631 \u0648\u0632\u0646 \u062A\u06A9\u200C\u0639\u062F\u062F\u06CC \u06A9\u0627\u062A\u0627\u0644\u0648\u06AF \u0631\u0648\u06CC \u0636\u0631\u06CC\u0628 \u0645\u0635\u0631\u0641 ${qtyPerAssembly} \u0627\u0633\u062A.`
+      );
+    }
+    perAssemblyNetWeightKg = isSinglePieceCatalogNet ? qtyPerAssembly * explicitNet : explicitNet;
+  } else if (catalogUnitWeight > 0) {
+    perAssemblyNetWeightKg = qtyPerAssembly * catalogUnitWeight;
+  }
+  let perAssemblyGrossWeightKg = 0;
+  if (explicitGross > 0) {
+    const isSinglePieceCatalogGross = qtyPerAssembly > 1 && catalogUnitWeight > 0 && Math.abs(explicitGross - catalogUnitWeight) <= 1e-6 && Math.abs(explicitGross - qtyPerAssembly * catalogUnitWeight) > 1e-6;
+    if (isSinglePieceCatalogGross) {
+      isLegacySinglePieceWeight = true;
+      warnings.push(
+        `\u0648\u0632\u0646 \u0646\u0627\u062E\u0627\u0644\u0635 \u062B\u0628\u062A\u200C\u0634\u062F\u0647 (${explicitGross} kg) \u0628\u0631\u0627\u0628\u0631 \u0648\u0632\u0646 \u062A\u06A9\u200C\u0639\u062F\u062F\u06CC \u06A9\u0627\u062A\u0627\u0644\u0648\u06AF \u0631\u0648\u06CC \u0636\u0631\u06CC\u0628 \u0645\u0635\u0631\u0641 ${qtyPerAssembly} \u0627\u0633\u062A.`
+      );
+    }
+    perAssemblyGrossWeightKg = isSinglePieceCatalogGross ? qtyPerAssembly * explicitGross : explicitGross;
+  } else if (perAssemblyNetWeightKg > 0) {
+    perAssemblyGrossWeightKg = validScrapRatio > 0 ? perAssemblyNetWeightKg / (1 - validScrapRatio) : perAssemblyNetWeightKg;
+  }
+  const hasValidWeight = perAssemblyGrossWeightKg > 0;
+  const requiredWeightKg = hasValidWeight ? Math.round(safeAssemblyQty * perAssemblyGrossWeightKg * 1e3) / 1e3 : 0;
+  const isWeightBased = cmp.unit === "KG" || cmp.componentType === "RAW_SHEET" || catalogPart?.category === "RAW_MATERIAL" && catalogPart.unit === "KG";
+  const requiredQuantity = isWeightBased ? requiredWeightKg : componentPieceOrUnitQty;
+  return {
+    requiredQuantity,
+    requiredWeightKg,
+    perAssemblyGrossWeightKg: Math.round(perAssemblyGrossWeightKg * 1e4) / 1e4,
+    perAssemblyNetWeightKg: Math.round(perAssemblyNetWeightKg * 1e4) / 1e4,
+    hasValidWeight,
+    warnings,
+    isLegacySinglePieceWeight
+  };
+}
+var init_bomDemandCalculator = __esm({
+  "src/server/bomDemandCalculator.ts"() {
+  }
+});
+
 // src/server/services/inventoryLedgerService.ts
 import crypto from "node:crypto";
 function invertMovementType(type) {
@@ -3772,6 +3925,8 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
           }
           const warehouse = await resolveWarehouseStrict(document2.warehouseId, "\u0627\u0646\u0628\u0627\u0631 \u0645\u0628\u062F\u0627");
           const targetWarehouse = document2.documentType === "TRANSFER" ? await resolveWarehouseStrict(document2.targetWarehouseId || "", "\u0627\u0646\u0628\u0627\u0631 \u0645\u0642\u0635\u062F") : null;
+          const rawRefType = String(document2.referenceType || "").trim().toUpperCase();
+          const prismaReferenceType = rawRefType === "SAPCO_COIL" || rawRefType === "CUSTOMER_ORDER" || rawRefType === "MANUFACTURING_ORDER" || rawRefType === "SCRAP_REPORT" || rawRefType === "PHYSICAL_COUNT" || rawRefType === "MANUAL" ? rawRefType : rawRefType === "CUSTOMER_RETURN" ? "CUSTOMER_ORDER" : void 0;
           const documentData = {
             documentType: DOC_TYPE_MAP[document2.documentType],
             documentDate: new Date(document2.documentDate || now.toISOString()),
@@ -3779,6 +3934,7 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
             postingStatus: "POSTED",
             warehouseId: warehouse.id,
             targetWarehouseId: targetWarehouse?.id ?? null,
+            ...prismaReferenceType ? { referenceType: prismaReferenceType } : {},
             referenceNumber: document2.referenceNumber,
             postedByUserId: dbUser.id,
             postedAt: now,
@@ -4452,19 +4608,22 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
             const signedWeightKg = round6(Math.abs(kg) * sign);
             let linkedMo = null;
             let linkedOpId = line.productionOperationId || null;
-            if (attemptDoc.documentType === "ISSUE_RAW_MATERIAL" && attemptDoc.referenceNumber && typeof tx.manufacturingOrder?.findFirst === "function") {
+            const docRefTypeUpper = String(attemptDoc.referenceType || "").trim().toUpperCase();
+            const movCode = String(attemptDoc.movementType || "").trim();
+            const isCustomerReturnDoc = docRefTypeUpper === "CUSTOMER_RETURN" || docRefTypeUpper === "CUSTOMER_ORDER" || movCode === "651" || movCode === "602";
+            const explicitMoRef = String(
+              line.manufacturingOrderId || attemptDoc.manufacturingOrderId || (attemptDoc.documentType === "ISSUE_RAW_MATERIAL" || attemptDoc.documentType === "RECEIPT_FINISHED_GOODS" && !isCustomerReturnDoc && (docRefTypeUpper === "MANUFACTURING_ORDER" || docRefTypeUpper === "PRODUCTION_REPORT") ? attemptDoc.referenceNumber || "" : "")
+            ).trim();
+            if (explicitMoRef && !isCustomerReturnDoc && (attemptDoc.documentType === "ISSUE_RAW_MATERIAL" || attemptDoc.documentType === "RECEIPT_FINISHED_GOODS") && typeof tx.manufacturingOrder?.findFirst === "function") {
               linkedMo = await tx.manufacturingOrder.findFirst({
                 where: {
-                  OR: [
-                    { id: attemptDoc.referenceNumber },
-                    { moNumber: attemptDoc.referenceNumber }
-                  ]
+                  OR: [{ id: explicitMoRef }, { moNumber: explicitMoRef }]
                 },
                 include: {
                   operations: { orderBy: [{ sequence: "asc" }, { stepNumber: "asc" }] }
                 }
               });
-              if (linkedMo) {
+              if (linkedMo && attemptDoc.documentType === "ISSUE_RAW_MATERIAL") {
                 if (linkedMo.status === "CANCELLED" || linkedMo.status === "CLOSED") {
                   throw new InventoryPostingError(
                     "MO_NOT_MUTABLE",
@@ -6649,13 +6808,28 @@ async function autoReserveMoMaterialsInDbTransaction(prisma, moIdOrNumber, optio
                   include: { unit: true }
                 });
                 if (!reqPart) continue;
-                const qtyPer = Number(cmp.quantity || 1);
-                const scrapFactor = 1 + Number(cmp.scrapFactor || 0) / 100;
-                const pieces = Number(mo.targetQty) * qtyPer;
+                const qtyPer = Number(cmp.quantity);
+                if (!Number.isFinite(qtyPer) || qtyPer <= 0) continue;
+                const scrapPct = Math.max(0, Number(cmp.scrapFactor || 0));
+                const scrapFactor = 1 + scrapPct / 100;
                 const unitCode = reqPart.unit?.code || "PCS";
-                const grossPer = Number(reqPart.weightGrossKg || reqPart.weightNetKg || 0.1) || 0.1;
-                const requiredQty = unitCode === "KG" ? round6(pieces * grossPer * scrapFactor) : round6(pieces * scrapFactor);
-                requirements.push({ part: reqPart, requiredQty, unitCode });
+                const childItemUnit = String(cmp.childItem?.unit || unitCode).toUpperCase();
+                let requiredQty = 0;
+                if (unitCode === "KG") {
+                  if (childItemUnit === "KG") {
+                    requiredQty = round6(Number(mo.targetQty) * qtyPer * scrapFactor);
+                  } else {
+                    const grossPer = Number(reqPart.weightGrossKg || reqPart.weightNetKg || 0);
+                    if (grossPer > 0) {
+                      requiredQty = round6(Number(mo.targetQty) * qtyPer * grossPer * scrapFactor);
+                    }
+                  }
+                } else {
+                  requiredQty = round6(Number(mo.targetQty) * qtyPer * scrapFactor);
+                }
+                if (requiredQty > 0) {
+                  requirements.push({ part: reqPart, requiredQty, unitCode });
+                }
               }
             }
           }
@@ -6674,11 +6848,21 @@ async function autoReserveMoMaterialsInDbTransaction(prisma, moIdOrNumber, optio
                 }) : null;
                 if (!reqPart) continue;
                 const unitCode = reqPart.unit?.code || cmp.unit || "PCS";
-                const scrapFactor = 1 + Number(cmp.scrapAllowancePercent || 0) / 100;
-                const pieces = Number(mo.targetQty) * Number(cmp.quantityPerAssembly || 1);
-                const grossPer = Number(cmp.grossWeightKg || reqPart.weightGrossKg || reqPart.weightNetKg || 0.1) || 0.1;
-                const requiredQty = unitCode === "KG" ? round6(pieces * grossPer * scrapFactor) : round6(pieces * scrapFactor);
-                requirements.push({ part: reqPart, requiredQty, unitCode });
+                const syntheticPart = {
+                  id: reqPart.id,
+                  code: reqPart.partNumber,
+                  name: reqPart.name,
+                  category: reqPart.category || "RAW_MATERIAL",
+                  carModel: "\u0639\u0645\u0648\u0645\u06CC",
+                  unit: unitCode === "KG" || unitCode === "M" ? unitCode : "PCS",
+                  weightPerUnitKg: reqPart.weightGrossKg !== null && reqPart.weightGrossKg !== void 0 ? Number(reqPart.weightGrossKg) : reqPart.weightNetKg !== null && reqPart.weightNetKg !== void 0 ? Number(reqPart.weightNetKg) : 0,
+                  minStock: 0
+                };
+                const demand = calculateBomComponentDemand(cmp, Number(mo.targetQty), syntheticPart);
+                const requiredQty = unitCode === "KG" ? round6(demand.requiredWeightKg) : round6(demand.requiredQuantity);
+                if (requiredQty > 0) {
+                  requirements.push({ part: reqPart, requiredQty, unitCode });
+                }
               }
             }
           }
@@ -6693,13 +6877,15 @@ async function autoReserveMoMaterialsInDbTransaction(prisma, moIdOrNumber, optio
             });
             if (matchingRawPart) {
               const unitCode = matchingRawPart.unit?.code || "KG";
-              const grossPer = Number(mo.part.weightGrossKg || mo.part.weightNetKg || 1) || 1;
-              const scrapFactor = 1 + Number(mo.part.scrapNormPercent || 0) / 100;
-              requirements.push({
-                part: matchingRawPart,
-                requiredQty: round6(Number(mo.targetQty) * grossPer * scrapFactor),
-                unitCode
-              });
+              const grossPer = Number(mo.part.weightGrossKg || mo.part.weightNetKg || 0);
+              const scrapFactor = 1 + Math.max(0, Number(mo.part.scrapNormPercent || 0)) / 100;
+              if (grossPer > 0) {
+                requirements.push({
+                  part: matchingRawPart,
+                  requiredQty: round6(Number(mo.targetQty) * grossPer * scrapFactor),
+                  unitCode
+                });
+              }
             }
           }
           const reserved = [];
@@ -6920,7 +7106,7 @@ async function queryDetailedStockBalancesFromDb(prisma, fallbackParts) {
     const rawQual = String(sb.qualityStatus || "AVAILABLE");
     const qualityStatus = rawQual === "UNRESTRICTED" ? "AVAILABLE" : rawQual;
     const isQuarantine = qualityStatus === "QUARANTINE";
-    const isBlocked = qualityStatus === "QUALITY_BLOCKED" || qualityStatus === "REJECTED" || rawQual === "SCRAP";
+    const isBlocked = qualityStatus === "QUALITY_BLOCKED" || qualityStatus === "REJECTED" || rawQual === "SCRAP" || rawQual === "REWORK" || rawQual === "IN_TRANSIT";
     const isBlockedOrQuarantine = isQuarantine || isBlocked;
     const physicalQty = Number(sb.quantityOnHand || 0);
     const physicalKg = Number(sb.weightKgOnHand || 0);
@@ -9698,6 +9884,7 @@ var init_inventoryLedgerService = __esm({
   "src/server/services/inventoryLedgerService.ts"() {
     init_inventory();
     init_prisma();
+    init_bomDemandCalculator();
     EPS = 1e-6;
     round6 = (val) => Math.round(val * 1e6) / 1e6;
     InventoryPostingError = class extends Error {
@@ -15842,7 +16029,7 @@ async function getRelationalPlanningReadModel() {
   const prisma = getPrismaClient();
   const now = /* @__PURE__ */ new Date();
   const todayUtc = /* @__PURE__ */ new Date(`${toDateKey(now)}T00:00:00.000Z`);
-  const safeFindMany2 = async (delegate, args2) => {
+  const safeFindMany3 = async (delegate, args2) => {
     if (!delegate || typeof delegate.findMany !== "function") return [];
     try {
       const rows = await delegate.findMany(args2);
@@ -15955,11 +16142,11 @@ async function getRelationalPlanningReadModel() {
       where: { active: true, status: { in: ["READY", "ON_MACHINE"] } },
       include: { machineCompatibilities: true }
     }),
-    safeFindMany2(prisma.shift, {
+    safeFindMany3(prisma.shift, {
       where: { active: true },
       orderBy: [{ startTime: "asc" }]
     }),
-    safeFindMany2(prisma.machineAssignment, {
+    safeFindMany3(prisma.machineAssignment, {
       where: { status: { in: ["SCHEDULED", "ACTIVE"] } },
       include: {
         shift: { select: { id: true, code: true, name: true, startTime: true, endTime: true, productiveHours: true } },
@@ -15981,7 +16168,7 @@ async function getRelationalPlanningReadModel() {
       },
       orderBy: [{ assignedDate: "asc" }]
     }),
-    safeFindMany2(prisma.productionOperation, {
+    safeFindMany3(prisma.productionOperation, {
       where: {
         plannedMachineId: { not: null },
         status: { in: ["PENDING", "READY", "IN_PROGRESS"] },
@@ -15994,7 +16181,7 @@ async function getRelationalPlanningReadModel() {
         routeOperation: { select: { setupTimeMin: true, standardCycleTimeSec: true } }
       }
     }),
-    safeFindMany2(prisma.item, {
+    safeFindMany3(prisma.item, {
       where: { isDeleted: false },
       include: {
         bomParents: {
@@ -16003,7 +16190,7 @@ async function getRelationalPlanningReadModel() {
         }
       }
     }),
-    safeFindMany2(prisma.part, {
+    safeFindMany3(prisma.part, {
       where: { active: true },
       include: { material: true, unit: true }
     })
@@ -17258,7 +17445,7 @@ var DEFAULT_SHIFTS = [
 ];
 async function evaluateRelationalMachineEligibility(params) {
   const prisma = getPrismaClient();
-  const safeFindMany2 = async (delegate, args2) => {
+  const safeFindMany3 = async (delegate, args2) => {
     if (!delegate || typeof delegate.findMany !== "function") return [];
     try {
       const rows = await delegate.findMany(args2);
@@ -17275,12 +17462,12 @@ async function evaluateRelationalMachineEligibility(params) {
       },
       orderBy: [{ code: "asc" }]
     }),
-    safeFindMany2(prisma.shift, { where: { active: true }, orderBy: [{ startTime: "asc" }] }),
+    safeFindMany3(prisma.shift, { where: { active: true }, orderBy: [{ startTime: "asc" }] }),
     prisma.die.findMany({
       where: { active: true },
       include: { machineCompatibilities: true }
     }),
-    safeFindMany2(prisma.machineAssignment, {
+    safeFindMany3(prisma.machineAssignment, {
       where: { status: { in: ["SCHEDULED", "ACTIVE"] } },
       include: {
         shift: { select: { id: true, productiveHours: true } },
@@ -17294,7 +17481,7 @@ async function evaluateRelationalMachineEligibility(params) {
         }
       }
     }),
-    safeFindMany2(prisma.productionOperation, {
+    safeFindMany3(prisma.productionOperation, {
       where: {
         plannedMachineId: { not: null },
         status: { in: ["PENDING", "READY", "IN_PROGRESS"] },
@@ -17471,7 +17658,7 @@ async function evaluateRelationalMachineEligibility(params) {
 }
 async function getRelationalMachineCapacity(filters) {
   const prisma = getPrismaClient();
-  const safeFindMany2 = async (delegate, args2) => {
+  const safeFindMany3 = async (delegate, args2) => {
     if (!delegate || typeof delegate.findMany !== "function") return [];
     try {
       const rows = await delegate.findMany(args2);
@@ -17481,13 +17668,13 @@ async function getRelationalMachineCapacity(filters) {
     }
   };
   const [shifts, machines, assignmentsRaw, openOps, proposals] = await Promise.all([
-    safeFindMany2(prisma.shift, { where: { active: true }, orderBy: [{ startTime: "asc" }] }),
+    safeFindMany3(prisma.shift, { where: { active: true }, orderBy: [{ startTime: "asc" }] }),
     prisma.machine.findMany({
       where: { active: true },
       include: { capabilities: { include: { operation: true } }, dieCompatibilities: true },
       orderBy: [{ code: "asc" }]
     }),
-    safeFindMany2(prisma.machineAssignment, {
+    safeFindMany3(prisma.machineAssignment, {
       where: { status: { in: ["SCHEDULED", "ACTIVE", "COMPLETED"] } },
       include: {
         machine: true,
@@ -17506,7 +17693,7 @@ async function getRelationalMachineCapacity(filters) {
       },
       orderBy: [{ assignedDate: "asc" }, { createdAt: "asc" }]
     }),
-    safeFindMany2(prisma.productionOperation, {
+    safeFindMany3(prisma.productionOperation, {
       where: {
         status: { in: ["PENDING", "READY", "IN_PROGRESS"] },
         manufacturingOrder: { is: { status: { in: ["PLANNED", "RELEASED", "IN_PROGRESS", "SUSPENDED"] } } }
@@ -17522,7 +17709,7 @@ async function getRelationalMachineCapacity(filters) {
       },
       orderBy: [{ stepNumber: "asc" }]
     }),
-    safeFindMany2(prisma.productionPlanProposal, {
+    safeFindMany3(prisma.productionPlanProposal, {
       where: { status: { in: ["DRAFT", "APPROVED"] } },
       include: {
         lines: {
@@ -20078,7 +20265,9 @@ function calculateDetailedStockBalances(documents, reservations, parts, qcHolds)
   let totalBlockedKg = 0;
   for (const item of balanceMap.values()) {
     if (qcHolds && Object.keys(qcHolds).length > 0) {
-      const hold = qcHolds[item.id] || (item.lotNumber ? qcHolds[item.lotNumber] : void 0) || qcHolds[`${item.partId}-${item.warehouseId}`];
+      const lotHold = item.lotNumber ? qcHolds[item.lotNumber] : void 0;
+      const lotHoldMatchesWarehouse = lotHold && (!lotHold.warehouseId || lotHold.warehouseId === item.warehouseId);
+      const hold = qcHolds[item.id] || qcHolds[`${item.partId}-${item.warehouseId}`] || (lotHoldMatchesWarehouse ? lotHold : void 0);
       if (hold && hold.isHeld && !hold.backedByDocumentNumber) {
         const addedBlocked = item.unit === "KG" ? Number(hold.heldWeightKg || hold.heldQty || Math.max(0, item.unrestrictedKg) || 0) : Number(hold.heldQty || Math.max(0, item.unrestrictedQty) || 0);
         const clamped = Math.min(Math.max(0, item.unrestrictedQty), Math.max(0, addedBlocked));
@@ -20367,7 +20556,7 @@ function atomicPostDocument(document2, allDocuments, reservations, parts, user, 
     auditRecord
   };
 }
-function createReversalDocument(targetDocument, reason, user, currentStockBalances) {
+function createReversalDocument(targetDocument, reason, user, currentStockBalances, options) {
   if (targetDocument.postingStatus !== "POSTED") {
     return {
       success: false,
@@ -20466,6 +20655,7 @@ function createReversalDocument(targetDocument, reason, user, currentStockBalanc
     reversalOfDocumentId: targetDocument.id,
     reversalOfDocNumber: targetDocument.documentNumber,
     reversalOfDocumentNumber: targetDocument.documentNumber,
+    reversalDisposition: options?.reversalDisposition || "PHYSICAL_REVERSAL",
     adjustmentReason: reason,
     auditNote: `\u0633\u0646\u062F \u0627\u0628\u0637\u0627\u0644 [\u062D\u0631\u06A9\u062A ${reversalMovementType}] \u0635\u0627\u062F\u0631\u0647 \u062A\u0648\u0633\u0637 ${user.displayName} \u062C\u0647\u062A \u0627\u0628\u0637\u0627\u0644 \u0633\u0646\u062F ${targetDocument.documentNumber} (\u062D\u0631\u06A9\u062A ${origMovementType}). \u0639\u0644\u062A: ${reason}`,
     lines: reversedLines,
@@ -20480,6 +20670,7 @@ function createReversalDocument(targetDocument, reason, user, currentStockBalanc
     updatedAt: now
   };
   targetDocument.postingStatus = "REVERSED";
+  targetDocument.reversalDisposition = options?.reversalDisposition || "PHYSICAL_REVERSAL";
   targetDocument.updatedAt = now;
   const auditRecord = {
     id: `AUD-${Date.now()}`,
@@ -21240,6 +21431,14 @@ async function saveDraftDocumentInDbTransaction2(document2, user, options) {
 init_inventoryLedgerService();
 
 // src/server/bomAndParallelEngine.ts
+var BomValidationError = class extends Error {
+  constructor(message, code = "INVALID_BOM_CONTRACT") {
+    super(message);
+    this.statusCode = 400;
+    this.name = "BomValidationError";
+    this.code = code;
+  }
+};
 var todayJalali = () => formatToJalali(/* @__PURE__ */ new Date());
 var INITIAL_ADVANCED_BOMS = [
   {
@@ -21522,15 +21721,16 @@ function saveAdvancedBom(bomData) {
   const existingIndex = advancedBomsStore.findIndex(
     (b) => b.id === bomData.id || b.assemblyPartId === bomData.assemblyPartId
   );
-  const totalGross = (bomData.components || []).reduce(
-    (sum, c) => sum + (c.grossWeightKg || 0),
+  const components = Array.isArray(bomData.components) ? bomData.components : [];
+  const totalGross = components.reduce(
+    (sum, c) => sum + (Number(c.grossWeightKg) || 0),
     0
   );
-  const totalNet = (bomData.components || []).reduce(
-    (sum, c) => sum + (c.netWeightKg || 0),
+  const totalNet = components.reduce(
+    (sum, c) => sum + (Number(c.netWeightKg) || 0),
     0
   );
-  const yieldEff = totalGross > 0 ? Math.round(totalNet / totalGross * 1e3) / 10 : 85;
+  const yieldEff = totalGross > 0 ? Math.round(totalNet / totalGross * 1e3) / 10 : 0;
   const fullBom = {
     id: bomData.id || `BOM-${Date.now()}`,
     assemblyPartId: bomData.assemblyPartId || "UNKNOWN",
@@ -21543,11 +21743,39 @@ function saveAdvancedBom(bomData) {
     totalNetWeightKg: Math.round(totalNet * 1e3) / 1e3,
     totalGrossWeightKg: Math.round(totalGross * 1e3) / 1e3,
     yieldEfficiencyPercent: yieldEff,
-    components: bomData.components || [],
+    components,
     notes: bomData.notes || "",
     approvedBy: bomData.approvedBy || "\u0648\u0627\u062D\u062F \u0645\u0647\u0646\u062F\u0633\u06CC \u0648 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC \u062A\u0648\u0644\u06CC\u062F",
-    subMoLinkedCount: (bomData.components || []).filter((c) => c.subMoRequired).length
+    subMoLinkedCount: components.filter((c) => c.subMoRequired).length
   };
+  const validationErrors = [];
+  for (const cmp of components) {
+    const label = cmp.componentPartCode || cmp.componentPartName || cmp.id;
+    const qtyPer = Number(cmp.quantityPerAssembly);
+    if (!Number.isFinite(qtyPer) || qtyPer <= 0) {
+      validationErrors.push(`\u0636\u0631\u06CC\u0628 \u0645\u0635\u0631\u0641 \u062C\u0632\u0621 \xAB${label}\xBB \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F.`);
+    }
+    const gross = cmp.grossWeightKg !== void 0 ? Number(cmp.grossWeightKg) : 0;
+    const net2 = cmp.netWeightKg !== void 0 ? Number(cmp.netWeightKg) : 0;
+    if (!Number.isFinite(gross) || gross < 0) {
+      validationErrors.push(`\u0648\u0632\u0646 \u0646\u0627\u062E\u0627\u0644\u0635 \u062C\u0632\u0621 \xAB${label}\xBB \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0646\u0641\u06CC \u06CC\u0627 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0628\u0627\u0634\u062F.`);
+    }
+    if (!Number.isFinite(net2) || net2 < 0) {
+      validationErrors.push(`\u0648\u0632\u0646 \u062E\u0627\u0644\u0635 \u062C\u0632\u0621 \xAB${label}\xBB \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0646\u0641\u06CC \u06CC\u0627 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0628\u0627\u0634\u062F.`);
+    }
+    if (gross > 0 && net2 > 0 && gross + 1e-6 < net2) {
+      validationErrors.push(
+        `\u062A\u0646\u0627\u0642\u0636 \u0648\u0632\u0646 BOM \u0628\u0631\u0627\u06CC \xAB${label}\xBB: \u0648\u0632\u0646 \u0646\u0627\u062E\u0627\u0644\u0635 (${gross} kg) \u0646\u0628\u0627\u06CC\u062F \u06A9\u0645\u062A\u0631 \u0627\u0632 \u0648\u0632\u0646 \u062E\u0627\u0644\u0635 (${net2} kg) \u0628\u0627\u0634\u062F.`
+      );
+    }
+    const scrap = cmp.scrapAllowancePercent !== void 0 ? Number(cmp.scrapAllowancePercent) : 0;
+    if (!Number.isFinite(scrap) || scrap < 0 || scrap > 100) {
+      validationErrors.push(`\u062F\u0631\u0635\u062F \u0636\u0627\u06CC\u0639\u0627\u062A \u062C\u0632\u0621 \xAB${label}\xBB \u0628\u0627\u06CC\u062F \u0628\u06CC\u0646 \u06F0 \u062A\u0627 \u06F1\u06F0\u06F0 \u0628\u0627\u0634\u062F.`);
+    }
+  }
+  if (validationErrors.length > 0) {
+    throw new BomValidationError(validationErrors.join(" | "), "INVALID_BOM_CONTRACT");
+  }
   if (existingIndex >= 0) {
     advancedBomsStore[existingIndex] = fullBom;
   } else {
@@ -21858,6 +22086,7 @@ function removePartReferencesFromBomEngine(partId, partCode) {
 }
 
 // src/server/inMemoryRelationalFallback.ts
+init_bomDemandCalculator();
 init_productionWipEngine();
 
 // src/server/productionPlanningEngine.ts
@@ -22156,6 +22385,7 @@ var INITIAL_INVENTORY_DOCUMENTS = [
     contractNumber: "CNT-SAPCO-ECU-BRK",
     referenceType: "PRODUCTION_REPORT",
     referenceNumber: "PR-ECU-ASY-01",
+    manufacturingOrderId: "MO-ECU-ASY-01",
     lines: [
       {
         id: "LINE-FIN-ECU-01",
@@ -22866,7 +23096,9 @@ function getLiveStores() {
 function applyQcHoldsToBalances(balances, qcHolds) {
   if (!qcHolds || Object.keys(qcHolds).length === 0) return balances;
   return balances.map((b) => {
-    const hold = qcHolds[b.id] || (b.lotNumber ? qcHolds[b.lotNumber] : void 0) || qcHolds[`${b.partId}-${b.warehouseId}`];
+    const lotHold = b.lotNumber ? qcHolds[b.lotNumber] : void 0;
+    const lotHoldMatchesWarehouse = lotHold && (!lotHold.warehouseId || lotHold.warehouseId === b.warehouseId);
+    const hold = qcHolds[b.id] || qcHolds[`${b.partId}-${b.warehouseId}`] || (lotHoldMatchesWarehouse ? lotHold : void 0);
     if (!hold || !hold.isHeld || hold.backedByDocumentNumber) return b;
     const baseUnrestricted = b.unrestrictedQty ?? Math.max(0, b.physicalQty - (b.qualityBlockedQty || 0));
     const addedBlocked = b.unit === "KG" ? Number(hold.heldWeightKg || hold.heldQty || b.availableKg || b.physicalKg || 0) : Number(hold.heldQty || b.availableQty || b.physicalQty || 0);
@@ -23582,6 +23814,16 @@ function toPersianDigits(n3) {
 }
 
 // src/server/mrpEngine.ts
+init_bomDemandCalculator();
+init_bomDemandCalculator();
+var MrpValidationError = class extends Error {
+  constructor(message, code = "MRP_VALIDATION_ERROR") {
+    super(message);
+    this.statusCode = 400;
+    this.name = "MrpValidationError";
+    this.code = code;
+  }
+};
 var activeReservationsStore = JSON.parse(
   JSON.stringify(INITIAL_INVENTORY_RESERVATIONS)
 );
@@ -23680,9 +23922,29 @@ function resolveRawMaterialForSheetComponent(parts, cmpPart, assemblyPart, cmpNa
     widthMm: width
   };
 }
-function getQcHoldForMaterial(materialCode, partId, matchingLotNumbers, unitCode = "KG") {
-  return Object.values(serverQcHoldStore).reduce((sum, hold) => {
-    if (!hold.isHeld || hold.backedByDocumentNumber) return sum;
+function isFinishedGoodsWarehouseId(warehouseId) {
+  const normalized = String(warehouseId || "").trim().toUpperCase();
+  return normalized === "WH-FINISHED" || normalized === "WH-FIN";
+}
+function isWipWarehouseId(warehouseId) {
+  const normalized = String(warehouseId || "").trim().toUpperCase();
+  return normalized.startsWith("WH-WIP");
+}
+function isRawOrWipWarehouseId(warehouseId) {
+  const normalized = String(warehouseId || "").trim().toUpperCase();
+  return normalized === "WH-RAW" || normalized.startsWith("WH-WIP");
+}
+function getQcHoldForMaterial(materialCode, partId, matchingLotNumbers, unitCode = "KG", qcHoldsStore = serverQcHoldStore, alreadyAppliedHoldKeys = /* @__PURE__ */ new Set()) {
+  return Object.entries(qcHoldsStore).reduce((sum, [holdKey, hold]) => {
+    if (!hold || !hold.isHeld || hold.backedByDocumentNumber || alreadyAppliedHoldKeys.has(holdKey)) {
+      return sum;
+    }
+    if (hold.warehouseId && !isRawOrWipWarehouseId(hold.warehouseId)) {
+      return sum;
+    }
+    if (!hold.warehouseId && isFinishedGoodsWarehouseId(holdKey.split("-").slice(-2).join("-"))) {
+      return sum;
+    }
     const matchesPart = hold.partCode && hold.partCode === materialCode || partId && hold.partId && hold.partId === partId;
     const matchesLot = hold.lotNumber && matchingLotNumbers.has(hold.lotNumber);
     if (!matchesPart && !matchesLot) return sum;
@@ -23691,7 +23953,378 @@ function getQcHoldForMaterial(materialCode, partId, matchingLotNumbers, unitCode
     );
   }, 0);
 }
+var KPIMS_FACTORY_TIMEZONE = "Asia/Tehran";
+var MS_PER_CALENDAR_DAY = 864e5;
+function isValidGregorianCalendarDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return check.getUTCFullYear() === year && check.getUTCMonth() + 1 === month && check.getUTCDate() === day;
+}
+function parseCalendarDayInFactoryTimezone(input, timeZone = KPIMS_FACTORY_TIMEZONE) {
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) return NaN;
+    const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (dateOnlyMatch) {
+      const year = parseInt(dateOnlyMatch[1], 10);
+      const month = parseInt(dateOnlyMatch[2], 10);
+      const day = parseInt(dateOnlyMatch[3], 10);
+      if (!isValidGregorianCalendarDate(year, month, day)) {
+        return NaN;
+      }
+      return Math.floor(Date.UTC(year, month - 1, day) / MS_PER_CALENDAR_DAY);
+    }
+    const isoPrefixMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T\s]/);
+    if (isoPrefixMatch) {
+      const year = parseInt(isoPrefixMatch[1], 10);
+      const month = parseInt(isoPrefixMatch[2], 10);
+      const day = parseInt(isoPrefixMatch[3], 10);
+      if (!isValidGregorianCalendarDate(year, month, day)) {
+        return NaN;
+      }
+    }
+    const parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) return NaN;
+    return extractCalendarDayFromInstant(parsed, timeZone);
+  }
+  if (input instanceof Date) {
+    if (Number.isNaN(input.getTime())) return NaN;
+    return extractCalendarDayFromInstant(input, timeZone);
+  }
+  return NaN;
+}
+function parseStrictHorizonDays(raw, options) {
+  if (raw === void 0 || raw === null) {
+    return options?.defaultValue;
+  }
+  if (typeof raw === "boolean" || Array.isArray(raw) || typeof raw === "object") {
+    throw new MrpValidationError(
+      `\u0627\u0641\u0642 \u0632\u0645\u0627\u0646\u06CC \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC (horizonDays) \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A\u061B \u0645\u0642\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0635\u062D\u06CC\u062D \u0648 \u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.`,
+      "INVALID_HORIZON_DAYS"
+    );
+  }
+  let numericValue;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^[+-]?\d+$/.test(trimmed)) {
+      throw new MrpValidationError(
+        `\u0627\u0641\u0642 \u0632\u0645\u0627\u0646\u06CC \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC (horizonDays="${raw}") \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A\u061B \u0645\u0642\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u06CC\u06A9 \u0639\u062F\u062F \u0635\u062D\u06CC\u062D \u0648 \u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.`,
+        "INVALID_HORIZON_DAYS"
+      );
+    }
+    numericValue = Number(trimmed);
+  } else if (typeof raw === "number") {
+    numericValue = raw;
+  } else {
+    throw new MrpValidationError(
+      `\u0627\u0641\u0642 \u0632\u0645\u0627\u0646\u06CC \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC (horizonDays) \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A\u061B \u0645\u0642\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u06CC\u06A9 \u0639\u062F\u062F \u0635\u062D\u06CC\u062D \u0648 \u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.`,
+      "INVALID_HORIZON_DAYS"
+    );
+  }
+  if (!Number.isFinite(numericValue) || !Number.isInteger(numericValue) || numericValue <= 0) {
+    throw new MrpValidationError(
+      `\u0627\u0641\u0642 \u0632\u0645\u0627\u0646\u06CC \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC (horizonDays=${String(raw)}) \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A\u061B \u0645\u0642\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u06CC\u06A9 \u0639\u062F\u062F \u0635\u062D\u06CC\u062D \u0648 \u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.`,
+      "INVALID_HORIZON_DAYS"
+    );
+  }
+  return numericValue;
+}
+function parseStrictDemandGrowthPercent(raw, options) {
+  if (raw === void 0 || raw === null) {
+    return options?.defaultValue ?? 0;
+  }
+  if (typeof raw === "boolean" || Array.isArray(raw) || typeof raw === "object") {
+    throw new MrpValidationError(
+      `\u062F\u0631\u0635\u062F \u0631\u0634\u062F \u062A\u0642\u0627\u0636\u0627 (demandGrowthPercent) \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A\u061B \u0645\u0642\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u06CC\u06A9 \u0639\u062F\u062F \u063A\u06CC\u0631\u0645\u0646\u0641\u06CC \u0645\u0639\u062A\u0628\u0631 \u0628\u0627\u0634\u062F.`,
+      "INVALID_DEMAND_GROWTH_PERCENT"
+    );
+  }
+  let numericValue;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^[+-]?(\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+      throw new MrpValidationError(
+        `\u062F\u0631\u0635\u062F \u0631\u0634\u062F \u062A\u0642\u0627\u0636\u0627 (demandGrowthPercent="${raw}") \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A\u061B \u0645\u0642\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u06CC\u06A9 \u0639\u062F\u062F \u063A\u06CC\u0631\u0645\u0646\u0641\u06CC \u0645\u0639\u062A\u0628\u0631 \u0628\u0627\u0634\u062F.`,
+        "INVALID_DEMAND_GROWTH_PERCENT"
+      );
+    }
+    numericValue = Number(trimmed);
+  } else if (typeof raw === "number") {
+    numericValue = raw;
+  } else {
+    throw new MrpValidationError(
+      `\u062F\u0631\u0635\u062F \u0631\u0634\u062F \u062A\u0642\u0627\u0636\u0627 (demandGrowthPercent) \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A\u061B \u0645\u0642\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u06CC\u06A9 \u0639\u062F\u062F \u063A\u06CC\u0631\u0645\u0646\u0641\u06CC \u0645\u0639\u062A\u0628\u0631 \u0628\u0627\u0634\u062F.`,
+      "INVALID_DEMAND_GROWTH_PERCENT"
+    );
+  }
+  if (!Number.isFinite(numericValue) || numericValue < 0) {
+    throw new MrpValidationError(
+      `\u062F\u0631\u0635\u062F \u0631\u0634\u062F \u062A\u0642\u0627\u0636\u0627 (demandGrowthPercent=${String(raw)}) \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A\u061B \u0645\u0642\u0627\u062F\u06CC\u0631 \u0645\u0646\u0641\u06CC \u06CC\u0627 \u063A\u06CC\u0631\u0639\u062F\u062F\u06CC \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0646\u0645\u06CC\u200C\u0634\u0648\u0646\u062F.`,
+      "INVALID_DEMAND_GROWTH_PERCENT"
+    );
+  }
+  return numericValue;
+}
+function parseStrictReferenceDate(raw) {
+  if (raw === void 0 || raw === null) {
+    return void 0;
+  }
+  if (raw instanceof Date) {
+    if (Number.isNaN(raw.getTime())) {
+      throw new MrpValidationError(
+        "\u062A\u0627\u0631\u06CC\u062E \u0645\u0631\u062C\u0639 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC (referenceDate) \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.",
+        "INVALID_REFERENCE_DATE"
+      );
+    }
+    return raw;
+  }
+  if (typeof raw !== "string") {
+    throw new MrpValidationError(
+      "\u062A\u0627\u0631\u06CC\u062E \u0645\u0631\u062C\u0639 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC (referenceDate) \u0628\u0627\u06CC\u062F \u0631\u0634\u062A\u0647 \u062A\u0627\u0631\u06CC\u062E \u0645\u0639\u062A\u0628\u0631 (ISO / YYYY-MM-DD) \u0628\u0627\u0634\u062F.",
+      "INVALID_REFERENCE_DATE"
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new MrpValidationError(
+      "\u062A\u0627\u0631\u06CC\u062E \u0645\u0631\u062C\u0639 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC (referenceDate) \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u062E\u0627\u0644\u06CC \u0628\u0627\u0634\u062F.",
+      "INVALID_REFERENCE_DATE"
+    );
+  }
+  const dayNum = parseCalendarDayInFactoryTimezone(trimmed, KPIMS_FACTORY_TIMEZONE);
+  if (!Number.isFinite(dayNum)) {
+    throw new MrpValidationError(
+      `\u062A\u0627\u0631\u06CC\u062E \u0645\u0631\u062C\u0639 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC (referenceDate="${raw}") \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.`,
+      "INVALID_REFERENCE_DATE"
+    );
+  }
+  return trimmed;
+}
+function extractCalendarDayFromInstant(instant, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(instant);
+  const yearStr = parts.find((p) => p.type === "year")?.value;
+  const monthStr = parts.find((p) => p.type === "month")?.value;
+  const dayStr = parts.find((p) => p.type === "day")?.value;
+  if (!yearStr || !monthStr || !dayStr) return NaN;
+  const year = parseInt(yearStr, 10);
+  const month = parseInt(monthStr, 10);
+  const day = parseInt(dayStr, 10);
+  return Math.floor(Date.UTC(year, month - 1, day) / MS_PER_CALENDAR_DAY);
+}
+function calendarDayNumberToIsoDate(dayNum) {
+  return new Date(dayNum * MS_PER_CALENDAR_DAY).toISOString().slice(0, 10);
+}
+var NON_PRODUCTION_RECEIPT_REF_TYPES = /* @__PURE__ */ new Set([
+  "CUSTOMER_RETURN",
+  "CUSTOMER_ORDER",
+  "SALES_RETURN",
+  "RETURN_FROM_CUSTOMER",
+  "SUPPLIER_RETURN",
+  "PHYSICAL_COUNT",
+  "SAPCO_COIL",
+  "MANUAL",
+  "ADJUSTMENT",
+  "OPENING_BALANCE"
+]);
+function isCustomerReturnReceiptDocument(doc) {
+  const refType = String(doc.referenceType || "").trim().toUpperCase();
+  if (refType === "CUSTOMER_RETURN" || refType === "CUSTOMER_ORDER" || refType === "SALES_RETURN" || refType === "RETURN_FROM_CUSTOMER") {
+    return true;
+  }
+  const docMov = String(doc.movementType || "").trim();
+  if (docMov === "651" || docMov === "602") {
+    return true;
+  }
+  if ((doc.lines || []).some((l) => String(l.movementType || "").trim() === "651" || String(l.movementType || "").trim() === "602")) {
+    return true;
+  }
+  return false;
+}
+function reconcileMoCompletedOutputWithFgReceipts(params) {
+  const { part, mosWithCompletedOutput, inventoryDocs, productionFgReceipts = [] } = params;
+  const warnings = [];
+  if (mosWithCompletedOutput.length === 0) {
+    return {
+      completedAwaitingReceipt: 0,
+      reconciledAvailableQty: 0,
+      reconciledQuarantinedOrBlockedQty: 0,
+      reversedReceiptsBlockedQty: 0,
+      unlinkedProductionReceiptsQty: 0,
+      perMoBreakdown: [],
+      warnings
+    };
+  }
+  const reversalDocByTargetId = /* @__PURE__ */ new Map();
+  const reversalDocByTargetNum = /* @__PURE__ */ new Map();
+  for (const doc of inventoryDocs) {
+    if (doc.documentStatus === "CANCELLED" || doc.postingStatus !== "POSTED") continue;
+    if (doc.reversalOfDocumentId) {
+      reversalDocByTargetId.set(doc.reversalOfDocumentId, doc);
+    }
+    const revNum = doc.reversalOfDocNumber || doc.reversalOfDocumentNumber;
+    if (revNum) {
+      reversalDocByTargetNum.set(revNum, doc);
+    }
+  }
+  const moStats = /* @__PURE__ */ new Map();
+  for (const mo of mosWithCompletedOutput) {
+    moStats.set(mo.id, {
+      mo,
+      reconciledAvailableQty: 0,
+      reconciledQuarantinedOrBlockedQty: 0,
+      reversedBlockedQty: 0
+    });
+  }
+  const findExactMoMatch = (explicitMoId, explicitRefNumber) => {
+    const cleanMoId = String(explicitMoId || "").trim();
+    if (cleanMoId) {
+      const byId = mosWithCompletedOutput.find((m) => m.id === cleanMoId || m.moNumber === cleanMoId);
+      if (byId) return byId;
+    }
+    const cleanRef = String(explicitRefNumber || "").trim();
+    if (cleanRef) {
+      return mosWithCompletedOutput.find((m) => m.moNumber === cleanRef || m.id === cleanRef);
+    }
+    return void 0;
+  };
+  const consumedSourceIds = /* @__PURE__ */ new Set();
+  const seenDocumentIds = /* @__PURE__ */ new Set();
+  let unlinkedProductionReceiptsQty = 0;
+  for (const doc of inventoryDocs) {
+    if (doc.documentStatus === "CANCELLED") continue;
+    if (doc.postingStatus !== "POSTED" && doc.postingStatus !== "REVERSED") continue;
+    if (doc.documentType !== "RECEIPT_FINISHED_GOODS") continue;
+    if (isCustomerReturnReceiptDocument(doc)) continue;
+    seenDocumentIds.add(doc.id);
+    const refTypeUpper = String(doc.referenceType || "").trim().toUpperCase();
+    const isNonProductionRefType = Boolean(refTypeUpper) && NON_PRODUCTION_RECEIPT_REF_TYPES.has(refTypeUpper);
+    const isExplicitProductionRefType = !refTypeUpper || refTypeUpper === "MANUFACTURING_ORDER" || refTypeUpper === "PRODUCTION_REPORT";
+    const docTargetWh = doc.warehouseId || doc.targetWarehouseId;
+    const compensatingRevDoc = doc.postingStatus === "REVERSED" ? reversalDocByTargetId.get(doc.id) || reversalDocByTargetNum.get(doc.documentNumber) : void 0;
+    const effectiveDisposition = doc.reversalDisposition || compensatingRevDoc?.reversalDisposition;
+    for (const line of doc.lines || []) {
+      const lineTargetWh = line.targetWarehouseId || docTargetWh;
+      if (!isFinishedGoodsWarehouseId(lineTargetWh)) continue;
+      if (line.partId !== part.id && line.partCode !== part.code) continue;
+      const qty = Number(line.quantity) || 0;
+      if (qty <= 0) continue;
+      const sourceKey = `DOC:${doc.id}:LINE:${line.id || line.lineNumber}`;
+      if (consumedSourceIds.has(sourceKey)) continue;
+      if (isNonProductionRefType) {
+        continue;
+      }
+      const matchedMo = isExplicitProductionRefType ? findExactMoMatch(
+        line.manufacturingOrderId || doc.manufacturingOrderId,
+        doc.referenceNumber
+      ) : void 0;
+      if (!matchedMo) {
+        if (doc.postingStatus === "POSTED") {
+          unlinkedProductionReceiptsQty = Math.round((unlinkedProductionReceiptsQty + qty) * 1e3) / 1e3;
+        }
+        continue;
+      }
+      consumedSourceIds.add(sourceKey);
+      const stat = moStats.get(matchedMo.id);
+      if (doc.postingStatus === "REVERSED") {
+        if (effectiveDisposition !== "PENDING_RERECEIPT") {
+          stat.reversedBlockedQty = Math.round((stat.reversedBlockedQty + qty) * 1e3) / 1e3;
+        }
+        continue;
+      }
+      const qStatus = String(line.qualityStatus || "AVAILABLE").toUpperCase();
+      if (qStatus === "AVAILABLE" || qStatus === "UNRESTRICTED") {
+        stat.reconciledAvailableQty = Math.round((stat.reconciledAvailableQty + qty) * 1e3) / 1e3;
+      } else {
+        stat.reconciledQuarantinedOrBlockedQty = Math.round((stat.reconciledQuarantinedOrBlockedQty + qty) * 1e3) / 1e3;
+      }
+    }
+  }
+  for (const rec of productionFgReceipts) {
+    if (!isFinishedGoodsWarehouseId(rec.warehouseId)) continue;
+    if (rec.partId !== part.id && rec.partCode !== part.code) continue;
+    const qty = Number(rec.quantity) || 0;
+    if (qty <= 0) continue;
+    if (rec.documentId && seenDocumentIds.has(rec.documentId)) continue;
+    const sourceKey = `TX:${rec.sourceId}`;
+    if (consumedSourceIds.has(sourceKey)) continue;
+    const matchedMo = findExactMoMatch(rec.manufacturingOrderId, rec.moNumber);
+    if (!matchedMo) {
+      if (!rec.isReversed) {
+        unlinkedProductionReceiptsQty = Math.round((unlinkedProductionReceiptsQty + qty) * 1e3) / 1e3;
+      }
+      continue;
+    }
+    consumedSourceIds.add(sourceKey);
+    const stat = moStats.get(matchedMo.id);
+    if (rec.isReversed) {
+      if (rec.reversalDisposition !== "PENDING_RERECEIPT") {
+        stat.reversedBlockedQty = Math.round((stat.reversedBlockedQty + qty) * 1e3) / 1e3;
+      }
+      continue;
+    }
+    const qStatus = String(rec.qualityStatus || "AVAILABLE").toUpperCase();
+    if (qStatus === "AVAILABLE" || qStatus === "UNRESTRICTED") {
+      stat.reconciledAvailableQty = Math.round((stat.reconciledAvailableQty + qty) * 1e3) / 1e3;
+    } else {
+      stat.reconciledQuarantinedOrBlockedQty = Math.round((stat.reconciledQuarantinedOrBlockedQty + qty) * 1e3) / 1e3;
+    }
+  }
+  let completedAwaitingReceipt = 0;
+  let reconciledAvailableQty = 0;
+  let reconciledQuarantinedOrBlockedQty = 0;
+  let reversedReceiptsBlockedQty = 0;
+  const perMoBreakdown = [];
+  for (const stat of moStats.values()) {
+    const completed = Math.max(0, Number(stat.mo.completedQuantity) || 0);
+    const totalAccountedForMo = stat.reconciledAvailableQty + stat.reconciledQuarantinedOrBlockedQty + stat.reversedBlockedQty;
+    const awaiting = Math.max(0, Math.round((completed - totalAccountedForMo) * 1e3) / 1e3);
+    completedAwaitingReceipt = Math.round((completedAwaitingReceipt + awaiting) * 1e3) / 1e3;
+    reconciledAvailableQty = Math.round((reconciledAvailableQty + stat.reconciledAvailableQty) * 1e3) / 1e3;
+    reconciledQuarantinedOrBlockedQty = Math.round((reconciledQuarantinedOrBlockedQty + stat.reconciledQuarantinedOrBlockedQty) * 1e3) / 1e3;
+    reversedReceiptsBlockedQty = Math.round((reversedReceiptsBlockedQty + stat.reversedBlockedQty) * 1e3) / 1e3;
+    perMoBreakdown.push({
+      moId: stat.mo.id,
+      moNumber: stat.mo.moNumber,
+      completedQuantity: completed,
+      reconciledAvailableQty: stat.reconciledAvailableQty,
+      reconciledQuarantinedOrBlockedQty: stat.reconciledQuarantinedOrBlockedQty,
+      reversedBlockedQty: stat.reversedBlockedQty,
+      awaitingReceiptQty: awaiting
+    });
+  }
+  if (unlinkedProductionReceiptsQty > 0) {
+    warnings.push(
+      `\u0645\u0642\u062F\u0627\u0631 ${unlinkedProductionReceiptsQty} \u0639\u062F\u062F \u0631\u0633\u06CC\u062F \u0645\u062D\u0635\u0648\u0644 \u0646\u0647\u0627\u06CC\u06CC \u0628\u062F\u0648\u0646 \u0627\u0631\u062C\u0627\u0639 \u0645\u0639\u062A\u0628\u0631 \u062F\u0633\u062A\u0648\u0631 \u06A9\u0627\u0631 \u062B\u0628\u062A \u0634\u062F\u0647 \u0627\u0633\u062A \u0648 \u0628\u0647 \u0635\u0648\u0631\u062A \u062E\u0648\u062F\u06A9\u0627\u0631 \u0628\u0647 \u062F\u0633\u062A\u0648\u0631 \u06A9\u0627\u0631\u0647\u0627 \u062A\u062E\u0635\u06CC\u0635 \u062F\u0627\u062F\u0647 \u0646\u0634\u062F.`
+    );
+  }
+  if (reversedReceiptsBlockedQty > 0) {
+    warnings.push(
+      `\u0645\u0642\u062F\u0627\u0631 ${reversedReceiptsBlockedQty} \u0639\u062F\u062F \u0631\u0633\u06CC\u062F \u0645\u062D\u0635\u0648\u0644 \u0646\u0647\u0627\u06CC\u06CC \u0627\u0628\u0637\u0627\u0644\u200C\u0634\u062F\u0647 (REVERSED) \u0628\u062F\u0648\u0646 \u062A\u0623\u06CC\u06CC\u062F\u06CC\u0647 \u0627\u0646\u062A\u0638\u0627\u0631 \u0631\u0633\u06CC\u062F \u0645\u062C\u062F\u062F \u0628\u0648\u062F\u0647 \u0648 \u0628\u0631\u0627\u06CC \u062C\u0644\u0648\u06AF\u06CC\u0631\u06CC \u0627\u0632 \u0627\u06CC\u062C\u0627\u062F \u0645\u0648\u062C\u0648\u062F\u06CC \u0645\u0648\u0647\u0648\u0645 \u0627\u0632 \u0639\u0631\u0636\u0647 \u0622\u0632\u0627\u062F \u062E\u0627\u0631\u062C \u0634\u062F\u0647 \u0627\u0633\u062A.`
+    );
+  }
+  return {
+    completedAwaitingReceipt,
+    reconciledAvailableQty,
+    reconciledQuarantinedOrBlockedQty,
+    reversedReceiptsBlockedQty,
+    unlinkedProductionReceiptsQty,
+    perMoBreakdown,
+    warnings
+  };
+}
 function runFullMrp(options) {
+  const validatedHorizonDays = parseStrictHorizonDays(options?.horizonDays);
+  const validatedGrowthPercent = parseStrictDemandGrowthPercent(options?.demandGrowthPercent, {
+    defaultValue: 0
+  });
+  const validatedReferenceDate = parseStrictReferenceDate(options?.referenceDate);
+  const liveSnapshot = options?.runtimeSnapshot ?? getLiveStores2();
   const {
     parts,
     routings,
@@ -23700,45 +24333,139 @@ function runFullMrp(options) {
     contracts,
     inventoryDocs,
     reservations
-  } = getLiveStores2();
-  const orders = customerOrdersStore;
-  const boms = getAllBoms();
-  const mos = manufacturingOrdersStore;
-  const demandGrowthMultiplier = 1 + Math.max(0, options?.demandGrowthPercent || 0) / 100;
+  } = liveSnapshot;
+  const orders = liveSnapshot.customerOrders ?? customerOrdersStore;
+  const boms = liveSnapshot.boms ?? getAllBoms();
+  const mos = liveSnapshot.manufacturingOrders ?? manufacturingOrdersStore;
+  const wipTransfers = liveSnapshot.wipTransfers ?? wipTransfersStore;
+  const qcHoldsStore = liveSnapshot.qcHolds ?? serverQcHoldStore;
+  const productionFgReceipts = liveSnapshot.productionFgReceipts ?? [];
+  const dataSource = liveSnapshot.dataSource ?? (liveSnapshot.stockBalances ? "POSTGRESQL" : "IN_MEMORY_FALLBACK");
+  const demandGrowthMultiplier = 1 + validatedGrowthPercent / 100;
   const includeWip = options?.includeWip ?? true;
   const includeConsignment = options?.includeConsignment ?? true;
+  const hasHorizonFilter = typeof validatedHorizonDays === "number";
+  const horizonDays = hasHorizonFilter ? validatedHorizonDays : void 0;
+  const todayDayNum = parseCalendarDayInFactoryTimezone(
+    validatedReferenceDate ?? /* @__PURE__ */ new Date(),
+    KPIMS_FACTORY_TIMEZONE
+  );
+  if (!Number.isFinite(todayDayNum)) {
+    throw new MrpValidationError(
+      "\u062A\u0627\u0631\u06CC\u062E \u0645\u0631\u062C\u0639 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC (referenceDate) \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.",
+      "INVALID_REFERENCE_DATE"
+    );
+  }
+  const horizonCutoffDayNum = horizonDays !== void 0 ? todayDayNum + horizonDays - 1 : Infinity;
+  const todayDateIso = calendarDayNumberToIsoDate(todayDayNum);
+  const horizonCutoffDateIso = horizonDays !== void 0 ? calendarDayNumberToIsoDate(horizonCutoffDayNum) : void 0;
   const openOrders = orders.filter((o) => o.status === "OPEN" || o.status === "PARTIALLY_FULFILLED");
   const grossDemandByPart = /* @__PURE__ */ new Map();
   let totalOrderLines = 0;
+  let overdueOrderLines = 0;
+  let futureOrderLines = 0;
+  let beyondHorizonOrderLines = 0;
+  let undatedOrderLines = 0;
   openOrders.forEach((o) => {
     o.lines.forEach((line) => {
       if (options?.partIds?.length && !options.partIds.includes(line.partId) && !options.partIds.includes(line.partCode)) return;
       if (line.remainingQuantity <= 0) return;
-      totalOrderLines++;
+      const rawDate = line.dueDate || o.dueDate;
+      const lineDayNum = rawDate ? parseCalendarDayInFactoryTimezone(rawDate, KPIMS_FACTORY_TIMEZONE) : NaN;
+      const isUndated = !rawDate || Number.isNaN(lineDayNum);
+      const isOverdue = !isUndated && lineDayNum < todayDayNum;
+      const isBeyondHorizon = hasHorizonFilter && !isUndated && lineDayNum > horizonCutoffDayNum;
       const key = line.partId || line.partCode;
-      const current = grossDemandByPart.get(key) || { totalDemand: 0, orderCount: 0 };
-      current.totalDemand += Math.round(line.remainingQuantity * demandGrowthMultiplier);
+      const current = grossDemandByPart.get(key) || {
+        totalDemand: 0,
+        overdueDemand: 0,
+        futureDemand: 0,
+        beyondHorizonDemand: 0,
+        undatedDemand: 0,
+        totalOpenDemand: 0,
+        orderCount: 0
+      };
+      const effectiveLineDemand = Math.round(line.remainingQuantity * demandGrowthMultiplier);
+      current.totalOpenDemand += effectiveLineDemand;
+      if (isUndated) {
+        undatedOrderLines++;
+        current.undatedDemand += effectiveLineDemand;
+        current.orderCount += 1;
+        grossDemandByPart.set(key, current);
+        return;
+      }
+      if (isBeyondHorizon) {
+        beyondHorizonOrderLines++;
+        current.beyondHorizonDemand += effectiveLineDemand;
+        grossDemandByPart.set(key, current);
+        return;
+      }
+      totalOrderLines++;
+      if (isOverdue) {
+        overdueOrderLines++;
+        current.overdueDemand += effectiveLineDemand;
+      } else {
+        futureOrderLines++;
+        current.futureDemand += effectiveLineDemand;
+      }
+      current.totalDemand += effectiveLineDemand;
       current.orderCount += 1;
       grossDemandByPart.set(key, current);
     });
   });
-  const balances = calculateDetailedStockBalances(inventoryDocs, reservations, parts, serverQcHoldStore).balances;
+  const balances = liveSnapshot.stockBalances ? liveSnapshot.stockBalances : calculateDetailedStockBalances(inventoryDocs, reservations, parts, qcHoldsStore).balances;
   const partRows = [];
   const partNetRequirementsMap = /* @__PURE__ */ new Map();
+  const globalPlanningWarnings = [];
   grossDemandByPart.forEach((demand, partId) => {
     const part = parts.find((p) => p.id === partId || p.code === partId);
     if (!part) return;
+    const partWarnings = [];
+    if (demand.undatedDemand > 0) {
+      partWarnings.push(
+        `\u062A\u0642\u0627\u0636\u0627\u06CC \u0628\u062F\u0648\u0646 \u062A\u0627\u0631\u06CC\u062E \u0633\u0631\u0631\u0633\u06CC\u062F \u0645\u0639\u062A\u0628\u0631 (${demand.undatedDemand} \u0639\u062F\u062F) \u062F\u0631 \u0627\u0641\u0642 \u0632\u0645\u0627\u0646\u06CC \u0637\u0628\u0642\u0647\u200C\u0628\u0646\u062F\u06CC \u0646\u0634\u062F \u0648 \u0646\u06CC\u0627\u0632\u0645\u0646\u062F \u062A\u0639\u06CC\u06CC\u0646 \u062A\u0627\u0631\u06CC\u062E \u062A\u062D\u0648\u06CC\u0644 \u0627\u0633\u062A.`
+      );
+    }
     const fgRecords = balances.filter(
-      (b) => (b.partId === part.id || b.partCode === part.code) && b.warehouseId === "WH-FINISHED"
+      (b) => (b.partId === part.id || b.partCode === part.code) && isFinishedGoodsWarehouseId(b.warehouseId)
     );
     const fgUnrestricted = fgRecords.reduce((sum, b) => sum + b.unrestrictedQty, 0);
-    const fgBlockedFromStore = Object.values(serverQcHoldStore).filter((h) => h.isHeld && !h.backedByDocumentNumber && (h.partId === part.id || h.partCode === part.code)).reduce((sum, h) => sum + (h.heldQty || 0), 0);
+    const alreadyAppliedFgHoldKeys = /* @__PURE__ */ new Set();
+    const fgLotNumbers = /* @__PURE__ */ new Set();
+    fgRecords.forEach((b) => {
+      if (b.lotNumber) fgLotNumbers.add(b.lotNumber);
+      if (qcHoldsStore[b.id]) alreadyAppliedFgHoldKeys.add(b.id);
+      if (b.lotNumber && qcHoldsStore[b.lotNumber]) {
+        const lotHold = qcHoldsStore[b.lotNumber];
+        if (!lotHold.warehouseId || isFinishedGoodsWarehouseId(lotHold.warehouseId)) {
+          alreadyAppliedFgHoldKeys.add(b.lotNumber);
+        }
+      }
+      const partWhKey = `${b.partId}-${b.warehouseId}`;
+      if (qcHoldsStore[partWhKey]) alreadyAppliedFgHoldKeys.add(partWhKey);
+    });
+    const fgBlockedFromStore = Object.entries(qcHoldsStore).filter(([holdKey, h]) => {
+      if (!h || !h.isHeld || h.backedByDocumentNumber || alreadyAppliedFgHoldKeys.has(holdKey)) {
+        return false;
+      }
+      const matchesPart = h.partId === part.id || h.partCode === part.code;
+      if (!matchesPart) return false;
+      if (h.warehouseId) {
+        return isFinishedGoodsWarehouseId(h.warehouseId);
+      }
+      return h.lotNumber && fgLotNumbers.has(h.lotNumber) || holdKey.toUpperCase().includes("WH-FINISHED") || holdKey.toUpperCase().includes("WH-FIN");
+    }).reduce((sum, [, h]) => sum + (Number(h.heldQty) || 0), 0);
     const fgRes = reservations.filter(
-      (r) => (r.partId === part.id || r.partCode === part.code) && r.status === "ACTIVE" && r.warehouseId === "WH-FINISHED"
+      (r) => (r.partId === part.id || r.partCode === part.code) && r.status === "ACTIVE" && isFinishedGoodsWarehouseId(r.warehouseId)
     );
     const coveredByFgReservations = fgRes.reduce((sum, r) => sum + r.quantity, 0);
     const coveredByFgStock = Math.max(0, fgUnrestricted - fgBlockedFromStore - coveredByFgReservations);
     let coveredByWip = 0;
+    let completedAwaitingReceipt = 0;
+    let reconciledFgReceiptsQty = 0;
+    let quarantinedFgReceiptsQty = 0;
+    let unlinkedFgReceiptsQty = 0;
+    let reversedFgReceiptsBlockedQty = 0;
     if (includeWip) {
       const partMos = mos.filter(
         (m) => (m.partId === part.id || m.partCode === part.code) && (m.status === "IN_PROGRESS" || m.status === "RELEASED")
@@ -23747,7 +24474,38 @@ function runFullMrp(options) {
         m.operations.forEach((op) => {
           coveredByWip += (op.waitingInputQty || 0) + (op.inProgressQty || 0) + (op.readyForTransferQty || 0);
         });
+        const inTransitForMo = wipTransfers.filter(
+          (t) => t.moId === m.id && (t.status === "PENDING_APPROVAL" || t.status === "DISPATCHED")
+        ).reduce((sum, t) => sum + (t.quantity || 0), 0);
+        coveredByWip += inTransitForMo;
       });
+      const wipBlockedFromStore = Object.entries(qcHoldsStore).filter(([, h]) => {
+        if (!h || !h.isHeld || h.backedByDocumentNumber) return false;
+        const matchesPart = h.partId === part.id || h.partCode === part.code;
+        if (!matchesPart) return false;
+        return isWipWarehouseId(h.warehouseId);
+      }).reduce((sum, [, h]) => sum + (Number(h.heldQty) || 0), 0);
+      if (wipBlockedFromStore > 0) {
+        coveredByWip = Math.max(0, coveredByWip - wipBlockedFromStore);
+      }
+      const mosWithCompletedOutput = mos.filter(
+        (m) => (m.partId === part.id || m.partCode === part.code) && (m.status === "IN_PROGRESS" || m.status === "RELEASED" || m.status === "COMPLETED") && (m.completedQuantity || 0) > 0
+      );
+      if (mosWithCompletedOutput.length > 0) {
+        const recResult = reconcileMoCompletedOutputWithFgReceipts({
+          part,
+          mosWithCompletedOutput,
+          inventoryDocs,
+          productionFgReceipts
+        });
+        completedAwaitingReceipt = recResult.completedAwaitingReceipt;
+        reconciledFgReceiptsQty = recResult.reconciledAvailableQty;
+        quarantinedFgReceiptsQty = recResult.reconciledQuarantinedOrBlockedQty;
+        unlinkedFgReceiptsQty = recResult.unlinkedProductionReceiptsQty;
+        reversedFgReceiptsBlockedQty = recResult.reversedReceiptsBlockedQty;
+        partWarnings.push(...recResult.warnings);
+        coveredByWip += completedAwaitingReceipt;
+      }
     }
     const plannedMosForPart = mos.filter(
       (m) => (m.partId === part.id || m.partCode === part.code) && m.status === "PLANNED"
@@ -23755,8 +24513,15 @@ function runFullMrp(options) {
     const coveredByActiveMos = plannedMosForPart.reduce((sum, m) => sum + m.targetQuantity, 0);
     const netReq = Math.max(0, demand.totalDemand - coveredByFgStock - coveredByWip - coveredByActiveMos);
     partNetRequirementsMap.set(part.id, netReq);
-    const hasBom = boms.some((b) => b.assemblyPartId === part.id || b.assemblyPartCode === part.code);
+    const matchedBom = boms.find((b) => b.assemblyPartId === part.id || b.assemblyPartCode === part.code);
+    const hasBom = Boolean(matchedBom);
     const hasRouting = routings.some((r) => r.partId === part.id || r.partCode === part.code);
+    if (matchedBom) {
+      const bomIssues = validateBomContract(matchedBom, parts);
+      for (const issue of bomIssues) {
+        partWarnings.push(issue.message);
+      }
+    }
     const isVIP = Boolean(
       part.isVIP || part.isPinned || serverVipPartsStore[part.id] || serverVipPartsStore[part.code]
     );
@@ -23767,16 +24532,27 @@ function runFullMrp(options) {
       carModel: part.carModel,
       isVIP,
       grossDemand: demand.totalDemand,
+      overdueDemand: demand.overdueDemand,
+      futureDemand: demand.futureDemand,
+      beyondHorizonDemand: demand.beyondHorizonDemand,
+      undatedDemand: demand.undatedDemand,
+      totalOpenDemand: demand.totalOpenDemand,
       coveredByFgStock,
       coveredByFgReservations,
       coveredByWip,
+      completedAwaitingReceipt,
+      reconciledFgReceiptsQty,
+      quarantinedFgReceiptsQty,
+      unlinkedFgReceiptsQty,
+      reversedFgReceiptsBlockedQty,
       coveredByActiveMos,
       netRequirement: netReq,
       hasBom,
       hasRouting,
       missingInfo: [
         ...!hasBom ? ["\u0639\u062F\u0645 \u062B\u0628\u062A \u062F\u0631\u062E\u062A BOM \u062A\u0641\u0635\u06CC\u0644\u06CC"] : [],
-        ...!hasRouting ? ["\u0639\u062F\u0645 \u062B\u0628\u062A \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0645\u0635\u0648\u0628"] : []
+        ...!hasRouting ? ["\u0639\u062F\u0645 \u062B\u0628\u062A \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0645\u0635\u0648\u0628"] : [],
+        ...partWarnings
       ]
     });
   });
@@ -23793,10 +24569,9 @@ function runFullMrp(options) {
     if (bom && bom.components.length > 0) {
       bom.components.forEach((cmp) => {
         const cmpPart = parts.find((p) => p.id === cmp.componentPartId || p.code === cmp.componentPartCode);
-        const componentQty = netQty * cmp.quantityPerAssembly;
-        const scrapFactor = 1 + (cmp.scrapAllowancePercent || 0) / 100;
-        const perUnitWeight = cmp.grossWeightKg || cmpPart?.weightPerUnitKg || 0.1;
-        const grossWeightKg = Math.round(componentQty * perUnitWeight * scrapFactor * 10) / 10;
+        const demandCalc = calculateBomComponentDemand(cmp, netQty, cmpPart);
+        const componentQty = Math.round(netQty * (Number(cmp.quantityPerAssembly) || 0) * 1e3) / 1e3;
+        const grossWeightKg = demandCalc.requiredWeightKg;
         let materialKey = cmp.componentPartCode;
         let materialName = cmp.componentPartName;
         let grade = cmpPart?.materialGrade || partObj?.materialGrade || "DC01A";
@@ -23832,8 +24607,8 @@ function runFullMrp(options) {
           totalWeightKg: 0,
           demandedByParts: []
         };
-        existing.totalQuantity += isWeightBased ? grossWeightKg : componentQty;
-        existing.totalWeightKg += grossWeightKg;
+        existing.totalQuantity = Math.round((existing.totalQuantity + (isWeightBased ? grossWeightKg : componentQty)) * 1e3) / 1e3;
+        existing.totalWeightKg = Math.round((existing.totalWeightKg + grossWeightKg) * 1e3) / 1e3;
         existing.demandedByParts.push({
           partId: pRow.partId,
           partCode: pRow.partCode,
@@ -23851,8 +24626,11 @@ function runFullMrp(options) {
         pRow.partName,
         pRow.partCode
       );
-      const unitWeight = partObj?.weightPerUnitKg || 1.25;
-      const totalWeightKg = Math.round(netQty * unitWeight * 1.15 * 10) / 10;
+      const unitWeight = typeof partObj?.weightPerUnitKg === "number" && Number.isFinite(partObj.weightPerUnitKg) && partObj.weightPerUnitKg > 0 ? partObj.weightPerUnitKg : 0;
+      const explicitScrapNorm = Number(partObj?.scrapNormPercent ?? 0);
+      const validExplicitScrapRatio = Number.isFinite(explicitScrapNorm) && explicitScrapNorm > 0 && explicitScrapNorm < 100 ? explicitScrapNorm / 100 : 0;
+      const perUnitGrossWeight = unitWeight > 0 ? validExplicitScrapRatio > 0 ? unitWeight / (1 - validExplicitScrapRatio) : unitWeight : 0;
+      const totalWeightKg = perUnitGrossWeight > 0 ? Math.round(netQty * perUnitGrossWeight * 1e3) / 1e3 : 0;
       const existing = rawMap.get(resolved.materialCode) || {
         materialCode: resolved.materialCode,
         materialName: resolved.materialName,
@@ -23864,8 +24642,8 @@ function runFullMrp(options) {
         totalWeightKg: 0,
         demandedByParts: []
       };
-      existing.totalQuantity += totalWeightKg;
-      existing.totalWeightKg += totalWeightKg;
+      existing.totalQuantity = Math.round((existing.totalQuantity + totalWeightKg) * 1e3) / 1e3;
+      existing.totalWeightKg = Math.round((existing.totalWeightKg + totalWeightKg) * 1e3) / 1e3;
       existing.demandedByParts.push({
         partId: pRow.partId,
         partCode: pRow.partCode,
@@ -23977,8 +24755,18 @@ function runFullMrp(options) {
       if (!codeMatch) return false;
       return b.warehouseId === "WH-RAW" || b.warehouseId.startsWith("WH-WIP");
     });
+    const alreadyAppliedMaterialHoldKeys = /* @__PURE__ */ new Set();
     ledgerRaw.forEach((lr) => {
       if (lr.lotNumber) matchingLotNumbers.add(lr.lotNumber);
+      if (qcHoldsStore[lr.id]) alreadyAppliedMaterialHoldKeys.add(lr.id);
+      if (lr.lotNumber && qcHoldsStore[lr.lotNumber]) {
+        const h = qcHoldsStore[lr.lotNumber];
+        if (!h.warehouseId || h.warehouseId === lr.warehouseId) {
+          alreadyAppliedMaterialHoldKeys.add(lr.lotNumber);
+        }
+      }
+      const partWhKey = `${lr.partId}-${lr.warehouseId}`;
+      if (qcHoldsStore[partWhKey]) alreadyAppliedMaterialHoldKeys.add(partWhKey);
     });
     if (matchPhysicalCoils.length === 0 && matchLegacyCoils.length === 0 && ledgerRaw.length > 0) {
       ledgerRaw.forEach((lr) => {
@@ -23994,7 +24782,14 @@ function runFullMrp(options) {
         onHandQuarantined += lr.qualityBlockedQty || 0;
       });
     }
-    const legacyQcHold = getQcHoldForMaterial(req.materialCode, materialPart?.id, matchingLotNumbers, req.unitCode);
+    const legacyQcHold = getQcHoldForMaterial(
+      req.materialCode,
+      materialPart?.id,
+      matchingLotNumbers,
+      req.unitCode,
+      qcHoldsStore,
+      alreadyAppliedMaterialHoldKeys
+    );
     onHandQuarantined += legacyQcHold;
     const activeRes = reservations.filter((r) => {
       if (r.status !== "ACTIVE") return false;
@@ -24073,11 +24868,22 @@ function runFullMrp(options) {
     0
   );
   const totalFinishedGoodsDemandPieces = partRows.reduce((sum, p) => sum + p.grossDemand, 0);
+  const totalUndatedDemandPieces = partRows.reduce((sum, p) => sum + (p.undatedDemand || 0), 0);
+  const totalOpenDemandPieces = partRows.reduce(
+    (sum, p) => sum + (p.totalOpenDemand ?? p.grossDemand),
+    0
+  );
   const totalNetProductionPieces = partRows.reduce((sum, p) => sum + p.netRequirement, 0);
+  if (undatedOrderLines > 0) {
+    globalPlanningWarnings.push(
+      `\u0647\u0634\u062F\u0627\u0631 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC: \u062A\u0639\u062F\u0627\u062F ${undatedOrderLines} \u0631\u062F\u06CC\u0641 \u0633\u0641\u0627\u0631\u0634 \u0645\u0634\u062A\u0631\u06CC (${totalUndatedDemandPieces} \u0639\u062F\u062F) \u0641\u0627\u0642\u062F \u062A\u0627\u0631\u06CC\u062E \u0633\u0631\u0631\u0633\u06CC\u062F \u0645\u0639\u062A\u0628\u0631 \u0628\u0648\u062F\u0647 \u0648 \u0628\u0647 \u0635\u0648\u0631\u062A \xAB\u062A\u0642\u0627\u0636\u0627\u06CC \u0628\u062F\u0648\u0646 \u062A\u0627\u0631\u06CC\u062E (Undated)\xBB \u062A\u0641\u06A9\u06CC\u06A9 \u0634\u062F\u0646\u062F\u061B \u0627\u06CC\u0646 \u0627\u0642\u0644\u0627\u0645 \u0628\u0647 \u0635\u0648\u0631\u062A \u062E\u0648\u062F\u06A9\u0627\u0631 \u0648\u0627\u0631\u062F \u0627\u0641\u0642 \u0632\u0645\u0627\u0646\u06CC \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC \u0646\u0634\u062F\u0647\u200C\u0627\u0646\u062F.`
+    );
+  }
   const notes = [
     "\u0645\u062D\u0627\u0633\u0628\u0647 \u0646\u06CC\u0627\u0632\u0645\u0646\u062F\u06CC \u0628\u0631 \u0627\u0633\u0627\u0633 \u0633\u0641\u0627\u0631\u0634\u0627\u062A \u0642\u0637\u0639\u06CC \u0628\u0627\u0632\u060C \u0645\u0648\u062C\u0648\u062F\u06CC \u0632\u0646\u062F\u0647 \u0627\u0646\u0628\u0627\u0631\u0647\u0627 \u0648 \u0627\u0646\u0641\u062C\u0627\u0631 \u0686\u0646\u062F\u0633\u0637\u062D\u06CC \u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u0627\u0646\u062C\u0627\u0645 \u0634\u062F\u0647 \u0627\u0633\u062A.",
     "\u0645\u0648\u062C\u0648\u062F\u06CC \u0627\u0645\u0627\u0646\u06CC \u0633\u0627\u067E\u06A9\u0648 \u062F\u0631 \u06A9\u0646\u0627\u0631 \u0645\u0648\u062C\u0648\u062F\u06CC \u0645\u0644\u06A9\u06CC \u06A9\u0627\u0631\u062E\u0627\u0646\u0647 \u062A\u0641\u06A9\u06CC\u06A9 \u0634\u062F\u0647 \u0648 \u0627\u0642\u0644\u0627\u0645 \u062F\u0631 \u0642\u0631\u0646\u0637\u06CC\u0646\u0647 \u06A9\u06CC\u0641\u06CC (QC Hold) \u0627\u0632 \u0645\u0648\u062C\u0648\u062F\u06CC \u0622\u0632\u0627\u062F \u06A9\u0633\u0631 \u06AF\u0631\u062F\u06CC\u062F\u0647\u200C\u0627\u0646\u062F.",
-    "\u0631\u0632\u0631\u0648\u0647\u0627\u06CC \u0642\u0637\u0639\u06CC \u062F\u0633\u062A\u0648\u0631 \u06A9\u0627\u0631\u0647\u0627 (Reservations) \u0627\u0632 \u0633\u06CC\u0633\u062A\u0645 \u0648\u0627\u062D\u062F \u0627\u0646\u0628\u0627\u0631 \u062E\u0648\u0627\u0646\u062F\u0647 \u0634\u062F\u0647 \u0648 \u0645\u0627\u0646\u0639 \u0627\u0632 \u062F\u0648\u0628\u0627\u0631\u0647\u200C\u062A\u062E\u0635\u06CC\u0635 \u0645\u0648\u062C\u0648\u062F\u06CC \u0645\u06CC\u200C\u0634\u0648\u0646\u062F."
+    "\u0631\u0632\u0631\u0648\u0647\u0627\u06CC \u0642\u0637\u0639\u06CC \u062F\u0633\u062A\u0648\u0631 \u06A9\u0627\u0631\u0647\u0627 (Reservations) \u0627\u0632 \u0633\u06CC\u0633\u062A\u0645 \u0648\u0627\u062D\u062F \u0627\u0646\u0628\u0627\u0631 \u062E\u0648\u0627\u0646\u062F\u0647 \u0634\u062F\u0647 \u0648 \u0645\u0627\u0646\u0639 \u0627\u0632 \u062F\u0648\u0628\u0627\u0631\u0647\u200C\u062A\u062E\u0635\u06CC\u0635 \u0645\u0648\u062C\u0648\u062F\u06CC \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.",
+    ...globalPlanningWarnings
   ];
   return {
     ranAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -24085,7 +24891,16 @@ function runFullMrp(options) {
     scope: {
       orderLinesCount: totalOrderLines,
       partsCount: partRows.length,
-      withNetRequirementCount: partRows.filter((p) => p.netRequirement > 0).length
+      withNetRequirementCount: partRows.filter((p) => p.netRequirement > 0).length,
+      overdueOrderLinesCount: overdueOrderLines,
+      futureOrderLinesCount: futureOrderLines,
+      beyondHorizonOrderLinesCount: beyondHorizonOrderLines,
+      undatedOrderLinesCount: undatedOrderLines,
+      horizonDays,
+      todayDate: todayDateIso,
+      horizonCutoffDate: horizonCutoffDateIso,
+      businessTimezone: KPIMS_FACTORY_TIMEZONE,
+      dataSource
     },
     parts: partRows,
     materials: materialRows,
@@ -24094,9 +24909,11 @@ function runFullMrp(options) {
       ok: okCount,
       contractCovered: contractCoveredCount,
       hardShortages: hardShortagesCount,
-      totalGrossWeightKg: Math.round(totalGrossWeightKg * 10) / 10,
+      totalGrossWeightKg: Math.round(totalGrossWeightKg * 1e3) / 1e3,
       totalShortageWeightKg: Math.round(totalShortageWeightKg * 10) / 10,
       totalFinishedGoodsDemandPieces,
+      totalUndatedDemandPieces,
+      totalOpenDemandPieces,
       totalNetProductionPieces
     },
     notes
@@ -24125,8 +24942,10 @@ function getAlreadyIssuedQtyForMoMaterial(moNumber, materialCode, unitCode, inve
   }
   return Math.round(Math.max(issuedFromDocs, issuedFromCoilRecords) * 100) / 100;
 }
-function checkMoMaterialAvailability(moId) {
-  const mo = manufacturingOrdersStore.find((m) => m.id === moId || m.moNumber === moId);
+function checkMoMaterialAvailability(moId, runtimeSnapshot) {
+  const liveSnapshot = runtimeSnapshot ?? getLiveStores2();
+  const mos = liveSnapshot.manufacturingOrders ?? manufacturingOrdersStore;
+  const mo = mos.find((m) => m.id === moId || m.moNumber === moId);
   if (!mo) return null;
   const {
     parts,
@@ -24134,11 +24953,12 @@ function checkMoMaterialAvailability(moId) {
     inventoryDocs,
     reservations,
     coilIssueRecords
-  } = getLiveStores2();
-  const boms = getAllBoms();
+  } = liveSnapshot;
+  const boms = liveSnapshot.boms ?? getAllBoms();
+  const qcHoldsStore = liveSnapshot.qcHolds ?? serverQcHoldStore;
   const bom = boms.find((b) => b.assemblyPartId === mo.partId || b.assemblyPartCode === mo.partCode);
   const moPart = parts.find((p) => p.id === mo.partId || p.code === mo.partCode);
-  const { balances } = calculateDetailedStockBalances(inventoryDocs, reservations, parts, serverQcHoldStore);
+  const balances = liveSnapshot.stockBalances ? liveSnapshot.stockBalances : calculateDetailedStockBalances(inventoryDocs, reservations, parts, qcHoldsStore).balances;
   const lines = [];
   let allReady = true;
   if (bom && bom.components.length > 0) {
@@ -24150,10 +24970,9 @@ function checkMoMaterialAvailability(moId) {
       const checkPartName = resolvedRaw ? `${cmp.componentPartName} \u2192 ${resolvedRaw.materialName}` : cmp.componentPartName;
       const checkUnit = resolvedRaw ? "KG" : cmp.unit;
       const catalogPart = parts.find((p) => p.code === checkPartCode || p.id === cmp.componentPartId);
-      const scrapFactor = 1 + (cmp.scrapAllowancePercent || 0) / 100;
-      const rawPieceCount = mo.targetQuantity * cmp.quantityPerAssembly;
-      const requiredWeightKg = Math.round(rawPieceCount * (cmp.grossWeightKg || catalogPart?.weightPerUnitKg || 0.1) * scrapFactor * 10) / 10;
-      const requiredQty = checkUnit === "KG" ? requiredWeightKg : rawPieceCount;
+      const demandCalc = calculateBomComponentDemand(cmp, mo.targetQuantity, catalogPart);
+      const requiredWeightKg = demandCalc.requiredWeightKg;
+      const requiredQty = checkUnit === "KG" ? requiredWeightKg : demandCalc.requiredQuantity;
       const alreadyIssuedQuantity = getAlreadyIssuedQtyForMoMaterial(
         mo.moNumber,
         checkPartCode,
@@ -24178,19 +24997,36 @@ function checkMoMaterialAvailability(moId) {
         });
       }
       let heldInQiOrBlocked = 0;
+      const alreadyAppliedCheckHoldKeys = /* @__PURE__ */ new Set();
       if (onHandApproved === 0) {
         const ledgerEntries = balances.filter((b) => {
           const codeMatch = b.partCode === checkPartCode || catalogPart && b.partId === catalogPart.id;
           if (!codeMatch) return false;
-          return b.warehouseId === "WH-RAW" || b.warehouseId.startsWith("WH-WIP");
+          return isRawOrWipWarehouseId(b.warehouseId);
         });
         ledgerEntries.forEach((le) => {
           if (le.lotNumber) matchingLots.add(le.lotNumber);
+          if (qcHoldsStore[le.id]) alreadyAppliedCheckHoldKeys.add(le.id);
+          if (le.lotNumber && qcHoldsStore[le.lotNumber]) {
+            const h = qcHoldsStore[le.lotNumber];
+            if (!h.warehouseId || h.warehouseId === le.warehouseId) {
+              alreadyAppliedCheckHoldKeys.add(le.lotNumber);
+            }
+          }
+          const partWhKey = `${le.partId}-${le.warehouseId}`;
+          if (qcHoldsStore[partWhKey]) alreadyAppliedCheckHoldKeys.add(partWhKey);
           onHandApproved += Math.max(0, le.unrestrictedQty ?? (le.physicalQty || 0) - (le.qualityBlockedQty || 0));
           heldInQiOrBlocked += (le.qualityInspectionQty || 0) + (le.blockedQty || 0);
         });
       }
-      const qcHeld = getQcHoldForMaterial(checkPartCode, catalogPart?.id, matchingLots, checkUnit);
+      const qcHeld = getQcHoldForMaterial(
+        checkPartCode,
+        catalogPart?.id,
+        matchingLots,
+        checkUnit,
+        qcHoldsStore,
+        alreadyAppliedCheckHoldKeys
+      );
       onHandApproved = Math.max(0, Math.round((onHandApproved - qcHeld) * 100) / 100);
       const totalHeldForDiag = Math.round((heldInQiOrBlocked + qcHeld) * 100) / 100;
       const matchingReservations = reservations.filter(
@@ -24237,8 +25073,11 @@ function checkMoMaterialAvailability(moId) {
   } else {
     const resolved = resolveRawMaterialForSheetComponent(parts, void 0, moPart, mo.partName, mo.partCode);
     const rawPart = parts.find((p) => p.code === resolved.materialCode);
-    const unitWeight = moPart?.weightPerUnitKg || 1.25;
-    const requiredWeightKg = Math.round(mo.targetQuantity * unitWeight * 1.15 * 10) / 10;
+    const unitWeight = typeof moPart?.weightPerUnitKg === "number" && Number.isFinite(moPart.weightPerUnitKg) && moPart.weightPerUnitKg > 0 ? moPart.weightPerUnitKg : 0;
+    const explicitScrapNorm = Number(moPart?.scrapNormPercent ?? 0);
+    const validExplicitScrapRatio = Number.isFinite(explicitScrapNorm) && explicitScrapNorm > 0 && explicitScrapNorm < 100 ? explicitScrapNorm / 100 : 0;
+    const perUnitGrossWeight = unitWeight > 0 ? validExplicitScrapRatio > 0 ? unitWeight / (1 - validExplicitScrapRatio) : unitWeight : 0;
+    const requiredWeightKg = perUnitGrossWeight > 0 ? Math.round(mo.targetQuantity * perUnitGrossWeight * 1e3) / 1e3 : 0;
     const alreadyIssuedQuantity = getAlreadyIssuedQtyForMoMaterial(
       mo.moNumber,
       resolved.materialCode,
@@ -24253,10 +25092,34 @@ function checkMoMaterialAvailability(moId) {
     );
     const matchingLots = new Set(matchingPhysicalCoils.map((c) => c.coilId));
     let onHandApproved = matchingPhysicalCoils.reduce((s, c) => s + Number(c.remainingWeightKg || 0), 0);
+    const alreadyAppliedRawHoldKeys = /* @__PURE__ */ new Set();
     if (onHandApproved === 0 && rawPart) {
-      onHandApproved = balances.filter((b) => b.partId === rawPart.id && b.warehouseId === "WH-RAW").reduce((s, b) => s + Math.max(0, b.unrestrictedQty ?? b.physicalQty - b.qualityBlockedQty), 0);
+      const rawBalances = balances.filter((b) => b.partId === rawPart.id && b.warehouseId === "WH-RAW");
+      rawBalances.forEach((b) => {
+        if (b.lotNumber) matchingLots.add(b.lotNumber);
+        if (qcHoldsStore[b.id]) alreadyAppliedRawHoldKeys.add(b.id);
+        if (b.lotNumber && qcHoldsStore[b.lotNumber]) {
+          const h = qcHoldsStore[b.lotNumber];
+          if (!h.warehouseId || h.warehouseId === b.warehouseId) {
+            alreadyAppliedRawHoldKeys.add(b.lotNumber);
+          }
+        }
+        const partWhKey = `${b.partId}-${b.warehouseId}`;
+        if (qcHoldsStore[partWhKey]) alreadyAppliedRawHoldKeys.add(partWhKey);
+      });
+      onHandApproved = rawBalances.reduce(
+        (s, b) => s + Math.max(0, b.unrestrictedQty ?? b.physicalQty - b.qualityBlockedQty),
+        0
+      );
     }
-    const qcHeld = getQcHoldForMaterial(resolved.materialCode, rawPart?.id, matchingLots, "KG");
+    const qcHeld = getQcHoldForMaterial(
+      resolved.materialCode,
+      rawPart?.id,
+      matchingLots,
+      "KG",
+      qcHoldsStore,
+      alreadyAppliedRawHoldKeys
+    );
     onHandApproved = Math.max(0, Math.round((onHandApproved - qcHeld) * 100) / 100);
     const matchingReservations = reservations.filter(
       (r) => r.status === "ACTIVE" && (r.partCode === resolved.materialCode || rawPart && r.partId === rawPart.id)
@@ -24496,11 +25359,64 @@ function clearFallbackWipIdempotencyByMoIds(moIds, moNumbers) {
 var getGrossWeightKgForPart = (partCode, parts = [], fallbackWeight) => {
   const part = parts.find((p) => p.code === partCode || p.id === partCode);
   const bom = getAllBoms().find((b) => b.assemblyPartCode === partCode || b.assemblyPartId === part?.id);
-  const bomSheetWeight = bom?.components?.filter((c) => c.componentType === "RAW_SHEET" || c.grossWeightKg)?.reduce((s, c) => s + Number(c.grossWeightKg || 0) * Number(c.quantityPerAssembly || 1), 0);
+  const bomSheetWeight = bom?.components?.filter((c) => c.componentType === "RAW_SHEET" || Number(c.grossWeightKg) > 0)?.reduce((s, c) => {
+    const cmpPart = parts.find((p) => p.id === c.componentPartId || p.code === c.componentPartCode);
+    return s + calculateBomComponentDemand(c, 1, cmpPart).requiredWeightKg;
+  }, 0);
   if (bomSheetWeight && bomSheetWeight > 0) return Number(bomSheetWeight.toFixed(3));
   if (part?.weightPerUnitKg && part.weightPerUnitKg > 0) return part.weightPerUnitKg;
   return fallbackWeight && fallbackWeight > 0 ? fallbackWeight : 0;
 };
+function calculateFallbackBackflushRequirements(params) {
+  const { bom, matchedPart, goodQty, scrapQty, parts } = params;
+  const totalProducedQty = Math.max(0, Number(goodQty || 0)) + Math.max(0, Number(scrapQty || 0));
+  const goodOnlyQty = Math.max(0, Number(goodQty || 0));
+  const result = [];
+  if (bom && bom.components.length > 0) {
+    for (const cmp of bom.components) {
+      const cmpPart = parts.find((p) => p.id === cmp.componentPartId || p.code === cmp.componentPartCode);
+      const isSheet = cmp.componentType === "RAW_SHEET" || cmpPart?.unit === "KG";
+      const baseAssemblyQty = isSheet ? totalProducedQty : goodOnlyQty;
+      if (baseAssemblyQty <= 0) continue;
+      const demand = calculateBomComponentDemand(cmp, baseAssemblyQty, cmpPart);
+      const reqQty = isSheet ? Number(demand.requiredWeightKg.toFixed(3)) : Math.ceil(demand.requiredQuantity);
+      if (reqQty <= 0) continue;
+      const quantityKg = isSheet ? reqQty : Number(demand.requiredWeightKg.toFixed(3));
+      result.push({
+        partId: cmpPart?.id || cmp.componentPartId,
+        partCode: cmpPart?.code || cmp.componentPartCode,
+        partName: cmpPart?.name || cmp.componentPartName,
+        isSheet,
+        unit: isSheet ? "KG" : cmp.unit || "PCS",
+        quantity: reqQty,
+        quantityKg,
+        supplierSource: cmp.supplierSource
+      });
+    }
+    return result;
+  }
+  if (matchedPart && matchedPart.materialGrade && totalProducedQty > 0) {
+    const explicitUnitWeight = typeof matchedPart.weightPerUnitKg === "number" && Number.isFinite(matchedPart.weightPerUnitKg) && matchedPart.weightPerUnitKg > 0 ? matchedPart.weightPerUnitKg : 0;
+    if (explicitUnitWeight <= 0) return result;
+    const consumedKg = Number((totalProducedQty * explicitUnitWeight).toFixed(3));
+    const rawPart = parts.find(
+      (p) => p.category === "RAW_MATERIAL" && p.unit === "KG" && p.materialGrade === matchedPart.materialGrade
+    );
+    if (rawPart && consumedKg > 0) {
+      result.push({
+        partId: rawPart.id,
+        partCode: rawPart.code,
+        partName: rawPart.name,
+        isSheet: true,
+        unit: "KG",
+        quantity: consumedKg,
+        quantityKg: consumedKg,
+        supplierSource: "SAPCO_CONSIGNMENT"
+      });
+    }
+  }
+  return result;
+}
 function getFallbackPlanningReadModel(parts, routings, machines, inventoryDocs, reservations) {
   const { balances: rawBalances } = calculateDetailedStockBalances(inventoryDocs, reservations, parts);
   const balances = applyQcHoldsToBalances(rawBalances, serverQcHoldStore);
@@ -25729,72 +26645,45 @@ async function postFallbackWipOperationProduction(body, parts, physicalCoils, in
           notes: `\u0645\u0635\u0631\u0641 \u0642\u0637\u0639\u0647 \u0645\u06A9\u0645\u0644 \u062F\u0631 \u0645\u0648\u0646\u062A\u0627\u0698 ${mo.moNumber}`
         }
       );
-    } else {
+    } else if (isFirstOp) {
       const dynamicBom = getAllBoms().find((b) => b.assemblyPartId === mo.partId || b.assemblyPartCode === mo.partCode);
       const matchedPart = parts.find((p) => p.code === mo.partCode || p.id === mo.partId);
-      if (dynamicBom && dynamicBom.components.length > 0 && isFirstOp) {
-        dynamicBom.components.forEach((cmp, cIdx) => {
-          const cmpPart = parts.find((p) => p.id === cmp.componentPartId || p.code === cmp.componentPartCode);
-          const isSheet = cmp.componentType === "RAW_SHEET" || cmpPart?.unit === "KG";
-          const scrapMultiplier = 1 + (cmp.scrapAllowancePercent || 0) / 100;
-          const reqQty = isSheet ? Number(((goodQty + scrapQty) * cmp.quantityPerAssembly * (cmp.grossWeightKg || 1) * scrapMultiplier).toFixed(2)) : Math.ceil(goodQty * cmp.quantityPerAssembly * scrapMultiplier);
-          if (reqQty <= 0) return;
-          if (isSheet && hasExplicitRawCoilIssueForMo(cmpPart?.id || cmp.componentPartId)) return;
-          const meta = pickLotMeta(
-            cmpPart?.id || cmp.componentPartId,
-            sourceWhId,
-            isSheet ? coilNumber : `LOT-${cmp.componentPartCode}`,
-            "LOC-RAW-A1",
-            cmp.supplierSource === "SAPCO_CONSIGNMENT" ? "SAPCO_SUPPLIER_OWNED" : "COMPANY_OWNED"
-          );
-          issueLines.push({
-            id: `LN-WIP-BF-${suffix}-${cIdx + 1}`,
-            documentId: `DOC-WIP-BF-${suffix}`,
-            lineNumber: cIdx + 1,
-            partId: cmpPart?.id || cmp.componentPartId,
-            partCode: cmpPart?.code || cmp.componentPartCode,
-            partName: cmpPart?.name || cmp.componentPartName,
-            lotNumber: meta.lotNumber,
-            heatNumber: meta.heatNumber,
-            ownership: meta.ownership,
-            contractId: meta.contractId,
-            contractNumber: meta.contractNumber,
-            locationCode: meta.locationCode,
-            quantity: reqQty,
-            unit: isSheet ? "KG" : cmp.unit || "PCS",
-            quantityKg: isSheet ? reqQty : Number((reqQty * (cmpPart?.weightPerUnitKg || 0.05)).toFixed(3)),
-            qualityStatus: "AVAILABLE",
-            notes: `\u0645\u0635\u0631\u0641 \u062E\u0648\u062F\u06A9\u0627\u0631 BOM \u062F\u0631 ${op.stepCode} \u062F\u0633\u062A\u0648\u0631 ${mo.moNumber}`
-          });
-        });
-      } else if (isFirstOp && matchedPart && matchedPart.materialGrade) {
-        const consumedKg = Number(((goodQty + scrapQty) * (matchedPart.weightPerUnitKg || 1.1) * 1.1).toFixed(2));
-        const rawPart = parts.find(
-          (p) => p.category === "RAW_MATERIAL" && p.unit === "KG" && p.materialGrade === matchedPart.materialGrade
+      const backflushReqs = calculateFallbackBackflushRequirements({
+        bom: dynamicBom,
+        matchedPart,
+        goodQty,
+        scrapQty,
+        parts
+      });
+      backflushReqs.forEach((req, cIdx) => {
+        if (req.isSheet && hasExplicitRawCoilIssueForMo(req.partId)) return;
+        const meta = pickLotMeta(
+          req.partId,
+          sourceWhId,
+          req.isSheet ? coilNumber : `LOT-${req.partCode}`,
+          "LOC-RAW-A1",
+          req.supplierSource === "SAPCO_CONSIGNMENT" ? "SAPCO_SUPPLIER_OWNED" : "COMPANY_OWNED"
         );
-        if (rawPart && consumedKg > 0 && !hasExplicitRawCoilIssueForMo(rawPart.id)) {
-          const meta = pickLotMeta(rawPart.id, sourceWhId, coilNumber, "LOC-RAW-A1", "SAPCO_SUPPLIER_OWNED");
-          issueLines.push({
-            id: `LN-WIP-BF-${suffix}-RAW`,
-            documentId: `DOC-WIP-BF-${suffix}`,
-            lineNumber: 1,
-            partId: rawPart.id,
-            partCode: rawPart.code,
-            partName: rawPart.name,
-            lotNumber: meta.lotNumber,
-            heatNumber: meta.heatNumber,
-            ownership: meta.ownership,
-            contractId: meta.contractId,
-            contractNumber: meta.contractNumber,
-            locationCode: meta.locationCode,
-            quantity: consumedKg,
-            unit: "KG",
-            quantityKg: consumedKg,
-            qualityStatus: "AVAILABLE",
-            notes: `\u0645\u0635\u0631\u0641 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0648\u0631\u0642 \u0628\u0631 \u0627\u0633\u0627\u0633 \u06AF\u0631\u06CC\u062F ${matchedPart.materialGrade} \u062F\u0631 ${op.stepCode}`
-          });
-        }
-      }
+        issueLines.push({
+          id: `LN-WIP-BF-${suffix}-${cIdx + 1}`,
+          documentId: `DOC-WIP-BF-${suffix}`,
+          lineNumber: cIdx + 1,
+          partId: req.partId,
+          partCode: req.partCode,
+          partName: req.partName,
+          lotNumber: meta.lotNumber,
+          heatNumber: meta.heatNumber,
+          ownership: meta.ownership,
+          contractId: meta.contractId,
+          contractNumber: meta.contractNumber,
+          locationCode: meta.locationCode,
+          quantity: req.quantity,
+          unit: req.unit,
+          quantityKg: req.quantityKg,
+          qualityStatus: "AVAILABLE",
+          notes: dynamicBom ? `\u0645\u0635\u0631\u0641 \u062E\u0648\u062F\u06A9\u0627\u0631 BOM \u062F\u0631 ${op.stepCode} \u062F\u0633\u062A\u0648\u0631 ${mo.moNumber}` : `\u0645\u0635\u0631\u0641 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0648\u0631\u0642 \u0628\u0631 \u0627\u0633\u0627\u0633 \u06AF\u0631\u06CC\u062F ${matchedPart?.materialGrade || ""} \u062F\u0631 ${op.stepCode}`
+        });
+      });
     }
     if (issueLines.length > 0) {
       const bfDoc = {
@@ -25853,7 +26742,8 @@ async function postFallbackWipOperationProduction(body, parts, physicalCoils, in
       const isWip = matchedPart?.category === "WIP_PART";
       const targetWhId = isWip ? "WH-WIP-WELD" : "WH-FINISHED";
       const targetWhName = isWip ? "\u0627\u0646\u0628\u0627\u0631 \u067E\u0627\u06CC \u06A9\u0627\u0631 \u062C\u0648\u0634 \u0648 \u0645\u0648\u0646\u062A\u0627\u0698 (WIP)" : "\u0627\u0646\u0628\u0627\u0631 \u0645\u062D\u0635\u0648\u0644\u0627\u062A \u0646\u0647\u0627\u06CC\u06CC \u0622\u0645\u0627\u062F\u0647 \u062A\u062D\u0648\u06CC\u0644";
-      const recWeight = Number((goodQty * (matchedPart?.weightPerUnitKg || 1)).toFixed(2));
+      const unitWeightForReceipt = getGrossWeightKgForPart(mo.partCode, parts, 0);
+      const recWeight = Number((goodQty * unitWeightForReceipt).toFixed(3));
       const rcvDocNumber = isWip ? `RCV-WIP-${suffix}` : `RCV-FG-${suffix}`;
       const rcvDoc = {
         id: `DOC-WIP-RCV-${suffix}`,
@@ -33967,6 +34857,395 @@ function executeGlobalSearch(query, limitPerCategory = 6) {
   };
 }
 
+// src/server/relationalMrpReadModel.ts
+init_inventoryLedgerService();
+init_productionWipService();
+function mapDbPartToErpPart(dbPart, fallbackByCode) {
+  const code = String(dbPart.partNumber || dbPart.code || dbPart.id);
+  const existing = fallbackByCode.get(code.trim().toUpperCase());
+  const rawCategory = String(dbPart.category || existing?.category || "FINISHED_GOOD");
+  const category = rawCategory === "RAW_MATERIAL" || rawCategory === "WIP_PART" || rawCategory === "FINISHED_GOOD" || rawCategory === "CONSUMABLE" ? rawCategory : existing?.category || "FINISHED_GOOD";
+  const unitCode = String(dbPart.unit?.code || existing?.unit || "PCS");
+  const unit = unitCode === "KG" || unitCode === "M" ? unitCode : "PCS";
+  const rawGrossWeight = dbPart.weightGrossKg !== null && dbPart.weightGrossKg !== void 0 ? Number(dbPart.weightGrossKg) : dbPart.weightNetKg !== null && dbPart.weightNetKg !== void 0 ? Number(dbPart.weightNetKg) : existing?.weightPerUnitKg;
+  return {
+    ...existing || {},
+    id: dbPart.id,
+    code,
+    name: dbPart.name || existing?.name || code,
+    category,
+    carModel: dbPart.carModel?.name || existing?.carModel || "\u0639\u0645\u0648\u0645\u06CC",
+    unit,
+    materialGrade: dbPart.material?.grade || existing?.materialGrade,
+    thicknessMm: dbPart.thicknessMm !== null && dbPart.thicknessMm !== void 0 ? Number(dbPart.thicknessMm) : existing?.thicknessMm,
+    weightPerUnitKg: rawGrossWeight !== void 0 && Number.isFinite(rawGrossWeight) ? rawGrossWeight : existing?.weightPerUnitKg ?? 0,
+    minStock: dbPart.minStockLevel !== null && dbPart.minStockLevel !== void 0 ? Number(dbPart.minStockLevel) : existing?.minStock ?? 0,
+    leadTimeDays: dbPart.leadTimeDays !== null && dbPart.leadTimeDays !== void 0 ? Number(dbPart.leadTimeDays) : existing?.leadTimeDays
+  };
+}
+function mapDbPhysicalCoil(row) {
+  return {
+    id: row.id,
+    coilId: row.coilId,
+    coilPackNumber: row.coilPackNumber || row.coilId,
+    partId: row.partId,
+    partCode: row.part?.partNumber || row.partId,
+    partName: row.part?.name || row.part?.partNumber || row.partId,
+    materialGrade: row.material?.grade || row.part?.material?.grade || "",
+    thicknessMm: Number(row.thicknessMm || 0),
+    widthMm: Number(row.widthMm || 0),
+    heatNumber: row.heatNumber || "",
+    originalWeightKg: Number(row.originalWeightKg || 0),
+    remainingWeightKg: Number(row.remainingWeightKg || 0),
+    warehouseId: row.warehouse?.code || row.warehouseId,
+    warehouseName: row.warehouse?.name || row.warehouse?.code || row.warehouseId,
+    warehouseLocationCode: row.warehouseLocation?.code || void 0,
+    ownership: row.ownership || "COMPANY_OWNED",
+    qualityStatus: row.qualityStatus || "AVAILABLE",
+    physicalStatus: row.physicalStatus || "AVAILABLE",
+    supplierName: row.supplierName || "\u0633\u0627\u067E\u06A9\u0648",
+    receiptDate: row.receiptDate ? new Date(row.receiptDate).toISOString() : (/* @__PURE__ */ new Date()).toISOString(),
+    allocations: Array.isArray(row.contractAllocations) ? row.contractAllocations.map((a) => ({
+      id: a.id,
+      coilId: row.coilId || row.id,
+      coilPackNumber: row.coilPackNumber || row.coilId || row.id,
+      contractId: a.contractId,
+      contractNumber: a.contract?.contractNumber || a.contractId,
+      allocatedWeightKg: Number(a.allocatedWeightKg || 0),
+      consumedWeightKg: Number(a.consumedWeightKg || 0),
+      returnedWeightKg: Number(a.returnedWeightKg || 0),
+      remainingWeightKg: Math.max(
+        0,
+        Number(a.allocatedWeightKg || 0) - Number(a.consumedWeightKg || 0) - Number(a.returnedWeightKg || 0)
+      ),
+      ownership: a.ownership || row.ownership || "COMPANY_OWNED",
+      allocatedAt: a.allocatedAt ? new Date(a.allocatedAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+    })) : []
+  };
+}
+function mapDbCustomerOrderToPlanningOrder(order) {
+  const statusMap = {
+    DRAFT: "OPEN",
+    CONFIRMED: "OPEN",
+    IN_PRODUCTION: "ACTIVE",
+    ACTIVE: "ACTIVE",
+    PARTIALLY_FULFILLED: "PARTIALLY_FULFILLED",
+    COMPLETED: "FULFILLED",
+    FULFILLED: "FULFILLED",
+    SUSPENDED: "SUSPENDED",
+    TERMINATED: "TERMINATED",
+    CANCELLED: "CANCELLED"
+  };
+  const rawOrderDue = order.requestedDeliveryDate ?? order.dueDate ?? null;
+  const orderDueIso = rawOrderDue instanceof Date && !Number.isNaN(rawOrderDue.getTime()) ? rawOrderDue.toISOString().slice(0, 10) : typeof rawOrderDue === "string" ? rawOrderDue.trim() : "";
+  const lines = (order.orderLines || []).map((line, idx) => {
+    const orderedQuantity = Number(line.orderedQty ?? line.orderedQuantity ?? 0);
+    const deliveredQuantity = Number(line.deliveredQty ?? line.deliveredQuantity ?? 0);
+    const remainingQuantity = Math.max(0, orderedQuantity - deliveredQuantity);
+    const rawLineDue = line.requestedDate ?? line.dueDate ?? rawOrderDue ?? null;
+    const dueDate = rawLineDue instanceof Date && !Number.isNaN(rawLineDue.getTime()) ? rawLineDue.toISOString().slice(0, 10) : typeof rawLineDue === "string" ? rawLineDue.trim() : "";
+    return {
+      id: line.id || `${order.id}-L${idx + 1}`,
+      orderId: order.id,
+      partId: line.partId,
+      partCode: line.part?.partNumber || line.partCode || line.partId,
+      partName: line.part?.name || line.partName || line.part?.partNumber || line.partId,
+      orderedQuantity,
+      deliveredQuantity,
+      remainingQuantity,
+      dueDate
+    };
+  });
+  const rawStatus = String(order.documentStatus || order.status || "CONFIRMED");
+  const priorityNum = Number(order.priority ?? 2);
+  const priority = priorityNum <= 1 ? 1 : priorityNum >= 3 ? 3 : 2;
+  const createdAt = order.createdAt instanceof Date ? order.createdAt.toISOString() : typeof order.createdAt === "string" && order.createdAt ? order.createdAt : (/* @__PURE__ */ new Date()).toISOString();
+  return {
+    id: order.id,
+    orderNumber: order.orderNumber || order.id,
+    customerName: order.customer?.name || order.customerName || "\u0645\u0634\u062A\u0631\u06CC",
+    contractNumber: order.contractNumber || "",
+    orderDate: order.orderDate instanceof Date ? order.orderDate.toISOString().slice(0, 10) : typeof order.orderDate === "string" ? order.orderDate : "",
+    dueDate: orderDueIso,
+    priority,
+    status: statusMap[rawStatus] || "OPEN",
+    lines,
+    createdAt
+  };
+}
+function mapWipDtoToPlanningMo(dto) {
+  const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+  return {
+    id: dto.id,
+    moNumber: dto.moNumber,
+    partId: dto.partId,
+    partCode: dto.partCode,
+    partName: dto.partName,
+    targetQuantity: Number(dto.targetQuantity ?? 0),
+    initialInputQuantity: Number(dto.initialInputQuantity ?? dto.targetQuantity ?? 0),
+    completedQuantity: Number(dto.completedQuantity ?? 0),
+    totalScrapQuantity: Number(dto.totalScrapQuantity ?? dto.scrapQuantity ?? 0),
+    totalReworkQuantity: Number(dto.totalReworkQuantity ?? 0),
+    totalRejectedQuantity: Number(dto.totalRejectedQuantity ?? 0),
+    routingId: dto.routingId || "",
+    routingVersion: dto.routingVersion || "V1",
+    parentMoId: dto.parentMoId,
+    parentMoNumber: dto.parentMoNumber,
+    bomId: dto.bomId,
+    status: dto.status || "IN_PROGRESS",
+    startDate: dto.startDate || "",
+    dueDate: dto.dueDate || "",
+    closedAt: dto.closedAt,
+    operations: Array.isArray(dto.operations) ? dto.operations : [],
+    notes: dto.notes,
+    version: dto.version,
+    createdBy: dto.createdBy || "SYSTEM",
+    createdAt: dto.createdAt || nowIso2,
+    updatedAt: dto.updatedAt || nowIso2
+  };
+}
+function mapTransferDtoToPlanningTransfer(dto) {
+  return {
+    id: dto.id,
+    transferNumber: dto.transferNumber,
+    moId: dto.moId,
+    moNumber: dto.moNumber,
+    partId: dto.partId,
+    partCode: dto.partCode,
+    partName: dto.partName,
+    fromOperationId: dto.fromOperationId || "",
+    fromStepNumber: Number(dto.fromStepNumber || 0),
+    fromStepName: dto.fromStepName || "",
+    fromLocation: dto.fromLocation || dto.fromWarehouseId || "",
+    toOperationId: dto.toOperationId || "",
+    toStepNumber: Number(dto.toStepNumber || 0),
+    toStepName: dto.toStepName || "",
+    toLocation: dto.toLocation || dto.toWarehouseId || "",
+    quantity: Number(dto.quantity || 0),
+    status: dto.status,
+    dispatchedAt: dto.dispatchedAt || "",
+    receivedAt: dto.receivedAt,
+    dispatchedBy: dto.dispatchedBy || "",
+    receivedBy: dto.receivedBy,
+    notes: dto.notes
+  };
+}
+async function safeFindMany2(delegate, args2) {
+  if (!delegate || typeof delegate.findMany !== "function") return [];
+  const rows = await delegate.findMany(args2);
+  return Array.isArray(rows) ? rows : [];
+}
+async function loadSnapshotUsingClient(tx, context) {
+  const [
+    balanceResult,
+    inventoryDocs,
+    reservations,
+    contractsResult,
+    dbParts,
+    dbPhysicalCoils,
+    dbMos,
+    dbTransfers,
+    dbCustomerOrders,
+    dbProductionFgTxs
+  ] = await Promise.all([
+    queryDetailedStockBalancesFromDb(tx),
+    queryInventoryDocumentsFromDb(tx, context.mapDbDocumentToInventoryDocument),
+    queryReservationsFromDb(tx),
+    queryContractsAndSapcoAccountFromDb(tx),
+    safeFindMany2(tx.part, {
+      where: { active: true },
+      include: { unit: true, material: true, carModel: true }
+    }),
+    safeFindMany2(tx.physicalCoil, {
+      include: {
+        part: { include: { material: true } },
+        material: true,
+        warehouse: true,
+        warehouseLocation: true,
+        contractAllocations: { include: { contract: true } }
+      }
+    }),
+    safeFindMany2(tx.manufacturingOrder, {
+      include: {
+        part: { include: { carModel: true } },
+        operations: {
+          orderBy: [{ sequence: "asc" }, { stepNumber: "asc" }],
+          include: {
+            operation: true,
+            plannedMachine: true,
+            routeOperation: true
+          }
+        },
+        transfers: true
+      },
+      orderBy: [{ createdAt: "desc" }]
+    }),
+    safeFindMany2(tx.productionTransfer, {
+      include: {
+        manufacturingOrder: { select: { id: true, moNumber: true } },
+        part: { select: { id: true, partNumber: true, name: true } },
+        fromWarehouse: { select: { id: true, code: true, name: true } },
+        toWarehouse: { select: { id: true, code: true, name: true } },
+        fromLocation: { select: { id: true, code: true } },
+        toLocation: { select: { id: true, code: true } }
+      },
+      orderBy: [{ dispatchedAt: "desc" }],
+      take: 1e3
+    }),
+    safeFindMany2(tx.customerOrder, {
+      where: { documentStatus: { notIn: ["CANCELLED"] } },
+      include: {
+        customer: { select: { id: true, name: true } },
+        orderLines: {
+          where: { status: { notIn: ["CANCELLED"] } },
+          include: { part: { include: { unit: true } } },
+          orderBy: [{ lineNumber: "asc" }]
+        }
+      }
+    }),
+    safeFindMany2(tx.inventoryTransaction, {
+      where: {
+        manufacturingOrderId: { not: null },
+        postingStatus: "POSTED",
+        warehouse: { type: "FINISHED_GOODS" }
+      },
+      include: {
+        warehouse: { select: { id: true, code: true, type: true } },
+        part: { select: { id: true, partNumber: true } },
+        manufacturingOrder: { select: { id: true, moNumber: true } }
+      }
+    })
+  ]);
+  const fallbackParts = context.fallbackParts || [];
+  const fallbackPartByCode = new Map(
+    fallbackParts.map((p) => [String(p.code || "").trim().toUpperCase(), p])
+  );
+  const parts = dbParts.length > 0 ? dbParts.map((p) => mapDbPartToErpPart(p, fallbackPartByCode)) : fallbackParts;
+  const physicalCoils = dbPhysicalCoils.map(mapDbPhysicalCoil);
+  const contracts = Array.isArray(contractsResult?.contracts) ? contractsResult.contracts : [];
+  const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+  const manufacturingOrders = dbMos.map((row) => {
+    try {
+      return mapWipDtoToPlanningMo(mapRelationalMoToWipDto(row));
+    } catch {
+      return {
+        id: row.id,
+        moNumber: row.moNumber,
+        partId: row.partId,
+        partCode: row.part?.partNumber || row.partId,
+        partName: row.part?.name || row.part?.partNumber || row.partId,
+        targetQuantity: Number(row.targetQty ?? row.targetQuantity ?? 0),
+        initialInputQuantity: Number(row.initialInputQty ?? row.targetQty ?? row.targetQuantity ?? 0),
+        completedQuantity: Number(row.completedQty ?? row.completedQuantity ?? 0),
+        totalScrapQuantity: Number(row.scrapQty ?? row.scrapQuantity ?? 0),
+        totalReworkQuantity: Number(row.reworkQty ?? 0),
+        totalRejectedQuantity: Number(row.rejectedQty ?? 0),
+        routingId: row.routingId || "",
+        routingVersion: row.routingVersion || "V1",
+        status: row.status || "IN_PROGRESS",
+        startDate: row.scheduledStartDate ? new Date(row.scheduledStartDate).toISOString().slice(0, 10) : "",
+        dueDate: row.scheduledEndDate ? new Date(row.scheduledEndDate).toISOString().slice(0, 10) : "",
+        operations: [],
+        createdBy: "SYSTEM",
+        createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : nowIso2,
+        updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : nowIso2
+      };
+    }
+  });
+  const wipTransfers = dbTransfers.map((row) => {
+    try {
+      return mapTransferDtoToPlanningTransfer(mapRelationalTransferToDto(row));
+    } catch {
+      return {
+        id: row.id,
+        transferNumber: row.transferNumber || row.id,
+        moId: row.manufacturingOrderId,
+        moNumber: row.manufacturingOrder?.moNumber || row.manufacturingOrderId,
+        partId: row.partId,
+        partCode: row.part?.partNumber || row.partId,
+        partName: row.part?.name || row.partId,
+        fromOperationId: row.fromOperationId || "",
+        fromStepNumber: Number(row.fromStepNumber || 0),
+        fromStepName: row.fromStepName || "",
+        fromLocation: row.fromLocation?.code || row.fromWarehouse?.code || row.fromWarehouseId || "",
+        toOperationId: row.toOperationId || "",
+        toStepNumber: Number(row.toStepNumber || 0),
+        toStepName: row.toStepName || "",
+        toLocation: row.toLocation?.code || row.toWarehouse?.code || row.toWarehouseId || "",
+        quantity: Number(row.quantity || 0),
+        status: row.status,
+        dispatchedAt: row.dispatchedAt ? new Date(row.dispatchedAt).toISOString() : "",
+        receivedAt: row.receivedAt ? new Date(row.receivedAt).toISOString() : void 0,
+        dispatchedBy: row.dispatchedBy || "",
+        receivedBy: row.receivedBy || void 0,
+        notes: row.notes || void 0
+      };
+    }
+  });
+  const customerOrders = dbCustomerOrders.map(mapDbCustomerOrderToPlanningOrder);
+  const reversedTrxIds = /* @__PURE__ */ new Set();
+  for (const trx of dbProductionFgTxs) {
+    if (trx.isReversal && trx.reversalOfTrxId) {
+      reversedTrxIds.add(String(trx.reversalOfTrxId));
+    }
+  }
+  const docDispositionByTargetId = /* @__PURE__ */ new Map();
+  for (const doc of inventoryDocs) {
+    if (doc.reversalOfDocumentId && doc.reversalDisposition) {
+      docDispositionByTargetId.set(doc.reversalOfDocumentId, doc.reversalDisposition);
+    }
+  }
+  const productionFgReceipts = [];
+  for (const trx of dbProductionFgTxs) {
+    if (trx.isReversal) continue;
+    if (trx.transactionType !== "INBOUND") continue;
+    const qty = Number(trx.quantity || 0);
+    if (qty <= 0) continue;
+    const isReversed = reversedTrxIds.has(String(trx.id));
+    productionFgReceipts.push({
+      sourceId: String(trx.id),
+      sourceType: trx.documentId ? "INVENTORY_DOCUMENT" : "PRODUCTION_TRANSACTION",
+      documentId: trx.documentId || void 0,
+      transactionId: String(trx.id),
+      manufacturingOrderId: trx.manufacturingOrderId || void 0,
+      moNumber: trx.manufacturingOrder?.moNumber || void 0,
+      partId: trx.partId,
+      partCode: trx.part?.partNumber || trx.partId,
+      warehouseId: trx.warehouse?.code || trx.warehouseId || "WH-FINISHED",
+      quantity: qty,
+      qualityStatus: trx.qualityStatus || "AVAILABLE",
+      isReversed,
+      reversalDisposition: trx.documentId ? docDispositionByTargetId.get(trx.documentId) : void 0
+    });
+  }
+  const stockBalances = Array.isArray(balanceResult?.balances) ? balanceResult.balances : [];
+  return {
+    parts,
+    routings: context.fallbackRoutings || [],
+    coils: context.fallbackCoils || [],
+    physicalCoils,
+    contracts,
+    inventoryDocs,
+    reservations,
+    coilIssueRecords: [],
+    stockBalances,
+    customerOrders,
+    manufacturingOrders,
+    wipTransfers,
+    boms: context.fallbackBoms,
+    // In PostgreSQL mode, StockBalance rows already carry authoritative qualityStatus per warehouse/lot/coil.
+    qcHolds: {},
+    productionFgReceipts,
+    dataSource: "POSTGRESQL"
+  };
+}
+async function loadMrpRuntimeSnapshotFromDb(prisma, context) {
+  if (typeof prisma?.$transaction === "function") {
+    return prisma.$transaction(async (tx) => loadSnapshotUsingClient(tx, context));
+  }
+  return loadSnapshotUsingClient(prisma, context);
+}
+
 // src/server/oeeAndConsumablesEngine.ts
 init_sampleData();
 init_productionWipEngine();
@@ -34502,8 +35781,10 @@ function logMachineDowntimeOrRuntime(payload) {
   return getMachineUtilizationReport();
 }
 function getConsumablesForecastReport(options) {
-  const horizonDays = Math.max(7, Math.min(180, Number(options?.horizonDays) || 30));
-  const demandGrowthPercent = Number(options?.demandGrowthPercent) || 0;
+  const horizonDays = parseStrictHorizonDays(options?.horizonDays, { defaultValue: 30 }) ?? 30;
+  const demandGrowthPercent = parseStrictDemandGrowthPercent(options?.demandGrowthPercent, {
+    defaultValue: 0
+  });
   const growthFactor = 1 + demandGrowthPercent / 100;
   const horizonRatio = horizonDays / 30;
   const mos = manufacturingOrdersStore;
@@ -34757,8 +36038,18 @@ var MrpService = class {
           }
         });
         for (const line of bomLines) {
-          const factor = Number(line.quantity) || 1;
-          const scrapFactor = Number(line.scrapFactor) || 0;
+          const factor = Number(line.quantity);
+          if (!Number.isFinite(factor) || factor <= 0) {
+            throw new Error(
+              `\u0645\u0642\u062F\u0627\u0631 \u0645\u0635\u0631\u0641 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 (${String(line.quantity)}) \u062F\u0631 BOM \u0628\u0631\u0627\u06CC \u0642\u0644\u0645 \xAB${line.childItem.code}\xBB \u062B\u0628\u062A \u0634\u062F\u0647 \u0627\u0633\u062A.`
+            );
+          }
+          const scrapFactor = Number(line.scrapFactor ?? 0);
+          if (!Number.isFinite(scrapFactor) || scrapFactor < 0 || scrapFactor > 100) {
+            throw new Error(
+              `\u062F\u0631\u0635\u062F \u0636\u0627\u06CC\u0639\u0627\u062A \u0646\u0627\u0645\u0639\u062A\u0628\u0631 (${String(line.scrapFactor)}) \u062F\u0631 BOM \u0628\u0631\u0627\u06CC \u0642\u0644\u0645 \xAB${line.childItem.code}\xBB \u062B\u0628\u062A \u0634\u062F\u0647 \u0627\u0633\u062A.`
+            );
+          }
           const gross = parentQuantity * factor;
           const effectiveGross = Math.ceil(gross * (1 + scrapFactor / 100));
           const itemReq = {
@@ -34844,129 +36135,7 @@ var MrpService = class {
         summary
       };
     } catch (err) {
-      console.warn("\u26A0\uFE0F Notice: Database query in calculateMaterialRequirements failed. Serving fallback requirements:", err instanceof Error ? err.message : err);
-      return {
-        success: true,
-        workOrder: {
-          id: "wo-ecu-asy-01",
-          orderNumber: "WO-1404-1001",
-          plannedQuantity: 1500,
-          status: "IN_PROGRESS",
-          item: {
-            id: "PRT-FGD-ECU-BRK",
-            code: "SAPCO-ASY-ECU-BRK-01",
-            name: "\u0645\u062C\u0645\u0648\u0639\u0647 \u0628\u0631\u0627\u06A9\u062A \u0636\u062F\u0633\u0631\u0642\u062A \u0631\u0627\u06CC\u0627\u0646\u0647 \u0645\u0648\u062A\u0648\u0631 \u0628\u0627 \u067E\u0648\u0634\u0634 \u0631\u0646\u06AF \u06A9\u0627\u062A\u0627\u0641\u0648\u0631\u0632 ED",
-            type: "FINISHED_GOOD",
-            unit: "PCS"
-          }
-        },
-        totalComponentCount: 5,
-        maxBomLevel: 2,
-        requirements: [
-          {
-            itemId: "PRT-WIP-ECU-MAIN",
-            itemCode: "WIP-ECU-MAIN-BRK",
-            itemName: "\u0635\u0641\u062D\u0647 \u0628\u0631\u0627\u06A9\u062A \u0627\u0635\u0644\u06CC \u0636\u062F\u0633\u0631\u0642\u062A \u0631\u0627\u06CC\u0627\u0646\u0647 \u0645\u0648\u062A\u0648\u0631",
-            itemType: "SEMI_FINISHED",
-            unit: "PCS",
-            level: 1,
-            quantityPerParent: 1,
-            grossRequirement: 1500,
-            scrapAllowancePercent: 2,
-            effectiveGrossRequirement: 1530,
-            parentItemCode: "SAPCO-ASY-ECU-BRK-01",
-            parentItemName: "\u0645\u062C\u0645\u0648\u0639\u0647 \u0628\u0631\u0627\u06A9\u062A \u0636\u062F\u0633\u0631\u0642\u062A \u0631\u0627\u06CC\u0627\u0646\u0647 \u0645\u0648\u062A\u0648\u0631"
-          },
-          {
-            itemId: "PRT-WIP-ECU-COMP",
-            itemCode: "WIP-ECU-COMP-BRK",
-            itemName: "\u0642\u0637\u0639\u0647 \u0645\u06A9\u0645\u0644 \u0628\u0631\u0627\u06A9\u062A \u0636\u062F\u0633\u0631\u0642\u062A \u0631\u0627\u06CC\u0627\u0646\u0647 \u0645\u0648\u062A\u0648\u0631",
-            itemType: "SEMI_FINISHED",
-            unit: "PCS",
-            level: 1,
-            quantityPerParent: 1,
-            grossRequirement: 1500,
-            scrapAllowancePercent: 1.5,
-            effectiveGrossRequirement: 1523,
-            parentItemCode: "SAPCO-ASY-ECU-BRK-01",
-            parentItemName: "\u0645\u062C\u0645\u0648\u0639\u0647 \u0628\u0631\u0627\u06A9\u062A \u0636\u062F\u0633\u0631\u0642\u062A \u0631\u0627\u06CC\u0627\u0646\u0647 \u0645\u0648\u062A\u0648\u0631"
-          },
-          {
-            itemId: "PRT-RAW-ECU-COIL",
-            itemCode: "RM-COIL-DC01A-2.0-1140",
-            itemName: "\u0631\u0648\u0644 \u0648\u0631\u0642 \u0631\u0648\u063A\u0646\u06CC DC01A \u0636\u062E\u0627\u0645\u062A 2.0 \u0639\u0631\u0636 1140 \u0645\u06CC\u0644\u06CC\u0645\u062A\u0631",
-            itemType: "RAW_MATERIAL",
-            unit: "KG",
-            level: 2,
-            quantityPerParent: 1.48,
-            grossRequirement: 2220,
-            scrapAllowancePercent: 2,
-            effectiveGrossRequirement: 2265,
-            parentItemCode: "WIP-ECU-MAIN-BRK",
-            parentItemName: "\u0635\u0641\u062D\u0647 \u0627\u0635\u0644\u06CC + \u0645\u06A9\u0645\u0644 \u0628\u0631\u0627\u06A9\u062A \u0636\u062F\u0633\u0631\u0642\u062A"
-          },
-          {
-            itemId: "PRT-FST-NUT-M6",
-            itemCode: "FST-NUT-WELD-M6",
-            itemName: "\u0645\u0647\u0631\u0647 \u062C\u0648\u0634\u06CC \u0686\u0647\u0627\u0631\u06AF\u0648\u0634 M6 \u06AF\u0631\u06CC\u062F 8.8 \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F DIN 928",
-            itemType: "RAW_MATERIAL",
-            unit: "PCS",
-            level: 1,
-            quantityPerParent: 15,
-            grossRequirement: 22500,
-            scrapAllowancePercent: 0.5,
-            effectiveGrossRequirement: 22613,
-            parentItemCode: "WIP-ECU-MAIN-BRK",
-            parentItemName: "\u0635\u0641\u062D\u0647 \u0628\u0631\u0627\u06A9\u062A \u0627\u0635\u0644\u06CC \u0636\u062F\u0633\u0631\u0642\u062A"
-          },
-          {
-            itemId: "PRT-FST-BLT-M6-20",
-            itemCode: "FST-BOLT-WELD-M6-20",
-            itemName: "\u067E\u06CC\u0686 \u062C\u0648\u0634\u06CC \u067E\u0627\u06CC\u0647 M6 \u0637\u0648\u0644 20 \u0645\u06CC\u0644\u06CC\u0645\u062A\u0631 \u06AF\u0631\u06CC\u062F 8.8",
-            itemType: "RAW_MATERIAL",
-            unit: "PCS",
-            level: 1,
-            quantityPerParent: 2,
-            grossRequirement: 3e3,
-            scrapAllowancePercent: 0.5,
-            effectiveGrossRequirement: 3015,
-            parentItemCode: "WIP-ECU-COMP-BRK",
-            parentItemName: "\u0642\u0637\u0639\u0647 \u0645\u06A9\u0645\u0644 \u0628\u0631\u0627\u06A9\u062A \u0636\u062F\u0633\u0631\u0642\u062A"
-          }
-        ],
-        summary: [
-          {
-            itemId: "PRT-RAW-ECU-COIL",
-            itemCode: "RM-COIL-DC01A-2.0-1140",
-            itemName: "\u0631\u0648\u0644 \u0648\u0631\u0642 \u0631\u0648\u063A\u0646\u06CC DC01A \u0636\u062E\u0627\u0645\u062A 2.0 \u0639\u0631\u0636 1140 \u0645\u06CC\u0644\u06CC\u0645\u062A\u0631",
-            itemType: "RAW_MATERIAL",
-            unit: "KG",
-            totalGrossRequirement: 2220,
-            totalEffectiveGrossRequirement: 2265,
-            levelsFound: [2]
-          },
-          {
-            itemId: "PRT-FST-NUT-M6",
-            itemCode: "FST-NUT-WELD-M6",
-            itemName: "\u0645\u0647\u0631\u0647 \u062C\u0648\u0634\u06CC \u0686\u0647\u0627\u0631\u06AF\u0648\u0634 M6 \u06AF\u0631\u06CC\u062F 8.8 \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F DIN 928",
-            itemType: "RAW_MATERIAL",
-            unit: "PCS",
-            totalGrossRequirement: 22500,
-            totalEffectiveGrossRequirement: 22613,
-            levelsFound: [1]
-          },
-          {
-            itemId: "PRT-FST-BLT-M6-20",
-            itemCode: "FST-BOLT-WELD-M6-20",
-            itemName: "\u067E\u06CC\u0686 \u062C\u0648\u0634\u06CC \u067E\u0627\u06CC\u0647 M6 \u0637\u0648\u0644 20 \u0645\u06CC\u0644\u06CC\u0645\u062A\u0631 \u06AF\u0631\u06CC\u062F 8.8",
-            itemType: "RAW_MATERIAL",
-            unit: "PCS",
-            totalGrossRequirement: 3e3,
-            totalEffectiveGrossRequirement: 3015,
-            levelsFound: [1]
-          }
-        ]
-      };
+      throw err instanceof Error ? err : new Error("\u062E\u0637\u0627 \u062F\u0631 \u0645\u062D\u0627\u0633\u0628\u0647 \u0627\u0646\u0641\u062C\u0627\u0631 BOM \u062F\u0633\u062A\u0648\u0631 \u06A9\u0627\u0631 \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647");
     }
   }
 };
@@ -40817,7 +41986,8 @@ apiRouter.post("/production/boms", async (req, res) => {
     await persistInventoryAppState();
     res.json({ success: true, message: "\u0633\u0627\u062E\u062A\u0627\u0631 \u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0630\u062E\u06CC\u0631\u0647 \u0634\u062F.", data: saved });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || "\u062E\u0637\u0627 \u062F\u0631 \u062B\u0628\u062A BOM" });
+    const status = err instanceof MrpValidationError || err?.statusCode === 400 ? 400 : 500;
+    res.status(status).json({ success: false, error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062B\u0628\u062A BOM" });
   }
 });
 apiRouter.delete("/production/boms/:id", async (req, res) => {
@@ -43119,37 +44289,64 @@ function reverseDocumentSideEffects(targetDoc) {
 }
 function mapDbDocumentToInventoryDocument(dbDoc, auditPostedDoc) {
   const semantics = inferDbDocumentSemantics(dbDoc, auditPostedDoc);
-  const mappedLines = (dbDoc.lines || []).map((l, idx) => ({
-    id: l.id,
-    documentId: dbDoc.id,
-    lineNumber: l.lineNumber || idx + 1,
-    partId: l.partId,
-    partCode: l.part?.partNumber || l.partId,
-    partName: l.part?.name || l.part?.partNumber || l.partId,
-    materialLotId: l.materialLotId || void 0,
-    physicalCoilId: l.physicalCoilId || void 0,
-    coilId: l.physicalCoil?.coilId || void 0,
-    coilPackNumber: l.physicalCoil?.coilPackNumber || void 0,
-    lotNumber: l.materialLot?.lotNumber || l.physicalCoil?.coilPackNumber || void 0,
-    heatNumber: l.materialLot?.heatNumber || l.physicalCoil?.heatNumber || void 0,
-    ownership: l.ownership || "COMPANY_OWNED",
-    contractId: l.contractId || void 0,
-    contractNumber: l.contractNumber || void 0,
-    locationCode: l.location?.code || void 0,
-    targetLocationCode: l.targetLocation?.code || void 0,
-    quantity: Number(l.quantity || 0),
-    unit: l.unit?.code || "PCS",
-    quantityKg: Number(l.weightKg || 0),
-    qualityStatus: l.qualityStatus || "AVAILABLE",
-    sourceQualityStatus: semantics.sourceQualityStatus,
-    targetQualityStatus: semantics.targetQualityStatus,
-    movementType: semantics.movementType,
-    qmStatusTarget: semantics.qmStatusTarget,
-    unitCost: l.unitCost !== null && l.unitCost !== void 0 ? Number(l.unitCost) : void 0,
-    notes: l.notes || void 0
-  }));
+  const txMoByLineId = /* @__PURE__ */ new Map();
+  let docMoIdFromTx;
+  if (Array.isArray(dbDoc.transactions)) {
+    for (const trx of dbDoc.transactions) {
+      if (trx?.manufacturingOrderId) {
+        if (!docMoIdFromTx) docMoIdFromTx = String(trx.manufacturingOrderId);
+        if (trx.documentLineId) {
+          txMoByLineId.set(String(trx.documentLineId), String(trx.manufacturingOrderId));
+        }
+      }
+    }
+  }
+  const auditLinesByLineNumber = /* @__PURE__ */ new Map();
+  if (Array.isArray(auditPostedDoc?.lines)) {
+    for (const al of auditPostedDoc.lines) {
+      if (al && typeof al.lineNumber === "number") {
+        auditLinesByLineNumber.set(al.lineNumber, al);
+      }
+    }
+  }
+  const mappedLines = (dbDoc.lines || []).map((l, idx) => {
+    const lineNum = l.lineNumber || idx + 1;
+    const auditLine = auditLinesByLineNumber.get(lineNum);
+    return {
+      id: l.id,
+      documentId: dbDoc.id,
+      lineNumber: lineNum,
+      partId: l.partId,
+      partCode: l.part?.partNumber || l.partId,
+      partName: l.part?.name || l.part?.partNumber || l.partId,
+      materialLotId: l.materialLotId || void 0,
+      physicalCoilId: l.physicalCoilId || void 0,
+      coilId: l.physicalCoil?.coilId || void 0,
+      coilPackNumber: l.physicalCoil?.coilPackNumber || void 0,
+      lotNumber: l.materialLot?.lotNumber || l.physicalCoil?.coilPackNumber || void 0,
+      heatNumber: l.materialLot?.heatNumber || l.physicalCoil?.heatNumber || void 0,
+      ownership: l.ownership || "COMPANY_OWNED",
+      contractId: l.contractId || void 0,
+      contractNumber: l.contractNumber || void 0,
+      locationCode: l.location?.code || void 0,
+      targetLocationCode: l.targetLocation?.code || void 0,
+      quantity: Number(l.quantity || 0),
+      unit: l.unit?.code || "PCS",
+      quantityKg: Number(l.weightKg || 0),
+      qualityStatus: l.qualityStatus || "AVAILABLE",
+      sourceQualityStatus: semantics.sourceQualityStatus,
+      targetQualityStatus: semantics.targetQualityStatus,
+      movementType: semantics.movementType,
+      qmStatusTarget: semantics.qmStatusTarget,
+      unitCost: l.unitCost !== null && l.unitCost !== void 0 ? Number(l.unitCost) : void 0,
+      manufacturingOrderId: txMoByLineId.get(String(l.id)) || auditLine?.manufacturingOrderId || void 0,
+      notes: l.notes || void 0
+    };
+  });
   const totalQuantity = mappedLines.reduce((s, l) => s + Number(l.quantity || 0), 0);
   const totalWeightKg = mappedLines.reduce((s, l) => s + Number(l.quantityKg || 0), 0);
+  const resolvedRefType = auditPostedDoc?.referenceType || (dbDoc.referenceType ? String(dbDoc.referenceType) : void 0);
+  const resolvedReversalDocNum = auditPostedDoc?.reversalOfDocNumber || auditPostedDoc?.reversalOfDocumentNumber || void 0;
   return {
     id: dbDoc.id,
     documentNumber: dbDoc.documentNumber,
@@ -43157,7 +44354,10 @@ function mapDbDocumentToInventoryDocument(dbDoc, auditPostedDoc) {
     movementType: semantics.movementType,
     qmStatusTarget: semantics.qmStatusTarget,
     idempotencyKey: dbDoc.idempotencyKey || void 0,
-    reversalOfDocumentId: dbDoc.reversalOfId || void 0,
+    reversalOfDocumentId: dbDoc.reversalOfId || auditPostedDoc?.reversalOfDocumentId || void 0,
+    reversalOfDocNumber: resolvedReversalDocNum,
+    reversalOfDocumentNumber: resolvedReversalDocNum,
+    reversalDisposition: auditPostedDoc?.reversalDisposition || void 0,
     documentDate: (dbDoc.documentDate instanceof Date ? dbDoc.documentDate : /* @__PURE__ */ new Date()).toISOString(),
     documentStatus: dbDoc.documentStatus || "DRAFT",
     postingStatus: dbDoc.postingStatus || "UNPOSTED",
@@ -43168,7 +44368,10 @@ function mapDbDocumentToInventoryDocument(dbDoc, auditPostedDoc) {
     ownership: mappedLines[0]?.ownership || "COMPANY_OWNED",
     contractId: mappedLines[0]?.contractId,
     contractNumber: mappedLines[0]?.contractNumber,
+    referenceType: resolvedRefType,
     referenceNumber: dbDoc.referenceNumber || void 0,
+    manufacturingOrderId: docMoIdFromTx || auditPostedDoc?.manufacturingOrderId || void 0,
+    adjustmentReason: auditPostedDoc?.adjustmentReason || void 0,
     auditNote: dbDoc.notes || void 0,
     lines: mappedLines,
     totalQuantity: Math.round(totalQuantity * 1e3) / 1e3,
@@ -43647,10 +44850,26 @@ apiRouter.post("/inventory/documents/:id/reverse", async (req, res) => {
       return;
     }
     const { id } = req.params;
-    const { reason, user, reversedByUid, reversedByName } = req.body || {};
+    const { reason, user, reversedByUid, reversedByName, reversalDisposition: rawDisposition } = req.body || {};
     const idempotencyKey = String(req.header("idempotency-key") || req.body?.idempotencyKey || "").trim() || void 0;
     if (!reason || !String(reason).trim()) {
       return res.status(400).json({ success: false, error: "\u0630\u06A9\u0631 \u062F\u0644\u06CC\u0644 \u0627\u0628\u0637\u0627\u0644 \u0648 \u0627\u0635\u0644\u0627\u062D \u0633\u0646\u062F \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A." });
+    }
+    const ALLOWED_DISPOSITIONS = /* @__PURE__ */ new Set([
+      "PENDING_RERECEIPT",
+      "REJECTED_OR_SCRAP",
+      "PHYSICAL_REVERSAL"
+    ]);
+    let reversalDisposition = "PHYSICAL_REVERSAL";
+    if (rawDisposition !== void 0 && rawDisposition !== null && String(rawDisposition).trim() !== "") {
+      const normalizedDisp = String(rawDisposition).trim().toUpperCase();
+      if (!ALLOWED_DISPOSITIONS.has(normalizedDisp)) {
+        return res.status(400).json({
+          success: false,
+          error: `\u0648\u0636\u0639\u06CC\u062A \u0641\u06CC\u0632\u06CC\u06A9\u06CC \u0627\u0628\u0637\u0627\u0644 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A\u061B \u0645\u0642\u0627\u062F\u06CC\u0631 \u0645\u062C\u0627\u0632: PENDING_RERECEIPT\u060C REJECTED_OR_SCRAP\u060C PHYSICAL_REVERSAL.`
+        });
+      }
+      reversalDisposition = normalizedDisp;
     }
     const trimmedReason = String(reason).trim();
     const revUser = {
@@ -43712,6 +44931,7 @@ apiRouter.post("/inventory/documents/:id/reverse", async (req, res) => {
         reversalOfDocumentId: dbTargetDoc.id,
         reversalOfDocumentNumber: dbTargetDoc.documentNumber,
         reversalOfDocNumber: dbTargetDoc.documentNumber,
+        reversalDisposition,
         adjustmentReason: trimmedReason,
         auditNote: `\u0627\u0628\u0637\u0627\u0644 \u0648 \u0627\u0635\u0644\u0627\u062D \u0633\u0646\u062F ${dbTargetDoc.documentNumber} \u2014 \u062F\u0644\u06CC\u0644: ${trimmedReason}`,
         lines: mappedTargetDoc.lines.map((l) => ({
@@ -43791,7 +45011,9 @@ apiRouter.post("/inventory/documents/:id/reverse", async (req, res) => {
     }
     const targetDoc = inventoryDocsStore[docIndex];
     const { balances } = calculateDetailedStockBalances(inventoryDocsStore, reservationsStore, partsStore, serverQcHoldStore);
-    const reversalResult = createReversalDocument(targetDoc, trimmedReason, revUser, balances);
+    const reversalResult = createReversalDocument(targetDoc, trimmedReason, revUser, balances, {
+      reversalDisposition
+    });
     if (!reversalResult.success || !reversalResult.reversalDocument) {
       return res.status(400).json({ success: false, error: reversalResult.error });
     }
@@ -53300,52 +54522,85 @@ apiRouter.post("/ai/command", async (req, res) => {
 apiRouter.post("/ai/ping", async (_req, res) => {
   return res.json({ success: true, message: "\u0645\u0648\u062A\u0648\u0631 \u067E\u0631\u062F\u0627\u0632\u0634\u06AF\u0631 \u0647\u0648\u0634\u0645\u0646\u062F \u06A9\u0627\u0631\u062E\u0627\u0646\u0647 \u0622\u0645\u0627\u062F\u0647 \u0627\u0633\u062A." });
 });
-apiRouter.get("/mrp/run", (req, res) => {
+async function resolveMrpRuntimeSnapshot() {
+  if (!isDatabaseUrlConfigured()) return void 0;
+  return loadMrpRuntimeSnapshotFromDb(getPrismaClient(), {
+    mapDbDocumentToInventoryDocument,
+    fallbackParts: partsStore,
+    fallbackRoutings: routingsStore,
+    fallbackCoils: coilsStore,
+    fallbackBoms: getAllBoms()
+  });
+}
+apiRouter.get("/mrp/run", async (req, res) => {
   try {
-    const horizonDays = req.query.horizonDays ? Number(req.query.horizonDays) : void 0;
-    const demandGrowthPercent = req.query.growth ? Number(req.query.growth) : 0;
+    const horizonDays = parseStrictHorizonDays(req.query.horizonDays);
+    const rawGrowth = req.query.demandGrowthPercent !== void 0 ? req.query.demandGrowthPercent : req.query.growth;
+    const demandGrowthPercent = parseStrictDemandGrowthPercent(rawGrowth, { defaultValue: 0 });
+    const referenceDate = parseStrictReferenceDate(req.query.referenceDate);
     const includeWip = req.query.includeWip !== "false";
     const includeConsignment = req.query.includeConsignment !== "false";
-    const partIds = req.query.partIds ? String(req.query.partIds).split(",") : void 0;
+    const partIds = typeof req.query.partIds === "string" && req.query.partIds.trim() !== "" ? req.query.partIds.split(",").map((s) => s.trim()).filter(Boolean) : void 0;
+    const runtimeSnapshot = await resolveMrpRuntimeSnapshot();
     const result = runFullMrp({
       partIds,
       horizonDays,
       demandGrowthPercent,
       includeWip,
-      includeConsignment
+      includeConsignment,
+      referenceDate,
+      runtimeSnapshot
     });
     res.json({ success: true, data: result });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0627\u062C\u0631\u0627\u06CC \u0645\u062D\u0627\u0633\u0628\u0627\u062A MRP" });
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    const msg = error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0627\u062C\u0631\u0627\u06CC \u0645\u062D\u0627\u0633\u0628\u0627\u062A MRP";
+    res.status(status).json({ success: false, error: msg });
   }
 });
-apiRouter.post("/mrp/run", (req, res) => {
+apiRouter.post("/mrp/run", async (req, res) => {
   try {
-    const { horizonDays, demandGrowthPercent, includeWip, includeConsignment, partIds } = req.body || {};
+    const { horizonDays, demandGrowthPercent, includeWip, includeConsignment, partIds, referenceDate } = req.body || {};
+    const validatedHorizon = parseStrictHorizonDays(horizonDays);
+    const validatedGrowth = parseStrictDemandGrowthPercent(demandGrowthPercent, { defaultValue: 0 });
+    const validatedRefDate = parseStrictReferenceDate(referenceDate);
+    const runtimeSnapshot = await resolveMrpRuntimeSnapshot();
     const result = runFullMrp({
-      partIds,
-      horizonDays,
-      demandGrowthPercent,
+      partIds: Array.isArray(partIds) ? partIds : void 0,
+      horizonDays: validatedHorizon,
+      demandGrowthPercent: validatedGrowth,
       includeWip,
-      includeConsignment
+      includeConsignment,
+      referenceDate: validatedRefDate,
+      runtimeSnapshot
     });
     res.json({ success: true, data: result });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0645\u062D\u0627\u0633\u0628\u0647 MRP" });
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    const msg = error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0645\u062D\u0627\u0633\u0628\u0647 MRP";
+    res.status(status).json({ success: false, error: msg });
   }
 });
-apiRouter.post("/mrp/simulate", (req, res) => {
+apiRouter.post("/mrp/simulate", async (req, res) => {
   try {
-    const { demandGrowthPercent, horizonDays, includeWip, includeConsignment } = req.body || {};
+    const { demandGrowthPercent, horizonDays, includeWip, includeConsignment, referenceDate } = req.body || {};
+    const validatedHorizon = parseStrictHorizonDays(horizonDays, { defaultValue: 30 }) ?? 30;
+    const validatedGrowth = parseStrictDemandGrowthPercent(demandGrowthPercent, { defaultValue: 0 });
+    const validatedRefDate = parseStrictReferenceDate(referenceDate);
+    const runtimeSnapshot = await resolveMrpRuntimeSnapshot();
     const result = runFullMrp({
-      demandGrowthPercent: Number(demandGrowthPercent) || 0,
-      horizonDays: Number(horizonDays) || 30,
+      demandGrowthPercent: validatedGrowth,
+      horizonDays: validatedHorizon,
       includeWip: includeWip ?? true,
-      includeConsignment: includeConsignment ?? true
+      includeConsignment: includeConsignment ?? true,
+      referenceDate: validatedRefDate,
+      runtimeSnapshot
     });
     res.json({ success: true, data: result });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0634\u0628\u06CC\u0647\u200C\u0633\u0627\u0632\u06CC \u0633\u0646\u0627\u0631\u06CC\u0648\u06CC \u062A\u0642\u0627\u0636\u0627" });
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    const msg = error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0634\u0628\u06CC\u0647\u200C\u0633\u0627\u0632\u06CC \u0633\u0646\u0627\u0631\u06CC\u0648\u06CC \u062A\u0642\u0627\u0636\u0627";
+    res.status(status).json({ success: false, error: msg });
   }
 });
 apiRouter.get("/mrp/mos", async (_req, res) => {
@@ -53367,15 +54622,17 @@ apiRouter.get("/mrp/mos", async (_req, res) => {
     res.status(500).json({ success: false, error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u062F\u0631\u06CC\u0627\u0641\u062A \u0644\u06CC\u0633\u062A \u062F\u0633\u062A\u0648\u0631 \u06A9\u0627\u0631\u0647\u0627" });
   }
 });
-apiRouter.get("/mrp/mos/:id/check", (req, res) => {
+apiRouter.get("/mrp/mos/:id/check", async (req, res) => {
   try {
-    const check = checkMoMaterialAvailability(req.params.id);
+    const runtimeSnapshot = await resolveMrpRuntimeSnapshot();
+    const check = checkMoMaterialAvailability(req.params.id, runtimeSnapshot);
     if (!check) {
       return res.status(404).json({ success: false, error: "\u062F\u0633\u062A\u0648\u0631 \u06A9\u0627\u0631 \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F" });
     }
     res.json({ success: true, data: check });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0628\u0631\u0631\u0633\u06CC \u0645\u0648\u0627\u062F \u062F\u0633\u062A\u0648\u0631 \u06A9\u0627\u0631" });
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    res.status(status).json({ success: false, error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0628\u0631\u0631\u0633\u06CC \u0645\u0648\u0627\u062F \u062F\u0633\u062A\u0648\u0631 \u06A9\u0627\u0631" });
   }
 });
 apiRouter.post("/mrp/mos/:id/reserve", async (req, res) => {
@@ -53658,13 +54915,15 @@ apiRouter.post("/oee/log-shift", async (req, res) => {
 });
 apiRouter.get("/consumables/forecast", (req, res) => {
   try {
-    const horizonDays = req.query.horizonDays ? Number(req.query.horizonDays) : 30;
-    const demandGrowthPercent = req.query.growth ? Number(req.query.growth) : 0;
+    const horizonDays = parseStrictHorizonDays(req.query.horizonDays, { defaultValue: 30 }) ?? 30;
+    const rawGrowth = req.query.demandGrowthPercent !== void 0 ? req.query.demandGrowthPercent : req.query.growth;
+    const demandGrowthPercent = parseStrictDemandGrowthPercent(rawGrowth, { defaultValue: 0 });
     const category = req.query.category;
     const data = getConsumablesForecastReport({ horizonDays, demandGrowthPercent, category });
     res.json({ success: true, data });
   } catch (error) {
-    res.status(500).json({
+    const status = error instanceof MrpValidationError ? error.statusCode : 500;
+    res.status(status).json({
       success: false,
       error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u067E\u06CC\u0634\u200C\u0628\u06CC\u0646\u06CC \u0645\u0648\u0627\u062F \u0645\u0635\u0631\u0641\u06CC \u06A9\u0627\u0631\u06AF\u0627\u0647"
     });

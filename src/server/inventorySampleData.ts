@@ -300,6 +300,7 @@ export const INITIAL_INVENTORY_DOCUMENTS: InventoryDocument[] = [
     contractNumber: 'CNT-SAPCO-ECU-BRK',
     referenceType: 'PRODUCTION_REPORT',
     referenceNumber: 'PR-ECU-ASY-01',
+    manufacturingOrderId: 'MO-ECU-ASY-01',
     lines: [
       {
         id: 'LINE-FIN-ECU-01',

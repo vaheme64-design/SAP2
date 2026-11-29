@@ -99,10 +99,13 @@ function getLiveStores(): ReportsRuntimeProviderData {
 export function applyQcHoldsToBalances(balances: StockBalance[], qcHolds?: Record<string, any>): StockBalance[] {
   if (!qcHolds || Object.keys(qcHolds).length === 0) return balances;
   return balances.map(b => {
+    const lotHold = b.lotNumber ? qcHolds[b.lotNumber] : undefined;
+    const lotHoldMatchesWarehouse =
+      lotHold && (!lotHold.warehouseId || lotHold.warehouseId === b.warehouseId);
     const hold =
       qcHolds[b.id] ||
-      (b.lotNumber ? qcHolds[b.lotNumber] : undefined) ||
-      qcHolds[`${b.partId}-${b.warehouseId}`];
+      qcHolds[`${b.partId}-${b.warehouseId}`] ||
+      (lotHoldMatchesWarehouse ? lotHold : undefined);
     if (!hold || !hold.isHeld || hold.backedByDocumentNumber) return b;
     const baseUnrestricted = b.unrestrictedQty ?? Math.max(0, b.physicalQty - (b.qualityBlockedQty || 0));
     const addedBlocked =

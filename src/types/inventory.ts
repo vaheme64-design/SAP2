@@ -581,6 +581,7 @@ export interface InventoryDocumentLine {
   movementType?: SapMovementType;
   qmStatusTarget?: 'UNRESTRICTED' | 'QUALITY_INSPECTION' | 'BLOCKED';
   unitCost?: number;
+  manufacturingOrderId?: string;
   notes?: string;
 }
 
@@ -592,6 +593,11 @@ export interface DocumentFlowLink {
   status?: string;
   timestamp?: string;
 }
+
+export type ReversalPhysicalDisposition =
+  | 'PENDING_RERECEIPT'
+  | 'REJECTED_OR_SCRAP'
+  | 'PHYSICAL_REVERSAL';
 
 export interface InventoryDocument {
   id: string;
@@ -612,9 +618,11 @@ export interface InventoryDocument {
   contractNumber?: string;
   referenceType?: string;
   referenceNumber?: string;
+  manufacturingOrderId?: string;
   reversalOfDocumentId?: string;
   reversalOfDocNumber?: string;
   reversalOfDocumentNumber?: string;
+  reversalDisposition?: ReversalPhysicalDisposition;
   idempotencyKey?: string;
   documentFlowLinks?: DocumentFlowLink[];
   adjustmentReason?: string;

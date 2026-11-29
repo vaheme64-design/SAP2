@@ -682,10 +682,13 @@ export function calculateDetailedStockBalances(
 
   for (const item of balanceMap.values()) {
     if (qcHolds && Object.keys(qcHolds).length > 0) {
+      const lotHold = item.lotNumber ? qcHolds[item.lotNumber] : undefined;
+      const lotHoldMatchesWarehouse =
+        lotHold && (!lotHold.warehouseId || lotHold.warehouseId === item.warehouseId);
       const hold =
         qcHolds[item.id] ||
-        (item.lotNumber ? qcHolds[item.lotNumber] : undefined) ||
-        qcHolds[`${item.partId}-${item.warehouseId}`];
+        qcHolds[`${item.partId}-${item.warehouseId}`] ||
+        (lotHoldMatchesWarehouse ? lotHold : undefined);
       // Only apply raw qcHold override if not already recorded via a posted STOCK_STATUS_TRANSFER document
       if (hold && hold.isHeld && !hold.backedByDocumentNumber) {
         const addedBlocked =
@@ -1062,7 +1065,10 @@ export function createReversalDocument(
   targetDocument: InventoryDocument,
   reason: string,
   user: { uid: string; displayName: string },
-  currentStockBalances?: DetailedStockBalance[]
+  currentStockBalances?: DetailedStockBalance[],
+  options?: {
+    reversalDisposition?: InventoryDocument['reversalDisposition'];
+  }
 ): ReversalResult {
   if (targetDocument.postingStatus !== 'POSTED') {
     return {
@@ -1191,6 +1197,7 @@ export function createReversalDocument(
     reversalOfDocumentId: targetDocument.id,
     reversalOfDocNumber: targetDocument.documentNumber,
     reversalOfDocumentNumber: targetDocument.documentNumber,
+    reversalDisposition: options?.reversalDisposition || 'PHYSICAL_REVERSAL',
     adjustmentReason: reason,
     auditNote: `سند ابطال [حرکت ${reversalMovementType}] صادره توسط ${user.displayName} جهت ابطال سند ${targetDocument.documentNumber} (حرکت ${origMovementType}). علت: ${reason}`,
     lines: reversedLines,
@@ -1213,8 +1220,9 @@ export function createReversalDocument(
     updatedAt: now,
   };
 
-  // Mark original document as REVERSED
+  // Mark original document as REVERSED (preserving reversal disposition; never auto-mutates MO completedQuantity)
   targetDocument.postingStatus = 'REVERSED';
+  targetDocument.reversalDisposition = options?.reversalDisposition || 'PHYSICAL_REVERSAL';
   targetDocument.updatedAt = now;
 
   const auditRecord: AuditRecord = {

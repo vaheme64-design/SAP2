@@ -22,6 +22,7 @@ import {
   resolveSapMovementType,
 } from '../../types/inventory';
 import { getPrismaClient, isDatabaseUrlConfigured } from '../db/prisma';
+import { calculateBomComponentDemand } from '../bomDemandCalculator';
 
 const EPS = 1e-6;
 const round6 = (val: number): number => Math.round(val * 1_000_000) / 1_000_000;
@@ -1425,6 +1426,19 @@ export async function postInventoryDocumentInTransaction(
             ? await resolveWarehouseStrict(document.targetWarehouseId || '', 'انبار مقصد')
             : null;
 
+        const rawRefType = String(document.referenceType || '').trim().toUpperCase();
+        const prismaReferenceType =
+          rawRefType === 'SAPCO_COIL' ||
+          rawRefType === 'CUSTOMER_ORDER' ||
+          rawRefType === 'MANUFACTURING_ORDER' ||
+          rawRefType === 'SCRAP_REPORT' ||
+          rawRefType === 'PHYSICAL_COUNT' ||
+          rawRefType === 'MANUAL'
+            ? rawRefType
+            : rawRefType === 'CUSTOMER_RETURN'
+              ? 'CUSTOMER_ORDER'
+              : undefined;
+
         const documentData = {
           documentType: DOC_TYPE_MAP[document.documentType] as any,
           documentDate: new Date(document.documentDate || now.toISOString()),
@@ -1432,6 +1446,7 @@ export async function postInventoryDocumentInTransaction(
           postingStatus: 'POSTED' as const,
           warehouseId: warehouse.id,
           targetWarehouseId: targetWarehouse?.id ?? null,
+          ...(prismaReferenceType ? { referenceType: prismaReferenceType as any } : {}),
           referenceNumber: document.referenceNumber,
           postedByUserId: dbUser.id,
           postedAt: now,
@@ -2240,23 +2255,41 @@ export async function postInventoryDocumentInTransaction(
 
           let linkedMo: any = null;
           let linkedOpId: string | null = (line as any).productionOperationId || null;
+          const docRefTypeUpper = String(attemptDoc.referenceType || '').trim().toUpperCase();
+          const movCode = String(attemptDoc.movementType || '').trim();
+          const isCustomerReturnDoc =
+            docRefTypeUpper === 'CUSTOMER_RETURN' ||
+            docRefTypeUpper === 'CUSTOMER_ORDER' ||
+            movCode === '651' ||
+            movCode === '602';
+          const explicitMoRef =
+            String(
+              line.manufacturingOrderId ||
+                attemptDoc.manufacturingOrderId ||
+                (attemptDoc.documentType === 'ISSUE_RAW_MATERIAL' ||
+                (attemptDoc.documentType === 'RECEIPT_FINISHED_GOODS' &&
+                  !isCustomerReturnDoc &&
+                  (docRefTypeUpper === 'MANUFACTURING_ORDER' || docRefTypeUpper === 'PRODUCTION_REPORT'))
+                  ? attemptDoc.referenceNumber || ''
+                  : '')
+            ).trim();
+
           if (
-            attemptDoc.documentType === 'ISSUE_RAW_MATERIAL' &&
-            attemptDoc.referenceNumber &&
+            explicitMoRef &&
+            !isCustomerReturnDoc &&
+            (attemptDoc.documentType === 'ISSUE_RAW_MATERIAL' ||
+              attemptDoc.documentType === 'RECEIPT_FINISHED_GOODS') &&
             typeof tx.manufacturingOrder?.findFirst === 'function'
           ) {
             linkedMo = await tx.manufacturingOrder.findFirst({
               where: {
-                OR: [
-                  { id: attemptDoc.referenceNumber },
-                  { moNumber: attemptDoc.referenceNumber },
-                ],
+                OR: [{ id: explicitMoRef }, { moNumber: explicitMoRef }],
               },
               include: {
                 operations: { orderBy: [{ sequence: 'asc' }, { stepNumber: 'asc' }] },
               },
             });
-            if (linkedMo) {
+            if (linkedMo && attemptDoc.documentType === 'ISSUE_RAW_MATERIAL') {
               if (linkedMo.status === 'CANCELLED' || linkedMo.status === 'CLOSED') {
                 throw new InventoryPostingError(
                   'MO_NOT_MUTABLE',
@@ -5126,16 +5159,30 @@ export async function autoReserveMoMaterialsInDbTransaction(
                   include: { unit: true },
                 });
                 if (!reqPart) continue;
-                const qtyPer = Number(cmp.quantity || 1);
-                const scrapFactor = 1 + Number(cmp.scrapFactor || 0) / 100;
-                const pieces = Number(mo.targetQty) * qtyPer;
+                const qtyPer = Number(cmp.quantity);
+                if (!Number.isFinite(qtyPer) || qtyPer <= 0) continue;
+                const scrapPct = Math.max(0, Number(cmp.scrapFactor || 0));
+                const scrapFactor = 1 + scrapPct / 100;
                 const unitCode = reqPart.unit?.code || 'PCS';
-                const grossPer = Number(reqPart.weightGrossKg || reqPart.weightNetKg || 0.1) || 0.1;
-                const requiredQty =
-                  unitCode === 'KG'
-                    ? round6(pieces * grossPer * scrapFactor)
-                    : round6(pieces * scrapFactor);
-                requirements.push({ part: reqPart, requiredQty, unitCode });
+                const childItemUnit = String(cmp.childItem?.unit || unitCode).toUpperCase();
+                let requiredQty = 0;
+                if (unitCode === 'KG') {
+                  if (childItemUnit === 'KG') {
+                    // DB BomComponent.quantity is already expressed in KG per parent assembly
+                    requiredQty = round6(Number(mo.targetQty) * qtyPer * scrapFactor);
+                  } else {
+                    const grossPer = Number(reqPart.weightGrossKg || reqPart.weightNetKg || 0);
+                    // WP-MRP-1C: Never fabricate a fallback weight (e.g. 0.1 kg)
+                    if (grossPer > 0) {
+                      requiredQty = round6(Number(mo.targetQty) * qtyPer * grossPer * scrapFactor);
+                    }
+                  }
+                } else {
+                  requiredQty = round6(Number(mo.targetQty) * qtyPer * scrapFactor);
+                }
+                if (requiredQty > 0) {
+                  requirements.push({ part: reqPart, requiredQty, unitCode });
+                }
               }
             }
           }
@@ -5158,14 +5205,30 @@ export async function autoReserveMoMaterialsInDbTransaction(
                     : null;
                 if (!reqPart) continue;
                 const unitCode = reqPart.unit?.code || cmp.unit || 'PCS';
-                const scrapFactor = 1 + Number(cmp.scrapAllowancePercent || 0) / 100;
-                const pieces = Number(mo.targetQty) * Number(cmp.quantityPerAssembly || 1);
-                const grossPer = Number(cmp.grossWeightKg || reqPart.weightGrossKg || reqPart.weightNetKg || 0.1) || 0.1;
+                const syntheticPart: Part = {
+                  id: reqPart.id,
+                  code: reqPart.partNumber,
+                  name: reqPart.name,
+                  category: (reqPart.category || 'RAW_MATERIAL') as Part['category'],
+                  carModel: 'عمومی',
+                  unit: (unitCode === 'KG' || unitCode === 'M' ? unitCode : 'PCS') as Part['unit'],
+                  weightPerUnitKg:
+                    reqPart.weightGrossKg !== null && reqPart.weightGrossKg !== undefined
+                      ? Number(reqPart.weightGrossKg)
+                      : reqPart.weightNetKg !== null && reqPart.weightNetKg !== undefined
+                        ? Number(reqPart.weightNetKg)
+                        : 0,
+                  minStock: 0,
+                };
+                // WP-MRP-1C: Reuse canonical calculateBomComponentDemand (no double-multiplication, no double-scrap, no fabricated weights)
+                const demand = calculateBomComponentDemand(cmp, Number(mo.targetQty), syntheticPart);
                 const requiredQty =
                   unitCode === 'KG'
-                    ? round6(pieces * grossPer * scrapFactor)
-                    : round6(pieces * scrapFactor);
-                requirements.push({ part: reqPart, requiredQty, unitCode });
+                    ? round6(demand.requiredWeightKg)
+                    : round6(demand.requiredQuantity);
+                if (requiredQty > 0) {
+                  requirements.push({ part: reqPart, requiredQty, unitCode });
+                }
               }
             }
           }
@@ -5181,13 +5244,16 @@ export async function autoReserveMoMaterialsInDbTransaction(
             });
             if (matchingRawPart) {
               const unitCode = matchingRawPart.unit?.code || 'KG';
-              const grossPer = Number(mo.part.weightGrossKg || mo.part.weightNetKg || 1) || 1;
-              const scrapFactor = 1 + Number(mo.part.scrapNormPercent || 0) / 100;
-              requirements.push({
-                part: matchingRawPart,
-                requiredQty: round6(Number(mo.targetQty) * grossPer * scrapFactor),
-                unitCode,
-              });
+              // WP-MRP-1C: Never fabricate a 1 kg fallback weight if part master weight is missing/zero
+              const grossPer = Number(mo.part.weightGrossKg || mo.part.weightNetKg || 0);
+              const scrapFactor = 1 + Math.max(0, Number(mo.part.scrapNormPercent || 0)) / 100;
+              if (grossPer > 0) {
+                requirements.push({
+                  part: matchingRawPart,
+                  requiredQty: round6(Number(mo.targetQty) * grossPer * scrapFactor),
+                  unitCode,
+                });
+              }
             }
           }
 
@@ -5472,7 +5538,9 @@ export async function queryDetailedStockBalancesFromDb(
     const isBlocked =
       qualityStatus === 'QUALITY_BLOCKED' ||
       qualityStatus === 'REJECTED' ||
-      rawQual === 'SCRAP';
+      rawQual === 'SCRAP' ||
+      rawQual === 'REWORK' ||
+      rawQual === 'IN_TRANSIT';
     const isBlockedOrQuarantine = isQuarantine || isBlocked;
 
     const physicalQty = Number(sb.quantityOnHand || 0);
