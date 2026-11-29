@@ -1621,6 +1621,391 @@ async function main() {
     assert.equal(revRec?.reversalDisposition, 'PHYSICAL_REVERSAL', 'Reload restores reversalDisposition from audit_logs');
   });
 
+  await runCase('PG-READMODEL', 'A7 (Scenario 5 Regression): PLANNED MO prevents duplicate fastener explosion (5A), and uncovered net demand explodes both fasteners + sheet metal with exact codes, units, quantities, weights & reservations (5B)', async () => {
+    const dueDate = new Date('2026-05-17T00:00:00Z');
+    const orderDate = new Date('2026-05-10T00:00:00Z');
+    const referenceDate = '2026-05-10';
+    const rawWh = { id: 'WH-RAW-ID', code: 'WH-RAW', name: 'انبار مواد اولیه', type: 'RAW_MATERIALS' };
+    const asmPartRow = {
+      id: 'PRT-ASM-S5',
+      partNumber: 'S5-ASM-1000',
+      name: 'مجموعه تست پیچ و مهره',
+      category: 'FINISHED_GOOD',
+      carModel: 'تارا',
+      unit: { code: 'PCS' },
+      weightNetKg: 2.0,
+      weightGrossKg: 2.2,
+      minSafetyStock: 0,
+      active: true,
+    };
+    const nutPartRow = {
+      id: 'PRT-NUT-S5',
+      partNumber: 'S5-NUT-M8',
+      name: 'مهره تست M8',
+      category: 'CONSUMABLE',
+      unit: { code: 'PCS' },
+      weightNetKg: 0.006,
+      weightGrossKg: 0.006,
+      minSafetyStock: 0,
+      active: true,
+    };
+    const boltPartRow = {
+      id: 'PRT-BOLT-S5',
+      partNumber: 'S5-BOLT-M8',
+      name: 'پیچ تست M8',
+      category: 'CONSUMABLE',
+      unit: { code: 'PCS' },
+      weightNetKg: 0.008,
+      weightGrossKg: 0.008,
+      minSafetyStock: 0,
+      active: true,
+    };
+    const sheetPartRow = {
+      id: 'PRT-SHEET-S5',
+      partNumber: 'S5-SHEET-DC04',
+      name: 'ورق تست DC04',
+      category: 'RAW_MATERIAL',
+      unit: { code: 'KG' },
+      weightNetKg: 1.0,
+      weightGrossKg: 1.0,
+      thicknessMm: 1.5,
+      minSafetyStock: 0,
+      active: true,
+    };
+
+    const fastenerBom: AdvancedBomDefinition = {
+      id: 'BOM-S5',
+      assemblyPartId: asmPartRow.id,
+      assemblyPartCode: asmPartRow.partNumber,
+      assemblyPartName: asmPartRow.name,
+      carModel: 'تارا',
+      version: 'V1',
+      isActive: true,
+      effectiveDate: referenceDate,
+      totalNetWeightKg: 1.306,
+      totalGrossWeightKg: 1.606,
+      yieldEfficiencyPercent: 81.3,
+      components: [
+        {
+          id: 'CMP-S5-NUT',
+          bomId: 'BOM-S5',
+          componentPartId: nutPartRow.id,
+          componentPartCode: nutPartRow.partNumber,
+          componentPartName: nutPartRow.name,
+          componentType: 'FASTENER_HARDWARE',
+          unit: 'PCS',
+          quantityPerAssembly: 15,
+          grossWeightKg: 0.09,
+          netWeightKg: 0.09,
+          scrapAllowancePercent: 0,
+          subMoRequired: false,
+        },
+        {
+          id: 'CMP-S5-BOLT',
+          bomId: 'BOM-S5',
+          componentPartId: boltPartRow.id,
+          componentPartCode: boltPartRow.partNumber,
+          componentPartName: boltPartRow.name,
+          componentType: 'FASTENER_HARDWARE',
+          unit: 'PCS',
+          quantityPerAssembly: 2,
+          grossWeightKg: 0.016,
+          netWeightKg: 0.016,
+          scrapAllowancePercent: 0,
+          subMoRequired: false,
+        },
+        {
+          id: 'CMP-S5-SHEET',
+          bomId: 'BOM-S5',
+          componentPartId: sheetPartRow.id,
+          componentPartCode: sheetPartRow.partNumber,
+          componentPartName: sheetPartRow.name,
+          componentType: 'RAW_SHEET',
+          unit: 'KG',
+          quantityPerAssembly: 1,
+          grossWeightKg: 1.5,
+          netWeightKg: 1.2,
+          scrapAllowancePercent: 0,
+          subMoRequired: false,
+        },
+      ],
+    };
+
+    const customerOrdersInDb: any[] = [
+      {
+        id: 'CO-S5-1',
+        orderNumber: 'S5-CO-ASM',
+        customerContractNumber: 'CTR-S5',
+        customer: { id: 'CUST-1', name: 'ساپکو' },
+        orderDate,
+        requestedDeliveryDate: dueDate,
+        documentStatus: 'CONFIRMED',
+        priority: 1,
+        createdAt: orderDate,
+        orderLines: [
+          {
+            id: 'COL-S5-1',
+            partId: asmPartRow.id,
+            part: asmPartRow,
+            lineNumber: 1,
+            orderedQty: 1000,
+            deliveredQty: 0,
+            requestedDate: dueDate,
+            status: 'PENDING',
+          },
+        ],
+      },
+    ];
+
+    const buildMockPrismaForS5 = () => {
+      const tx: any = {
+        stockBalance: {
+          findMany: async () => [
+            {
+              id: 'SB-S5-NUT',
+              partId: nutPartRow.id,
+              part: nutPartRow,
+              warehouseId: rawWh.id,
+              warehouse: rawWh,
+              locationId: 'LOC-1',
+              location: { code: 'LOC-RAW-1' },
+              ownership: 'COMPANY_OWNED',
+              qualityStatus: 'AVAILABLE',
+              quantityOnHand: 20000,
+              quantityReserved: 15000,
+              quantityAvailable: 5000,
+              weightKgOnHand: 120,
+              weightKgReserved: 90,
+              weightKgAvailable: 30,
+              updatedAt: orderDate,
+            },
+            {
+              id: 'SB-S5-BOLT',
+              partId: boltPartRow.id,
+              part: boltPartRow,
+              warehouseId: rawWh.id,
+              warehouse: rawWh,
+              locationId: 'LOC-1',
+              location: { code: 'LOC-RAW-1' },
+              ownership: 'COMPANY_OWNED',
+              qualityStatus: 'AVAILABLE',
+              quantityOnHand: 5000,
+              quantityReserved: 2000,
+              quantityAvailable: 3000,
+              weightKgOnHand: 40,
+              weightKgReserved: 16,
+              weightKgAvailable: 24,
+              updatedAt: orderDate,
+            },
+            {
+              id: 'SB-S5-SHEET',
+              partId: sheetPartRow.id,
+              part: sheetPartRow,
+              warehouseId: rawWh.id,
+              warehouse: rawWh,
+              locationId: 'LOC-1',
+              location: { code: 'LOC-RAW-1' },
+              ownership: 'SAPCO_SUPPLIER_OWNED',
+              qualityStatus: 'AVAILABLE',
+              quantityOnHand: 3000,
+              quantityReserved: 1500,
+              quantityAvailable: 1500,
+              weightKgOnHand: 3000,
+              weightKgReserved: 1500,
+              weightKgAvailable: 1500,
+              updatedAt: orderDate,
+            },
+          ],
+        },
+        inventoryDocument: { findMany: async () => [], count: async () => 0 },
+        auditLog: { findMany: async () => [] },
+        inventoryReservation: {
+          findMany: async () => [
+            {
+              id: 'RES-S5-NUT',
+              reservationNumber: 'RES-S5-1',
+              partId: nutPartRow.id,
+              part: nutPartRow,
+              warehouseId: rawWh.id,
+              warehouse: rawWh,
+              ownership: 'COMPANY_OWNED',
+              quantity: 15000,
+              weightKg: 90,
+              status: 'ACTIVE',
+              reservedForMO: { moNumber: 'S5-MO-ASM' },
+              createdAt: orderDate,
+            },
+            {
+              id: 'RES-S5-BOLT',
+              reservationNumber: 'RES-S5-2',
+              partId: boltPartRow.id,
+              part: boltPartRow,
+              warehouseId: rawWh.id,
+              warehouse: rawWh,
+              ownership: 'COMPANY_OWNED',
+              quantity: 2000,
+              weightKg: 16,
+              status: 'ACTIVE',
+              reservedForMO: { moNumber: 'S5-MO-ASM' },
+              createdAt: orderDate,
+            },
+            {
+              id: 'RES-S5-SHEET',
+              reservationNumber: 'RES-S5-3',
+              partId: sheetPartRow.id,
+              part: sheetPartRow,
+              warehouseId: rawWh.id,
+              warehouse: rawWh,
+              ownership: 'SAPCO_SUPPLIER_OWNED',
+              quantity: 1500,
+              weightKg: 1500,
+              status: 'ACTIVE',
+              reservedForMO: { moNumber: 'S5-MO-ASM' },
+              createdAt: orderDate,
+            },
+          ],
+        },
+        materialContract: { findMany: async () => [], count: async () => 0 },
+        part: { findMany: async () => [asmPartRow, nutPartRow, boltPartRow, sheetPartRow] },
+        physicalCoil: { findMany: async () => [] },
+        manufacturingOrder: {
+          findMany: async () => [
+            {
+              id: 'MO-S5-1',
+              moNumber: 'S5-MO-ASM',
+              partId: asmPartRow.id,
+              part: asmPartRow,
+              routeId: 'RT-S5',
+              route: { id: 'RT-S5', version: 'V1-ASM' },
+              targetQty: 1000,
+              initialInputQty: 1000,
+              completedQty: 0,
+              scrapQty: 0,
+              totalReworkQty: 0,
+              totalRejectedQty: 0,
+              status: 'PLANNED',
+              scheduledStartDate: orderDate,
+              scheduledEndDate: dueDate,
+              operations: [],
+              transfers: [],
+              createdByName: 'مدیر',
+              createdAt: orderDate,
+              updatedAt: orderDate,
+            },
+          ],
+        },
+        productionTransfer: { findMany: async () => [] },
+        customerOrder: { findMany: async () => customerOrdersInDb },
+        inventoryTransaction: { findMany: async () => [] },
+      };
+      return {
+        $transaction: async <T>(fn: (client: any) => Promise<T>) => fn(tx),
+      };
+    };
+
+    const dummyDocMapper = (dbDoc: any): InventoryDocument => ({
+      id: dbDoc.id,
+      documentNumber: dbDoc.documentNumber,
+      documentType: 'RECEIPT_FINISHED_GOODS',
+      documentDate: referenceDate,
+      documentStatus: 'CONFIRMED',
+      postingStatus: 'POSTED',
+      warehouseId: 'WH-FINISHED',
+      warehouseName: 'انبار محصول نهایی',
+      ownership: 'COMPANY_OWNED',
+      lines: [],
+      totalQuantity: 0,
+      totalWeightKg: 0,
+      createdByUid: 'USR-1',
+      createdByName: 'مدیر',
+      createdAt: orderDate.toISOString(),
+      updatedAt: orderDate.toISOString(),
+    });
+
+    // 5A: 1,000 CO covered 100% by PLANNED MO (targetQty = 1,000) -> netRequirement = 0 -> no duplicate explosion
+    const snapCovered = await loadMrpRuntimeSnapshotFromDb(buildMockPrismaForS5(), {
+      mapDbDocumentToInventoryDocument: dummyDocMapper,
+      fallbackBoms: [fastenerBom],
+    });
+    const mrpCovered = runFullMrp({
+      partIds: [asmPartRow.id],
+      horizonDays: 30,
+      includeWip: false,
+      includeConsignment: true,
+      referenceDate,
+      runtimeSnapshot: snapCovered,
+    });
+    const rowCovered = mrpCovered.parts.find(p => p.partId === asmPartRow.id);
+    assert.ok(rowCovered, '5A part row must exist');
+    assert.equal(rowCovered.grossDemand, 1000);
+    assert.equal(rowCovered.coveredByActiveMos, 1000);
+    assert.equal(rowCovered.netRequirement, 0);
+    assert.equal(
+      mrpCovered.materials.some(m => m.materialCode === nutPartRow.partNumber || m.materialCode === boltPartRow.partNumber),
+      false,
+      '5A must NOT duplicate-explode fastener BOM lines when PLANNED MO already covers 100% of demand'
+    );
+
+    // 5B: Add 1,000 additional uncovered CO demand (total 2,000 -> netRequirement = 1,000) -> explode both fasteners & sheet
+    customerOrdersInDb.push({
+      id: 'CO-S5-2',
+      orderNumber: 'S5-CO-ASM-NET',
+      customerContractNumber: 'CTR-S5',
+      customer: { id: 'CUST-1', name: 'ساپکو' },
+      orderDate,
+      requestedDeliveryDate: dueDate,
+      documentStatus: 'CONFIRMED',
+      priority: 1,
+      createdAt: orderDate,
+      orderLines: [
+        {
+          id: 'COL-S5-2',
+          partId: asmPartRow.id,
+          part: asmPartRow,
+          lineNumber: 1,
+          orderedQty: 1000,
+          deliveredQty: 0,
+          requestedDate: dueDate,
+          status: 'PENDING',
+        },
+      ],
+    });
+    const snapNet = await loadMrpRuntimeSnapshotFromDb(buildMockPrismaForS5(), {
+      mapDbDocumentToInventoryDocument: dummyDocMapper,
+      fallbackBoms: [fastenerBom],
+    });
+    const mrpNet = runFullMrp({
+      partIds: [asmPartRow.id],
+      horizonDays: 30,
+      includeWip: true,
+      includeConsignment: true,
+      referenceDate,
+      runtimeSnapshot: snapNet,
+    });
+    const rowNet = mrpNet.parts.find(p => p.partId === asmPartRow.id);
+    assert.ok(rowNet, '5B part row must exist');
+    assert.equal(rowNet.grossDemand, 2000);
+    assert.equal(rowNet.coveredByActiveMos, 1000);
+    assert.equal(rowNet.netRequirement, 1000);
+
+    const mrpNut = mrpNet.materials.find(m => m.materialCode === nutPartRow.partNumber);
+    const mrpBolt = mrpNet.materials.find(m => m.materialCode === boltPartRow.partNumber);
+    const mrpSheet = mrpNet.materials.find(m => m.materialCode === sheetPartRow.partNumber);
+    assert.ok(mrpNut && mrpBolt && mrpSheet, '5B must explode both fastener lines AND sheet metal');
+    assert.equal(mrpNut.unitCode, 'PCS');
+    assert.equal(mrpNut.requiredQuantity, 15000);
+    assert.equal(mrpNut.requiredWeightKg, 90);
+    assert.equal(mrpNut.reservedActive, 15000);
+    assert.equal(mrpBolt.unitCode, 'PCS');
+    assert.equal(mrpBolt.requiredQuantity, 2000);
+    assert.equal(mrpBolt.requiredWeightKg, 16);
+    assert.equal(mrpBolt.reservedActive, 2000);
+    assert.equal(mrpSheet.unitCode, 'KG');
+    assert.equal(mrpSheet.requiredQuantity, 1500);
+    assert.equal(mrpSheet.requiredWeightKg, 1500);
+    assert.equal(mrpSheet.reservedActive, 1500);
+  });
+
   // =========================================================================
   // 4. WORKSTREAM D — STRICT VALIDATION, UNDATED DEMAND & TIMEZONE BOUNDARIES
   // =========================================================================

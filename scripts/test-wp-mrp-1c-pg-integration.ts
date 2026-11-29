@@ -1398,7 +1398,10 @@ async function run() {
     assertClose(Number(sheetRes.quantity), 1500, 0.01, 'PG Sheet-metal reservation quantity = 1,500 kg');
     assertClose(Number(sheetRes.weightKg), 1500, 0.01, 'PG Sheet-metal reservation weight = 1,500 kg');
 
-    // Also verify BOM fastener explosion in runFullMrp against PG snapshot
+    // Also verify BOM fastener & sheet-metal behavior in runFullMrp against PostgreSQL snapshot:
+    // 5A) First verify anti-double-counting: when 1,000 CO demand is 100% covered by PLANNED moAsm
+    //     (whose raw materials are already reserved above), MRP nets coveredByActiveMos = 1,000 ->
+    //     netRequirement = 0 and must NOT redundantly explode moAsm's already-reserved BOM lines.
     const coAsm = await prisma.customerOrder.create({
       data: {
         orderNumber: `${nonce}-CO-ASM`,
@@ -1422,6 +1425,57 @@ async function run() {
     });
     created.customerOrderIds.push(coAsm.id);
 
+    const snapAsmCovered = await loadMrpRuntimeSnapshotFromDb(prisma, {
+      mapDbDocumentToInventoryDocument: mapDbDocForReloadCheck,
+      fallbackParts: [],
+      fallbackRoutings: [],
+      fallbackCoils: [],
+      fallbackBoms: [fastenerBom],
+    });
+    const mrpAsmCovered = runFullMrp({
+      partIds: [asmPart.id],
+      horizonDays: 30,
+      includeWip: false,
+      includeConsignment: true,
+      referenceDate: todayIso,
+      runtimeSnapshot: snapAsmCovered,
+    });
+    const asmPartRowCovered = mrpAsmCovered.parts.find(p => p.partId === asmPart.id || p.partCode === asmPart.partNumber);
+    assert(asmPartRowCovered, `MRP returned part row for ${asmPart.partNumber} in Scenario 5A`);
+    assertClose(asmPartRowCovered.grossDemand, 1000, 0.001, 'Scenario 5A grossDemand = 1,000');
+    assertClose(asmPartRowCovered.coveredByActiveMos, 1000, 0.001, 'Scenario 5A PLANNED moAsm covers 1,000 via coveredByActiveMos');
+    assertClose(asmPartRowCovered.netRequirement, 0, 0.001, 'Scenario 5A netRequirement = 0 (already covered by PLANNED moAsm)');
+    assert(asmPartRowCovered.hasBom === true, 'Scenario 5A linked fastenerBom on PostgreSQL snapshot');
+    assert(
+      !mrpAsmCovered.materials.some(m => m.materialCode === nutPart.partNumber || m.materialCode === boltPart.partNumber),
+      'Scenario 5A does NOT duplicate-explode fastener BOM lines when netRequirement = 0'
+    );
+
+    // 5B) Add 1,000 additional uncovered customer demand (total grossDemand = 2,000; coveredByActiveMos = 1,000;
+    //     netRequirement = 1,000) so runFullMrp explodes fastenerBom for the 1,000 net new assemblies.
+    const coAsmUncovered = await prisma.customerOrder.create({
+      data: {
+        orderNumber: `${nonce}-CO-ASM-NET`,
+        customerId: customer.id,
+        orderDate: new Date(),
+        requestedDeliveryDate: dueDate,
+        documentStatus: 'CONFIRMED',
+        orderLines: {
+          create: [
+            {
+              partId: asmPart.id,
+              lineNumber: 1,
+              orderedQty: 1000,
+              deliveredQty: 0,
+              requestedDate: dueDate,
+              status: 'PENDING',
+            },
+          ],
+        },
+      },
+    });
+    created.customerOrderIds.push(coAsmUncovered.id);
+
     const snapAsm = await loadMrpRuntimeSnapshotFromDb(prisma, {
       mapDbDocumentToInventoryDocument: mapDbDocForReloadCheck,
       fallbackParts: [],
@@ -1432,18 +1486,60 @@ async function run() {
     const mrpAsm = runFullMrp({
       partIds: [asmPart.id],
       horizonDays: 30,
-      includeWip: false,
+      includeWip: true,
       includeConsignment: true,
       referenceDate: todayIso,
       runtimeSnapshot: snapAsm,
     });
+    const asmPartRowNet = mrpAsm.parts.find(p => p.partId === asmPart.id || p.partCode === asmPart.partNumber);
+    assert(asmPartRowNet, `MRP returned part row for ${asmPart.partNumber} in Scenario 5B`);
+    assertClose(asmPartRowNet.grossDemand, 2000, 0.001, 'Scenario 5B grossDemand = 2,000');
+    assertClose(asmPartRowNet.coveredByActiveMos, 1000, 0.001, 'Scenario 5B coveredByActiveMos = 1,000');
+    assertClose(asmPartRowNet.netRequirement, 1000, 0.001, 'Scenario 5B netRequirement = 1,000');
+
     const mrpNut = mrpAsm.materials.find(m => m.materialCode === nutPart.partNumber);
     const mrpBolt = mrpAsm.materials.find(m => m.materialCode === boltPart.partNumber);
-    assert(mrpNut && mrpBolt, 'MRP exploded both fastener BOM lines from PostgreSQL snapshot');
+    const mrpSheet = mrpAsm.materials.find(m => m.materialCode === sheetPart.partNumber);
+    const scenario5Diagnostics = JSON.stringify({
+      partRow: {
+        partCode: asmPartRowNet.partCode,
+        grossDemand: asmPartRowNet.grossDemand,
+        coveredByFgStock: asmPartRowNet.coveredByFgStock,
+        coveredByWip: asmPartRowNet.coveredByWip,
+        coveredByActiveMos: asmPartRowNet.coveredByActiveMos,
+        netRequirement: asmPartRowNet.netRequirement,
+        hasBom: asmPartRowNet.hasBom,
+      },
+      expected: [
+        { materialCode: nutPart.partNumber, unitCode: 'PCS', requiredQuantity: 15000, requiredWeightKg: 90 },
+        { materialCode: boltPart.partNumber, unitCode: 'PCS', requiredQuantity: 2000, requiredWeightKg: 16 },
+        { materialCode: sheetPart.partNumber, unitCode: 'KG', requiredQuantity: 1500, requiredWeightKg: 1500 },
+      ],
+      actualMaterials: mrpAsm.materials.map(m => ({
+        materialCode: m.materialCode,
+        unitCode: m.unitCode,
+        requiredQuantity: m.requiredQuantity,
+        requiredWeightKg: m.requiredWeightKg,
+        reservedActive: m.reservedActive,
+      })),
+    });
+    assert(
+      mrpNut && mrpBolt && mrpSheet,
+      `MRP exploded both fastener BOM lines and sheet metal from PostgreSQL snapshot | diagnostics=${scenario5Diagnostics}`
+    );
+    assert(
+      mrpNut.unitCode === 'PCS' && mrpBolt.unitCode === 'PCS' && mrpSheet.unitCode === 'KG',
+      `MRP BOM line units match (nut=${mrpNut.unitCode}, bolt=${mrpBolt.unitCode}, sheet=${mrpSheet.unitCode}) | diagnostics=${scenario5Diagnostics}`
+    );
     assertClose(mrpNut.requiredQuantity, 15000, 0.001, 'MRP Nut demand = 15,000 PCS');
     assertClose(mrpNut.requiredWeightKg, 90, 0.01, 'MRP Nut weight = 90 kg');
+    assertClose(mrpNut.reservedActive, 15000, 0.001, 'MRP Nut reflects 15,000 PCS active PG reservation');
     assertClose(mrpBolt.requiredQuantity, 2000, 0.001, 'MRP Bolt demand = 2,000 PCS');
     assertClose(mrpBolt.requiredWeightKg, 16, 0.01, 'MRP Bolt weight = 16 kg');
+    assertClose(mrpBolt.reservedActive, 2000, 0.001, 'MRP Bolt reflects 2,000 PCS active PG reservation');
+    assertClose(mrpSheet.requiredQuantity, 1500, 0.01, 'MRP Sheet demand = 1,500 KG');
+    assertClose(mrpSheet.requiredWeightKg, 1500, 0.01, 'MRP Sheet weight = 1,500 kg');
+    assertClose(mrpSheet.reservedActive, 1500, 0.01, 'MRP Sheet reflects 1,500 kg active PG reservation');
 
     console.log('\n✅ PASS: All WP-MRP-1C isolated PostgreSQL integration assertions succeeded on kpims_test.');
   } finally {
