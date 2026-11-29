@@ -155,6 +155,9 @@ export function buildDocumentRequestFingerprint(
     contractId: document.contractId || null,
     reversalOfDocumentId: document.reversalOfDocumentId || null,
     reversalOfDocumentNumber: document.reversalOfDocumentNumber || document.reversalOfDocNumber || null,
+    reversalDisposition: isReversalDocumentRequest(document)
+      ? String(document.reversalDisposition || 'PHYSICAL_REVERSAL').trim().toUpperCase()
+      : null,
     adjustmentReason: isReversalDocumentRequest(document) ? String(document.adjustmentReason || '').trim() || null : null,
     lines: (document.lines || []).map(l => ({
       lineNumber: Number(l.lineNumber),
@@ -196,6 +199,42 @@ function isReversalDocumentRequest(document: InventoryDocument): boolean {
     Boolean(document.reversalOfDocumentNumber) ||
     Boolean(document.reversalOfDocNumber)
   );
+}
+
+/**
+ * Maps domain `referenceType` strings onto valid existing Prisma `DocReferenceType`
+ * enum values without inventing non-existent enum members.
+ * Full fine-grained semantics (`PRODUCTION_REPORT`, `CUSTOMER_RETURN`, etc.) remain
+ * preserved verbatim in `audit_logs.newValues.postedDocument.referenceType`.
+ */
+export function mapToPrismaDocReferenceType(
+  rawReferenceType?: string | null
+):
+  | 'SAPCO_COIL'
+  | 'CUSTOMER_ORDER'
+  | 'MANUFACTURING_ORDER'
+  | 'SCRAP_REPORT'
+  | 'PHYSICAL_COUNT'
+  | 'MANUAL'
+  | undefined {
+  const normalized = String(rawReferenceType || '').trim().toUpperCase();
+  if (
+    normalized === 'SAPCO_COIL' ||
+    normalized === 'CUSTOMER_ORDER' ||
+    normalized === 'MANUFACTURING_ORDER' ||
+    normalized === 'SCRAP_REPORT' ||
+    normalized === 'PHYSICAL_COUNT' ||
+    normalized === 'MANUAL'
+  ) {
+    return normalized;
+  }
+  if (normalized === 'PRODUCTION_REPORT') {
+    return 'MANUFACTURING_ORDER';
+  }
+  if (normalized === 'CUSTOMER_RETURN') {
+    return 'CUSTOMER_ORDER';
+  }
+  return undefined;
 }
 
 function extractPgSqlState(err: any): string | null {
@@ -1373,11 +1412,21 @@ export async function postInventoryDocumentInTransaction(
             }
           }
 
+          const normalizedReversalDisposition = String(
+            attemptDoc.reversalDisposition || 'PHYSICAL_REVERSAL'
+          )
+            .trim()
+            .toUpperCase() as InventoryDocument['reversalDisposition'];
+
           const committedReversalSnapshot: InventoryDocument = JSON.parse(
             JSON.stringify({
               ...attemptDoc,
               id: dbReversalDoc.id,
               documentNumber: dbReversalDoc.documentNumber,
+              reversalOfDocumentId: targetDoc.id,
+              reversalOfDocumentNumber: targetDoc.documentNumber,
+              reversalOfDocNumber: targetDoc.documentNumber,
+              reversalDisposition: normalizedReversalDisposition,
               postingStatus: 'POSTED',
               documentStatus: 'CONFIRMED',
               postedByUid: user.uid,
@@ -1426,18 +1475,7 @@ export async function postInventoryDocumentInTransaction(
             ? await resolveWarehouseStrict(document.targetWarehouseId || '', 'انبار مقصد')
             : null;
 
-        const rawRefType = String(document.referenceType || '').trim().toUpperCase();
-        const prismaReferenceType =
-          rawRefType === 'SAPCO_COIL' ||
-          rawRefType === 'CUSTOMER_ORDER' ||
-          rawRefType === 'MANUFACTURING_ORDER' ||
-          rawRefType === 'SCRAP_REPORT' ||
-          rawRefType === 'PHYSICAL_COUNT' ||
-          rawRefType === 'MANUAL'
-            ? rawRefType
-            : rawRefType === 'CUSTOMER_RETURN'
-              ? 'CUSTOMER_ORDER'
-              : undefined;
+        const prismaReferenceType = mapToPrismaDocReferenceType(document.referenceType);
 
         const documentData = {
           documentType: DOC_TYPE_MAP[document.documentType] as any,
@@ -3396,6 +3434,7 @@ export async function saveDraftDocumentInDbTransaction(
             );
           }
 
+          const draftPrismaReferenceType = mapToPrismaDocReferenceType(attemptDoc.referenceType);
           const dbDraft = await tx.inventoryDocument.create({
             data: {
               documentNumber: attemptDoc.documentNumber,
@@ -3405,6 +3444,7 @@ export async function saveDraftDocumentInDbTransaction(
               postingStatus: 'UNPOSTED',
               warehouseId: warehouse.id,
               targetWarehouseId: targetWarehouse?.id ?? null,
+              ...(draftPrismaReferenceType ? { referenceType: draftPrismaReferenceType as any } : {}),
               referenceNumber: attemptDoc.referenceNumber || null,
               createdByUserId: dbUser.id,
               idempotencyKey,
@@ -5139,6 +5179,7 @@ export async function autoReserveMoMaterialsInDbTransaction(
           const requirements: Array<{
             part: any;
             requiredQty: number;
+            requiredWeightKg?: number;
             unitCode: string;
           }> = [];
 
@@ -5227,7 +5268,12 @@ export async function autoReserveMoMaterialsInDbTransaction(
                     ? round6(demand.requiredWeightKg)
                     : round6(demand.requiredQuantity);
                 if (requiredQty > 0) {
-                  requirements.push({ part: reqPart, requiredQty, unitCode });
+                  requirements.push({
+                    part: reqPart,
+                    requiredQty,
+                    requiredWeightKg: round6(demand.requiredWeightKg),
+                    unitCode,
+                  });
                 }
               }
             }
@@ -5314,15 +5360,28 @@ export async function autoReserveMoMaterialsInDbTransaction(
               orderBy: { updatedAt: 'asc' },
             });
 
-            // Prioritize RAW_MATERIAL and WIP warehouses
+            // Prioritize RAW_MATERIALS (Prisma WarehouseType enum) and WIP warehouses
+            const isRawMaterialWarehouse = (warehouseType?: string | null) =>
+              warehouseType === 'RAW_MATERIALS' || warehouseType === 'RAW_MATERIAL';
             const orderedBalances = candidateBalances
-              .filter((b: any) => !b.warehouse || b.warehouse.type === 'RAW_MATERIAL' || b.warehouse.type === 'WIP')
+              .filter(
+                (b: any) =>
+                  !b.warehouse || isRawMaterialWarehouse(b.warehouse.type) || b.warehouse.type === 'WIP'
+              )
               .sort((a: any, b: any) => {
-                const wOrder = (row: any) => (row.warehouse?.type === 'RAW_MATERIAL' ? 0 : 1);
+                const wOrder = (row: any) => (isRawMaterialWarehouse(row.warehouse?.type) ? 0 : 1);
                 return wOrder(a) - wOrder(b);
               });
 
-            const weightPerUnit = Number(req.part.weightNetKg || req.part.weightGrossKg || 1) || 1;
+            const partMasterUnitWeight = Number(req.part.weightGrossKg || req.part.weightNetKg || 0);
+            const weightPerUnit =
+              req.unitCode === 'KG'
+                ? 1
+                : req.requiredWeightKg !== undefined && req.requiredWeightKg > 0 && req.requiredQty > 0
+                  ? req.requiredWeightKg / req.requiredQty
+                  : partMasterUnitWeight > 0
+                    ? partMasterUnitWeight
+                    : 0;
             let remainingNeed = neededQty;
             let totalReservedNow = 0;
 

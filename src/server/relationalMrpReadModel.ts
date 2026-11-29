@@ -19,6 +19,7 @@
  *   `mo.completedQuantity` without double-counting with `WH-FINISHED` stock.
  */
 
+import { Prisma } from '@prisma/client';
 import {
   Part,
   Routing,
@@ -73,12 +74,27 @@ function mapDbPartToErpPart(dbPart: any, fallbackByCode: Map<string, Part>): Par
   ) as Part['category'];
   const unitCode = String(dbPart.unit?.code || existing?.unit || 'PCS');
   const unit = (unitCode === 'KG' || unitCode === 'M' ? unitCode : 'PCS') as Part['unit'];
-  const rawGrossWeight =
+  const rawGrossNum =
     dbPart.weightGrossKg !== null && dbPart.weightGrossKg !== undefined
       ? Number(dbPart.weightGrossKg)
-      : dbPart.weightNetKg !== null && dbPart.weightNetKg !== undefined
-        ? Number(dbPart.weightNetKg)
-        : existing?.weightPerUnitKg;
+      : undefined;
+  const rawNetNum =
+    dbPart.weightNetKg !== null && dbPart.weightNetKg !== undefined
+      ? Number(dbPart.weightNetKg)
+      : undefined;
+  const resolvedWeightKg =
+    rawGrossNum !== undefined && Number.isFinite(rawGrossNum) && rawGrossNum > 0
+      ? rawGrossNum
+      : rawNetNum !== undefined && Number.isFinite(rawNetNum) && rawNetNum > 0
+        ? rawNetNum
+        : rawGrossNum !== undefined && Number.isFinite(rawGrossNum)
+          ? rawGrossNum
+          : existing?.weightPerUnitKg ?? 0;
+
+  const rawCarModel =
+    typeof dbPart.carModel === 'string' && dbPart.carModel.trim() !== ''
+      ? dbPart.carModel.trim()
+      : undefined;
 
   return {
     ...(existing || {}),
@@ -86,20 +102,17 @@ function mapDbPartToErpPart(dbPart: any, fallbackByCode: Map<string, Part>): Par
     code,
     name: dbPart.name || existing?.name || code,
     category,
-    carModel: dbPart.carModel?.name || existing?.carModel || 'عمومی',
+    carModel: rawCarModel || existing?.carModel || 'عمومی',
     unit,
     materialGrade: dbPart.material?.grade || existing?.materialGrade,
     thicknessMm:
       dbPart.thicknessMm !== null && dbPart.thicknessMm !== undefined
         ? Number(dbPart.thicknessMm)
         : existing?.thicknessMm,
-    weightPerUnitKg:
-      rawGrossWeight !== undefined && Number.isFinite(rawGrossWeight)
-        ? rawGrossWeight
-        : existing?.weightPerUnitKg ?? 0,
+    weightPerUnitKg: resolvedWeightKg,
     minStock:
-      dbPart.minStockLevel !== null && dbPart.minStockLevel !== undefined
-        ? Number(dbPart.minStockLevel)
+      dbPart.minSafetyStock !== null && dbPart.minSafetyStock !== undefined
+        ? Number(dbPart.minSafetyStock)
         : existing?.minStock ?? 0,
     leadTimeDays:
       dbPart.leadTimeDays !== null && dbPart.leadTimeDays !== undefined
@@ -134,18 +147,19 @@ function mapDbPhysicalCoil(row: any): PhysicalCoil {
       ? row.contractAllocations.map((a: any) => ({
           id: a.id,
           coilId: row.coilId || row.id,
-          coilPackNumber: row.coilPackNumber || row.coilId || row.id,
           contractId: a.contractId,
           contractNumber: a.contract?.contractNumber || a.contractId,
           allocatedWeightKg: Number(a.allocatedWeightKg || 0),
-          consumedWeightKg: Number(a.consumedWeightKg || 0),
-          returnedWeightKg: Number(a.returnedWeightKg || 0),
-          remainingWeightKg: Math.max(
-            0,
-            Number(a.allocatedWeightKg || 0) - Number(a.consumedWeightKg || 0) - Number(a.returnedWeightKg || 0)
-          ),
           ownership: (a.ownership || row.ownership || 'COMPANY_OWNED') as PhysicalCoil['ownership'],
-          allocatedAt: a.allocatedAt ? new Date(a.allocatedAt).toISOString() : new Date().toISOString(),
+          sourceDocumentId: a.sourceDocumentId || undefined,
+          notes: a.notes || undefined,
+          createdAt: a.createdAt
+            ? new Date(a.createdAt).toISOString()
+            : a.allocatedAt
+              ? new Date(a.allocatedAt).toISOString()
+              : row.receiptDate
+                ? new Date(row.receiptDate).toISOString()
+                : undefined,
         }))
       : [],
   };
@@ -212,7 +226,7 @@ function mapDbCustomerOrderToPlanningOrder(order: any): CustomerOrder {
     id: order.id,
     orderNumber: order.orderNumber || order.id,
     customerName: order.customer?.name || order.customerName || 'مشتری',
-    contractNumber: order.contractNumber || '',
+    contractNumber: order.customerContractNumber || order.contractNumber || '',
     orderDate:
       order.orderDate instanceof Date
         ? order.orderDate.toISOString().slice(0, 10)
@@ -314,7 +328,7 @@ async function loadSnapshotUsingClient(
     queryContractsAndSapcoAccountFromDb(tx),
     safeFindMany(tx.part, {
       where: { active: true },
-      include: { unit: true, material: true, carModel: true },
+      include: { unit: true, material: true },
     }),
     safeFindMany(tx.physicalCoil, {
       include: {
@@ -327,12 +341,19 @@ async function loadSnapshotUsingClient(
     }),
     safeFindMany(tx.manufacturingOrder, {
       include: {
-        part: { include: { carModel: true } },
+        part: { include: { unit: true } },
+        route: { select: { id: true, version: true } },
+        parentMo: { select: { id: true, moNumber: true } },
+        outputWarehouse: true,
+        outputLocation: true,
         operations: {
           orderBy: [{ sequence: 'asc' }, { stepNumber: 'asc' }],
           include: {
             operation: true,
             plannedMachine: true,
+            plannedDie: true,
+            warehouse: true,
+            location: true,
             routeOperation: true,
           },
         },
@@ -406,15 +427,18 @@ async function loadSnapshotUsingClient(
         initialInputQuantity: Number(row.initialInputQty ?? row.targetQty ?? row.targetQuantity ?? 0),
         completedQuantity: Number(row.completedQty ?? row.completedQuantity ?? 0),
         totalScrapQuantity: Number(row.scrapQty ?? row.scrapQuantity ?? 0),
-        totalReworkQuantity: Number(row.reworkQty ?? 0),
-        totalRejectedQuantity: Number(row.rejectedQty ?? 0),
-        routingId: row.routingId || '',
-        routingVersion: row.routingVersion || 'V1',
+        totalReworkQuantity: Number(row.totalReworkQty ?? 0),
+        totalRejectedQuantity: Number(row.totalRejectedQty ?? 0),
+        routingId: row.routeId || '',
+        routingVersion: row.route?.version || 'V1',
+        parentMoId: row.parentMoId || undefined,
+        parentMoNumber: row.parentMo?.moNumber || undefined,
+        bomId: row.bomId || undefined,
         status: row.status || 'IN_PROGRESS',
         startDate: row.scheduledStartDate ? new Date(row.scheduledStartDate).toISOString().slice(0, 10) : '',
         dueDate: row.scheduledEndDate ? new Date(row.scheduledEndDate).toISOString().slice(0, 10) : '',
         operations: [],
-        createdBy: 'SYSTEM',
+        createdBy: row.createdByName || 'SYSTEM',
         createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : nowIso,
         updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : nowIso,
       };
@@ -433,20 +457,20 @@ async function loadSnapshotUsingClient(
         partId: row.partId,
         partCode: row.part?.partNumber || row.partId,
         partName: row.part?.name || row.partId,
-        fromOperationId: row.fromOperationId || '',
+        fromOperationId: row.fromStageOperationId || '',
         fromStepNumber: Number(row.fromStepNumber || 0),
         fromStepName: row.fromStepName || '',
-        fromLocation: row.fromLocation?.code || row.fromWarehouse?.code || row.fromWarehouseId || '',
-        toOperationId: row.toOperationId || '',
+        fromLocation: row.fromLocationCode || row.fromLocation?.code || row.fromWarehouse?.code || row.fromWarehouseId || '',
+        toOperationId: row.toStageOperationId || '',
         toStepNumber: Number(row.toStepNumber || 0),
         toStepName: row.toStepName || '',
-        toLocation: row.toLocation?.code || row.toWarehouse?.code || row.toWarehouseId || '',
+        toLocation: row.toLocationCode || row.toLocation?.code || row.toWarehouse?.code || row.toWarehouseId || '',
         quantity: Number(row.quantity || 0),
         status: row.status,
         dispatchedAt: row.dispatchedAt ? new Date(row.dispatchedAt).toISOString() : '',
         receivedAt: row.receivedAt ? new Date(row.receivedAt).toISOString() : undefined,
-        dispatchedBy: row.dispatchedBy || '',
-        receivedBy: row.receivedBy || undefined,
+        dispatchedBy: row.dispatchedByName || '',
+        receivedBy: row.receivedByName || undefined,
         notes: row.notes || undefined,
       };
     }
@@ -522,16 +546,23 @@ async function loadSnapshotUsingClient(
 
 /**
  * Loads a transactionally consistent MRP runtime snapshot from PostgreSQL.
- * Uses `prisma.$transaction` when available so stock balances, documents,
- * reservations, MOs, WIP transfers, customer orders, and direct FG transactions
- * represent one consistent point-in-time snapshot.
+ * Executes all snapshot queries inside a single Prisma interactive transaction
+ * with explicit `RepeatableRead` isolation so PostgreSQL MVCC guarantees one
+ * consistent point-in-time snapshot across stock balances, documents,
+ * reservations, MOs, WIP transfers, customer orders, and direct FG transactions.
+ * Errors propagate directly — never silently falling back to stale in-memory state.
  */
 export async function loadMrpRuntimeSnapshotFromDb(
   prisma: any,
   context: LoadMrpSnapshotContext
 ): Promise<MrpRuntimeStoresSnapshot> {
   if (typeof prisma?.$transaction === 'function') {
-    return prisma.$transaction(async (tx: any) => loadSnapshotUsingClient(tx, context));
+    return prisma.$transaction(
+      async (tx: any) => loadSnapshotUsingClient(tx, context),
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+      }
+    );
   }
   return loadSnapshotUsingClient(prisma, context);
 }

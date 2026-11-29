@@ -31,7 +31,14 @@ import {
   createReversalDocument,
 } from '../src/server/inventoryEngine';
 import { applyQcHoldsToBalances } from '../src/server/managementReportsEngine';
-import { queryDetailedStockBalancesFromDb } from '../src/server/services/inventoryLedgerService';
+import {
+  autoReserveMoMaterialsInDbTransaction,
+  buildDocumentRequestFingerprint,
+  mapToPrismaDocReferenceType,
+  postInventoryDocumentInTransaction,
+  queryDetailedStockBalancesFromDb,
+  queryInventoryDocumentsFromDb,
+} from '../src/server/services/inventoryLedgerService';
 import { MrpService } from '../src/server/services/MrpService';
 import { saveAdvancedBom, BomValidationError } from '../src/server/bomAndParallelEngine';
 import { apiRouter } from '../src/server/apiRouter';
@@ -1082,6 +1089,536 @@ async function main() {
       () => MrpService.calculateMaterialRequirements('NON-EXISTENT-WO-999'),
       (err: unknown) => err instanceof Error
     );
+  });
+
+  await runCase('PG-READMODEL', 'A4 (Blocker A+B): loadMrpRuntimeSnapshotFromDb uses RepeatableRead, strict schema-valid includes (no carModel relation), single tx, and exact Prisma fields', async () => {
+    let capturedTxOptions: any = null;
+    const partFindArgs: any[] = [];
+    const moFindArgs: any[] = [];
+
+    const mockTx: any = {
+      stockBalance: { findMany: async () => [] },
+      inventoryDocument: { findMany: async () => [], count: async () => 0 },
+      auditLog: { findMany: async () => [] },
+      inventoryReservation: { findMany: async () => [] },
+      materialContract: { findMany: async () => [], count: async () => 0 },
+      part: {
+        findMany: async (args: any) => {
+          partFindArgs.push(args);
+          assert.equal(
+            args?.include?.carModel,
+            undefined,
+            'Part.carModel is a scalar String? and must NEVER be included as a Prisma relation'
+          );
+          return [
+            {
+              id: 'PRT-SCHEMA-1',
+              partNumber: 'FG-SCHEMA-01',
+              name: 'قطعه تست اسکیما',
+              category: 'FINISHED_GOOD',
+              carModel: 'تارا اتوماتیک',
+              minSafetyStock: 75,
+              weightGrossKg: 1.4,
+              weightNetKg: 1.1,
+              thicknessMm: 1.5,
+              leadTimeDays: 4,
+              unit: { code: 'PCS' },
+              material: { grade: 'DC04' },
+            },
+          ];
+        },
+      },
+      physicalCoil: {
+        findMany: async () => [
+          {
+            id: 'COIL-DB-1',
+            coilId: 'COIL-1405-01',
+            coilPackNumber: 'PK-1405-01',
+            partId: 'PRT-RAW-1',
+            thicknessMm: 1.5,
+            widthMm: 1000,
+            originalWeightKg: 5000,
+            remainingWeightKg: 4200,
+            warehouseId: 'WH-RAW-ID',
+            warehouse: { code: 'WH-RAW', name: 'انبار ورق' },
+            warehouseLocation: { code: 'LOC-RAW-A1' },
+            material: { grade: 'DC04' },
+            ownership: 'SAPCO_SUPPLIER_OWNED',
+            qualityStatus: 'AVAILABLE',
+            physicalStatus: 'PARTIALLY_ISSUED',
+            receiptDate: new Date('2026-05-01T00:00:00Z'),
+            contractAllocations: [
+              {
+                id: 'ALLOC-1',
+                contractId: 'CNT-1',
+                contract: { contractNumber: 'SAPCO-1405-99' },
+                allocatedWeightKg: 4200,
+                ownership: 'SAPCO_SUPPLIER_OWNED',
+                createdAt: new Date('2026-05-02T10:30:00Z'),
+              },
+            ],
+          },
+        ],
+      },
+      manufacturingOrder: {
+        findMany: async (args: any) => {
+          moFindArgs.push(args);
+          assert.equal(
+            args?.include?.part?.include?.carModel,
+            undefined,
+            'ManufacturingOrder.part must NEVER include scalar carModel as a relation'
+          );
+          assert.equal(args?.include?.part?.include?.unit, true, 'MO query must include part.unit');
+          assert.ok(args?.include?.route, 'MO query must include route for routingVersion');
+          assert.ok(args?.include?.parentMo, 'MO query must include parentMo');
+          assert.equal(args?.include?.outputWarehouse, true, 'MO query must include outputWarehouse');
+          assert.equal(args?.include?.outputLocation, true, 'MO query must include outputLocation');
+          assert.equal(args?.include?.operations?.include?.warehouse, true, 'MO ops must include warehouse');
+          assert.equal(args?.include?.operations?.include?.location, true, 'MO ops must include location');
+          assert.equal(args?.include?.operations?.include?.plannedDie, true, 'MO ops must include plannedDie');
+          return [
+            {
+              id: 'MO-SCHEMA-1',
+              moNumber: 'MO-SCHEMA-100',
+              partId: 'PRT-SCHEMA-1',
+              routeId: 'RT-SCHEMA-1',
+              part: { id: 'PRT-SCHEMA-1', partNumber: 'FG-SCHEMA-01', name: 'قطعه تست اسکیما', unit: { code: 'PCS' } },
+              route: { id: 'RT-SCHEMA-1', version: 'V2.3' },
+              parentMoId: 'MO-PARENT-1',
+              parentMo: { id: 'MO-PARENT-1', moNumber: 'MO-PARENT-01' },
+              targetQty: 500,
+              initialInputQty: 500,
+              completedQty: 120,
+              scrapQty: 5,
+              totalReworkQty: 7,
+              totalRejectedQty: 3,
+              status: 'IN_PROGRESS',
+              scheduledStartDate: new Date('2026-05-01T00:00:00Z'),
+              scheduledEndDate: new Date('2026-05-15T00:00:00Z'),
+              createdByName: 'مهندس تولید',
+              createdAt: new Date('2026-05-01T00:00:00Z'),
+              updatedAt: new Date('2026-05-02T00:00:00Z'),
+              operations: [
+                {
+                  id: 'OP-1',
+                  stepNumber: 10,
+                  sequence: 1,
+                  stepCode: 'OP10',
+                  stepName: 'بلنکینگ',
+                  status: 'IN_PROGRESS',
+                  waitingInputQty: 100,
+                  inProgressQty: 80,
+                  outputGoodQty: 120,
+                  outputScrapQty: 5,
+                  outputReworkQty: 7,
+                  outputRejectedQty: 3,
+                  readyForTransferQty: 0,
+                  transferredQty: 0,
+                  location: { code: 'LOC-WIP-BL10' },
+                  warehouse: { code: 'WH-WIP' },
+                  operation: { code: 'OP-BLANK', name: 'بلنکینگ', processType: 'BLANKING' },
+                  plannedMachine: { id: 'M1', name: 'پرس ۴۰۰ تن' },
+                  plannedDie: { id: 'D1', name: 'قالب بلنک' },
+                },
+              ],
+              transfers: [],
+            },
+          ];
+        },
+      },
+      productionTransfer: { findMany: async () => [] },
+      customerOrder: {
+        findMany: async () => [
+          {
+            id: 'CO-SCHEMA-1',
+            orderNumber: 'CO-1405-77',
+            customerContractNumber: 'SAPCO-CNT-777',
+            documentStatus: 'CONFIRMED',
+            priority: 1,
+            customer: { id: 'C1', name: 'ساپکو' },
+            orderDate: new Date('2026-05-01T00:00:00Z'),
+            requestedDeliveryDate: new Date('2026-05-20T00:00:00Z'),
+            orderLines: [],
+          },
+        ],
+      },
+      inventoryTransaction: { findMany: async () => [] },
+    };
+
+    // Root prisma proxy forbids any direct query outside the transaction client
+    const mockPrisma: any = {
+      part: { findMany: async () => { throw new Error('Query bypassed transaction client tx!'); } },
+      stockBalance: { findMany: async () => { throw new Error('Query bypassed transaction client tx!'); } },
+      $transaction: async <T>(fn: (tx: any) => Promise<T>, options?: any): Promise<T> => {
+        capturedTxOptions = options;
+        return fn(mockTx);
+      },
+    };
+
+    const snap = await loadMrpRuntimeSnapshotFromDb(mockPrisma, {
+      mapDbDocumentToInventoryDocument: (d: any) => d,
+    });
+
+    assert.equal(capturedTxOptions?.isolationLevel, 'RepeatableRead', 'Must pass RepeatableRead isolationLevel to $transaction');
+    assert.ok(partFindArgs.length >= 1 && moFindArgs.length === 1);
+    assert.equal(snap.parts[0].carModel, 'تارا اتوماتیک', 'Scalar Part.carModel mapped accurately');
+    assert.equal(snap.parts[0].minStock, 75, 'Part.minSafetyStock mapped to minStock');
+    assert.equal(snap.customerOrders?.[0].contractNumber, 'SAPCO-CNT-777', 'CustomerOrder.customerContractNumber mapped to contractNumber');
+    assert.equal(snap.manufacturingOrders?.[0].totalReworkQuantity, 7, 'MO.totalReworkQty mapped');
+    assert.equal(snap.manufacturingOrders?.[0].totalRejectedQuantity, 3, 'MO.totalRejectedQty mapped');
+    assert.equal(snap.manufacturingOrders?.[0].routingVersion, 'V2.3', 'MO.route.version mapped');
+    assert.equal(snap.manufacturingOrders?.[0].parentMoNumber, 'MO-PARENT-01', 'MO.parentMo.moNumber mapped');
+    assert.equal(snap.manufacturingOrders?.[0].operations[0].warehouseLocation, 'LOC-WIP-BL10', 'Op location.code mapped');
+    assert.equal(snap.physicalCoils[0].allocations[0].createdAt, '2026-05-02T10:30:00.000Z', 'ContractCoilAllocation.createdAt preserved');
+
+    // Error propagation check: DB error must reject (never silently fall back)
+    const failingPrisma = {
+      $transaction: async () => {
+        throw new Error('PG_CONN_RESET');
+      },
+    };
+    await assert.rejects(
+      () => loadMrpRuntimeSnapshotFromDb(failingPrisma, { mapDbDocumentToInventoryDocument: (d: any) => d }),
+      /PG_CONN_RESET/
+    );
+  });
+
+  await runCase('PG-READMODEL', 'A5 (Blocker C): autoReserveMoMaterialsInDbTransaction reserves BOTH fasteners (PCS) and sheet metal (KG) from RAW_MATERIALS warehouse', async () => {
+    const createdReservations: any[] = [];
+    const balances: any[] = [
+      {
+        id: 'SB-NUT',
+        partId: 'PRT-NUT-M6',
+        warehouseId: 'WH-RAW-ID',
+        warehouse: { id: 'WH-RAW-ID', code: 'WH-RAW', type: 'RAW_MATERIALS' },
+        locationId: 'LOC-RAW-1',
+        ownership: 'COMPANY_OWNED',
+        qualityStatus: 'AVAILABLE',
+        quantityOnHand: 20000,
+        quantityReserved: 0,
+        quantityAvailable: 20000,
+        weightKgOnHand: 120,
+        weightKgReserved: 0,
+        weightKgAvailable: 120,
+        version: 1,
+      },
+      {
+        id: 'SB-BOLT',
+        partId: 'PRT-BOLT-M6',
+        warehouseId: 'WH-RAW-ID',
+        warehouse: { id: 'WH-RAW-ID', code: 'WH-RAW', type: 'RAW_MATERIALS' },
+        locationId: 'LOC-RAW-1',
+        ownership: 'COMPANY_OWNED',
+        qualityStatus: 'AVAILABLE',
+        quantityOnHand: 5000,
+        quantityReserved: 0,
+        quantityAvailable: 5000,
+        weightKgOnHand: 40,
+        weightKgReserved: 0,
+        weightKgAvailable: 40,
+        version: 1,
+      },
+      {
+        id: 'SB-SHEET',
+        partId: 'PRT-RAW-DC01A',
+        warehouseId: 'WH-RAW-ID',
+        warehouse: { id: 'WH-RAW-ID', code: 'WH-RAW', type: 'RAW_MATERIALS' },
+        locationId: 'LOC-RAW-1',
+        ownership: 'SAPCO_SUPPLIER_OWNED',
+        qualityStatus: 'AVAILABLE',
+        quantityOnHand: 3000,
+        quantityReserved: 0,
+        quantityAvailable: 3000,
+        weightKgOnHand: 3000,
+        weightKgReserved: 0,
+        weightKgAvailable: 3000,
+        version: 1,
+      },
+    ];
+    const partsById: Record<string, any> = {
+      'PRT-FG-1': { id: 'PRT-FG-1', partNumber: 'FG-BRK-01', name: 'براکت نهایی', category: 'FINISHED_GOOD', unit: { code: 'PCS' }, weightGrossKg: 1.5, weightNetKg: 1.2 },
+      'PRT-NUT-M6': { id: 'PRT-NUT-M6', partNumber: 'FST-NUT-M6', name: 'مهره M6', category: 'CONSUMABLE', unit: { code: 'PCS' }, weightGrossKg: 0.006, weightNetKg: 0.006 },
+      'PRT-BOLT-M6': { id: 'PRT-BOLT-M6', partNumber: 'FST-BOLT-M6', name: 'پیچ M6', category: 'CONSUMABLE', unit: { code: 'PCS' }, weightGrossKg: 0.008, weightNetKg: 0.008 },
+      'PRT-RAW-DC01A': { id: 'PRT-RAW-DC01A', partNumber: 'RM-DC01A-2.0', name: 'ورق DC01A', category: 'RAW_MATERIAL', unit: { code: 'KG' }, weightGrossKg: 1, weightNetKg: 1 },
+    };
+
+    const mockTx: any = {
+      manufacturingOrder: {
+        findFirst: async () => ({
+          id: 'MO-RES-1',
+          moNumber: 'MO-1405-RES-1',
+          partId: 'PRT-FG-1',
+          targetQty: 1000,
+          status: 'PLANNED',
+          part: partsById['PRT-FG-1'],
+        }),
+      },
+      user: { findFirst: async () => ({ id: 'USR-1', username: 'admin', fullName: 'مدیر' }) },
+      part: {
+        findFirst: async ({ where }: any) => {
+          const orList = where?.OR || [];
+          for (const cond of orList) {
+            if (cond.id && partsById[cond.id]) return partsById[cond.id];
+            if (cond.partNumber) {
+              const found = Object.values(partsById).find(p => p.partNumber === cond.partNumber);
+              if (found) return found;
+            }
+          }
+          return null;
+        },
+      },
+      inventoryTransaction: { findMany: async () => [] },
+      inventoryReservation: {
+        findMany: async () => [],
+        create: async ({ data }: any) => {
+          const row = { id: `RES-${createdReservations.length + 1}`, ...data };
+          createdReservations.push(row);
+          return row;
+        },
+      },
+      stockBalance: {
+        findMany: async ({ where }: any) => balances.filter(b => b.partId === where.partId && b.quantityAvailable > 0),
+        updateMany: async ({ where, data }: any) => {
+          const sb = balances.find(b => b.id === where.id);
+          if (!sb) return { count: 0 };
+          sb.quantityReserved += data.quantityReserved.increment;
+          sb.quantityAvailable -= data.quantityAvailable.decrement;
+          sb.weightKgReserved += data.weightKgReserved.increment;
+          sb.weightKgAvailable -= data.weightKgAvailable.decrement;
+          sb.version += 1;
+          return { count: 1 };
+        },
+      },
+      auditLog: { create: async () => ({}) },
+    };
+
+    const mockPrisma = { $transaction: async <T>(fn: (tx: any) => Promise<T>) => fn(mockTx) };
+    const bom: AdvancedBomDefinition = {
+      id: 'BOM-RES-1',
+      assemblyPartId: 'PRT-FG-1',
+      assemblyPartCode: 'FG-BRK-01',
+      assemblyPartName: 'براکت نهایی',
+      carModel: 'تارا',
+      version: 'V1',
+      isActive: true,
+      effectiveDate: '1405/02/01',
+      totalNetWeightKg: 1.306,
+      totalGrossWeightKg: 1.606,
+      yieldEfficiencyPercent: 81.3,
+      components: [
+        {
+          id: 'C-NUT',
+          bomId: 'BOM-RES-1',
+          componentPartId: 'PRT-NUT-M6',
+          componentPartCode: 'FST-NUT-M6',
+          componentPartName: 'مهره M6',
+          componentType: 'FASTENER_HARDWARE',
+          unit: 'PCS',
+          quantityPerAssembly: 15,
+          grossWeightKg: 0.09,
+          netWeightKg: 0.09,
+          scrapAllowancePercent: 0,
+          subMoRequired: false,
+        },
+        {
+          id: 'C-BOLT',
+          bomId: 'BOM-RES-1',
+          componentPartId: 'PRT-BOLT-M6',
+          componentPartCode: 'FST-BOLT-M6',
+          componentPartName: 'پیچ M6',
+          componentType: 'FASTENER_HARDWARE',
+          unit: 'PCS',
+          quantityPerAssembly: 2,
+          grossWeightKg: 0.016,
+          netWeightKg: 0.016,
+          scrapAllowancePercent: 0,
+          subMoRequired: false,
+        },
+        {
+          id: 'C-SHEET',
+          bomId: 'BOM-RES-1',
+          componentPartId: 'PRT-RAW-DC01A',
+          componentPartCode: 'RM-DC01A-2.0',
+          componentPartName: 'ورق DC01A',
+          componentType: 'RAW_SHEET',
+          unit: 'KG',
+          quantityPerAssembly: 1,
+          grossWeightKg: 1.5,
+          netWeightKg: 1.2,
+          scrapAllowancePercent: 0,
+          subMoRequired: false,
+        },
+      ],
+    };
+
+    const res = await autoReserveMoMaterialsInDbTransaction(mockPrisma, 'MO-RES-1', {
+      fallbackBoms: [bom],
+      user: { uid: 'USR-1', displayName: 'مدیر' },
+    });
+
+    assert.equal(res.success, true, `Auto-reserve must succeed: ${res.error}`);
+    assert.equal(res.data?.shortages.length, 0, 'Must find RAW_MATERIALS warehouse balances with 0 shortages');
+    const nutRes = createdReservations.find(r => r.partId === 'PRT-NUT-M6');
+    const boltRes = createdReservations.find(r => r.partId === 'PRT-BOLT-M6');
+    const sheetRes = createdReservations.find(r => r.partId === 'PRT-RAW-DC01A');
+    assert.ok(nutRes && boltRes && sheetRes, 'Must reserve fasteners AND sheet metal');
+    assert.equal(nutRes.quantity, 15000);
+    assert.equal(nutRes.weightKg, 90);
+    assert.equal(boltRes.quantity, 2000);
+    assert.equal(boltRes.weightKg, 16);
+    assert.equal(sheetRes.quantity, 1500);
+    assert.equal(sheetRes.weightKg, 1500);
+  });
+
+  await runCase('PG-READMODEL', 'A6 (Blocker D): reversalDisposition is fingerprinted, conflicts on mismatch (409), survives reload, and PRODUCTION_REPORT maps to MANUFACTURING_ORDER without NULL', async () => {
+    const revBase: InventoryDocument = {
+      id: 'REV-1',
+      documentNumber: 'REV-DOC-100',
+      documentType: 'REVERSAL',
+      documentDate: '2026-05-10',
+      documentStatus: 'DRAFT',
+      postingStatus: 'UNPOSTED',
+      warehouseId: 'WH-FINISHED',
+      warehouseName: 'انبار محصول نهایی',
+      ownership: 'COMPANY_OWNED',
+      reversalOfDocumentId: 'DOC-ORIG-1',
+      reversalOfDocumentNumber: 'DOC-100',
+      reversalDisposition: 'PHYSICAL_REVERSAL',
+      adjustmentReason: 'ابطال آزمایشی',
+      lines: [],
+      totalQuantity: -100,
+      totalWeightKg: -100,
+      createdByUid: 'USR-1',
+      createdByName: 'مدیر',
+      createdAt: '2026-05-10T08:00:00Z',
+      updatedAt: '2026-05-10T08:00:00Z',
+    };
+
+    const fpPhysical = buildDocumentRequestFingerprint({ ...revBase, reversalDisposition: 'PHYSICAL_REVERSAL' });
+    const fpPending = buildDocumentRequestFingerprint({ ...revBase, reversalDisposition: 'PENDING_RERECEIPT' });
+    const fpScrap = buildDocumentRequestFingerprint({ ...revBase, reversalDisposition: 'REJECTED_OR_SCRAP' });
+    assert.notEqual(fpPhysical, fpPending, 'Fingerprint must differ between PHYSICAL_REVERSAL and PENDING_RERECEIPT');
+    assert.notEqual(fpPhysical, fpScrap, 'Fingerprint must differ between PHYSICAL_REVERSAL and REJECTED_OR_SCRAP');
+    assert.notEqual(fpPending, fpScrap, 'Fingerprint must differ between PENDING_RERECEIPT and REJECTED_OR_SCRAP');
+
+    // Verify postInventoryDocumentInTransaction returns 409 IDEMPOTENCY_PAYLOAD_MISMATCH on disposition conflict
+    const storedRevDoc = {
+      id: 'DB-REV-1',
+      documentNumber: 'REV-DOC-100',
+      postingStatus: 'POSTED',
+      idempotencyKey: 'IDEMP-REV-1',
+      requestFingerprint: fpPhysical,
+      postedAt: new Date('2026-05-10T09:00:00Z'),
+      lines: [],
+      transactions: [],
+    };
+    const storedAuditLog = {
+      entityName: 'InventoryDocument',
+      entityId: 'DB-REV-1',
+      action: 'DOCUMENT_REVERSE',
+      timestamp: new Date('2026-05-10T09:00:00Z'),
+      newValues: {
+        postedDocument: { ...revBase, id: 'DB-REV-1', postingStatus: 'POSTED', reversalDisposition: 'PHYSICAL_REVERSAL' },
+      },
+    };
+    const conflictTx: any = {
+      inventoryDocument: {
+        findUnique: async ({ where }: any) => (where.idempotencyKey === 'IDEMP-REV-1' ? storedRevDoc : null),
+      },
+      auditLog: {
+        findFirst: async () => storedAuditLog,
+      },
+    };
+    const conflictPrisma = { $transaction: async <T>(fn: (tx: any) => Promise<T>) => fn(conflictTx) };
+
+    const mismatchRes = await postInventoryDocumentInTransaction(
+      { ...revBase, reversalDisposition: 'PENDING_RERECEIPT' },
+      { uid: 'USR-1', displayName: 'مدیر' },
+      { prismaClient: conflictPrisma, idempotencyKey: 'IDEMP-REV-1' }
+    );
+    assert.equal(mismatchRes.success, false, 'Different reversalDisposition with same idempotencyKey MUST fail');
+    assert.equal(mismatchRes.statusCode, 409);
+    assert.equal(mismatchRes.errorCode, 'IDEMPOTENCY_PAYLOAD_MISMATCH');
+
+    const replayRes = await postInventoryDocumentInTransaction(
+      { ...revBase, reversalDisposition: 'PHYSICAL_REVERSAL' },
+      { uid: 'USR-1', displayName: 'مدیر' },
+      { prismaClient: conflictPrisma, idempotencyKey: 'IDEMP-REV-1' }
+    );
+    assert.equal(replayRes.success, true, 'Identical reversalDisposition with same idempotencyKey MUST replay');
+    assert.equal(replayRes.idempotentReplay, true);
+    assert.equal(replayRes.postedDocument?.reversalDisposition, 'PHYSICAL_REVERSAL');
+
+    // Verify PRODUCTION_REPORT mapping onto existing Prisma DocReferenceType enum (never NULL, never invented enum)
+    assert.equal(mapToPrismaDocReferenceType('PRODUCTION_REPORT'), 'MANUFACTURING_ORDER');
+    assert.equal(mapToPrismaDocReferenceType('CUSTOMER_RETURN'), 'CUSTOMER_ORDER');
+    assert.equal(mapToPrismaDocReferenceType('MANUFACTURING_ORDER'), 'MANUFACTURING_ORDER');
+    assert.equal(mapToPrismaDocReferenceType('UNKNOWN_FOO'), undefined);
+
+    // Verify fresh-client reload via queryInventoryDocumentsFromDb restores both reversalDisposition and PRODUCTION_REPORT
+    const reloadPrisma: any = {
+      inventoryDocument: {
+        findMany: async () => [
+          {
+            id: 'DB-PROD-REC-1',
+            documentNumber: 'REC-PROD-1',
+            documentType: 'RECEIPT',
+            documentStatus: 'CONFIRMED',
+            postingStatus: 'POSTED',
+            referenceType: 'MANUFACTURING_ORDER',
+            referenceNumber: 'MO-100',
+            warehouseId: 'WH-FIN',
+            warehouse: { code: 'WH-FINISHED', name: 'انبار محصول نهایی' },
+            documentDate: new Date('2026-05-10T08:00:00Z'),
+            createdAt: new Date('2026-05-10T08:00:00Z'),
+            updatedAt: new Date('2026-05-10T08:00:00Z'),
+            lines: [],
+            transactions: [],
+          },
+          {
+            id: 'DB-REV-1',
+            documentNumber: 'REV-DOC-100',
+            documentType: 'COUNT_ADJUSTMENT',
+            documentStatus: 'CONFIRMED',
+            postingStatus: 'POSTED',
+            reversalOfId: 'DOC-ORIG-1',
+            warehouseId: 'WH-FIN',
+            warehouse: { code: 'WH-FINISHED', name: 'انبار محصول نهایی' },
+            documentDate: new Date('2026-05-10T09:00:00Z'),
+            createdAt: new Date('2026-05-10T09:00:00Z'),
+            updatedAt: new Date('2026-05-10T09:00:00Z'),
+            lines: [],
+            transactions: [],
+          },
+        ],
+      },
+      auditLog: {
+        findMany: async () => [
+          storedAuditLog,
+          {
+            entityName: 'InventoryDocument',
+            entityId: 'DB-PROD-REC-1',
+            action: 'DOCUMENT_POST',
+            timestamp: new Date('2026-05-10T08:00:00Z'),
+            newValues: {
+              postedDocument: { referenceType: 'PRODUCTION_REPORT', documentType: 'RECEIPT_FINISHED_GOODS' },
+            },
+          },
+        ],
+      },
+    };
+    const reloaded = await queryInventoryDocumentsFromDb(reloadPrisma, (dbDoc, auditDoc) => ({
+      ...revBase,
+      id: dbDoc.id,
+      documentNumber: dbDoc.documentNumber,
+      referenceType: auditDoc?.referenceType || dbDoc.referenceType,
+      reversalDisposition: auditDoc?.reversalDisposition,
+      reversalOfDocumentId: dbDoc.reversalOfId || undefined,
+    }));
+    const prodRec = reloaded.find(d => d.id === 'DB-PROD-REC-1');
+    const revRec = reloaded.find(d => d.id === 'DB-REV-1');
+    assert.equal(prodRec?.referenceType, 'PRODUCTION_REPORT', 'Reload restores exact PRODUCTION_REPORT from audit_logs');
+    assert.equal(revRec?.reversalDisposition, 'PHYSICAL_REVERSAL', 'Reload restores reversalDisposition from audit_logs');
   });
 
   // =========================================================================
