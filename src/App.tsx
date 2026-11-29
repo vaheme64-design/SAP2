@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { FioriAppShell } from './components/fiori/shell';
+import { FioriErrorBoundary } from './components/fiori/ui';
 import { TabKey, SubModuleNavParams, MachineSubTabKey } from './components/Sidebar';
 import { FioriLaunchpadView } from './components/fiori/FioriLaunchpadView';
 import { TransactionsVouchersView } from './components/TransactionsVouchersView';
@@ -168,6 +169,7 @@ function AppContent() {
   const [halls, setHalls] = useState<FactoryHall[]>([]);
   const [plans, setPlans] = useState<ProductionPlan[]>([]);
   const [coils, setCoils] = useState<SapcoCoilReceipt[]>([]);
+  const [coilsFetchError, setCoilsFetchError] = useState<string | null>(null);
   const [summary, setSummary] = useState<any>(null);
 
   // Active real factory user & customizable access level (persisted in localStorage, no password required)
@@ -231,7 +233,17 @@ function AppContent() {
         fetch('/api/operators').then(r => r.json()).catch(() => ({ success: false })),
         fetch('/api/halls').then(r => r.json()).catch(() => ({ success: false })),
         fetch('/api/planning').then(r => r.json()).catch(() => ({ success: false })),
-        fetch('/api/sapco/coils').then(r => r.json()).catch(() => ({ success: false })),
+        fetch('/api/sapco/coils')
+          .then(async r => {
+            if (!r.ok) {
+              return { success: false, error: `خطای سرور در دریافت کلاف‌های ساپکو (HTTP ${r.status})` };
+            }
+            return r.json();
+          })
+          .catch(() => ({
+            success: false,
+            error: 'ارتباط با سرور برای دریافت فهرست کلاف‌های ساپکو برقرار نشد.',
+          })),
       ]);
 
       const uniqueById = <T extends { id?: string }>(items: T[]): T[] => {
@@ -251,7 +263,10 @@ function AppContent() {
       const cleanOps = opsRes.success ? uniqueById<Operator>(opsRes.data) : undefined;
       const cleanHalls = hallsRes.success ? uniqueById<FactoryHall>(hallsRes.data) : undefined;
       const cleanPlans = plansRes.success ? uniqueById<ProductionPlan>(plansRes.data) : undefined;
-      const cleanCoils = coilsRes.success ? uniqueById<SapcoCoilReceipt>(coilsRes.data) : undefined;
+      const cleanCoils =
+        coilsRes.success && Array.isArray(coilsRes.data)
+          ? uniqueById<SapcoCoilReceipt>(coilsRes.data)
+          : undefined;
 
       if (sumRes.success) setSummary(sumRes.data);
       if (txRes.success) setTransactions(uniqueById(txRes.data));
@@ -262,7 +277,14 @@ function AppContent() {
       if (cleanOps) setOperators(cleanOps);
       if (cleanHalls) setHalls(cleanHalls);
       if (cleanPlans) setPlans(cleanPlans);
-      if (cleanCoils) setCoils(cleanCoils);
+      if (cleanCoils) {
+        setCoils(cleanCoils);
+        setCoilsFetchError(null);
+      } else {
+        setCoilsFetchError(
+          coilsRes?.error || 'دریافت فهرست کلاف‌های ساپکو از سرور ناموفق بود.'
+        );
+      }
 
       try {
         localStorage.setItem(
@@ -1159,280 +1181,370 @@ function AppContent() {
 
       {/* 1. SAP Fiori Launchpad Home */}
       {activeTab === 'dashboard' && (
-        <FioriLaunchpadView
-          currentUser={currentUser}
-          summary={summary}
-          recentTransactions={transactions}
-          machines={machines}
-          parts={parts}
-          routings={routings}
-          dies={dies}
-          halls={halls}
-          coils={coils}
-          reorderAlertsCount={reorderAlertsCount}
-          criticalAlertsCount={criticalAlertsCount}
-          onNavigateToTab={handleDeepNavigate}
-          onNavigateSubModule={handleSubModuleNavigate}
-          onOpenNewVoucher={handleOpenVoucherWithType}
-          onSubmitVoucher={handleSubmitVoucher}
-          initialOrderId={router.route.moId}
-          initialDrawerTab={router.route.drawerTab}
-          onOrderDrawerChange={(orderId, tab) => {
-            if (orderId) {
-              router.openMoDrawer(orderId, tab);
-            } else {
-              router.closeMoDrawer();
-            }
-          }}
-        />
+        <FioriErrorBoundary
+          scope="module"
+          moduleName="داشبورد و لانچ‌پد عملیات"
+          resetKey="dashboard"
+          onRetry={loadAllData}
+          onGoHome={() => handleDeepNavigate('dashboard')}
+        >
+          <FioriLaunchpadView
+            currentUser={currentUser}
+            summary={summary}
+            recentTransactions={transactions}
+            machines={machines}
+            parts={parts}
+            routings={routings}
+            dies={dies}
+            halls={halls}
+            coils={coils}
+            reorderAlertsCount={reorderAlertsCount}
+            criticalAlertsCount={criticalAlertsCount}
+            onNavigateToTab={handleDeepNavigate}
+            onNavigateSubModule={handleSubModuleNavigate}
+            onOpenNewVoucher={handleOpenVoucherWithType}
+            onSubmitVoucher={handleSubmitVoucher}
+            initialOrderId={router.route.moId}
+            initialDrawerTab={router.route.drawerTab}
+            onOrderDrawerChange={(orderId, tab) => {
+              if (orderId) {
+                router.openMoDrawer(orderId, tab);
+              } else {
+                router.closeMoDrawer();
+              }
+            }}
+          />
+        </FioriErrorBoundary>
       )}
 
       {/* 2. Master Data Hub (Supports both Image 1 Card Hub & Image 2 Tabbed Workbench) */}
       {activeTab === 'master_data' && (
-        <MasterDataHubView
-          layoutTemplate={layoutTemplate}
-          colorTheme={colorTheme}
-          initialSection={activeMasterSubSection}
-          onSectionChange={sec => {
-            setActiveMasterSubSection(sec);
-            router.navigate({ tab: 'master_data', masterSubSection: sec });
-          }}
-          parts={parts}
-          routings={routings}
-          machines={machines}
-          dies={dies}
-          operators={operators}
-          halls={halls}
-          coils={coils}
-          onSavePart={handleSavePart}
-          onSaveRouting={handleSaveRouting}
-          onDeleteRouting={handleDeleteRouting}
-          onSaveMachine={handleSaveMachine}
-          onSaveDie={handleSaveDie}
-          onDeleteDie={handleDeleteDie}
-          onSaveOperator={handleSaveOperator}
-          onSaveHall={handleSaveHall}
-          onDirectProduce={partId => {
-            handleOpenVoucherWithType('PRODUCTION_OUTPUT', partId);
-          }}
-          onRefresh={loadAllData}
-          onNavigateToInventoryCoils={() => handleDeepNavigate('inventory', 'COILS')}
-          onNavigateToPlanning={() => handleDeepNavigate('planning', 'mrp')}
-        />
+        <FioriErrorBoundary
+          scope="module"
+          moduleName="اطلاعات پایه و درخت محصول (Master Data)"
+          resetKey={`master_data:${activeMasterSubSection}`}
+          onRetry={loadAllData}
+          onGoHome={() => handleDeepNavigate('dashboard')}
+        >
+          <MasterDataHubView
+            layoutTemplate={layoutTemplate}
+            colorTheme={colorTheme}
+            initialSection={activeMasterSubSection}
+            onSectionChange={sec => {
+              setActiveMasterSubSection(sec);
+              router.navigate({ tab: 'master_data', masterSubSection: sec });
+            }}
+            parts={parts}
+            routings={routings}
+            machines={machines}
+            dies={dies}
+            operators={operators}
+            halls={halls}
+            coils={coils}
+            onSavePart={handleSavePart}
+            onSaveRouting={handleSaveRouting}
+            onDeleteRouting={handleDeleteRouting}
+            onSaveMachine={handleSaveMachine}
+            onSaveDie={handleSaveDie}
+            onDeleteDie={handleDeleteDie}
+            onSaveOperator={handleSaveOperator}
+            onSaveHall={handleSaveHall}
+            onDirectProduce={partId => {
+              handleOpenVoucherWithType('PRODUCTION_OUTPUT', partId);
+            }}
+            onRefresh={loadAllData}
+            onNavigateToInventoryCoils={() => handleDeepNavigate('inventory', 'COILS')}
+            onNavigateToPlanning={() => handleDeepNavigate('planning', 'mrp')}
+          />
+        </FioriErrorBoundary>
       )}
 
       {/* 2.5 Sales & Contracts Module (Contract -> MRP -> MO Chain) */}
       {activeTab === 'contracts' && (
-        <SalesContractsModuleView
-          parts={parts}
-          currentUser={currentUser}
-          initialSubTab={router.route.contractsSubTab || 'CONTRACTS_QUOTAS'}
-          onNavigateToPlanning={() => handleSubModuleNavigate('planning', { planningSubTab: 'mrp' })}
-          onNavigateToInventoryLedger={contractCode => router.traceDocument(contractCode, 'INVENTORY_LEDGER')}
-          onNavigateToTab={handleDeepNavigate}
-          onNavigateSubModule={handleSubModuleNavigate}
-          onGlobalRefresh={loadAllData}
-        />
+        <FioriErrorBoundary
+          scope="module"
+          moduleName="قراردادها و فروش (SD)"
+          resetKey={`contracts:${router.route.contractsSubTab ?? 'quotas'}`}
+          onRetry={loadAllData}
+          onGoHome={() => handleDeepNavigate('dashboard')}
+        >
+          <SalesContractsModuleView
+            parts={parts}
+            currentUser={currentUser}
+            initialSubTab={router.route.contractsSubTab || 'CONTRACTS_QUOTAS'}
+            onNavigateToPlanning={() => handleSubModuleNavigate('planning', { planningSubTab: 'mrp' })}
+            onNavigateToInventoryLedger={contractCode => router.traceDocument(contractCode, 'INVENTORY_LEDGER')}
+            onNavigateToTab={handleDeepNavigate}
+            onNavigateSubModule={handleSubModuleNavigate}
+            onGlobalRefresh={loadAllData}
+          />
+        </FioriErrorBoundary>
       )}
 
       {/* 3. Inventory Management Module */}
       {activeTab === 'inventory' && (
-        <InventoryModuleView
-          parts={parts}
-          stageBalances={summary?.stageBalances || []}
-          currentUser={{
-            uid: currentUser.uid,
-            displayName: currentUser.displayName,
-            role: currentUser.role,
-          }}
-          initialSubTab={activeInventorySubTab}
-          initialSearchQuery={router.route.docQuery || undefined}
-          initialActionModal={pendingInventoryModal}
-          initialReceiptDraft={aiReceiptDraft}
-          initialIssueDraft={aiIssueDraft}
-          onClearInitialAction={() => {
-            setPendingInventoryModal(null);
-            setAiReceiptDraft(null);
-            setAiIssueDraft(null);
-          }}
-          onGlobalRefresh={loadAllData}
-          onNavigateToPlanning={() => handleDeepNavigate('planning', 'mrp')}
-          onSubTabChange={subTab => {
-            setActiveInventorySubTab(subTab);
-            router.navigate({ inventorySubTab: subTab, docQuery: null });
-          }}
-        />
+        <FioriErrorBoundary
+          scope="module"
+          moduleName="مدیریت انبار و کنترل کیفیت (MM/QM)"
+          resetKey={`inventory:${activeInventorySubTab}`}
+          onRetry={loadAllData}
+          onGoHome={() => handleDeepNavigate('dashboard')}
+        >
+          <InventoryModuleView
+            parts={parts}
+            stageBalances={summary?.stageBalances || []}
+            currentUser={{
+              uid: currentUser.uid,
+              displayName: currentUser.displayName,
+              role: currentUser.role,
+            }}
+            initialSubTab={activeInventorySubTab}
+            initialSearchQuery={router.route.docQuery || undefined}
+            initialActionModal={pendingInventoryModal}
+            initialReceiptDraft={aiReceiptDraft}
+            initialIssueDraft={aiIssueDraft}
+            onClearInitialAction={() => {
+              setPendingInventoryModal(null);
+              setAiReceiptDraft(null);
+              setAiIssueDraft(null);
+            }}
+            onGlobalRefresh={loadAllData}
+            onNavigateToPlanning={() => handleDeepNavigate('planning', 'mrp')}
+            onSubTabChange={subTab => {
+              setActiveInventorySubTab(subTab);
+              router.navigate({ inventorySubTab: subTab, docQuery: null });
+            }}
+          />
+        </FioriErrorBoundary>
       )}
 
           {/* 4. Production */}
           {activeTab === 'production' && (
-            <div className="space-y-3">
-              {productionViewMode === 'VOUCHERS' && (
-                <div className="sap-card px-2 flex items-center justify-between">
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProductionViewMode('ERP_WORKBENCH');
-                        router.navigate({ tab: 'production', productionViewMode: 'ERP_WORKBENCH' });
-                      }}
-                      className="sap-icon-tab"
-                    >
-                      میز کار و برنامه تولید (PP)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProductionViewMode('VOUCHERS');
-                        router.navigate({ tab: 'production', productionViewMode: 'VOUCHERS' });
-                      }}
-                      className="sap-icon-tab sap-icon-tab-active"
-                    >
-                      ثبت قبض تکی کارگاه (MIGO)
-                    </button>
+            <FioriErrorBoundary
+              scope="module"
+              moduleName="تولید و دستورات ساخت (PP)"
+              resetKey={`production:${productionViewMode}:${activeProductionModuleTab}`}
+              onRetry={loadAllData}
+              onGoHome={() => handleDeepNavigate('dashboard')}
+            >
+              <div className="space-y-3">
+                {productionViewMode === 'VOUCHERS' && (
+                  <div className="sap-card px-2 flex items-center justify-between">
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProductionViewMode('ERP_WORKBENCH');
+                          router.navigate({ tab: 'production', productionViewMode: 'ERP_WORKBENCH' });
+                        }}
+                        className="sap-icon-tab"
+                      >
+                        میز کار و برنامه تولید (PP)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProductionViewMode('VOUCHERS');
+                          router.navigate({ tab: 'production', productionViewMode: 'VOUCHERS' });
+                        }}
+                        className="sap-icon-tab sap-icon-tab-active"
+                      >
+                        ثبت قبض تکی کارگاه (MIGO)
+                      </button>
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
 
-              {productionViewMode === 'ERP_WORKBENCH' ? (
-                <ErpProductionWorkbenchView
-                  parts={parts}
-                  routings={routings}
-                  machines={machines}
-                  initialModuleTab={activeProductionModuleTab}
-                  onModuleTabChange={tab => {
-                    setActiveProductionModuleTab(tab);
-                    router.navigate({ productionModuleTab: tab });
-                  }}
-                  onOpenVouchers={() => {
-                    setProductionViewMode('VOUCHERS');
-                    router.navigate({ tab: 'production', productionViewMode: 'VOUCHERS' });
-                  }}
-                  initialMoId={router.route.moId}
-                  onMoSelect={moId => {
-                    if (moId) {
-                      router.openMoDrawer(moId);
-                    } else {
-                      router.closeMoDrawer();
-                    }
-                  }}
-                  onRefreshData={loadAllData}
-                />
-              ) : (
-                <TransactionsVouchersView
-                  parts={parts}
-                  machines={machines}
-                  dies={dies}
-                  operators={operators}
-                  stageBalances={summary?.stageBalances || []}
-                  initialVoucherType={initialVoucherType}
-                  initialPartId={initialPartId}
-                  initialStageId={initialStageId}
-                  onSubmitVoucher={handleSubmitVoucher}
-                  onTrackVoucher={docQuery => router.traceDocument(docQuery || '', 'INVENTORY_LEDGER')}
-                />
-              )}
-            </div>
+                {productionViewMode === 'ERP_WORKBENCH' ? (
+                  <ErpProductionWorkbenchView
+                    parts={parts}
+                    routings={routings}
+                    machines={machines}
+                    initialModuleTab={activeProductionModuleTab}
+                    onModuleTabChange={tab => {
+                      setActiveProductionModuleTab(tab);
+                      router.navigate({ productionModuleTab: tab });
+                    }}
+                    onOpenVouchers={() => {
+                      setProductionViewMode('VOUCHERS');
+                      router.navigate({ tab: 'production', productionViewMode: 'VOUCHERS' });
+                    }}
+                    initialMoId={router.route.moId}
+                    onMoSelect={moId => {
+                      if (moId) {
+                        router.openMoDrawer(moId);
+                      } else {
+                        router.closeMoDrawer();
+                      }
+                    }}
+                    onRefreshData={loadAllData}
+                  />
+                ) : (
+                  <TransactionsVouchersView
+                    parts={parts}
+                    machines={machines}
+                    dies={dies}
+                    operators={operators}
+                    stageBalances={summary?.stageBalances || []}
+                    initialVoucherType={initialVoucherType}
+                    initialPartId={initialPartId}
+                    initialStageId={initialStageId}
+                    onSubmitVoucher={handleSubmitVoucher}
+                    onTrackVoucher={docQuery => router.traceDocument(docQuery || '', 'INVENTORY_LEDGER')}
+                  />
+                )}
+              </div>
+            </FioriErrorBoundary>
           )}
 
           {/* 5. Production Execution & WIP Module */}
           {activeTab === 'wip' && (
-            <ProductionWipModuleView
-              parts={parts}
-              machines={machines}
-              operators={operators}
-              halls={halls}
-              stageBalances={summary?.stageBalances || []}
-              initialView={router.route.wipSubTab}
-              initialTraceQuery={router.route.docQuery || undefined}
-              onViewChange={subView => router.navigate({ tab: 'wip', wipSubTab: subView })}
-              onGlobalRefresh={loadAllData}
-            />
+            <FioriErrorBoundary
+              scope="module"
+              moduleName="جریان ساخت و کار در جریان (WIP)"
+              resetKey={`wip:${router.route.wipSubTab ?? 'unified'}`}
+              onRetry={loadAllData}
+              onGoHome={() => handleDeepNavigate('dashboard')}
+            >
+              <ProductionWipModuleView
+                parts={parts}
+                machines={machines}
+                operators={operators}
+                halls={halls}
+                stageBalances={summary?.stageBalances || []}
+                initialView={router.route.wipSubTab}
+                initialTraceQuery={router.route.docQuery || undefined}
+                onViewChange={subView => router.navigate({ tab: 'wip', wipSubTab: subView })}
+                onGlobalRefresh={loadAllData}
+              />
+            </FioriErrorBoundary>
           )}
 
           {/* 6. Production Planning Engine */}
           {activeTab === 'planning' && (
-            <ProductionPlanningModuleView
-              parts={parts}
-              routings={routings}
-              machines={machines}
-              dies={dies}
-              initialSubTab={activePlanningSubTab}
-              onSubTabChange={subTab => {
-                setActivePlanningSubTab(subTab);
-                router.navigate({ planningSubTab: subTab });
-              }}
-              onGlobalRefresh={loadAllData}
-            />
+            <FioriErrorBoundary
+              scope="module"
+              moduleName="برنامه‌ریزی تولید و نیازسنجی (MPS / MRP)"
+              resetKey={`planning:${activePlanningSubTab}`}
+              onRetry={loadAllData}
+              onGoHome={() => handleDeepNavigate('dashboard')}
+            >
+              <ProductionPlanningModuleView
+                parts={parts}
+                routings={routings}
+                machines={machines}
+                dies={dies}
+                initialSubTab={activePlanningSubTab}
+                onSubTabChange={subTab => {
+                  setActivePlanningSubTab(subTab);
+                  router.navigate({ planningSubTab: subTab });
+                }}
+                onGlobalRefresh={loadAllData}
+              />
+            </FioriErrorBoundary>
           )}
 
           {/* 7. Machines and Capacity */}
           {activeTab === 'machines' && (
-            <MachinesView
-              machines={machines}
-              dies={dies}
-              operators={operators}
-              halls={halls}
-              parts={parts}
-              initialSubTab={activeMachineSubTab}
-              onSubTabChange={subTab => {
-                setActiveMachineSubTab(subTab);
-                router.navigate({ machineSubTab: subTab });
-              }}
-              onSaveMachine={handleSaveMachine}
-              onSaveDie={handleSaveDie}
-              onDeleteDie={handleDeleteDie}
-              onSaveOperator={handleSaveOperator}
-              onDeleteOperator={handleDeleteOperator}
-              onSaveHall={handleSaveHall}
-            />
+            <FioriErrorBoundary
+              scope="module"
+              moduleName="ماشین‌آلات، قالب‌ها و نت (PM)"
+              resetKey={`machines:${activeMachineSubTab}`}
+              onRetry={loadAllData}
+              onGoHome={() => handleDeepNavigate('dashboard')}
+            >
+              <MachinesView
+                machines={machines}
+                dies={dies}
+                operators={operators}
+                halls={halls}
+                parts={parts}
+                initialSubTab={activeMachineSubTab}
+                onSubTabChange={subTab => {
+                  setActiveMachineSubTab(subTab);
+                  router.navigate({ machineSubTab: subTab });
+                }}
+                onSaveMachine={handleSaveMachine}
+                onSaveDie={handleSaveDie}
+                onDeleteDie={handleDeleteDie}
+                onSaveOperator={handleSaveOperator}
+                onDeleteOperator={handleDeleteOperator}
+                onSaveHall={handleSaveHall}
+              />
+            </FioriErrorBoundary>
           )}
 
           {/* 8. SAPCO Materials */}
           {activeTab === 'sapco' && (
-            <SapcoMaterialsView
-              coils={coils}
-              parts={parts}
-              onRefresh={loadAllData}
-              loading={loading}
-            />
+            <FioriErrorBoundary
+              scope="module"
+              moduleName="کلاف‌ها و مواد امانی ساپکو"
+              resetKey="sapco"
+              onRetry={loadAllData}
+              onGoHome={() => handleDeepNavigate('dashboard')}
+            >
+              <SapcoMaterialsView
+                coils={coils}
+                parts={parts}
+                onRefresh={loadAllData}
+                loading={loading}
+                coilsError={coilsFetchError}
+                initialSearchQuery={router.route.docQuery || undefined}
+              />
+            </FioriErrorBoundary>
           )}
 
           {/* 9. Management Reporting & Control Module */}
           {activeTab === 'reports' && (
-            <ManagementReportsModuleView
-              parts={parts}
-              machines={machines}
-              initialReportType={activeReportSubTab as any}
-              onReportTypeChange={rep => {
-                setActiveReportSubTab(rep);
-                router.navigate({ reportSubTab: rep });
-              }}
-            />
+            <FioriErrorBoundary
+              scope="module"
+              moduleName="گزارش‌های مدیریتی و OEE"
+              resetKey={`reports:${activeReportSubTab}`}
+              onRetry={loadAllData}
+              onGoHome={() => handleDeepNavigate('dashboard')}
+            >
+              <ManagementReportsModuleView
+                parts={parts}
+                machines={machines}
+                initialReportType={activeReportSubTab as any}
+                onReportTypeChange={rep => {
+                  setActiveReportSubTab(rep);
+                  router.navigate({ reportSubTab: rep });
+                }}
+              />
+            </FioriErrorBoundary>
           )}
 
           {/* 10. Users and Settings */}
           {activeTab === 'settings' && (
-            <UserManagementView
-              currentUser={currentUser}
-              onRoleChange={handleRoleChange}
-              onSelectUser={handleSelectUser}
-              firebaseUser={firebaseUser}
-              initialSubTab={activeSettingsSubTab}
-              onSubTabChange={sub => {
-                setActiveSettingsSubTab(sub);
-                router.navigate({ settingsSubTab: sub });
-              }}
-              cloudSyncCheck={cloudSyncCheck}
-              autoCheckCloudUpdates={autoCheckCloudUpdates}
-              cloudCheckIntervalSec={cloudCheckIntervalSec}
-              cloudSyncBusy={cloudSyncBusy}
-              onToggleAutoCloudCheck={handleToggleAutoCloudCheck}
-              onCheckCloudUpdates={handleCheckCloudUpdates}
-              onCloudPush={handleCloudPush}
-              onCloudPull={handleCloudPull}
-              onRefreshData={loadAllData}
-            />
+            <FioriErrorBoundary
+              scope="module"
+              moduleName="کاربران، دسترسی‌ها و تنظیمات سیستم"
+              resetKey={`settings:${activeSettingsSubTab}`}
+              onRetry={loadAllData}
+              onGoHome={() => handleDeepNavigate('dashboard')}
+            >
+              <UserManagementView
+                currentUser={currentUser}
+                onRoleChange={handleRoleChange}
+                onSelectUser={handleSelectUser}
+                firebaseUser={firebaseUser}
+                initialSubTab={activeSettingsSubTab}
+                onSubTabChange={sub => {
+                  setActiveSettingsSubTab(sub);
+                  router.navigate({ settingsSubTab: sub });
+                }}
+                cloudSyncCheck={cloudSyncCheck}
+                autoCheckCloudUpdates={autoCheckCloudUpdates}
+                cloudCheckIntervalSec={cloudCheckIntervalSec}
+                cloudSyncBusy={cloudSyncBusy}
+                onToggleAutoCloudCheck={handleToggleAutoCloudCheck}
+                onCheckCloudUpdates={handleCheckCloudUpdates}
+                onCloudPush={handleCloudPush}
+                onCloudPull={handleCloudPull}
+                onRefreshData={loadAllData}
+              />
+            </FioriErrorBoundary>
           )}
     </>
   );

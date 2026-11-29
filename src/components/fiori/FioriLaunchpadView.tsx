@@ -31,6 +31,7 @@ import { InventorySubTab } from '../inventory/InventoryModuleView';
 import { DashboardView } from '../DashboardView';
 import { FioriDocumentFlowPanel } from './FioriDocumentFlowPanel';
 import { DashboardMoWipWidget } from './DashboardMoWipWidget';
+import { FioriErrorBoundary } from './ui';
 import { toPersianDigits } from '../../utils/formatters';
 
 interface FioriLaunchpadViewProps {
@@ -94,40 +95,83 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
     initialOrderId ? 'OPERATIONS_ANALYTICS' : 'LAUNCHPAD'
   );
   const [liveInvMetrics, setLiveInvMetrics] = useState<InventoryDashboardMetrics | null>(null);
+  const [invMetricsState, setInvMetricsState] = useState<'loading' | 'loaded' | 'error'>('loading');
   const [liveWipStats, setLiveWipStats] = useState<{
     activeMosCount: number;
     totalWipQty: number;
     openOrdersCount: number;
-  }>({
-    activeMosCount: 0,
-    totalWipQty: 0,
-    openOrdersCount: 0,
-  });
-  const [mrpShortagesCount, setMrpShortagesCount] = useState<number>(0);
+  } | null>(null);
+  const [wipMetricsState, setWipMetricsState] = useState<'loading' | 'loaded' | 'error'>('loading');
   const [flowQuery, setFlowQuery] = useState<string>('');
 
   useEffect(() => {
     let active = true;
-    Promise.all([
-      fetch('/api/inventory/dashboard-summary').then(r => r.json()).catch(() => null),
-      fetch('/api/wip/dashboard').then(r => r.json()).catch(() => null),
-      fetch('/api/mrp/run').then(r => r.json()).catch(() => null),
-    ]).then(([invRes, wipRes, mrpRes]) => {
-      if (!active) return;
-      if (invRes?.success && invRes.data?.metrics) {
-        setLiveInvMetrics(invRes.data.metrics);
+    setInvMetricsState('loading');
+    setWipMetricsState('loading');
+
+    const fetchInventoryMetrics = async (): Promise<InventoryDashboardMetrics> => {
+      const response = await fetch('/api/inventory/dashboard-metrics');
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
       }
-      if (wipRes?.success && wipRes.data) {
-        setLiveWipStats({
-          activeMosCount: Number(wipRes.data.activeMosCount || wipRes.data.activeOrdersCount || 0),
-          totalWipQty: Number(wipRes.data.totalWipQty || wipRes.data.inProgressQty || 0),
-          openOrdersCount: Number(wipRes.data.openCustomerOrdersCount || 0),
-        });
+      const payload = await response.json();
+      if (!payload?.success || !payload?.data || typeof payload.data !== 'object') {
+        throw new Error(payload?.error || 'Invalid inventory dashboard metrics payload');
       }
-      if (mrpRes?.success && mrpRes.data?.summary) {
-        setMrpShortagesCount(Number(mrpRes.data.summary.hardShortages || 0));
+      return payload.data as InventoryDashboardMetrics;
+    };
+
+    const fetchWipDashboard = async (): Promise<{
+      activeMosCount: number;
+      totalWipQty: number;
+      openOrdersCount: number;
+    }> => {
+      const response = await fetch('/api/wip/dashboard');
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
       }
-    });
+      const payload = await response.json();
+      if (!payload?.success || !payload?.data || typeof payload.data !== 'object') {
+        throw new Error(payload?.error || 'Invalid WIP dashboard metrics payload');
+      }
+      const data = payload.data;
+      return {
+        activeMosCount: Number(
+          data.activeMosCount ?? data.activeMoCount ?? data.activeOrdersCount ?? 0
+        ),
+        totalWipQty: Number(
+          data.totalWipQty ?? data.inProgressQty ?? data.totalInProgressQty ?? 0
+        ),
+        openOrdersCount: Number(data.openCustomerOrdersCount || 0),
+      };
+    };
+
+    fetchInventoryMetrics()
+      .then(metrics => {
+        if (!active) return;
+        setLiveInvMetrics(metrics);
+        setInvMetricsState('loaded');
+      })
+      .catch(err => {
+        if (!active) return;
+        console.error('[FioriLaunchpadView] Failed to load /api/inventory/dashboard-metrics:', err);
+        setLiveInvMetrics(null);
+        setInvMetricsState('error');
+      });
+
+    fetchWipDashboard()
+      .then(wipStats => {
+        if (!active) return;
+        setLiveWipStats(wipStats);
+        setWipMetricsState('loaded');
+      })
+      .catch(err => {
+        if (!active) return;
+        console.error('[FioriLaunchpadView] Failed to load /api/wip/dashboard:', err);
+        setLiveWipStats(null);
+        setWipMetricsState('error');
+      });
+
     return () => {
       active = false;
     };
@@ -136,6 +180,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
   const handleMoSummaryLoaded = useCallback(
     (moSummary: { inProgressCount: number; totalWipQty: number }) => {
       setLiveWipStats(prev => {
+        if (!prev) return prev;
         const nextWip = moSummary.totalWipQty || prev.totalWipQty;
         if (prev.activeMosCount === moSummary.inProgressCount && prev.totalWipQty === nextWip) {
           return prev;
@@ -159,8 +204,136 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       liveInvMetrics?.totalQualityBlockedKg ||
       0
   );
-  const postedDocsCount = liveInvMetrics?.postedDocumentsCount ?? recentTransactions.length;
   const activeMachinesCount = machines.filter(m => m.status === 'ACTIVE').length;
+
+  const rawContractsCount = liveInvMetrics?.activeContractsCount;
+  const verifiedContractsCount =
+    typeof rawContractsCount === 'number' && Number.isFinite(rawContractsCount)
+      ? rawContractsCount
+      : null;
+
+  const rawPostedDocsCount = liveInvMetrics?.postedDocumentsCount;
+  const verifiedPostedDocsCount =
+    typeof rawPostedDocsCount === 'number' && Number.isFinite(rawPostedDocsCount)
+      ? rawPostedDocsCount
+      : null;
+
+  const contractsTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
+    invMetricsState === 'loading'
+      ? {
+          kpiValue: 'در حال بارگذاری...',
+          kpiUnit: '',
+          kpiTone: 'default',
+          footerMeta: 'در حال دریافت آمار...',
+        }
+      : invMetricsState === 'error' || verifiedContractsCount === null
+      ? {
+          kpiValue: 'خطا در دریافت داده',
+          kpiUnit: '',
+          kpiTone: 'critical',
+          footerMeta: 'خطا در دریافت آمار قراردادها',
+        }
+      : verifiedContractsCount === 0
+      ? {
+          kpiValue: toPersianDigits(0),
+          kpiUnit: 'قرارداد',
+          kpiTone: 'default',
+          footerMeta: 'قرارداد فعالی ثبت نشده',
+        }
+      : {
+          kpiValue: toPersianDigits(verifiedContractsCount),
+          kpiUnit: 'قرارداد',
+          kpiTone: 'brand',
+          footerMeta: 'تحویل ۶۰۱ و تعهدات',
+        };
+
+  const kardexTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
+    invMetricsState === 'loading'
+      ? {
+          kpiValue: 'در حال بارگذاری...',
+          kpiUnit: '',
+          kpiTone: 'default',
+          footerMeta: 'در حال دریافت آمار اسناد...',
+        }
+      : invMetricsState === 'error' || verifiedPostedDocsCount === null
+      ? {
+          kpiValue: 'خطا در دریافت داده',
+          kpiUnit: '',
+          kpiTone: 'critical',
+          footerMeta: 'خطا در دریافت اسناد قطعی',
+        }
+      : {
+          kpiValue: toPersianDigits(verifiedPostedDocsCount),
+          kpiUnit: 'سند',
+          kpiTone: verifiedPostedDocsCount > 0 ? 'brand' : 'default',
+          footerMeta: 'ابطال جبرانی و ممیزی',
+        };
+
+  const docFlowTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
+    invMetricsState === 'loading'
+      ? {
+          kpiValue: 'در حال بارگذاری...',
+          kpiUnit: '',
+          kpiTone: 'default',
+          footerMeta: 'در حال دریافت آمار اسناد...',
+        }
+      : invMetricsState === 'error' || verifiedPostedDocsCount === null
+      ? {
+          kpiValue: 'خطا در دریافت داده',
+          kpiUnit: '',
+          kpiTone: 'critical',
+          footerMeta: 'خطا در دریافت زنجیره اسناد',
+        }
+      : {
+          kpiValue: toPersianDigits(verifiedPostedDocsCount),
+          kpiUnit: 'گره',
+          kpiTone: verifiedPostedDocsCount > 0 ? 'positive' : 'default',
+          footerMeta: 'گراف Document Flow',
+        };
+
+  const moListTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
+    wipMetricsState === 'loading'
+      ? {
+          kpiValue: 'در حال بارگذاری...',
+          kpiUnit: '',
+          kpiTone: 'default',
+          footerMeta: 'در حال دریافت دستورات ساخت...',
+        }
+      : wipMetricsState === 'error' || !liveWipStats
+      ? {
+          kpiValue: 'خطا در دریافت داده',
+          kpiUnit: '',
+          kpiTone: 'critical',
+          footerMeta: 'خطا در ارتباط با سرویس تولید',
+        }
+      : {
+          kpiValue: toPersianDigits(liveWipStats.activeMosCount),
+          kpiUnit: 'فعال',
+          kpiTone: liveWipStats.activeMosCount > 0 ? 'brand' : 'default',
+          footerMeta: 'میز کار تولید (PP)',
+        };
+
+  const wipTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
+    wipMetricsState === 'loading'
+      ? {
+          kpiValue: 'در حال بارگذاری...',
+          kpiUnit: '',
+          kpiTone: 'default',
+          footerMeta: 'در حال دریافت موجودی WIP...',
+        }
+      : wipMetricsState === 'error' || !liveWipStats
+      ? {
+          kpiValue: 'خطا در دریافت داده',
+          kpiUnit: '',
+          kpiTone: 'critical',
+          footerMeta: 'خطا در ارتباط با سرویس WIP',
+        }
+      : {
+          kpiValue: toPersianDigits(liveWipStats.totalWipQty.toLocaleString('en-US')),
+          kpiUnit: 'قطعه',
+          kpiTone: liveWipStats.totalWipQty > 0 ? 'brand' : 'default',
+          footerMeta: 'Backflush و ضایعات',
+        };
 
   // Row 1: High-Frequency Daily Core Operations (Production PP, WIP, Inventory MM/QM, MRP)
   const coreOperationalTiles: SmartTileConfig[] = [
@@ -168,10 +341,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       id: 'pp-mo-list',
       title: 'دستورات ساخت (MO)',
       subtitle: 'صدور، رهگیری و OP10',
-      kpiValue: toPersianDigits(liveWipStats.activeMosCount),
-      kpiUnit: 'فعال',
-      kpiTone: 'brand',
-      footerMeta: 'میز کار تولید (PP)',
+      ...moListTileDisplay,
       icon: ClipboardList,
       onClick: () =>
         onNavigateSubModule('production', {
@@ -183,10 +353,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       id: 'pp-wip',
       title: 'جریان ساخت (WIP)',
       subtitle: 'ایستگاه‌ها و انتقال',
-      kpiValue: toPersianDigits(liveWipStats.totalWipQty.toLocaleString('en-US')),
-      kpiUnit: 'قطعه',
-      kpiTone: 'brand',
-      footerMeta: 'Backflush و ضایعات',
+      ...wipTileDisplay,
       icon: GitCommit,
       onClick: () => onNavigateToTab('wip'),
     },
@@ -194,11 +361,27 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       id: 'mm-stock-inquiry',
       title: 'موجودی انبار (MM/QM)',
       subtitle: 'آزاد، قرنطینه و مسدود',
-      kpiValue: toPersianDigits(unrestrictedKg.toLocaleString('en-US')),
-      kpiUnit: 'kg',
-      kpiTone: qmBlockedKg > 0 ? 'critical' : 'positive',
+      kpiValue:
+        invMetricsState === 'loading'
+          ? 'در حال بارگذاری...'
+          : invMetricsState === 'error'
+          ? 'خطا در دریافت داده'
+          : toPersianDigits(unrestrictedKg.toLocaleString('en-US')),
+      kpiUnit: invMetricsState === 'loaded' ? 'kg' : '',
+      kpiTone:
+        invMetricsState === 'error'
+          ? 'critical'
+          : invMetricsState === 'loading'
+          ? 'default'
+          : qmBlockedKg > 0
+          ? 'critical'
+          : 'positive',
       footerMeta:
-        qmBlockedKg > 0
+        invMetricsState === 'loading'
+          ? 'در حال دریافت آمار...'
+          : invMetricsState === 'error'
+          ? 'خطا در دریافت موجودی'
+          : qmBlockedKg > 0
           ? `${toPersianDigits(qmBlockedKg.toLocaleString('en-US'))} kg قرنطینه`
           : 'وضعیت آزاد',
       icon: Boxes,
@@ -211,7 +394,12 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       kpiValue: toPersianDigits(coils.length),
       kpiUnit: 'کلاف',
       kpiTone: 'default',
-      footerMeta: `${toPersianDigits(liveInvMetrics?.activeLotsCount ?? coils.length)} لات فعال`,
+      footerMeta:
+        invMetricsState === 'loading'
+          ? 'در حال دریافت لات‌ها...'
+          : invMetricsState === 'error'
+          ? 'آمار لات در دسترس نیست'
+          : `${toPersianDigits(liveInvMetrics?.activeLotsCount ?? 0)} لات فعال`,
       icon: Disc,
       onClick: () => onNavigateToTab('inventory', 'COILS'),
     },
@@ -219,10 +407,10 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       id: 'pp-mrp',
       title: 'نیازسنجی و MRP',
       subtitle: 'پیشنهاد تولید و کسری',
-      kpiValue: toPersianDigits(mrpShortagesCount),
-      kpiUnit: 'کسری',
-      kpiTone: mrpShortagesCount > 0 ? 'negative' : 'positive',
-      footerMeta: mrpShortagesCount > 0 ? 'نیازمند تأمین' : 'پوشش کامل',
+      kpiValue: 'مراجعه به برنامه‌ریزی',
+      kpiUnit: '',
+      kpiTone: 'default',
+      footerMeta: 'برای مشاهده کسری مواد به برنامه‌ریزی مراجعه کنید',
       icon: CalendarDays,
       onClick: () => onNavigateSubModule('planning', { planningSubTab: 'mrp' }),
     },
@@ -248,10 +436,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       id: 'mm-kardex',
       title: 'کاردکس و اسناد (MIGO)',
       subtitle: 'ورود ۱۰۱، حواله ۲۶۱',
-      kpiValue: toPersianDigits(postedDocsCount),
-      kpiUnit: 'سند',
-      kpiTone: 'brand',
-      footerMeta: 'ابطال جبرانی و ممیزی',
+      ...kardexTileDisplay,
       icon: ScrollText,
       onClick: () => onNavigateToTab('inventory', 'MOVEMENT'),
     },
@@ -281,10 +466,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       id: 'sd-contracts',
       title: 'قراردادها و فروش (SD)',
       subtitle: 'سفارش مشتری و سهمیه',
-      kpiValue: toPersianDigits(liveInvMetrics?.activeContractsCount || 1),
-      kpiUnit: 'قرارداد',
-      kpiTone: 'brand',
-      footerMeta: 'تحویل ۶۰۱ و تعهدات',
+      ...contractsTileDisplay,
       icon: FileSignature,
       onClick: () => onNavigateToTab('contracts'),
     },
@@ -292,10 +474,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       id: 'sd-docflow',
       title: 'زنجیره اسناد',
       subtitle: 'ردیابی سرتاسری اسناد',
-      kpiValue: toPersianDigits(postedDocsCount),
-      kpiUnit: 'گره',
-      kpiTone: 'positive',
-      footerMeta: 'گراف Document Flow',
+      ...docFlowTileDisplay,
       icon: Layers,
       onClick: () => setViewMode('DOCUMENT_FLOW'),
     },
@@ -335,6 +514,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
               : tile.kpiTone === 'brand'
               ? 'text-[#007cc0]'
               : 'text-[#1d2d3e]';
+          const isNumericKpi = Boolean(tile.kpiUnit);
 
           return (
             <button
@@ -356,7 +536,13 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
               </div>
 
               <div className="my-2 flex items-baseline gap-1 tabular-nums">
-                <span className={`text-lg font-bold font-mono leading-none ${kpiColor}`}>
+                <span
+                  className={
+                    isNumericKpi
+                      ? `text-lg font-bold font-mono leading-none ${kpiColor}`
+                      : `text-xs font-bold leading-snug ${kpiColor}`
+                  }
+                >
                   {tile.kpiValue}
                 </span>
                 {tile.kpiUnit && (
@@ -365,7 +551,9 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
               </div>
 
               <div className="pt-1.5 border-t border-[#eef1f4] flex items-center justify-between gap-1 text-[10px] text-[#556b82]">
-                <span className="truncate">{tile.footerMeta}</span>
+                <span className="truncate" title={tile.footerMeta}>
+                  {tile.footerMeta}
+                </span>
                 <ArrowUpLeft className="w-3 h-3 text-[#007cc0] opacity-60 group-hover:opacity-100 shrink-0" />
               </div>
             </button>
@@ -444,11 +632,17 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       {viewMode === 'LAUNCHPAD' && (
         <div className="space-y-4">
           {/* 1. Primary Focal Anchor: Consolidated MO & WIP Shop-Floor Status Widget */}
-          <DashboardMoWipWidget
-            machines={machines}
-            halls={halls}
-            onOrdersLoaded={handleMoSummaryLoaded}
-          />
+          <FioriErrorBoundary
+            scope="widget"
+            moduleName="ویجت وضعیت دستورات ساخت و جریان تولید"
+            resetKey={`launchpad-mo-wip-${viewMode}`}
+          >
+            <DashboardMoWipWidget
+              machines={machines}
+              halls={halls}
+              onOrdersLoaded={handleMoSummaryLoaded}
+            />
+          </FioriErrorBoundary>
 
           {/* 2. Row 1: Dense 6-Column Smart Tiles for High-Frequency Production & Inventory Modules */}
           {renderDenseSmartTilesRow(
@@ -485,32 +679,44 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
               className="w-full sm:w-72 px-3 py-1.5 bg-[#fafafa] border border-[#bfbfbf] focus:border-[#007cc0] rounded text-xs"
             />
           </div>
-          <FioriDocumentFlowPanel
-            docNumber={flowQuery}
-            onSelectDoc={() => onNavigateToTab('inventory', 'MOVEMENT')}
-          />
+          <FioriErrorBoundary
+            scope="widget"
+            moduleName="کاوشگر جریان اسناد (Document Flow)"
+            resetKey={`docflow-${flowQuery}`}
+          >
+            <FioriDocumentFlowPanel
+              docNumber={flowQuery}
+              onSelectDoc={() => onNavigateToTab('inventory', 'MOVEMENT')}
+            />
+          </FioriErrorBoundary>
         </div>
       )}
 
       {viewMode === 'OPERATIONS_ANALYTICS' && (
-        <DashboardView
-          currentUser={currentUser}
-          summary={summary}
-          recentTransactions={recentTransactions}
-          machines={machines}
-          parts={parts}
-          routings={routings}
-          dies={dies}
-          halls={halls}
-          coils={coils}
-          onNavigateToTab={onNavigateToTab}
-          onNavigateSubModule={onNavigateSubModule}
-          onOpenNewVoucher={onOpenNewVoucher}
-          onSubmitVoucher={onSubmitVoucher}
-          initialOrderId={initialOrderId}
-          initialDrawerTab={initialDrawerTab}
-          onOrderDrawerChange={onOrderDrawerChange}
-        />
+        <FioriErrorBoundary
+          scope="widget"
+          moduleName="نمای تحلیلی خط تولید و شاهراه عملیات"
+          resetKey={`ops-analytics-${initialOrderId || ''}`}
+        >
+          <DashboardView
+            currentUser={currentUser}
+            summary={summary}
+            recentTransactions={recentTransactions}
+            machines={machines}
+            parts={parts}
+            routings={routings}
+            dies={dies}
+            halls={halls}
+            coils={coils}
+            onNavigateToTab={onNavigateToTab}
+            onNavigateSubModule={onNavigateSubModule}
+            onOpenNewVoucher={onOpenNewVoucher}
+            onSubmitVoucher={onSubmitVoucher}
+            initialOrderId={initialOrderId}
+            initialDrawerTab={initialDrawerTab}
+            onOrderDrawerChange={onOrderDrawerChange}
+          />
+        </FioriErrorBoundary>
       )}
     </div>
   );

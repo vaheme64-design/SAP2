@@ -31,3 +31,9 @@ export type { FioriFilterBarProps, FioriFilterSegment } from './FioriFilterBar';
 
 export { FioriIconTabBar } from './FioriIconTabBar';
 export type { FioriIconTabBarProps, FioriIconTabItem } from './FioriIconTabBar';
+
+export { FioriErrorBoundary } from './FioriErrorBoundary';
+export type {
+  FioriErrorBoundaryProps,
+  FioriErrorBoundaryScope,
+} from './FioriErrorBoundary';

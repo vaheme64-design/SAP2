@@ -1,28 +1,28 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Layers,
   Plus,
   Scale,
   Search,
   CheckCircle2,
-  Clock,
   Download,
   Trash2,
-  X,
   Settings,
   GitBranch,
-  Link2,
   Compass,
   Tag,
   FileCheck2,
+  RefreshCw,
+  ArrowUpLeft,
+  Info,
 } from 'lucide-react';
 import {
   SapcoCoilReceipt,
   Part,
-  LinkedCoilProductionBatch,
+  PhysicalCoil,
+  InventoryDocument,
 } from '../types/inventory';
 import {
-  formatNumber,
   formatWeightKg,
   toPersianDigits,
   exportToCsv,
@@ -47,68 +47,340 @@ interface SapcoMaterialsViewProps {
   parts: Part[];
   onRefresh: () => Promise<void>;
   loading: boolean;
+  coilsError?: string | null;
+  initialSearchQuery?: string;
   onNavigateToDashboardOrder?: () => void;
   embedded?: boolean;
 }
 
-const DEFAULT_HEAT_LINKS: Record<
-  string,
-  {
-    heatNumber: string;
-    batchNumber: string;
-    linkedProductionBatches: LinkedCoilProductionBatch[];
-  }
-> = {
-  '0': {
-    heatNumber: 'HT-99412-MOB',
-    batchNumber: 'BCH-SAP-ECU-101',
-    linkedProductionBatches: [
-      {
-        batchCode: 'BCH-PRD-ECU-MAIN',
-        moCode: 'MO-ECU-MAIN-01',
-        partCode: 'WIP-ECU-MAIN-BRK',
-        partName: 'صفحه براکت اصلی ضدسرقت رایانه موتور',
-        allocatedKg: 1500,
-        targetQtyPcs: 1500,
-        linkedAt: formatToJalali(new Date()),
-      },
-      {
-        batchCode: 'BCH-PRD-ECU-COMP',
-        moCode: 'MO-ECU-COMP-01',
-        partCode: 'WIP-ECU-COMP-BRK',
-        partName: 'قطعه مکمل براکت ضدسرقت رایانه موتور',
-        allocatedKg: 720,
-        targetQtyPcs: 1500,
-        linkedAt: formatToJalali(new Date()),
-      },
-    ],
-  },
-  '1': {
-    heatNumber: 'HT-99415-MOB',
-    batchNumber: 'BCH-SAP-ECU-102',
-    linkedProductionBatches: [
-      {
-        batchCode: 'BCH-PRD-ECU-ASY',
-        moCode: 'MO-ECU-ASY-01',
-        partCode: 'SAPCO-ASY-ECU-BRK-01',
-        partName: 'مجموعه براکت ضدسرقت رایانه موتور (ECU)',
-        allocatedKg: 2220,
-        targetQtyPcs: 1500,
-        linkedAt: formatToJalali(new Date()),
-      },
-    ],
-  },
+interface VerifiedCoilIssueLink {
+  id: string;
+  documentNumber: string;
+  movementType: string;
+  moCode: string | null;
+  contractNumber: string | null;
+  partCode: string;
+  partName: string;
+  quantityKg: number;
+  documentDate: string;
+  targetWarehouseName?: string;
+}
+
+interface VerifiedContractAllocation {
+  contractId: string;
+  contractNumber: string;
+  allocatedWeightKg: number;
+  ownership?: string;
+}
+
+interface VerifiedSapcoCoilRow extends SapcoCoilReceipt {
+  verifiedHeatNumber: string | null;
+  verifiedRemainingWeightKg: number;
+  verifiedConsumedWeightKg: number;
+  warehouseName?: string;
+  warehouseLocationCode?: string;
+  ownership?: string;
+  physicalStatus?: string;
+  contractAllocations: VerifiedContractAllocation[];
+  verifiedIssueLinks: VerifiedCoilIssueLink[];
+}
+
+type FetchStatus = 'loading' | 'loaded' | 'error';
+
+const normalizeCode = (value?: string | null): string =>
+  String(value || '').trim().toUpperCase();
+
+const cleanOptionalText = (value?: string | null): string | null => {
+  const trimmed = String(value || '').trim();
+  if (!trimmed || trimmed === '—' || trimmed === '-') return null;
+  return trimmed;
 };
+
+export type SapcoCoilMatchReason =
+  | 'MATCHED_BY_EXPLICIT_COIL_ID'
+  | 'MATCHED_BY_LOT_COIL_IDENTIFIER'
+  | 'REJECTED_EXPLICIT_ID_CONFLICT'
+  | 'REJECTED_CONTRADICTORY_EXPLICIT_IDS'
+  | 'REJECTED_KNOWN_OTHER_COIL_LOT'
+  | 'UNVERIFIED_UNKNOWN_LOT_NUMBER'
+  | 'UNVERIFIED_NO_COIL_IDENTIFIER';
+
+export interface SapcoCoilIssueMatchInput {
+  /** PhysicalCoil record identifier (PhysicalCoil.id) */
+  physicalCoilId?: string | null;
+  /** Warehouse coil code (PhysicalCoil.coilId or SAPCO coil record code) */
+  coilId?: string | null;
+  /** Coil packing / serial number (PhysicalCoil.coilPackNumber or SapcoCoilReceipt.coilNumber) */
+  coilPackNumber?: string | null;
+  /** Alias for coilPackNumber from SapcoCoilReceipt.coilNumber */
+  coilSerial?: string | null;
+  /** Optional matched PhysicalCoil record from /api/inventory/coils */
+  matchedPhysical?: Pick<PhysicalCoil, 'id' | 'coilId' | 'coilPackNumber'> | null;
+  /** Verified heat number of the target coil */
+  verifiedHeatNumber?: string | null;
+  /** Material / part code of the target coil */
+  partCode?: string | null;
+
+  /** Explicit PhysicalCoil record ID on the issue document line (line.physicalCoilId) */
+  linePhysicalCoilId?: string | null;
+  /** Explicit warehouse coil code on the issue document line (line.coilId) */
+  lineCoilId?: string | null;
+  /** Explicit coil packing number on the issue document line (line.coilPackNumber) */
+  lineCoilPackNumber?: string | null;
+  /** Lot number on the issue document line (line.lotNumber — may be MaterialLot.lotNumber or coil identifier) */
+  lineLotNumber?: string | null;
+  /** Heat number on the issue document line (line.heatNumber) */
+  lineHeatNumber?: string | null;
+  /** Part code on the issue document line (line.partCode) */
+  linePartCode?: string | null;
+
+  /** Optional known identifiers (physicalCoilId / coilId / coilPackNumber) belonging to other coils */
+  knownOtherCoilIdentifiers?: Iterable<string> | null;
+}
+
+export interface SapcoCoilIssueMatchResult {
+  matched: boolean;
+  matchedByExplicitId: boolean;
+  matchedByPhysicalCoilId: boolean;
+  matchedByCoilId: boolean;
+  matchedByCoilPackNumber: boolean;
+  matchedByLotNumber: boolean;
+  matchedByCoilSerial: boolean;
+  matchedByHeatAndPart: boolean;
+  hasExplicitConflict: boolean;
+  hasContradictoryExplicitIds: boolean;
+  reason: SapcoCoilMatchReason;
+}
+
+const collectNormalizedSet = (values: Array<string | null | undefined>): Set<string> => {
+  const set = new Set<string>();
+  for (const val of values) {
+    const norm = normalizeCode(val);
+    if (norm) set.add(norm);
+  }
+  return set;
+};
+
+/**
+ * Pure, deterministic matching rule for linking a POSTED 261 issue document line
+ * to a SAPCO coil:
+ *
+ * A) Explicit Identifiers (checked strictly within their own semantic domain):
+ *    - `line.physicalCoilId` <-> `PhysicalCoil.id` (`physicalCoilId`, `matchedPhysical.id`)
+ *    - `line.coilId`         <-> Warehouse coil code (`coilId`, `matchedPhysical.coilId`)
+ *    - `line.coilPackNumber` <-> Coil packing number (`coilPackNumber`, `coilSerial`, `matchedPhysical.coilPackNumber`)
+ *    1. If >= 1 explicit identifier matches its counterpart and 0 explicit identifiers conflict,
+ *       coil identity is verified (even if `line.lotNumber` holds a different `MaterialLot.lotNumber`).
+ *    2. If any explicit identifier points to another coil, reject immediately (heat/part never overrides).
+ *    3. If present explicit identifiers contradict each other (one matches, another conflicts),
+ *       reject as contradictory/invalid data.
+ *    4. Identifiers of different semantic meanings/types are never cross-compared.
+ *
+ * B) `line.lotNumber` Interpretation (when no explicit identifiers are present on the line):
+ *    - Can verify coil identity ONLY when it matches a valid coil identifier (`coilId` or `coilPackNumber`)
+ *      of the target coil.
+ *    - If it matches a known identifier of another coil, reject (`REJECTED_KNOWN_OTHER_COIL_LOT`).
+ *    - If it is an unknown/uninterpretable value (e.g., general `MaterialLot.lotNumber`), do NOT guess
+ *      from heat number and part code; return unverified (`UNVERIFIED_UNKNOWN_LOT_NUMBER`).
+ *    - Definitive rule: No genealogy relationship is ever constructed solely from heat number or part code similarity.
+ */
+export function evaluateSapcoCoilIssueLineMatch(
+  input: SapcoCoilIssueMatchInput
+): SapcoCoilIssueMatchResult {
+  // 1. Target identifiers partitioned strictly by semantic type
+  const targetPhysicalCoilIds = collectNormalizedSet([
+    input.physicalCoilId,
+    input.matchedPhysical?.id,
+  ]);
+  const targetCoilIds = collectNormalizedSet([
+    input.coilId,
+    input.matchedPhysical?.coilId,
+  ]);
+  const targetCoilPackNumbers = collectNormalizedSet([
+    input.coilPackNumber,
+    input.coilSerial,
+    input.matchedPhysical?.coilPackNumber,
+  ]);
+
+  // 2. Line explicit identifiers normalized
+  const linePhysicalCoilIdNorm = normalizeCode(input.linePhysicalCoilId);
+  const lineCoilIdNorm = normalizeCode(input.lineCoilId);
+  const lineCoilPackNumberNorm = normalizeCode(input.lineCoilPackNumber);
+
+  const hasLinePhysicalCoilId = Boolean(linePhysicalCoilIdNorm);
+  const hasLineCoilId = Boolean(lineCoilIdNorm);
+  const hasLineCoilPackNumber = Boolean(lineCoilPackNumberNorm);
+  const hasAnyExplicitLineId =
+    hasLinePhysicalCoilId || hasLineCoilId || hasLineCoilPackNumber;
+
+  // Evaluate each explicit identifier strictly against its own semantic counterpart
+  const matchedByPhysicalCoilId =
+    hasLinePhysicalCoilId && targetPhysicalCoilIds.has(linePhysicalCoilIdNorm);
+  const conflictedPhysicalCoilId =
+    hasLinePhysicalCoilId && !matchedByPhysicalCoilId;
+
+  const matchedByCoilId =
+    hasLineCoilId && targetCoilIds.has(lineCoilIdNorm);
+  const conflictedCoilId =
+    hasLineCoilId && !matchedByCoilId;
+
+  const matchedByCoilPackNumber =
+    hasLineCoilPackNumber && targetCoilPackNumbers.has(lineCoilPackNumberNorm);
+  const conflictedCoilPackNumber =
+    hasLineCoilPackNumber && !matchedByCoilPackNumber;
+
+  const hasAnyExplicitMatch =
+    matchedByPhysicalCoilId || matchedByCoilId || matchedByCoilPackNumber;
+  const hasAnyExplicitConflict =
+    conflictedPhysicalCoilId || conflictedCoilId || conflictedCoilPackNumber;
+
+  if (hasAnyExplicitLineId) {
+    if (hasAnyExplicitMatch && hasAnyExplicitConflict) {
+      return {
+        matched: false,
+        matchedByExplicitId: false,
+        matchedByPhysicalCoilId: false,
+        matchedByCoilId: false,
+        matchedByCoilPackNumber: false,
+        matchedByLotNumber: false,
+        matchedByCoilSerial: false,
+        matchedByHeatAndPart: false,
+        hasExplicitConflict: true,
+        hasContradictoryExplicitIds: true,
+        reason: 'REJECTED_CONTRADICTORY_EXPLICIT_IDS',
+      };
+    }
+
+    if (hasAnyExplicitConflict) {
+      return {
+        matched: false,
+        matchedByExplicitId: false,
+        matchedByPhysicalCoilId: false,
+        matchedByCoilId: false,
+        matchedByCoilPackNumber: false,
+        matchedByLotNumber: false,
+        matchedByCoilSerial: false,
+        matchedByHeatAndPart: false,
+        hasExplicitConflict: true,
+        hasContradictoryExplicitIds: false,
+        reason: 'REJECTED_EXPLICIT_ID_CONFLICT',
+      };
+    }
+
+    // At least one explicit identifier matched and none conflicted
+    return {
+      matched: true,
+      matchedByExplicitId: true,
+      matchedByPhysicalCoilId,
+      matchedByCoilId,
+      matchedByCoilPackNumber,
+      matchedByLotNumber: false,
+      matchedByCoilSerial: true,
+      matchedByHeatAndPart: false,
+      hasExplicitConflict: false,
+      hasContradictoryExplicitIds: false,
+      reason: 'MATCHED_BY_EXPLICIT_COIL_ID',
+    };
+  }
+
+  // 3. No explicit identifiers on line -> evaluate line.lotNumber without speculative heat/part attribution
+  const lineLotNorm = normalizeCode(input.lineLotNumber);
+  if (!lineLotNorm) {
+    return {
+      matched: false,
+      matchedByExplicitId: false,
+      matchedByPhysicalCoilId: false,
+      matchedByCoilId: false,
+      matchedByCoilPackNumber: false,
+      matchedByLotNumber: false,
+      matchedByCoilSerial: false,
+      matchedByHeatAndPart: false,
+      hasExplicitConflict: false,
+      hasContradictoryExplicitIds: false,
+      reason: 'UNVERIFIED_NO_COIL_IDENTIFIER',
+    };
+  }
+
+  // Valid coil identifiers that a legacy/general issue line lotNumber can legitimately hold
+  const validTargetLotCoilIdentifiers = new Set<string>([
+    ...targetCoilIds,
+    ...targetCoilPackNumbers,
+  ]);
+
+  if (validTargetLotCoilIdentifiers.has(lineLotNorm)) {
+    return {
+      matched: true,
+      matchedByExplicitId: false,
+      matchedByPhysicalCoilId: false,
+      matchedByCoilId: false,
+      matchedByCoilPackNumber: false,
+      matchedByLotNumber: true,
+      matchedByCoilSerial: true,
+      matchedByHeatAndPart: false,
+      hasExplicitConflict: false,
+      hasContradictoryExplicitIds: false,
+      reason: 'MATCHED_BY_LOT_COIL_IDENTIFIER',
+    };
+  }
+
+  // Check if line.lotNumber matches a known identifier of another coil
+  const allTargetIdentifiers = new Set<string>([
+    ...targetPhysicalCoilIds,
+    ...targetCoilIds,
+    ...targetCoilPackNumbers,
+  ]);
+  const knownOtherSet = new Set<string>();
+  if (input.knownOtherCoilIdentifiers) {
+    for (const rawId of input.knownOtherCoilIdentifiers) {
+      const norm = normalizeCode(rawId);
+      if (norm && !allTargetIdentifiers.has(norm)) {
+        knownOtherSet.add(norm);
+      }
+    }
+  }
+
+  if (knownOtherSet.has(lineLotNorm)) {
+    return {
+      matched: false,
+      matchedByExplicitId: false,
+      matchedByPhysicalCoilId: false,
+      matchedByCoilId: false,
+      matchedByCoilPackNumber: false,
+      matchedByLotNumber: false,
+      matchedByCoilSerial: false,
+      matchedByHeatAndPart: false,
+      hasExplicitConflict: false,
+      hasContradictoryExplicitIds: false,
+      reason: 'REJECTED_KNOWN_OTHER_COIL_LOT',
+    };
+  }
+
+  return {
+    matched: false,
+    matchedByExplicitId: false,
+    matchedByPhysicalCoilId: false,
+    matchedByCoilId: false,
+    matchedByCoilPackNumber: false,
+    matchedByLotNumber: false,
+    matchedByCoilSerial: false,
+    matchedByHeatAndPart: false,
+    hasExplicitConflict: false,
+    hasContradictoryExplicitIds: false,
+    reason: 'UNVERIFIED_UNKNOWN_LOT_NUMBER',
+  };
+}
 
 export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
   coils,
   parts,
   onRefresh,
   loading,
+  coilsError = null,
+  initialSearchQuery,
   embedded = false,
 }) => {
   const { traceDocument } = useErpRouter();
-  const [searchTerm, setSearchTerm] = useState('');
+  const [searchTerm, setSearchTerm] = useState(initialSearchQuery || '');
   const [gradeFilter, setGradeFilter] = useState('ALL');
   const [showModal, setShowModal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -118,43 +390,17 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
     detail: string;
   } | null>(null);
 
-  // Persisted Heat/Batch & Production Batch Link Map
-  const [coilBatchLinks, setCoilBatchLinks] = useState<
-    Record<
-      string,
-      {
-        heatNumber: string;
-        batchNumber: string;
-        linkedProductionBatches: LinkedCoilProductionBatch[];
-      }
-    >
-  >(() => {
-    try {
-      const saved = localStorage.getItem('kpims_sapco_coil_batch_links_v3');
-      if (saved) return JSON.parse(saved);
-    } catch {
-      // ignore
+  useEffect(() => {
+    if (initialSearchQuery !== undefined) {
+      setSearchTerm(initialSearchQuery);
     }
-    return {};
-  });
+  }, [initialSearchQuery]);
 
-  const saveCoilBatchLinks = (
-    next: Record<
-      string,
-      {
-        heatNumber: string;
-        batchNumber: string;
-        linkedProductionBatches: LinkedCoilProductionBatch[];
-      }
-    >
-  ) => {
-    setCoilBatchLinks(next);
-    try {
-      localStorage.setItem('kpims_sapco_coil_batch_links_v3', JSON.stringify(next));
-    } catch {
-      // ignore
-    }
-  };
+  // Verified traceability data from backend (coils list comes from parent `coils` prop to avoid duplicate GET /api/sapco/coils)
+  const [physicalCoils, setPhysicalCoils] = useState<PhysicalCoil[]>([]);
+  const [postedIssueDocs, setPostedIssueDocs] = useState<InventoryDocument[]>([]);
+  const [traceabilityStatus, setTraceabilityStatus] = useState<FetchStatus>('loading');
+  const [traceabilityError, setTraceabilityError] = useState<string | null>(null);
 
   // Dynamic Steel Grades Management
   const [materialGradesList, setMaterialGradesList] = useState<
@@ -172,190 +418,232 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
   const [newGradeName, setNewGradeName] = useState('');
   const [newGradeStandard, setNewGradeStandard] = useState('');
 
-  // Form State for New Coil Receipt (with Batch & Heat Number!)
+  // Form State for New Coil Receipt (strictly operator-entered, persisted by POST /api/sapco/coils)
   const [receiptNumber, setReceiptNumber] = useState('');
   const [coilNumber, setCoilNumber] = useState('');
-  const [batchNumber, setBatchNumber] = useState('');
   const [heatNumber, setHeatNumber] = useState('');
   const [selectedPartId, setSelectedPartId] = useState('');
   const [materialGrade, setMaterialGrade] = useState('DC01A');
   const [thicknessMm, setThicknessMm] = useState<number>(2.0);
   const [widthMm, setWidthMm] = useState<number>(1140);
-  const [receivedWeightKg, setReceivedWeightKg] = useState<number>(8450);
-  const [initialLinkedMoCode, setInitialLinkedMoCode] = useState<string>('');
+  const [receivedWeightKg, setReceivedWeightKg] = useState<number>(0);
 
-  // Modal for Linking an Existing Coil/Heat to a Production Batch (MO)
-  const [linkingCoil, setLinkingCoil] = useState<SapcoCoilReceipt | null>(null);
-  const [selectedMoForLink, setSelectedMoForLink] = useState<string>('');
-  const [linkProductionBatchCode, setLinkProductionBatchCode] = useState<string>('');
-  const [linkAllocatedKg, setLinkAllocatedKg] = useState<string>('1500');
+  // Modal for viewing verified End-to-End Heat & Consumption Traceability
+  const [traceabilityCoilId, setTraceabilityCoilId] = useState<string | null>(null);
 
-  // Modal for viewing End-to-End Heat/Batch Traceability Tree
-  const [traceabilityCoil, setTraceabilityCoil] = useState<SapcoCoilReceipt | null>(null);
-
-  // Load active Manufacturing Orders from localStorage so we can link coils directly to them
-  const activeManufacturingOrders = useMemo(() => {
-    try {
-      const saved = localStorage.getItem('kpims_highway_scenarios_v4');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // ignore
-    }
-    return [
-      {
-        id: 'SCN-ECU-MAIN',
-        orderCode: 'MO-ECU-MAIN-01',
-        partCode: 'WIP-ECU-MAIN-BRK',
-        partName: 'صفحه براکت اصلی ضدسرقت رایانه موتور',
-        orderQty: 1500,
-      },
-      {
-        id: 'SCN-ECU-COMP',
-        orderCode: 'MO-ECU-COMP-01',
-        partCode: 'WIP-ECU-COMP-BRK',
-        partName: 'قطعه مکمل براکت ضدسرقت رایانه موتور',
-        orderQty: 1500,
-      },
-      {
-        id: 'SCN-ECU-BRK',
-        orderCode: 'MO-ECU-ASY-01',
-        partCode: 'SAPCO-ASY-ECU-BRK-01',
-        partName: 'مجموعه براکت ضدسرقت رایانه موتور (ECU)',
-        orderQty: 1500,
-      },
-    ];
-  }, [linkingCoil, showModal, coilBatchLinks]);
-
-  const loadGrades = async () => {
+  const loadGrades = useCallback(async () => {
     try {
       const res = await fetch('/api/material-grades');
+      if (!res.ok) return;
       const json = await res.json();
-      if (json.success && json.data) {
+      if (json.success && Array.isArray(json.data) && json.data.length > 0) {
         setMaterialGradesList(json.data);
       }
     } catch {
-      // use defaults
+      // keep standard grade reference options
     }
-  };
+  }, []);
+
+  const loadVerifiedTraceabilityData = useCallback(async () => {
+    setTraceabilityStatus('loading');
+    setTraceabilityError(null);
+
+    try {
+      const [physCoils, issueDocs] = await Promise.all([
+        fetch('/api/inventory/coils').then(async res => {
+          if (!res.ok) {
+            throw new Error(`خطای سرور در دریافت شناسنامه فیزیکی کلاف‌ها (HTTP ${res.status})`);
+          }
+          const json = await res.json();
+          if (!json?.success || !Array.isArray(json.data)) {
+            throw new Error(json?.error || 'پاسخ نامعتبر از سرویس کلاف‌های فیزیکی');
+          }
+          return json.data as PhysicalCoil[];
+        }),
+        fetch('/api/inventory/documents?type=ISSUE_RAW_MATERIAL').then(async res => {
+          if (!res.ok) {
+            throw new Error(`خطای سرور در دریافت اسناد حواله مصرف (HTTP ${res.status})`);
+          }
+          const json = await res.json();
+          if (!json?.success || !Array.isArray(json.data)) {
+            throw new Error(json?.error || 'پاسخ نامعتبر از سرویس اسناد انبار');
+          }
+          return (json.data as InventoryDocument[]).filter(
+            doc => doc.postingStatus === 'POSTED' && doc.documentType === 'ISSUE_RAW_MATERIAL'
+          );
+        }),
+      ]);
+
+      setPhysicalCoils(physCoils);
+      setPostedIssueDocs(issueDocs);
+      setTraceabilityStatus('loaded');
+    } catch (err) {
+      console.error('[SapcoMaterialsView] Failed to load verified traceability data:', err);
+      setPhysicalCoils([]);
+      setPostedIssueDocs([]);
+      setTraceabilityStatus('error');
+      setTraceabilityError(
+        err instanceof Error
+          ? err.message
+          : 'دریافت اطلاعات ردیابی مصرف و تخصیص قرارداد از سرور ناموفق بود.'
+      );
+    }
+  }, []);
 
   useEffect(() => {
     loadGrades();
-  }, []);
+    loadVerifiedTraceabilityData();
+  }, [loadGrades, loadVerifiedTraceabilityData]);
 
-  // Enrich coils with Batch Number, Heat Number, and Linked Production Batches
-  const enrichedCoils: SapcoCoilReceipt[] = useMemo(() => {
-    const sourceList: SapcoCoilReceipt[] =
-      coils.length > 0
-        ? coils
-        : [
-            {
-              id: 'COIL-DEF-1',
-              receiptNumber: 'SAP-RC-1404-881',
-              coilNumber: 'MOB-2025-DC01-409',
-              partId: 'RM-1',
-              partCode: 'RM-COIL-DC01A-2.0-1140',
-              partName: 'رول ورق DC01A ضخامت 2.0 عرض 1140',
-              materialGrade: 'DC01A',
-              thicknessMm: 2.0,
-              widthMm: 1140,
-              receivedWeightKg: 18500,
-              consumedWeightKg: 7613,
-              heatNumber: 'HT-99412-MOB',
-              batchNumber: 'BCH-SAP-1404-101',
-              receiptDate: '۱۴۰۴/۰۲/۱۸',
-              status: 'IN_CUTTING',
-            },
-            {
-              id: 'COIL-DEF-2',
-              receiptNumber: 'SAP-RC-1404-884',
-              coilNumber: 'MOB-2025-DC04-512',
-              partId: 'RM-2',
-              partCode: 'RM-COIL-DC04-1.2-1250',
-              partName: 'رول ورق کشش عمیق DC04 ضخامت 1.2',
-              materialGrade: 'DC04',
-              thicknessMm: 1.2,
-              widthMm: 1250,
-              receivedWeightKg: 24000,
-              consumedWeightKg: 8778,
-              heatNumber: 'HT-88305-MOB',
-              batchNumber: 'BCH-SAP-1404-102',
-              receiptDate: '۱۴۰۴/۰۲/۱۹',
-              status: 'IN_CUTTING',
-            },
-            {
-              id: 'COIL-DEF-3',
-              receiptNumber: 'SAP-RC-1404-890',
-              coilNumber: 'FOO-2025-ST37-701',
-              partId: 'RM-3',
-              partCode: 'RM-COIL-ST37-2.5-1250',
-              partName: 'ورق ضخیم ST37 ضخامت 2.5 عرض 1250',
-              materialGrade: 'ST37',
-              thicknessMm: 2.5,
-              widthMm: 1250,
-              receivedWeightKg: 32000,
-              consumedWeightKg: 11178,
-              heatNumber: 'HT-77190-FOOLAD',
-              batchNumber: 'BCH-SAP-1404-103',
-              receiptDate: '۱۴۰۴/۰۲/۲۰',
-              status: 'IN_STOCK',
-            },
-          ];
+  const sanitizedCoils = useMemo(
+    () =>
+      Array.isArray(coils)
+        ? coils.filter(
+            c =>
+              Boolean(c) &&
+              typeof c.id === 'string' &&
+              c.id.trim().length > 0 &&
+              typeof c.coilNumber === 'string' &&
+              c.coilNumber.trim().length > 0
+          )
+        : [],
+    [coils]
+  );
 
+  // Build strictly verified rows from persisted backend data only (NO fabricated heat, batch, coil, or MO)
+  const verifiedCoils: VerifiedSapcoCoilRow[] = useMemo(() => {
     const partsById = new Map(parts.map(p => [p.id, p]));
-    const partsByCode = new Map(parts.map(p => [String(p.code || '').trim().toUpperCase(), p]));
+    const partsByCode = new Map(parts.map(p => [normalizeCode(p.code), p]));
 
-    return sourceList.map((c, idx) => {
-      const savedMeta =
-        coilBatchLinks[c.id] ||
-        coilBatchLinks[c.coilNumber] ||
-        DEFAULT_HEAT_LINKS[String(idx)];
+    const physByCoilId = new Map<string, PhysicalCoil>();
+    const physByPackNumber = new Map<string, PhysicalCoil>();
+    for (const pc of physicalCoils) {
+      if (pc.coilId) physByCoilId.set(normalizeCode(pc.coilId), pc);
+      if (pc.coilPackNumber) physByPackNumber.set(normalizeCode(pc.coilPackNumber), pc);
+    }
 
+    return sanitizedCoils.map(coil => {
       const liveCoilPart =
-        (c.partId ? partsById.get(c.partId) : undefined) ||
-        (c.partCode ? partsByCode.get(String(c.partCode).trim().toUpperCase()) : undefined);
+        (coil.partId ? partsById.get(coil.partId) : undefined) ||
+        (coil.partCode ? partsByCode.get(normalizeCode(coil.partCode)) : undefined);
 
-      const rawLinked =
-        savedMeta?.linkedProductionBatches ||
-        c.linkedProductionBatches ||
-        [];
+      const matchedPhysical =
+        physByCoilId.get(normalizeCode(coil.id)) ||
+        physByPackNumber.get(normalizeCode(coil.coilNumber));
 
-      const syncedLinked = rawLinked.map(b => {
-        const liveBatchPart =
-          (b.partId ? partsById.get(b.partId) : undefined) ||
-          (b.partCode ? partsByCode.get(String(b.partCode).trim().toUpperCase()) : undefined) ||
-          (b.moCode === 'MO-ECU-ASY-01' ? partsById.get('PRT-FGD-ECU-BRK') : undefined) ||
-          (b.moCode === 'MO-ECU-MAIN-01' ? partsById.get('PRT-WIP-ECU-MAIN') : undefined) ||
-          (b.moCode === 'MO-ECU-COMP-01' ? partsById.get('PRT-WIP-ECU-COMP') : undefined);
-        return liveBatchPart
-          ? {
-              ...b,
-              partId: liveBatchPart.id,
-              partCode: liveBatchPart.code,
-              partName: liveBatchPart.name,
+      const verifiedHeat =
+        cleanOptionalText(coil.heatNumber) ||
+        cleanOptionalText(matchedPhysical?.heatNumber) ||
+        null;
+
+      const resolvedPartCode = liveCoilPart?.code || coil.partCode || matchedPhysical?.partCode || '';
+      const resolvedPartName = liveCoilPart?.name || coil.partName || matchedPhysical?.partName || '';
+
+      const knownOtherCoilIdentifiers = new Set<string>();
+      for (const otherCoil of sanitizedCoils) {
+        if (otherCoil === coil) continue;
+        if (otherCoil.id) knownOtherCoilIdentifiers.add(normalizeCode(otherCoil.id));
+        if (otherCoil.coilNumber) knownOtherCoilIdentifiers.add(normalizeCode(otherCoil.coilNumber));
+      }
+      for (const pc of physicalCoils) {
+        if (matchedPhysical && pc === matchedPhysical) continue;
+        if (pc.id) knownOtherCoilIdentifiers.add(normalizeCode(pc.id));
+        if (pc.coilId) knownOtherCoilIdentifiers.add(normalizeCode(pc.coilId));
+        if (pc.coilPackNumber) knownOtherCoilIdentifiers.add(normalizeCode(pc.coilPackNumber));
+      }
+
+      const verifiedIssueLinks: VerifiedCoilIssueLink[] = [];
+      if (traceabilityStatus === 'loaded') {
+        for (const doc of postedIssueDocs) {
+          for (const line of doc.lines || []) {
+            const matchResult = evaluateSapcoCoilIssueLineMatch({
+              coilSerial: coil.coilNumber,
+              coilId: coil.id,
+              matchedPhysical,
+              verifiedHeatNumber: verifiedHeat,
+              partCode: resolvedPartCode,
+              linePhysicalCoilId: line.physicalCoilId,
+              lineCoilId: line.coilId,
+              lineCoilPackNumber: line.coilPackNumber,
+              lineLotNumber: line.lotNumber,
+              lineHeatNumber: line.heatNumber,
+              linePartCode: line.partCode,
+              knownOtherCoilIdentifiers,
+            });
+
+            if (matchResult.matched) {
+              verifiedIssueLinks.push({
+                id: `${doc.id}-${line.lineNumber}`,
+                documentNumber: doc.documentNumber,
+                movementType: line.movementType || doc.movementType || '261',
+                moCode: cleanOptionalText(doc.referenceNumber),
+                contractNumber:
+                  cleanOptionalText(line.contractNumber) ||
+                  cleanOptionalText(doc.contractNumber),
+                partCode: line.partCode || resolvedPartCode,
+                partName: line.partName || resolvedPartName,
+                quantityKg: Number(line.quantityKg ?? line.quantity ?? 0),
+                documentDate: doc.documentDate,
+                targetWarehouseName: doc.targetWarehouseName,
+              });
             }
-          : b;
-      });
+          }
+        }
+      }
+
+      const verifiedReceived = Number(
+        matchedPhysical?.originalWeightKg ?? coil.receivedWeightKg ?? 0
+      );
+      const verifiedRemaining =
+        typeof matchedPhysical?.remainingWeightKg === 'number'
+          ? Math.max(0, matchedPhysical.remainingWeightKg)
+          : Math.max(0, Number(coil.receivedWeightKg || 0) - Number(coil.consumedWeightKg || 0));
+      const verifiedConsumed = Math.max(0, verifiedReceived - verifiedRemaining);
+
+      const contractAllocations: VerifiedContractAllocation[] = Array.isArray(
+        matchedPhysical?.allocations
+      )
+        ? matchedPhysical.allocations
+            .filter(a => Boolean(a?.contractNumber))
+            .map(a => ({
+              contractId: a.contractId,
+              contractNumber: a.contractNumber,
+              allocatedWeightKg: Number(a.allocatedWeightKg || 0),
+              ownership: a.ownership,
+            }))
+        : [];
 
       return {
-        ...c,
-        partId: liveCoilPart?.id || c.partId,
-        partCode: liveCoilPart?.code || c.partCode,
-        partName: liveCoilPart?.name || c.partName,
-        heatNumber:
-          savedMeta?.heatNumber ||
-          c.heatNumber ||
-          `HT-${99100 + idx * 117}-MOB`,
-        batchNumber:
-          savedMeta?.batchNumber ||
-          c.batchNumber ||
-          `BCH-SAP-1404-${101 + idx}`,
-        linkedProductionBatches: syncedLinked,
+        ...coil,
+        partId: liveCoilPart?.id || coil.partId,
+        partCode: resolvedPartCode,
+        partName: resolvedPartName,
+        receivedWeightKg: verifiedReceived,
+        consumedWeightKg: verifiedConsumed,
+        verifiedHeatNumber: verifiedHeat,
+        verifiedRemainingWeightKg: verifiedRemaining,
+        verifiedConsumedWeightKg: verifiedConsumed,
+        warehouseName: matchedPhysical?.warehouseName,
+        warehouseLocationCode: matchedPhysical?.warehouseLocationCode,
+        ownership: matchedPhysical?.ownership,
+        physicalStatus: matchedPhysical?.physicalStatus,
+        contractAllocations,
+        verifiedIssueLinks,
       };
     });
-  }, [coils, coilBatchLinks, parts]);
+  }, [sanitizedCoils, parts, physicalCoils, postedIssueDocs, traceabilityStatus]);
+
+  const coilsFetchStatus: FetchStatus = coilsError
+    ? 'error'
+    : loading
+    ? 'loading'
+    : 'loaded';
+  const coilsFetchError = coilsError;
+
+  const traceabilityCoil = useMemo(
+    () => verifiedCoils.find(c => c.id === traceabilityCoilId) || null,
+    [verifiedCoils, traceabilityCoilId]
+  );
 
   const handleAddGrade = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -393,157 +681,99 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
     }
   };
 
-  if (loading && enrichedCoils.length === 0) {
+  const handleRefreshAll = async () => {
+    await Promise.all([onRefresh(), loadVerifiedTraceabilityData()]);
+  };
+
+  if ((loading || coilsFetchStatus === 'loading') && verifiedCoils.length === 0) {
     return <InventoryModuleSkeleton />;
   }
 
   const rawParts = parts.filter(p => p.category === 'RAW_MATERIAL');
 
-  const filteredCoils = enrichedCoils.filter(c => {
+  const filteredCoils = verifiedCoils.filter(c => {
     if (gradeFilter !== 'ALL' && c.materialGrade !== gradeFilter) return false;
     if (searchTerm.trim()) {
       const q = searchTerm.toLowerCase();
-      const matchLinkedBatch = (c.linkedProductionBatches || []).some(
-        b =>
-          b.batchCode.toLowerCase().includes(q) ||
-          b.moCode.toLowerCase().includes(q) ||
-          b.partName.toLowerCase().includes(q)
+      const matchIssueLink = c.verifiedIssueLinks.some(
+        link =>
+          link.documentNumber.toLowerCase().includes(q) ||
+          (link.moCode && link.moCode.toLowerCase().includes(q)) ||
+          (link.contractNumber && link.contractNumber.toLowerCase().includes(q))
+      );
+      const matchAllocation = c.contractAllocations.some(a =>
+        a.contractNumber.toLowerCase().includes(q)
       );
       return (
         c.coilNumber.toLowerCase().includes(q) ||
         c.receiptNumber.toLowerCase().includes(q) ||
         c.partName.toLowerCase().includes(q) ||
-        (c.heatNumber && c.heatNumber.toLowerCase().includes(q)) ||
-        (c.batchNumber && c.batchNumber.toLowerCase().includes(q)) ||
-        matchLinkedBatch
+        (c.verifiedHeatNumber && c.verifiedHeatNumber.toLowerCase().includes(q)) ||
+        matchIssueLink ||
+        matchAllocation
       );
     }
     return true;
   });
 
-  const totalReceivedKg = enrichedCoils.reduce((acc, c) => acc + c.receivedWeightKg, 0);
-  const totalConsumedKg = enrichedCoils.reduce((acc, c) => acc + c.consumedWeightKg, 0);
-  const remainingKg = totalReceivedKg - totalConsumedKg;
-  const totalLinkedBatchesCount = enrichedCoils.reduce(
-    (acc, c) => acc + (c.linkedProductionBatches?.length || 0),
+  const totalReceivedKg = verifiedCoils.reduce((acc, c) => acc + c.receivedWeightKg, 0);
+  const remainingKg = verifiedCoils.reduce((acc, c) => acc + c.verifiedRemainingWeightKg, 0);
+  const coilsWithHeatCount = verifiedCoils.filter(c => Boolean(c.verifiedHeatNumber)).length;
+  const verifiedIssueLinksCount = verifiedCoils.reduce(
+    (acc, c) => acc + c.verifiedIssueLinks.length,
     0
   );
 
-  // Sync a linked Coil/Heat/Batch directly into the Dashboard Manufacturing Orders (`kpims_highway_scenarios_v3`)
-  const syncCoilHeatToManufacturingOrder = (
-    moCode: string,
-    coilNumberVal: string,
-    heatNumberVal: string,
-    coilBatchNumberVal: string,
-    productionBatchCodeVal: string
-  ) => {
-    try {
-      const saved = localStorage.getItem('kpims_highway_scenarios_v3');
-      if (!saved) return;
-      const parsed = JSON.parse(saved);
-      if (!Array.isArray(parsed)) return;
-
-      const updated = parsed.map((scn: any) => {
-        if (scn.orderCode !== moCode) return scn;
-        return {
-          ...scn,
-          coilNumber: coilNumberVal,
-          heatNumber: heatNumberVal,
-          sapcoBatchNumber: coilBatchNumberVal,
-          productionBatchCode: productionBatchCodeVal,
-        };
-      });
-      localStorage.setItem('kpims_highway_scenarios_v3', JSON.stringify(updated));
-    } catch {
-      // ignore
-    }
-  };
-
   const handleCreateCoil = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!receiptNumber || !coilNumber || !selectedPartId || receivedWeightKg <= 0) {
-      setErrorMsg('لطفاً شماره رسید، شماره کویل، شماره ذوب، پارت مرتبط و وزن را وارد کنید.');
+    const cleanReceipt = receiptNumber.trim();
+    const cleanCoil = coilNumber.trim();
+    const cleanHeat = heatNumber.trim();
+
+    if (!cleanReceipt || !cleanCoil || !selectedPartId || receivedWeightKg <= 0) {
+      setErrorMsg('لطفاً شماره رسید، شماره سریال کویل، ماده اولیه مرتبط و وزن واقعی کلاف را وارد کنید.');
       return;
     }
-
-    const finalHeat = heatNumber.trim() || `HT-${Math.floor(10000 + Math.random() * 89999)}-MOB`;
-    const finalBatch =
-      batchNumber.trim() || `BCH-SAP-1404-${Math.floor(110 + Math.random() * 800)}`;
 
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const initialBatches: LinkedCoilProductionBatch[] = [];
-      if (initialLinkedMoCode) {
-        const targetMo = activeManufacturingOrders.find(
-          (m: any) => m.orderCode === initialLinkedMoCode
-        );
-        if (targetMo) {
-          const prodBatchCode = `BCH-PRD-${initialLinkedMoCode.replace('MO-', '')}`;
-          initialBatches.push({
-            batchCode: prodBatchCode,
-            moCode: targetMo.orderCode,
-            partCode: targetMo.partCode,
-            partName: targetMo.partName,
-            allocatedKg: Math.min(Number(receivedWeightKg), 5000),
-            targetQtyPcs: targetMo.orderQty || 2000,
-            linkedAt: 'امروز - ثبت همزمان با رسید',
-          });
-          syncCoilHeatToManufacturingOrder(
-            targetMo.orderCode,
-            coilNumber,
-            finalHeat,
-            finalBatch,
-            prodBatchCode
-          );
-        }
+      const payload: Record<string, unknown> = {
+        receiptNumber: cleanReceipt,
+        coilNumber: cleanCoil,
+        partId: selectedPartId,
+        materialGrade,
+        thicknessMm: Number(thicknessMm),
+        widthMm: Number(widthMm),
+        receivedWeightKg: Number(receivedWeightKg),
+      };
+      if (cleanHeat) {
+        payload.heatNumber = cleanHeat;
       }
-
-      saveCoilBatchLinks({
-        ...coilBatchLinks,
-        [coilNumber]: {
-          heatNumber: finalHeat,
-          batchNumber: finalBatch,
-          linkedProductionBatches: initialBatches,
-        },
-      });
 
       const res = await fetch('/api/sapco/coils', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          receiptNumber,
-          coilNumber,
-          batchNumber: finalBatch,
-          partId: selectedPartId,
-          materialGrade,
-          thicknessMm: Number(thicknessMm),
-          widthMm: Number(widthMm),
-          receivedWeightKg: Number(receivedWeightKg),
-          heatNumber: finalHeat,
-        }),
+        body: JSON.stringify(payload),
       });
 
       const data = await res.json();
       if (!res.ok || !data.success) {
-        throw new Error(data.error || 'خطا در ثبت کلاف ساپکو');
+        throw new Error(data.error || 'خطا در ثبت رسید کلاف ساپکو');
       }
 
       setShowModal(false);
       setReceiptNumber('');
       setCoilNumber('');
       setHeatNumber('');
-      setBatchNumber('');
-      setInitialLinkedMoCode('');
+      setReceivedWeightKg(0);
       setToastNotice({
-        title: `رسید کلاف ${coilNumber} با شماره ذوب ${finalHeat} ثبت شد`,
-        detail: `بچ ورودی ${finalBatch} در سیستم ردیابی ثبت گردید${
-          initialBatches.length > 0
-            ? ` و به دستور تولید ${initialBatches[0].moCode} متصل شد.`
-            : '.'
-        }`,
+        title: `رسید کلاف ${cleanCoil} با موفقیت در سرور ثبت شد`,
+        detail: cleanHeat
+          ? `شماره ذوب ${cleanHeat} در شناسنامه کلاف ذخیره گردید.`
+          : 'این کلاف بدون شماره ذوب ثبت شد و در جدول با وضعیت «ثبت نشده» نمایش داده می‌شود.',
       });
-      await onRefresh();
+      await handleRefreshAll();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'خطا در برقراری ارتباط با سرور');
     } finally {
@@ -551,76 +781,9 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
     }
   };
 
-  // Handle Linking an Existing Coil (Heat/Batch) to a Production Order Batch
-  const handleSaveProductionBatchLink = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!linkingCoil || !selectedMoForLink) return;
-
-    const targetMo = activeManufacturingOrders.find(
-      (m: any) => m.orderCode === selectedMoForLink
-    );
-    if (!targetMo) return;
-
-    const allocKg = Math.max(1, Number(linkAllocatedKg) || 1000);
-    const prodBatchCode =
-      linkProductionBatchCode.trim() ||
-      `BCH-PRD-${targetMo.orderCode.replace('MO-', '')}`;
-
-    const newLink: LinkedCoilProductionBatch = {
-      batchCode: prodBatchCode,
-      moCode: targetMo.orderCode,
-      partCode: targetMo.partCode,
-      partName: targetMo.partName,
-      allocatedKg: allocKg,
-      targetQtyPcs: targetMo.orderQty || 2000,
-      linkedAt: 'امروز - ثبت ردیابی ذوب',
-    };
-
-    const existingEntry = coilBatchLinks[linkingCoil.id] ||
-      coilBatchLinks[linkingCoil.coilNumber] || {
-        heatNumber: linkingCoil.heatNumber || 'HT-99412-MOB',
-        batchNumber: linkingCoil.batchNumber || 'BCH-SAP-1404-101',
-        linkedProductionBatches: linkingCoil.linkedProductionBatches || [],
-      };
-
-    const updatedBatches = [
-      newLink,
-      ...existingEntry.linkedProductionBatches.filter(
-        b => b.moCode !== targetMo.orderCode
-      ),
-    ];
-
-    saveCoilBatchLinks({
-      ...coilBatchLinks,
-      [linkingCoil.id]: {
-        ...existingEntry,
-        linkedProductionBatches: updatedBatches,
-      },
-      [linkingCoil.coilNumber]: {
-        ...existingEntry,
-        linkedProductionBatches: updatedBatches,
-      },
-    });
-
-    syncCoilHeatToManufacturingOrder(
-      targetMo.orderCode,
-      linkingCoil.coilNumber,
-      existingEntry.heatNumber,
-      existingEntry.batchNumber,
-      prodBatchCode
-    );
-
-    setToastNotice({
-      title: `اتصال شماره ذوب ${existingEntry.heatNumber} به بچ تولید ${prodBatchCode} انجام شد`,
-      detail: `کلاف ${linkingCoil.coilNumber} (${formatNumber(allocKg)} کیلوگرم) به دستور ساخت ${targetMo.orderCode} (${targetMo.partName}) متصل گردید.`,
-    });
-    setLinkingCoil(null);
-  };
-
   const handleExport = () => {
     const headers = [
       'شماره رسید ساپکو',
-      'شماره بچ محموله',
       'شماره سریال کویل',
       'شماره ذوب (Heat No)',
       'عنوان ورق',
@@ -630,30 +793,37 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
       'وزن ورودی (kg)',
       'مصرف شده (kg)',
       'مانده (kg)',
-      'بچ‌های تولید متصل (MO)',
+      'اسناد حواله مصرف تأییدشده (۲۶۱ / MO)',
+      'قراردادهای تخصیص‌یافته',
       'وضعیت',
     ];
     const rows = filteredCoils.map(c => [
       c.receiptNumber,
-      c.batchNumber || '—',
       c.coilNumber,
-      c.heatNumber || '—',
+      c.verifiedHeatNumber || 'ثبت نشده',
       c.partName,
       c.materialGrade,
       c.thicknessMm,
       c.widthMm,
       c.receivedWeightKg,
-      c.consumedWeightKg,
-      c.receivedWeightKg - c.consumedWeightKg,
-      (c.linkedProductionBatches || [])
-        .map(b => `${b.batchCode} (${b.moCode})`)
-        .join(' | ') || 'بدون اتصال',
-      c.status === 'IN_STOCK' ? 'موجود در انبار' : 'در حال برش',
+      Number(c.verifiedConsumedWeightKg.toFixed(2)),
+      Number(c.verifiedRemainingWeightKg.toFixed(2)),
+      c.verifiedIssueLinks.length > 0
+        ? c.verifiedIssueLinks
+            .map(link => `${link.documentNumber}${link.moCode ? ` (${link.moCode})` : ''}`)
+            .join(' | ')
+        : traceabilityStatus === 'error'
+        ? 'خطا در دریافت داده'
+        : 'ثبت نشده',
+      c.contractAllocations.length > 0
+        ? c.contractAllocations.map(a => a.contractNumber).join(' | ')
+        : 'ثبت نشده',
+      c.status === 'IN_STOCK' ? 'موجود در انبار' : 'در حال مصرف / برش',
     ]);
-    exportToCsv(`ردیابی_شماره_ذوب_و_بچ_کلاف_های_ساپکو_${Date.now()}`, headers, rows);
+    exportToCsv(`ردیابی_تاییدشده_کلاف_ساپکو_${Date.now()}`, headers, rows);
   };
 
-  const coilColumns: FioriTableColumn<SapcoCoilReceipt>[] = [
+  const coilColumns: FioriTableColumn<VerifiedSapcoCoilRow>[] = [
     {
       key: 'coilNumber',
       header: 'شماره رسید و سریال کویل',
@@ -685,21 +855,34 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
     },
     {
       key: 'heatNumber',
-      header: 'شماره ذوب و بچ ورود',
+      header: 'شماره ذوب (Heat No)',
       nowrap: true,
-      sortValue: c => c.heatNumber || '',
+      sortValue: c => c.verifiedHeatNumber || '',
       sortable: true,
       render: coil => (
-        <div>
-          <FioriObjectStatus
-            tone="critical"
-            size="sm"
-            ltrCode
-            label={`ذوب: ${coil.heatNumber || '—'}`}
-          />
-          <div className="text-[11px] font-mono text-[var(--fiori-text-secondary)] mt-0.5">
-            بچ ورود: <span className="fiori-ltr-code">{coil.batchNumber || '—'}</span>
-          </div>
+        <div className="space-y-1">
+          {coil.verifiedHeatNumber ? (
+            <FioriObjectStatus
+              tone="brand"
+              size="sm"
+              ltrCode
+              label={coil.verifiedHeatNumber}
+            />
+          ) : (
+            <FioriObjectStatus
+              tone="neutral"
+              size="sm"
+              label="شماره ذوب ثبت نشده"
+            />
+          )}
+          {coil.contractAllocations.length > 0 && (
+            <div className="text-[10px] text-[var(--fiori-text-secondary)] font-mono">
+              قرارداد:{' '}
+              <span className="fiori-ltr-code font-semibold text-[var(--fiori-text-primary)]">
+                {coil.contractAllocations[0].contractNumber}
+              </span>
+            </div>
+          )}
         </div>
       ),
     },
@@ -709,11 +892,13 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
       sortValue: c => c.partName,
       sortable: true,
       render: coil => (
-        <div>
-          <div className="font-semibold text-[var(--fiori-text-primary)]">{coil.partName}</div>
+        <div className="max-w-[230px]">
+          <div className="font-semibold text-[var(--fiori-text-primary)] leading-snug">
+            {coil.partName}
+          </div>
           <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 font-mono">
-            گرید <span className="fiori-ltr-code">{coil.materialGrade}</span> · ضخامت{' '}
-            {toPersianDigits(coil.thicknessMm)} × عرض {toPersianDigits(coil.widthMm)} mm
+            گرید <span className="fiori-ltr-code">{coil.materialGrade}</span> ·{' '}
+            {toPersianDigits(coil.thicknessMm)}×{toPersianDigits(coil.widthMm)} mm
           </div>
         </div>
       ),
@@ -723,10 +908,10 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
       header: 'وزن دریافتی / مانده',
       nowrap: true,
       isMono: true,
-      sortValue: c => Math.max(0, c.receivedWeightKg - c.consumedWeightKg),
+      sortValue: c => c.verifiedRemainingWeightKg,
       sortable: true,
       render: coil => {
-        const rem = Math.max(0, coil.receivedWeightKg - coil.consumedWeightKg);
+        const rem = coil.verifiedRemainingWeightKg;
         const remPercent = Math.round((rem / Math.max(1, coil.receivedWeightKg)) * 100);
         return (
           <div>
@@ -734,7 +919,7 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
               مانده: {formatWeightKg(rem)} ({toPersianDigits(remPercent)}٪)
             </div>
             <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
-              ورودی اولیه: {formatWeightKg(coil.receivedWeightKg)}
+              ورودی: {formatWeightKg(coil.receivedWeightKg)}
             </div>
           </div>
         );
@@ -742,36 +927,66 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
     },
     {
       key: 'linkedBatches',
-      header: 'بچ‌های تولید متصل (دستور ساخت)',
+      header: 'حواله‌های مصرف تأییدشده (۲۶۱)',
       render: coil => {
-        const linkedBatches = coil.linkedProductionBatches || [];
-        if (linkedBatches.length === 0) {
+        if (traceabilityStatus === 'loading') {
           return (
-            <span className="text-[var(--fiori-text-muted)] text-[11px]">
-              هنوز به بچ تولید متصل نشده
-            </span>
+            <FioriObjectStatus
+              tone="neutral"
+              size="sm"
+              label="در حال بارگذاری..."
+            />
+          );
+        }
+        if (traceabilityStatus === 'error') {
+          return (
+            <FioriObjectStatus
+              tone="negative"
+              size="sm"
+              label="خطا در دریافت داده"
+            />
+          );
+        }
+        if (coil.verifiedIssueLinks.length === 0) {
+          return (
+            <FioriObjectStatus
+              tone="neutral"
+              size="sm"
+              label="پیوند تولید ثبت نشده"
+            />
           );
         }
         return (
           <div className="flex flex-wrap gap-1.5">
-            {linkedBatches.map(b => (
+            {coil.verifiedIssueLinks.map(link => (
               <span
-                key={b.batchCode + b.moCode}
+                key={link.id}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] text-[var(--fiori-text-primary)] text-[11px]"
               >
-                <span className="fiori-ltr-code font-mono font-semibold text-[var(--fiori-text-primary)]">
-                  {b.batchCode}
-                </span>
-                <span className="text-[var(--fiori-text-muted)]">|</span>
                 <button
                   type="button"
-                  onClick={() => traceDocument(b.moCode, 'WIP_TRACEABILITY')}
+                  onClick={() => traceDocument(link.documentNumber, 'INVENTORY_LEDGER')}
                   className="sap-doc-link fiori-ltr-code font-mono font-semibold"
-                  title="رهگیری دستور ساخت در جریان تولید (WIP)"
+                  title="مشاهده سند حواله مصرف ۲۶۱ در کاردکس انبار"
                 >
-                  {b.moCode}
+                  {link.documentNumber}
                 </button>
-                <span className="text-[var(--fiori-text-secondary)]">({b.partName})</span>
+                {link.moCode && (
+                  <>
+                    <span className="text-[var(--fiori-text-muted)]">|</span>
+                    <button
+                      type="button"
+                      onClick={() => traceDocument(link.moCode!, 'WIP_TRACEABILITY')}
+                      className="sap-doc-link fiori-ltr-code font-mono font-semibold"
+                      title="رهگیری دستور ساخت در جریان تولید (WIP)"
+                    >
+                      {link.moCode}
+                    </button>
+                  </>
+                )}
+                <span className="text-[var(--fiori-text-secondary)] font-mono">
+                  ({formatWeightKg(link.quantityKg)})
+                </span>
               </span>
             ))}
           </div>
@@ -780,53 +995,59 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
     },
     {
       key: 'actions',
-      header: 'ردیابی و اتصال به تولید',
+      header: 'عملیات',
       align: 'left',
       nowrap: true,
       render: coil => (
-        <div className="inline-flex items-center gap-1.5">
+        <div className="inline-flex items-center gap-1">
           <button
             type="button"
-            onClick={() => {
-              setLinkingCoil(coil);
-              const defaultMo =
-                activeManufacturingOrders[0]?.orderCode || 'MO-1404-2001';
-              setSelectedMoForLink(defaultMo);
-              setLinkProductionBatchCode(
-                `BCH-PRD-${defaultMo.replace('MO-', '')}`
-              );
-              setLinkAllocatedKg('2500');
-            }}
-            className="sap-btn-emphasized px-2.5 py-1 text-xs cursor-pointer inline-flex items-center gap-1"
+            onClick={() => setTraceabilityCoilId(coil.id)}
+            className="sap-btn-standard px-2 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1"
+            title="مشاهده شجره‌نامه ذوب و اسناد مصرف تأییدشده"
           >
-            <Link2 className="w-3.5 h-3.5" />
-            <span>اتصال به بچ تولید</span>
+            <Compass className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+            <span>شجره‌نامه</span>
           </button>
 
           <button
             type="button"
-            onClick={() => setTraceabilityCoil(coil)}
-            className="sap-btn-standard px-2.5 py-1 text-xs cursor-pointer inline-flex items-center gap-1"
+            onClick={() => traceDocument(coil.coilNumber, 'COILS')}
+            className="sap-btn-standard px-2 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1"
+            title="صدور حواله مصرف رسمی ۲۶۱ در ماژول کلاف‌های انبار"
           >
-            <Compass className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-            <span>شجره‌نامه ذوب</span>
+            <ArrowUpLeft className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+            <span>حواله ۲۶۱</span>
           </button>
         </div>
       ),
     },
   ];
 
+  const traceabilityKpiValue =
+    traceabilityStatus === 'loading'
+      ? '—'
+      : traceabilityStatus === 'error'
+      ? 'نامشخص'
+      : toPersianDigits(verifiedIssueLinksCount);
+
   return (
     <FioriDynamicPage
       embedded={embedded}
-      title="رهگیری کلاف‌های ساپکو، شماره ذوب و اتصال به بچ‌های تولید"
-      subtitle="ثبت شماره ذوب فولاد مبارکه، شماره بچ ورود کلاف و پیوند مستقیم ماده اولیه با بچ‌های ساخت (MO) در خط تولید"
+      title="کلاف‌های ساپکو، شماره ذوب و ردیابی مصرف تولید"
+      subtitle="نمایش داده‌های ثبت‌شده کلاف‌های ساپکو و اسناد حواله مصرف تأییدشده (۲۶۱) در پایگاه داده"
       status={
-        <FioriObjectStatus
-          tone="brand"
-          size="sm"
-          label={`${toPersianDigits(enrichedCoils.length)} کلاف فعال`}
-        />
+        coilsFetchStatus === 'error' ? (
+          <FioriObjectStatus tone="negative" size="sm" label="خطا در دریافت کلاف‌ها" />
+        ) : coilsFetchStatus === 'loading' ? (
+          <FioriObjectStatus tone="neutral" size="sm" label="در حال بارگذاری..." />
+        ) : (
+          <FioriObjectStatus
+            tone="brand"
+            size="sm"
+            label={`${toPersianDigits(verifiedCoils.length)} کلاف ثبت‌شده`}
+          />
+        )
       }
       collapsibleFilters={false}
       headerActions={
@@ -837,26 +1058,36 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
           />
           <button
             type="button"
-            onClick={handleExport}
+            onClick={handleRefreshAll}
             className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
           >
+            <RefreshCw className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+            <span>بروزرسانی</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExport}
+            disabled={filteredCoils.length === 0}
+            className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap disabled:opacity-50"
+          >
             <Download className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-            <span>خروجی اکسل ردیابی ذوب</span>
+            <span>خروجی اکسل ردیابی</span>
           </button>
           <button
             type="button"
             onClick={() => {
-              setReceiptNumber(`SAP-RC-1404-${Math.floor(891 + Math.random() * 99)}`);
-              setCoilNumber(`MOB-2025-${materialGrade}-${Math.floor(500 + Math.random() * 499)}`);
-              setHeatNumber(`HT-${Math.floor(10000 + Math.random() * 89999)}-MOB`);
-              setBatchNumber(`BCH-SAP-1404-${Math.floor(105 + Math.random() * 80)}`);
+              setErrorMsg(null);
+              setReceiptNumber('');
+              setCoilNumber('');
+              setHeatNumber('');
+              setReceivedWeightKg(0);
               if (rawParts[0] && !selectedPartId) setSelectedPartId(rawParts[0].id);
               setShowModal(true);
             }}
             className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer whitespace-nowrap"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>ثبت رسید کلاف و شماره ذوب</span>
+            <span>ثبت رسید کلاف ساپکو</span>
           </button>
         </div>
       }
@@ -866,32 +1097,42 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
           items={[
             {
               id: 'coils-count',
-              label: 'کلاف‌های دارای شناسنامه ذوب',
-              value: toPersianDigits(enrichedCoils.length),
-              unit: 'رول ورق',
-              tone: 'brand',
+              label: 'کلاف‌های دارای شماره ذوب ثبت‌شده',
+              value:
+                coilsFetchStatus === 'error'
+                  ? 'نامشخص'
+                  : `${toPersianDigits(coilsWithHeatCount)} از ${toPersianDigits(verifiedCoils.length)}`,
+              unit: coilsFetchStatus === 'error' ? '' : 'رول ورق',
+              tone: coilsFetchStatus === 'error' ? 'negative' : 'brand',
               icon: <Tag className="w-4 h-4" />,
             },
             {
               id: 'total-received',
               label: 'مجموع وزن ورودی ساپکو',
-              value: formatWeightKg(totalReceivedKg),
-              tone: 'neutral',
+              value: coilsFetchStatus === 'error' ? 'نامشخص' : formatWeightKg(totalReceivedKg),
+              tone: coilsFetchStatus === 'error' ? 'negative' : 'neutral',
               icon: <Scale className="w-4 h-4" />,
             },
             {
               id: 'remaining-kg',
               label: 'مانده خالص در انبار ورق',
-              value: formatWeightKg(remainingKg),
-              tone: 'positive',
+              value: coilsFetchStatus === 'error' ? 'نامشخص' : formatWeightKg(remainingKg),
+              tone: coilsFetchStatus === 'error' ? 'negative' : 'positive',
               icon: <CheckCircle2 className="w-4 h-4" />,
             },
             {
               id: 'linked-batches',
-              label: 'بچ‌های تولید متصل به شماره ذوب',
-              value: toPersianDigits(totalLinkedBatchesCount),
-              unit: 'بچ ساخت (MO)',
-              tone: 'brand',
+              label: 'اسناد حواله مصرف تأییدشده (۲۶۱)',
+              value: traceabilityKpiValue,
+              unit: traceabilityStatus === 'loaded' ? 'سند مصرف' : '',
+              tone:
+                traceabilityStatus === 'error'
+                  ? 'negative'
+                  : traceabilityStatus === 'loading'
+                  ? 'neutral'
+                  : verifiedIssueLinksCount > 0
+                  ? 'positive'
+                  : 'neutral',
               icon: <GitBranch className="w-4 h-4" />,
             },
           ]}
@@ -903,7 +1144,7 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
             <Search className="w-4 h-4 absolute right-3 top-2 text-[var(--fiori-text-secondary)] pointer-events-none" />
             <input
               type="text"
-              placeholder="جستجوی شماره ذوب (HT-...)، بچ کلاف، سریال کویل یا دستور تولید (MO)..."
+              placeholder="جستجوی شماره ذوب، سریال کویل، سند حواله یا دستور ساخت (MO)..."
               value={searchTerm}
               onChange={e => setSearchTerm(e.target.value)}
               className="fiori-input w-full pr-9 pl-3 py-1.5"
@@ -929,6 +1170,43 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
         </div>
       }
     >
+      {/* API Failure Banners — Honest, Never Fabricated */}
+      {coilsFetchStatus === 'error' && (
+        <FioriMessageStrip
+          tone="error"
+          title="خطا در دریافت فهرست کلاف‌های ساپکو از سرور"
+          actions={
+            <button
+              type="button"
+              onClick={handleRefreshAll}
+              className="sap-btn-standard px-2.5 py-1 text-xs cursor-pointer"
+            >
+              تلاش مجدد
+            </button>
+          }
+        >
+          {coilsFetchError || 'امکان بارگذاری فهرست کلاف‌ها از پایگاه داده وجود ندارد. هیچ داده پیش‌فرض یا شبیه‌سازی‌شده‌ای نمایش داده نمی‌شود.'}
+        </FioriMessageStrip>
+      )}
+
+      {traceabilityStatus === 'error' && (
+        <FioriMessageStrip
+          tone="warning"
+          title="اطلاعات پیوند حواله‌های مصرف و تخصیص قرارداد در دسترس نیست"
+          actions={
+            <button
+              type="button"
+              onClick={handleRefreshAll}
+              className="sap-btn-standard px-2.5 py-1 text-xs cursor-pointer"
+            >
+              تلاش مجدد
+            </button>
+          }
+        >
+          {traceabilityError || 'دریافت اسناد حواله مصرف ۲۶۱ از سرور با خطا مواجه شد. وضعیت پیوندها تا زمان دریافت موفق «نامشخص» باقی می‌ماند.'}
+        </FioriMessageStrip>
+      )}
+
       {/* Toast Feedback */}
       {toastNotice && (
         <FioriMessageStrip
@@ -940,22 +1218,40 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
         </FioriMessageStrip>
       )}
 
-      {/* Coils & Heat/Batch Traceability Table */}
-      <FioriDataTable<SapcoCoilReceipt>
+      {/* Coils & Verified Heat/Issue Traceability Table */}
+      <FioriDataTable<VerifiedSapcoCoilRow>
         data={filteredCoils}
         rowKey={c => c.id}
         columns={coilColumns}
         compact
+        emptyState={
+          <div className="py-6 text-center space-y-1">
+            <div className="text-xs font-semibold text-[var(--fiori-text-primary)]">
+              {coilsFetchStatus === 'error'
+                ? 'داده کلاف‌ها از سرور دریافت نشد'
+                : verifiedCoils.length === 0
+                ? 'هیچ رسید کلاف ساپکویی ثبت نشده است'
+                : 'کلافی مطابق با فیلتر جستجو یافت نشد'}
+            </div>
+            <div className="text-[11px] text-[var(--fiori-text-secondary)]">
+              {coilsFetchStatus === 'error'
+                ? 'پس از برقراری ارتباط با سرور روی «تلاش مجدد» کلیک کنید.'
+                : verifiedCoils.length === 0
+                ? 'برای ثبت واقعی ورود کلاف از دکمه «ثبت رسید کلاف ساپکو» در بالای صفحه استفاده کنید.'
+                : 'عبارت جستجو یا فیلتر گرید را تغییر دهید.'}
+            </div>
+          </div>
+        }
       />
 
       {/* ==================================================================== */}
-      {/* MODAL 1: NEW SAPCO COIL RECEIPT WITH HEAT & BATCH TRACKING           */}
+      {/* MODAL 1: NEW SAPCO COIL RECEIPT (STRICTLY REAL PERSISTED FIELDS)     */}
       {/* ==================================================================== */}
       <FioriDialog
         isOpen={showModal}
         onClose={() => setShowModal(false)}
-        title="ثبت رسید ورود کلاف ساپکو با شماره ذوب و بچ تولید"
-        subtitle="اطلاعات ذوب و بچ کلاف مستقیماً در کاردکس انبار و شناسنامه بچ‌های تولید ثبت می‌شود."
+        title="ثبت رسید ورود کلاف ساپکو"
+        subtitle="فقط اطلاعات واقعی و ثبت‌شده توسط اپراتور در سرور ذخیره می‌شود؛ هیچ کد یا شماره ذوب ساختگی تولید نمی‌شود."
         icon={<Layers className="w-4 h-4" />}
         tone="brand"
         size="lg"
@@ -976,7 +1272,7 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
               disabled={submitting}
               className="sap-btn-emphasized px-5 py-1.5 text-xs disabled:opacity-50 cursor-pointer"
             >
-              {submitting ? 'در حال ثبت...' : 'ثبت رسید کلاف و شناسنامه ذوب'}
+              {submitting ? 'در حال ثبت...' : 'ثبت رسید کلاف در سیستم'}
             </button>
           </>
         }
@@ -996,7 +1292,7 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
               <input
                 type="text"
                 required
-                placeholder="مثال: SAP-RC-98520"
+                placeholder="شماره رسید رسمی ساپکو را وارد کنید"
                 value={receiptNumber}
                 onChange={e => setReceiptNumber(e.target.value)}
                 className="fiori-input w-full px-3 py-1.5 font-mono fiori-ltr-code"
@@ -1004,12 +1300,12 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
             </div>
             <div>
               <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                شماره سریال کویل فولاد مبارکه <span className="text-[var(--fiori-negative)]">*</span>
+                شماره سریال کویل <span className="text-[var(--fiori-negative)]">*</span>
               </label>
               <input
                 type="text"
                 required
-                placeholder="مثال: MOB-2025-DC04-912"
+                placeholder="شماره سریال درج‌شده روی تگ کویل"
                 value={coilNumber}
                 onChange={e => setCoilNumber(e.target.value)}
                 className="fiori-input w-full px-3 py-1.5 font-mono fiori-ltr-code"
@@ -1017,34 +1313,20 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
             </div>
           </div>
 
-          {/* Heat Number & Batch Number Row */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-critical-bg)] border border-[var(--fiori-critical-border)]">
-            <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                شماره ذوب فولاد (Heat Number) <span className="text-[var(--fiori-negative)]">*</span>
-              </label>
-              <input
-                type="text"
-                required
-                placeholder="مثال: HT-99412-MOB"
-                value={heatNumber}
-                onChange={e => setHeatNumber(e.target.value)}
-                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold fiori-ltr-code"
-              />
-            </div>
-            <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                شماره بچ محموله ورودی (Batch No) <span className="text-[var(--fiori-negative)]">*</span>
-              </label>
-              <input
-                type="text"
-                required
-                placeholder="مثال: BCH-SAP-1404-105"
-                value={batchNumber}
-                onChange={e => setBatchNumber(e.target.value)}
-                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold fiori-ltr-code"
-              />
-            </div>
+          <div className="p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)]">
+            <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+              شماره ذوب فولاد (Heat Number — مطابق گواهی آنالیز ذوب)
+            </label>
+            <input
+              type="text"
+              placeholder="در صورت موجود بودن در گواهی آنالیز وارد کنید (در غیر این صورت خالی بگذارید)"
+              value={heatNumber}
+              onChange={e => setHeatNumber(e.target.value)}
+              className="fiori-input w-full px-3 py-1.5 font-mono font-semibold fiori-ltr-code"
+            />
+            <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-1">
+              در صورت خالی ماندن این فیلد، سیستم مقدار ساختگی تولید نمی‌کند و وضعیت را «شماره ذوب ثبت نشده» نمایش می‌دهد.
+            </p>
           </div>
 
           <div>
@@ -1113,174 +1395,83 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                وزن دریافتی کلاف (کیلوگرم) <span className="text-[var(--fiori-negative)]">*</span>
-              </label>
-              <input
-                type="number"
-                required
-                min={100}
-                value={receivedWeightKg}
-                onChange={e => setReceivedWeightKg(Number(e.target.value))}
-                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold"
-              />
-            </div>
-            <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                اتصال مستقیم به دستور تولید فعال (اختیاری):
-              </label>
-              <select
-                value={initialLinkedMoCode}
-                onChange={e => setInitialLinkedMoCode(e.target.value)}
-                className="fiori-input w-full px-3 py-1.5 cursor-pointer"
-              >
-                <option value="">-- بدون تخصیص اولیه (مانده آزاد در انبار) --</option>
-                {activeManufacturingOrders.map((mo: any) => (
-                  <option key={mo.orderCode} value={mo.orderCode}>
-                    {mo.orderCode} — {mo.partName} ({formatNumber(mo.orderQty)} عدد)
-                  </option>
-                ))}
-              </select>
-            </div>
+          <div>
+            <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+              وزن دریافتی کلاف (کیلوگرم) <span className="text-[var(--fiori-negative)]">*</span>
+            </label>
+            <input
+              type="number"
+              required
+              min={1}
+              placeholder="وزن خالص باسکول (کیلوگرم)"
+              value={receivedWeightKg || ''}
+              onChange={e => setReceivedWeightKg(Number(e.target.value))}
+              className="fiori-input w-full px-3 py-1.5 font-mono font-semibold"
+            />
           </div>
         </form>
       </FioriDialog>
 
       {/* ==================================================================== */}
-      {/* MODAL 2: LINK COIL HEAT NUMBER DIRECTLY TO A PRODUCTION BATCH (MO)   */}
-      {/* ==================================================================== */}
-      <FioriDialog
-        isOpen={Boolean(linkingCoil)}
-        onClose={() => setLinkingCoil(null)}
-        title="اتصال شماره ذوب کلاف به بچ تولید"
-        subtitle={
-          linkingCoil ? (
-            <>
-              کلاف <span className="fiori-ltr-code font-mono">{linkingCoil.coilNumber}</span> · شماره ذوب:{' '}
-              <strong className="fiori-ltr-code font-mono text-[var(--fiori-text-primary)]">
-                {linkingCoil.heatNumber}
-              </strong>
-            </>
-          ) : undefined
-        }
-        icon={<Link2 className="w-4 h-4" />}
-        tone="brand"
-        size="sm"
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setLinkingCoil(null)}
-              className="sap-btn-standard px-3.5 py-1.5 text-xs cursor-pointer"
-            >
-              انصراف
-            </button>
-            <button
-              type="submit"
-              form="sapco-link-batch-form"
-              className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer"
-            >
-              ثبت اتصال ذوب به بچ تولید
-            </button>
-          </>
-        }
-      >
-        {linkingCoil && (
-          <form id="sapco-link-batch-form" onSubmit={handleSaveProductionBatchLink} className="space-y-3.5 text-xs">
-            <div>
-              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
-                انتخاب دستور تولید (MO) در جریان کارگاه:
-              </label>
-              <select
-                value={selectedMoForLink}
-                onChange={e => {
-                  const moCode = e.target.value;
-                  setSelectedMoForLink(moCode);
-                  setLinkProductionBatchCode(`BCH-PRD-${moCode.replace('MO-', '')}`);
-                }}
-                className="fiori-input w-full px-3 py-1.5 font-semibold cursor-pointer"
-              >
-                {activeManufacturingOrders.map((mo: any) => (
-                  <option key={mo.orderCode} value={mo.orderCode}>
-                    {mo.orderCode} — {mo.partName} ({formatNumber(mo.orderQty)} عدد)
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
-                شماره بچ تولیدی اختصاص‌یافته:
-              </label>
-              <input
-                type="text"
-                required
-                value={linkProductionBatchCode}
-                onChange={e => setLinkProductionBatchCode(e.target.value)}
-                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold fiori-ltr-code"
-              />
-            </div>
-
-            <div>
-              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
-                وزن ورق تخصیص‌یافته از این ذوب به بچ تولید (کیلوگرم):
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={Math.max(1, linkingCoil.receivedWeightKg - linkingCoil.consumedWeightKg)}
-                required
-                value={linkAllocatedKg}
-                onChange={e => setLinkAllocatedKg(e.target.value)}
-                className="fiori-input w-full px-3 py-1.5 font-mono font-semibold"
-              />
-            </div>
-          </form>
-        )}
-      </FioriDialog>
-
-      {/* ==================================================================== */}
-      {/* MODAL 3: END-TO-END HEAT & BATCH TRACEABILITY TREE                   */}
+      {/* MODAL 2: VERIFIED HEAT & CONSUMPTION TRACEABILITY TREE               */}
       {/* ==================================================================== */}
       <FioriDialog
         isOpen={Boolean(traceabilityCoil)}
-        onClose={() => setTraceabilityCoil(null)}
-        title={traceabilityCoil ? `شجره‌نامه ردیابی شماره ذوب ${traceabilityCoil.heatNumber}` : 'شجره‌نامه ردیابی'}
-        subtitle="ردیابی کامل از رسید ساپکو تا بچ‌های ساخت محصول نهایی"
+        onClose={() => setTraceabilityCoilId(null)}
+        title={
+          traceabilityCoil
+            ? traceabilityCoil.verifiedHeatNumber
+              ? `شجره‌نامه ردیابی ذوب ${traceabilityCoil.verifiedHeatNumber}`
+              : `شجره‌نامه ردیابی کلاف ${traceabilityCoil.coilNumber}`
+            : 'شجره‌نامه ردیابی'
+        }
+        subtitle="فقط داده‌ها و اسناد تأییدشده (POSTED) در پایگاه داده نمایش داده می‌شوند"
         icon={<Compass className="w-4 h-4" />}
         tone="brand"
         size="lg"
         footer={
-          <button
-            type="button"
-            onClick={() => setTraceabilityCoil(null)}
-            className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer"
-          >
-            بستن شجره‌نامه
-          </button>
+          <div className="flex items-center justify-between w-full gap-2 flex-wrap">
+            {traceabilityCoil && (
+              <button
+                type="button"
+                onClick={() => {
+                  const cNum = traceabilityCoil.coilNumber;
+                  setTraceabilityCoilId(null);
+                  traceDocument(cNum, 'COILS');
+                }}
+                className="sap-btn-standard px-3.5 py-1.5 text-xs cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <ArrowUpLeft className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                <span>ثبت حواله مصرف رسمی ۲۶۱ در انبار کلاف‌ها</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setTraceabilityCoilId(null)}
+              className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer"
+            >
+              بستن شجره‌نامه
+            </button>
+          </div>
         }
       >
         {traceabilityCoil && (
           <div className="space-y-3.5 text-xs">
-            {/* Step 1: Raw Coil & Heat Certificate */}
+            {/* Step 1: Verified Coil & Heat Identity */}
             <div className="p-3.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] space-y-2">
               <div className="font-semibold text-[var(--fiori-text-primary)]">
-                ۱. شناسنامه ورود کلاف و آنالیز ذوب (فولاد مبارکه / ساپکو)
+                ۱. شناسنامه ثبت‌شده کلاف و شماره ذوب
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-[11px]">
                 <div>
                   <span className="text-[var(--fiori-text-secondary)]">شماره ذوب (Heat No): </span>
-                  <strong className="fiori-ltr-code font-mono text-[var(--fiori-critical)]">
-                    {traceabilityCoil.heatNumber}
-                  </strong>
-                </div>
-                <div>
-                  <span className="text-[var(--fiori-text-secondary)]">شماره بچ ورود: </span>
-                  <strong className="fiori-ltr-code font-mono text-[var(--fiori-text-primary)]">
-                    {traceabilityCoil.batchNumber}
-                  </strong>
+                  {traceabilityCoil.verifiedHeatNumber ? (
+                    <strong className="fiori-ltr-code font-mono text-[var(--fiori-brand)]">
+                      {traceabilityCoil.verifiedHeatNumber}
+                    </strong>
+                  ) : (
+                    <span className="text-[var(--fiori-text-muted)] font-semibold">ثبت نشده</span>
+                  )}
                 </div>
                 <div>
                   <span className="text-[var(--fiori-text-secondary)]">سریال کلاف: </span>
@@ -1288,7 +1479,7 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                     type="button"
                     onClick={() => {
                       const cNum = traceabilityCoil.coilNumber;
-                      setTraceabilityCoil(null);
+                      setTraceabilityCoilId(null);
                       traceDocument(cNum, 'COILS');
                     }}
                     className="sap-doc-link fiori-ltr-code font-mono font-bold"
@@ -1302,7 +1493,7 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                     type="button"
                     onClick={() => {
                       const rNum = traceabilityCoil.receiptNumber;
-                      setTraceabilityCoil(null);
+                      setTraceabilityCoilId(null);
                       traceDocument(rNum, 'INVENTORY_LEDGER');
                     }}
                     className="sap-doc-link fiori-ltr-code font-mono font-bold"
@@ -1318,70 +1509,156 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                   </strong>
                 </div>
                 <div>
-                  <span className="text-[var(--fiori-text-secondary)]">وزن کل کلاف: </span>
+                  <span className="text-[var(--fiori-text-secondary)]">وزن کل / مانده: </span>
                   <strong className="font-mono text-[var(--fiori-text-primary)]">
-                    {formatWeightKg(traceabilityCoil.receivedWeightKg)}
+                    {formatWeightKg(traceabilityCoil.receivedWeightKg)} /{' '}
+                    {formatWeightKg(traceabilityCoil.verifiedRemainingWeightKg)}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-[var(--fiori-text-secondary)]">محل نگهداری: </span>
+                  <strong className="text-[var(--fiori-text-primary)]">
+                    {traceabilityCoil.warehouseName
+                      ? `${traceabilityCoil.warehouseName}${
+                          traceabilityCoil.warehouseLocationCode
+                            ? ` (${traceabilityCoil.warehouseLocationCode})`
+                            : ''
+                        }`
+                      : 'ثبت نشده'}
                   </strong>
                 </div>
               </div>
             </div>
 
-            {/* Step 2: Linked Production Batches */}
+            {/* Step 2: Verified Contract Allocations */}
+            <div className="border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-hidden">
+              <div className="bg-[var(--fiori-bg-subtle)] px-3.5 py-2 border-b border-[var(--fiori-border-default)] font-semibold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
+                <Info className="w-4 h-4 text-[var(--fiori-brand)]" />
+                <span>۲. تخصیص‌های ثبت‌شده به قراردادها</span>
+              </div>
+              <div className="divide-y divide-[var(--fiori-border-subtle)]">
+                {traceabilityStatus === 'loading' ? (
+                  <div className="p-3.5 text-center text-[var(--fiori-text-secondary)]">
+                    در حال دریافت تخصیص‌های قرارداد...
+                  </div>
+                ) : traceabilityStatus === 'error' ? (
+                  <div className="p-3.5 text-center text-[var(--fiori-negative)]">
+                    دریافت اطلاعات تخصیص قرارداد از سرور با خطا مواجه شد.
+                  </div>
+                ) : traceabilityCoil.contractAllocations.length === 0 ? (
+                  <div className="p-3.5 text-center text-[var(--fiori-text-secondary)]">
+                    تخصیص قراردادی برای این کلاف در پایگاه داده ثبت نشده است.
+                  </div>
+                ) : (
+                  traceabilityCoil.contractAllocations.map((alloc, idx) => (
+                    <div
+                      key={`${alloc.contractId}-${idx}`}
+                      className="p-3 flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="fiori-ltr-code font-mono font-semibold text-[var(--fiori-text-primary)]">
+                          {alloc.contractNumber}
+                        </span>
+                        {alloc.ownership && (
+                          <FioriObjectStatus
+                            tone={alloc.ownership === 'SAPCO_SUPPLIER_OWNED' ? 'brand' : 'neutral'}
+                            size="sm"
+                            label={
+                              alloc.ownership === 'SAPCO_SUPPLIER_OWNED'
+                                ? 'امانی ساپکو'
+                                : 'مالکیت شرکت'
+                            }
+                          />
+                        )}
+                      </div>
+                      <span className="font-mono font-semibold text-[var(--fiori-text-primary)]">
+                        وزن تخصیص: {formatWeightKg(alloc.allocatedWeightKg)}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Step 3: Verified Posted Production Issue Documents (261 -> MO) */}
             <div className="border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-hidden">
               <div className="bg-[var(--fiori-bg-subtle)] px-3.5 py-2 border-b border-[var(--fiori-border-default)] font-semibold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
                 <FileCheck2 className="w-4 h-4 text-[var(--fiori-positive)]" />
-                <span>۲. بچ‌های تولید و قطعات ساخته‌شده از این شماره ذوب:</span>
+                <span>۳. اسناد حواله مصرف تأییدشده (۲۶۱) و دستورات ساخت مرتبط</span>
               </div>
               <div className="divide-y divide-[var(--fiori-border-subtle)]">
-                {(traceabilityCoil.linkedProductionBatches || []).length === 0 ? (
+                {traceabilityStatus === 'loading' ? (
                   <div className="p-4 text-center text-[var(--fiori-text-secondary)]">
-                    هیچ بچ تولیدی به این شماره ذوب متصل نشده است.
+                    در حال بررسی اسناد حواله مصرف در پایگاه داده...
+                  </div>
+                ) : traceabilityStatus === 'error' ? (
+                  <div className="p-4 text-center text-[var(--fiori-negative)]">
+                    خطا در دریافت اسناد حواله مصرف از سرور. امکان نمایش پیوندهای تولید در حال حاضر وجود ندارد.
+                  </div>
+                ) : traceabilityCoil.verifiedIssueLinks.length === 0 ? (
+                  <div className="p-4 text-center text-[var(--fiori-text-secondary)] space-y-1">
+                    <p className="font-medium text-[var(--fiori-text-primary)]">
+                      هیچ سند حواله مصرف تأییدشده‌ای (۲۶۱) برای این کلاف ثبت نشده است.
+                    </p>
+                    <p className="text-[11px]">
+                      پیوند کلاف به دستور ساخت فقط پس از ثبت سند رسمی حواله مصرف (۲۶۱) در ماژول کلاف‌های انبار یا Backflush تولید در این بخش نمایش داده می‌شود.
+                    </p>
                   </div>
                 ) : (
-                  (traceabilityCoil.linkedProductionBatches || []).map(batch => (
+                  traceabilityCoil.verifiedIssueLinks.map(link => (
                     <div
-                      key={batch.batchCode + batch.moCode}
+                      key={link.id}
                       className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                     >
                       <div>
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand)] text-white font-mono font-semibold text-[11px] fiori-ltr-code">
-                            {batch.batchCode}
-                          </span>
                           <button
                             type="button"
                             onClick={() => {
-                              setTraceabilityCoil(null);
-                              traceDocument(batch.moCode, 'WIP_TRACEABILITY');
+                              setTraceabilityCoilId(null);
+                              traceDocument(link.documentNumber, 'INVENTORY_LEDGER');
                             }}
-                            className="sap-doc-link fiori-ltr-code font-mono font-bold"
+                            className="px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand)] text-white font-mono font-semibold text-[11px] fiori-ltr-code cursor-pointer"
                           >
-                            {batch.moCode}
+                            {link.documentNumber}
                           </button>
-                          <span className="font-semibold text-[var(--fiori-text-primary)]">{batch.partName}</span>
+                          {link.moCode ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTraceabilityCoilId(null);
+                                traceDocument(link.moCode!, 'WIP_TRACEABILITY');
+                              }}
+                              className="sap-doc-link fiori-ltr-code font-mono font-bold"
+                            >
+                              {link.moCode}
+                            </button>
+                          ) : (
+                            <span className="text-[var(--fiori-text-muted)] text-[11px]">
+                              بدون شماره دستور ساخت مرجع
+                            </span>
+                          )}
+                          <FioriObjectStatus tone="positive" size="sm" label={`نوع ${toPersianDigits(link.movementType)} · تأییدشده`} />
                         </div>
-                        <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 font-mono">
-                          کد فنی محصول:{' '}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTraceabilityCoil(null);
-                              traceDocument(batch.partCode, 'INVENTORY_LEDGER');
-                            }}
-                            className="sap-doc-link fiori-ltr-code"
-                          >
-                            {batch.partCode}
-                          </button>{' '}
-                          · تاریخ تخصیص: {batch.linkedAt}
+                        <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1">
+                          ماده مصرفی:{' '}
+                          <span className="font-semibold text-[var(--fiori-text-primary)]">
+                            {link.partName}
+                          </span>{' '}
+                          (<span className="fiori-ltr-code font-mono">{link.partCode}</span>)
+                          {' · '}
+                          تاریخ سند: {formatToJalali(link.documentDate)}
                         </div>
                       </div>
-                      <div className="text-left font-mono">
+                      <div className="text-left font-mono shrink-0">
                         <div className="font-semibold text-[var(--fiori-text-primary)]">
-                          ورق مصرفی: {formatNumber(batch.allocatedKg)} ک.گ
+                          وزن حواله: {formatWeightKg(link.quantityKg)}
                         </div>
-                        <div className="text-[11px] text-[var(--fiori-positive)]">
-                          تیراژ هدف: {formatNumber(batch.targetQtyPcs)} عدد
-                        </div>
+                        {link.contractNumber && (
+                          <div className="text-[11px] text-[var(--fiori-text-secondary)] fiori-ltr-code">
+                            {link.contractNumber}
+                          </div>
+                        )}
                       </div>
                     </div>
                   ))

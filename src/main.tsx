@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
+import { FioriErrorBoundary } from './components/fiori/ui';
 import './index.css';
 
 // Propagate active operator RBAC context to backend /api/* endpoints automatically
@@ -43,6 +44,13 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
 // Register Service Worker for offline factory floor operations
 registerSW({ immediate: true });
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(
+  <FioriErrorBoundary
+    scope="app"
+    moduleName="سامانه برنامه‌ریزی تولید و کنترل موجودی (KPIMS)"
+  >
+    <App />
+  </FioriErrorBoundary>
+);
 
 
