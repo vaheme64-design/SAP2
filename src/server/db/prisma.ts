@@ -63,6 +63,8 @@ declare global {
     | undefined;
   // eslint-disable-next-line no-var
   var __kpimsTestDatabaseUrlOverride: string | undefined;
+  // eslint-disable-next-line no-var
+  var __kpimsTestPrismaClientOverride: PrismaClient | undefined;
 }
 
 const DEFAULT_FALLBACK_PG_URL = 'postgresql://postgres:postgres@localhost:5432/kpims_db?schema=public';
@@ -1034,6 +1036,14 @@ export const getExplicitTestDatabaseUrlOverride = (): string | undefined => {
   return global.__kpimsTestDatabaseUrlOverride;
 };
 
+export const __setTestPrismaClientForIntegrationTests = (client: PrismaClient | null): void => {
+  global.__kpimsTestPrismaClientOverride = client ?? undefined;
+};
+
+export const __getTestPrismaClientForIntegrationTests = (): PrismaClient | undefined => {
+  return global.__kpimsTestPrismaClientOverride;
+};
+
 const getEffectiveRawDatabaseUrl = (): string => {
   if (global.__kpimsTestDatabaseUrlOverride) {
     return global.__kpimsTestDatabaseUrlOverride;
@@ -1111,6 +1121,7 @@ export const markDatabaseUnreachable = (reason?: unknown): void => {
 };
 
 export const isDatabaseUrlConfigured = (): boolean => {
+  if (global.__kpimsTestPrismaClientOverride) return true;
   if (global.__kpimsDbReachable !== true) return false;
   return isDatabaseUrlSyntaxValid();
 };
@@ -1615,6 +1626,11 @@ export const getPrismaClient = (): PrismaClient => {
       get(_target, prop: string | symbol) {
         if (prop === 'then' || prop === 'catch' || prop === 'finally') {
           return undefined;
+        }
+        if (global.__kpimsTestPrismaClientOverride) {
+          const testClient = global.__kpimsTestPrismaClientOverride as any;
+          const val = testClient[prop];
+          return typeof val === 'function' ? val.bind(testClient) : val;
         }
         if (global.__kpimsDbReachable === true) {
           const client = getOrCreateRealPrismaClient() as any;

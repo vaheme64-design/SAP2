@@ -2859,6 +2859,7 @@ function buildDocumentRequestFingerprint(document2, options) {
     contractId: document2.contractId || null,
     reversalOfDocumentId: document2.reversalOfDocumentId || null,
     reversalOfDocumentNumber: document2.reversalOfDocumentNumber || document2.reversalOfDocNumber || null,
+    reversalDisposition: isReversalDocumentRequest(document2) ? String(document2.reversalDisposition || "PHYSICAL_REVERSAL").trim().toUpperCase() : null,
     adjustmentReason: isReversalDocumentRequest(document2) ? String(document2.adjustmentReason || "").trim() || null : null,
     lines: (document2.lines || []).map((l) => ({
       lineNumber: Number(l.lineNumber),
@@ -2894,6 +2895,19 @@ function buildDocumentRequestFingerprint(document2, options) {
 }
 function isReversalDocumentRequest(document2) {
   return document2.documentType === "REVERSAL" || Boolean(document2.reversalOfDocumentId) || Boolean(document2.reversalOfDocumentNumber) || Boolean(document2.reversalOfDocNumber);
+}
+function mapToPrismaDocReferenceType(rawReferenceType) {
+  const normalized = String(rawReferenceType || "").trim().toUpperCase();
+  if (normalized === "SAPCO_COIL" || normalized === "CUSTOMER_ORDER" || normalized === "MANUFACTURING_ORDER" || normalized === "SCRAP_REPORT" || normalized === "PHYSICAL_COUNT" || normalized === "MANUAL") {
+    return normalized;
+  }
+  if (normalized === "PRODUCTION_REPORT") {
+    return "MANUFACTURING_ORDER";
+  }
+  if (normalized === "CUSTOMER_RETURN") {
+    return "CUSTOMER_ORDER";
+  }
+  return void 0;
 }
 function extractPgSqlState(err) {
   const candidates = [
@@ -3882,11 +3896,18 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
                 }
               }
             }
+            const normalizedReversalDisposition = String(
+              attemptDoc.reversalDisposition || "PHYSICAL_REVERSAL"
+            ).trim().toUpperCase();
             const committedReversalSnapshot = JSON.parse(
               JSON.stringify({
                 ...attemptDoc,
                 id: dbReversalDoc.id,
                 documentNumber: dbReversalDoc.documentNumber,
+                reversalOfDocumentId: targetDoc.id,
+                reversalOfDocumentNumber: targetDoc.documentNumber,
+                reversalOfDocNumber: targetDoc.documentNumber,
+                reversalDisposition: normalizedReversalDisposition,
                 postingStatus: "POSTED",
                 documentStatus: "CONFIRMED",
                 postedByUid: user.uid,
@@ -3925,8 +3946,7 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
           }
           const warehouse = await resolveWarehouseStrict(document2.warehouseId, "\u0627\u0646\u0628\u0627\u0631 \u0645\u0628\u062F\u0627");
           const targetWarehouse = document2.documentType === "TRANSFER" ? await resolveWarehouseStrict(document2.targetWarehouseId || "", "\u0627\u0646\u0628\u0627\u0631 \u0645\u0642\u0635\u062F") : null;
-          const rawRefType = String(document2.referenceType || "").trim().toUpperCase();
-          const prismaReferenceType = rawRefType === "SAPCO_COIL" || rawRefType === "CUSTOMER_ORDER" || rawRefType === "MANUFACTURING_ORDER" || rawRefType === "SCRAP_REPORT" || rawRefType === "PHYSICAL_COUNT" || rawRefType === "MANUAL" ? rawRefType : rawRefType === "CUSTOMER_RETURN" ? "CUSTOMER_ORDER" : void 0;
+          const prismaReferenceType = mapToPrismaDocReferenceType(document2.referenceType);
           const documentData = {
             documentType: DOC_TYPE_MAP[document2.documentType],
             documentDate: new Date(document2.documentDate || now.toISOString()),
@@ -5442,6 +5462,7 @@ async function saveDraftDocumentInDbTransaction(initialDocument, user, options) 
               "\u06A9\u0627\u0631\u0628\u0631 \u062B\u0628\u062A\u200C\u06A9\u0646\u0646\u062F\u0647 \u062F\u0631 \u062C\u062F\u0648\u0644 \u06A9\u0627\u0631\u0628\u0631\u0627\u0646 PostgreSQL \u06CC\u0627\u0641\u062A \u0646\u0634\u062F."
             );
           }
+          const draftPrismaReferenceType = mapToPrismaDocReferenceType(attemptDoc.referenceType);
           const dbDraft = await tx.inventoryDocument.create({
             data: {
               documentNumber: attemptDoc.documentNumber,
@@ -5451,6 +5472,7 @@ async function saveDraftDocumentInDbTransaction(initialDocument, user, options) 
               postingStatus: "UNPOSTED",
               warehouseId: warehouse.id,
               targetWarehouseId: targetWarehouse?.id ?? null,
+              ...draftPrismaReferenceType ? { referenceType: draftPrismaReferenceType } : {},
               referenceNumber: attemptDoc.referenceNumber || null,
               createdByUserId: dbUser.id,
               idempotencyKey,
@@ -6861,7 +6883,12 @@ async function autoReserveMoMaterialsInDbTransaction(prisma, moIdOrNumber, optio
                 const demand = calculateBomComponentDemand(cmp, Number(mo.targetQty), syntheticPart);
                 const requiredQty = unitCode === "KG" ? round6(demand.requiredWeightKg) : round6(demand.requiredQuantity);
                 if (requiredQty > 0) {
-                  requirements.push({ part: reqPart, requiredQty, unitCode });
+                  requirements.push({
+                    part: reqPart,
+                    requiredQty,
+                    requiredWeightKg: round6(demand.requiredWeightKg),
+                    unitCode
+                  });
                 }
               }
             }
@@ -6933,11 +6960,15 @@ async function autoReserveMoMaterialsInDbTransaction(prisma, moIdOrNumber, optio
               include: { warehouse: true },
               orderBy: { updatedAt: "asc" }
             });
-            const orderedBalances = candidateBalances.filter((b) => !b.warehouse || b.warehouse.type === "RAW_MATERIAL" || b.warehouse.type === "WIP").sort((a, b) => {
-              const wOrder = (row) => row.warehouse?.type === "RAW_MATERIAL" ? 0 : 1;
+            const isRawMaterialWarehouse = (warehouseType) => warehouseType === "RAW_MATERIALS" || warehouseType === "RAW_MATERIAL";
+            const orderedBalances = candidateBalances.filter(
+              (b) => !b.warehouse || isRawMaterialWarehouse(b.warehouse.type) || b.warehouse.type === "WIP"
+            ).sort((a, b) => {
+              const wOrder = (row) => isRawMaterialWarehouse(row.warehouse?.type) ? 0 : 1;
               return wOrder(a) - wOrder(b);
             });
-            const weightPerUnit = Number(req.part.weightNetKg || req.part.weightGrossKg || 1) || 1;
+            const partMasterUnitWeight = Number(req.part.weightGrossKg || req.part.weightNetKg || 0);
+            const weightPerUnit = req.unitCode === "KG" ? 1 : req.requiredWeightKg !== void 0 && req.requiredWeightKg > 0 && req.requiredQty > 0 ? req.requiredWeightKg / req.requiredQty : partMasterUnitWeight > 0 ? partMasterUnitWeight : 0;
             let remainingNeed = neededQty;
             let totalReservedNow = 0;
             for (const sb of orderedBalances) {
@@ -15667,10 +15698,147 @@ init_inventory();
 init_prisma();
 
 // src/server/validation/index.ts
+import { z as z2 } from "zod";
+
+// src/server/validation/purchaseRequisitionValidation.ts
 import { z } from "zod";
-var PartCategoryEnum = z.enum(["RAW_MATERIAL", "WIP_PART", "FINISHED_GOOD"]);
-var UnitOfMeasureEnum = z.enum(["KG", "PCS"]);
-var ProcessTypeEnum = z.enum([
+var DECIMAL_18_6_REGEX = /^\d{1,12}(\.\d{1,6})?$/;
+function normalizeNumericDecimalString(raw) {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return null;
+    const fixed = Number.isInteger(raw) ? String(raw) : raw.toFixed(6).replace(/\.?0+$/, "");
+    return fixed;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    return trimmed;
+  }
+  return null;
+}
+function isPositiveDecimal18_6(raw) {
+  const normalized = normalizeNumericDecimalString(raw);
+  if (!normalized) return false;
+  if (!DECIMAL_18_6_REGEX.test(normalized)) return false;
+  const num5 = Number(normalized);
+  return Number.isFinite(num5) && num5 > 0;
+}
+function isNonNegativeDecimal18_6(raw) {
+  const normalized = normalizeNumericDecimalString(raw);
+  if (!normalized) return false;
+  if (!DECIMAL_18_6_REGEX.test(normalized)) return false;
+  const num5 = Number(normalized);
+  return Number.isFinite(num5) && num5 >= 0;
+}
+var PositiveDecimal18_6Schema = z.union([z.number(), z.string()]).refine(isPositiveDecimal18_6, {
+  message: "\u0645\u0642\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0627\u0639\u0634\u0627\u0631\u06CC \u0645\u062B\u0628\u062A (\u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631) \u0628\u0627 \u062D\u062F\u0627\u06A9\u062B\u0631 \u06F1\u06F2 \u0631\u0642\u0645 \u0635\u062D\u06CC\u062D \u0648 \u06F6 \u0631\u0642\u0645 \u0627\u0639\u0634\u0627\u0631 \u0628\u0627\u0634\u062F."
+}).transform((val) => normalizeNumericDecimalString(val));
+var NonNegativeDecimal18_6Schema = z.union([z.number(), z.string()]).refine(isNonNegativeDecimal18_6, {
+  message: "\u0645\u0642\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0627\u0639\u0634\u0627\u0631\u06CC \u0646\u0627\u0645\u0646\u0641\u06CC \u0628\u0627 \u062D\u062F\u0627\u06A9\u062B\u0631 \u06F1\u06F2 \u0631\u0642\u0645 \u0635\u062D\u06CC\u062D \u0648 \u06F6 \u0631\u0642\u0645 \u0627\u0639\u0634\u0627\u0631 \u0628\u0627\u0634\u062F."
+}).transform((val) => normalizeNumericDecimalString(val));
+var NullablePositiveWeightKgSchema = z.union([z.number(), z.string(), z.null(), z.undefined()]).transform((val) => val === void 0 || val === null || typeof val === "string" && val.trim() === "" ? null : val).refine((val) => val === null || isPositiveDecimal18_6(val), {
+  message: "\u0648\u0632\u0646 \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u06CC \u062F\u0631 \u0635\u0648\u0631\u062A \u062B\u0628\u062A \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0645\u062B\u0628\u062A (\u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631) \u0628\u0627\u0634\u062F\u061B \u062F\u0631 \u0635\u0648\u0631\u062A \u0646\u0627\u0645\u0639\u0644\u0648\u0645 \u0628\u0648\u062F\u0646 \u0648\u0632\u0646 \u0645\u0642\u062F\u0627\u0631 \u0631\u0627 \u062E\u0627\u0644\u06CC (null) \u0627\u0631\u0633\u0627\u0644 \u06A9\u0646\u06CC\u062F."
+}).transform((val) => val === null ? null : normalizeNumericDecimalString(val));
+var NullableNonNegativeDecimal18_6Schema = z.union([z.number(), z.string(), z.null(), z.undefined()]).transform((val) => val === void 0 || val === null || typeof val === "string" && val.trim() === "" ? null : val).refine((val) => val === null || isNonNegativeDecimal18_6(val), {
+  message: "\u0645\u0642\u062F\u0627\u0631 \u06A9\u0633\u0631\u06CC MRP \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0646\u0627\u0645\u0646\u0641\u06CC \u0628\u0627 \u062D\u062F\u0627\u06A9\u062B\u0631 \u06F6 \u0631\u0642\u0645 \u0627\u0639\u0634\u0627\u0631 \u0628\u0627\u0634\u062F."
+}).transform((val) => val === null ? null : normalizeNumericDecimalString(val));
+var PrDateInputSchema = z.union([z.date(), z.string().min(4, "\u062A\u0627\u0631\u06CC\u062E \u0645\u0639\u062A\u0628\u0631 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A")]).transform((val, ctx) => {
+  const parsed = val instanceof Date ? val : new Date(val);
+  if (Number.isNaN(parsed.getTime())) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "\u0641\u0631\u0645\u062A \u062A\u0627\u0631\u06CC\u062E \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A."
+    });
+    return z.NEVER;
+  }
+  return parsed;
+});
+var PurchaseRequisitionStatusEnum = z.enum([
+  "OPEN",
+  "APPROVED",
+  "ORDERED",
+  "PARTIALLY_RECEIVED",
+  "CLOSED",
+  "CANCELLED"
+]);
+var PurchaseRequisitionLineStatusEnum = z.enum([
+  "OPEN",
+  "APPROVED",
+  "ORDERED",
+  "PARTIALLY_RECEIVED",
+  "CLOSED",
+  "CANCELLED"
+]);
+var PrSupplySourceEnum = z.enum(["MARKET_PURCHASE", "SAPCO_CONTRACT"]);
+var PrAllowedRoleEnum = z.enum([
+  "ADMIN",
+  "PRODUCTION_MANAGER",
+  "WAREHOUSE_KEEPER",
+  "QC_INSPECTOR",
+  "LINE_SUPERVISOR"
+]);
+var CreatePurchaseRequisitionLineSchema = z.object({
+  partId: z.string().trim().min(1, "\u0634\u0646\u0627\u0633\u0647 \u0642\u0637\u0639\u0647 (partId) \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.").max(128),
+  unitId: z.string().trim().min(1, "\u0634\u0646\u0627\u0633\u0647 \u0648\u0627\u062D\u062F \u0633\u0646\u062C\u0634 (unitId) \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.").max(128),
+  requestedQty: PositiveDecimal18_6Schema,
+  requestedWeightKg: NullablePositiveWeightKgSchema.optional(),
+  mrpShortageAtCreation: NullableNonNegativeDecimal18_6Schema.optional(),
+  requiredDate: PrDateInputSchema,
+  supplySource: PrSupplySourceEnum.default("MARKET_PURCHASE"),
+  materialContractId: z.string().trim().min(1).max(128).nullable().optional().transform((v) => v ? v : null),
+  demandTraceSnapshot: z.unknown().optional(),
+  notes: z.string().trim().max(2e3, "\u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0631\u062F\u06CC\u0641 \u0646\u0628\u0627\u06CC\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06F2\u06F0\u06F0\u06F0 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F.").nullable().optional().transform((v) => v ? v : null)
+}).strict().superRefine((line, ctx) => {
+  if (line.materialContractId && line.supplySource !== "SAPCO_CONTRACT") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["materialContractId"],
+      message: "\u0627\u062A\u0635\u0627\u0644 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0633\u0627\u067E\u06A9\u0648 \u0641\u0642\u0637 \u0632\u0645\u0627\u0646\u06CC \u0645\u062C\u0627\u0632 \u0627\u0633\u062A \u06A9\u0647 \u0645\u0646\u0628\u0639 \u062A\u0623\u0645\u06CC\u0646 \u0631\u062F\u06CC\u0641 \u0628\u0631\u0627\u0628\u0631 SAPCO_CONTRACT \u0628\u0627\u0634\u062F."
+    });
+  }
+});
+var CreatePurchaseRequisitionSchema = z.object({
+  lines: z.array(CreatePurchaseRequisitionLineSchema).min(1, "\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0628\u0627\u06CC\u062F \u062D\u062F\u0627\u0642\u0644 \u0634\u0627\u0645\u0644 \u06CC\u06A9 \u0631\u062F\u06CC\u0641 \u0645\u0639\u062A\u0628\u0631 \u0628\u0627\u0634\u062F.").max(200, "\u062A\u0639\u062F\u0627\u062F \u0631\u062F\u06CC\u0641\u200C\u0647\u0627\u06CC \u06CC\u06A9 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06F2\u06F0\u06F0 \u0631\u062F\u06CC\u0641 \u0628\u0627\u0634\u062F."),
+  mrpRunRef: z.string().trim().max(128).nullable().optional().transform((v) => v ? v : null),
+  mrpHorizonDays: z.number().int("\u0627\u0641\u0642 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC MRP \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0635\u062D\u06CC\u062D \u0628\u0627\u0634\u062F.").positive("\u0627\u0641\u0642 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC MRP \u0628\u0627\u06CC\u062F \u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.").max(3650).nullable().optional().transform((v) => v === void 0 ? null : v),
+  mrpReferenceDate: PrDateInputSchema.nullable().optional(),
+  mrpInputSnapshot: z.unknown().optional(),
+  notes: z.string().trim().max(4e3, "\u062A\u0648\u0636\u06CC\u062D\u0627\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0646\u0628\u0627\u06CC\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06F4\u06F0\u06F0\u06F0 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F.").nullable().optional().transform((v) => v ? v : null),
+  idempotencyKey: z.string().trim().min(1, "\u06A9\u0644\u06CC\u062F Idempotency \u062F\u0631 \u0635\u0648\u0631\u062A \u0627\u0631\u0633\u0627\u0644 \u0646\u0628\u0627\u06CC\u062F \u062E\u0627\u0644\u06CC \u0628\u0627\u0634\u062F.").max(128, "\u06A9\u0644\u06CC\u062F Idempotency \u0646\u0628\u0627\u06CC\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06F1\u06F2\u06F8 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F.").nullable().optional().transform((v) => v ? v : null)
+}).strict();
+var UpdatePurchaseRequisitionSchema = z.object({
+  expectedVersion: z.number().int().positive().optional(),
+  notes: z.string().trim().max(4e3).nullable().optional(),
+  lines: z.array(CreatePurchaseRequisitionLineSchema).min(1, "\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0628\u0627\u06CC\u062F \u062D\u062F\u0627\u0642\u0644 \u0634\u0627\u0645\u0644 \u06CC\u06A9 \u0631\u062F\u06CC\u0641 \u0645\u0639\u062A\u0628\u0631 \u0628\u0627\u0634\u062F.").max(200).optional()
+}).strict().refine((data) => data.notes !== void 0 || data.lines !== void 0, {
+  message: "\u062D\u062F\u0627\u0642\u0644 \u06CC\u06A9\u06CC \u0627\u0632 \u0641\u06CC\u0644\u062F\u0647\u0627\u06CC \u0642\u0627\u0628\u0644 \u0648\u06CC\u0631\u0627\u06CC\u0634 (\u062A\u0648\u0636\u06CC\u062D\u0627\u062A \u06CC\u0627 \u0631\u062F\u06CC\u0641\u200C\u0647\u0627) \u0628\u0627\u06CC\u062F \u0627\u0631\u0633\u0627\u0644 \u0634\u0648\u062F."
+});
+var ApprovePurchaseRequisitionSchema = z.object({
+  expectedVersion: z.number().int().positive().optional(),
+  notes: z.string().trim().max(2e3).nullable().optional()
+}).strict();
+var MarkOrderedPurchaseRequisitionSchema = z.object({
+  expectedVersion: z.number().int().positive().optional(),
+  externalOrderRef: z.string().trim().min(1, "\u0634\u0645\u0627\u0631\u0647 \u0645\u0631\u062C\u0639 \u0633\u0641\u0627\u0631\u0634 \u062E\u0631\u06CC\u062F \u062E\u0627\u0631\u062C\u06CC \u0646\u0628\u0627\u06CC\u062F \u062E\u0627\u0644\u06CC \u0628\u0627\u0634\u062F.").max(128, "\u0634\u0645\u0627\u0631\u0647 \u0645\u0631\u062C\u0639 \u0633\u0641\u0627\u0631\u0634 \u062E\u0631\u06CC\u062F \u062E\u0627\u0631\u062C\u06CC \u0646\u0628\u0627\u06CC\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06F1\u06F2\u06F8 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F.").nullable().optional().transform((v) => v ? v : null),
+  notes: z.string().trim().max(2e3).nullable().optional()
+}).strict();
+var CancelPurchaseRequisitionSchema = z.object({
+  expectedVersion: z.number().int().positive().optional(),
+  reason: z.string().trim().max(2e3, "\u0634\u0631\u062D \u0639\u0644\u062A \u0627\u0628\u0637\u0627\u0644 \u0646\u0628\u0627\u06CC\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06F2\u06F0\u06F0\u06F0 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F.").nullable().optional().transform((v) => v ? v : null),
+  forceCancelOrdered: z.boolean().optional().default(false)
+}).strict();
+var ListPurchaseRequisitionsFilterSchema = z.object({
+  status: PurchaseRequisitionStatusEnum.optional(),
+  partId: z.string().trim().min(1).max(128).optional(),
+  mrpRunRef: z.string().trim().min(1).max(128).optional(),
+  limit: z.number().int().min(1).max(500).optional().default(100),
+  offset: z.number().int().min(0).optional().default(0)
+}).strict();
+
+// src/server/validation/index.ts
+var PartCategoryEnum = z2.enum(["RAW_MATERIAL", "WIP_PART", "FINISHED_GOOD"]);
+var UnitOfMeasureEnum = z2.enum(["KG", "PCS"]);
+var ProcessTypeEnum = z2.enum([
   "SHEARING",
   "BLANKING",
   "DRAWING",
@@ -15682,8 +15850,8 @@ var ProcessTypeEnum = z.enum([
   "PAINT",
   "ASSEMBLY"
 ]);
-var MachineStatusEnum = z.enum(["ACTIVE", "MAINTENANCE", "IDLE"]);
-var VoucherTypeEnum = z.enum([
+var MachineStatusEnum = z2.enum(["ACTIVE", "MAINTENANCE", "IDLE"]);
+var VoucherTypeEnum = z2.enum([
   "OPENING_BALANCE",
   "RECEIPT",
   "ISSUE",
@@ -15693,39 +15861,39 @@ var VoucherTypeEnum = z.enum([
   "WIP_TRANSFER_RECEIPT",
   "ADJUSTMENT"
 ]);
-var UserRoleEnum = z.enum([
+var UserRoleEnum = z2.enum([
   "ADMIN",
   "PRODUCTION_MANAGER",
   "WAREHOUSE_KEEPER",
   "QC_INSPECTOR",
   "LINE_SUPERVISOR"
 ]);
-var CreatePartSchema = z.object({
-  code: z.string().min(2, "\u06A9\u062F \u0642\u0637\u0639\u0647 \u0628\u0627\u06CC\u062F \u062D\u062F\u0627\u0642\u0644 \u06F2 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F").max(50),
-  name: z.string().min(3, "\u0639\u0646\u0648\u0627\u0646 \u0642\u0637\u0639\u0647 \u0628\u0627\u06CC\u062F \u062D\u062F\u0627\u0642\u0644 \u06F3 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F"),
+var CreatePartSchema = z2.object({
+  code: z2.string().min(2, "\u06A9\u062F \u0642\u0637\u0639\u0647 \u0628\u0627\u06CC\u062F \u062D\u062F\u0627\u0642\u0644 \u06F2 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F").max(50),
+  name: z2.string().min(3, "\u0639\u0646\u0648\u0627\u0646 \u0642\u0637\u0639\u0647 \u0628\u0627\u06CC\u062F \u062D\u062F\u0627\u0642\u0644 \u06F3 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F"),
   category: PartCategoryEnum,
   unit: UnitOfMeasureEnum,
-  weightPerUnitKg: z.number().positive("\u0648\u0632\u0646 \u0648\u0627\u062D\u062F \u0642\u0637\u0639\u0647 \u0628\u0627\u06CC\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
-  sapcoCode: z.string().optional(),
-  carModel: z.string().optional(),
-  thicknessMm: z.number().positive().optional(),
-  materialGrade: z.string().optional(),
-  minStock: z.number().nonnegative().default(0),
-  maxStock: z.number().positive().optional()
+  weightPerUnitKg: z2.number().positive("\u0648\u0632\u0646 \u0648\u0627\u062D\u062F \u0642\u0637\u0639\u0647 \u0628\u0627\u06CC\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
+  sapcoCode: z2.string().optional(),
+  carModel: z2.string().optional(),
+  thicknessMm: z2.number().positive().optional(),
+  materialGrade: z2.string().optional(),
+  minStock: z2.number().nonnegative().default(0),
+  maxStock: z2.number().positive().optional()
 });
-var PostTransactionSchema = z.object({
+var PostTransactionSchema = z2.object({
   voucherType: VoucherTypeEnum,
-  partId: z.string().min(1, "\u0627\u0646\u062A\u062E\u0627\u0628 \u0642\u0637\u0639\u0647 \u06CC\u0627 \u0645\u0627\u062F\u0647 \u0627\u0648\u0644\u06CC\u0647 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  stageId: z.string().min(1, "\u0627\u0646\u062A\u062E\u0627\u0628 \u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u06CC\u0627 \u0627\u0646\u0628\u0627\u0631 \u0645\u0628\u062F\u0627 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  targetStageId: z.string().optional(),
-  quantity: z.number().positive("\u0645\u0642\u062F\u0627\u0631 \u062A\u0631\u0627\u06A9\u0646\u0634 \u0628\u0627\u06CC\u062F \u0639\u062F\u062F\u06CC \u0645\u062B\u0628\u062A \u0648 \u0628\u0632\u0631\u06AF\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F"),
-  referenceDoc: z.string().optional(),
-  operatorName: z.string().optional(),
-  machineId: z.string().optional(),
-  shift: z.enum(["MORNING", "EVENING", "NIGHT"]).default("MORNING"),
-  scrapReason: z.string().optional(),
-  notes: z.string().optional(),
-  isDemo: z.boolean().optional()
+  partId: z2.string().min(1, "\u0627\u0646\u062A\u062E\u0627\u0628 \u0642\u0637\u0639\u0647 \u06CC\u0627 \u0645\u0627\u062F\u0647 \u0627\u0648\u0644\u06CC\u0647 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  stageId: z2.string().min(1, "\u0627\u0646\u062A\u062E\u0627\u0628 \u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u06CC\u0627 \u0627\u0646\u0628\u0627\u0631 \u0645\u0628\u062F\u0627 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  targetStageId: z2.string().optional(),
+  quantity: z2.number().positive("\u0645\u0642\u062F\u0627\u0631 \u062A\u0631\u0627\u06A9\u0646\u0634 \u0628\u0627\u06CC\u062F \u0639\u062F\u062F\u06CC \u0645\u062B\u0628\u062A \u0648 \u0628\u0632\u0631\u06AF\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F"),
+  referenceDoc: z2.string().optional(),
+  operatorName: z2.string().optional(),
+  machineId: z2.string().optional(),
+  shift: z2.enum(["MORNING", "EVENING", "NIGHT"]).default("MORNING"),
+  scrapReason: z2.string().optional(),
+  notes: z2.string().optional(),
+  isDemo: z2.boolean().optional()
 }).refine((data) => {
   if (data.voucherType === "WIP_TRANSFER_DISPATCH") {
     return Boolean(data.targetStageId && data.targetStageId !== data.stageId);
@@ -15735,38 +15903,38 @@ var PostTransactionSchema = z.object({
   message: "\u062F\u0631 \u0627\u0633\u0646\u0627\u062F \u0627\u0646\u062A\u0642\u0627\u0644 \u06A9\u0627\u0631 \u062F\u0631 \u062C\u0631\u06CC\u0627\u0646 (WIP)\u060C \u0645\u0634\u062E\u0635 \u06A9\u0631\u062F\u0646 \u0645\u0631\u062D\u0644\u0647 \u0645\u0642\u0635\u062F \u0645\u062A\u0641\u0627\u0648\u062A \u0627\u0632 \u0645\u0628\u062F\u0627 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.",
   path: ["targetStageId"]
 });
-var CreateMachineSchema = z.object({
-  code: z.string().min(2, "\u06A9\u062F \u0645\u0627\u0634\u06CC\u0646 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  name: z.string().min(3, "\u0646\u0627\u0645 \u0648 \u0639\u0646\u0648\u0627\u0646 \u0645\u0627\u0634\u06CC\u0646 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  capabilities: z.array(ProcessTypeEnum).min(1, "\u062D\u062F\u0627\u0642\u0644 \u06CC\u06A9 \u0641\u0631\u0622\u06CC\u0646\u062F \u0645\u062C\u0627\u0632 \u0628\u0627\u06CC\u062F \u0627\u0646\u062A\u062E\u0627\u0628 \u0634\u0648\u062F"),
+var CreateMachineSchema = z2.object({
+  code: z2.string().min(2, "\u06A9\u062F \u0645\u0627\u0634\u06CC\u0646 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  name: z2.string().min(3, "\u0646\u0627\u0645 \u0648 \u0639\u0646\u0648\u0627\u0646 \u0645\u0627\u0634\u06CC\u0646 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  capabilities: z2.array(ProcessTypeEnum).min(1, "\u062D\u062F\u0627\u0642\u0644 \u06CC\u06A9 \u0641\u0631\u0622\u06CC\u0646\u062F \u0645\u062C\u0627\u0632 \u0628\u0627\u06CC\u062F \u0627\u0646\u062A\u062E\u0627\u0628 \u0634\u0648\u062F"),
   processType: ProcessTypeEnum,
-  tonnage: z.number().nonnegative().optional(),
-  bolsterSize: z.string().optional(),
-  strokeLengthMm: z.number().nonnegative().optional(),
-  strokesPerMinute: z.number().nonnegative().optional(),
-  hallId: z.string().optional(),
-  location: z.string().default("\u0633\u0627\u0644\u0646 \u067E\u0631\u0633"),
+  tonnage: z2.number().nonnegative().optional(),
+  bolsterSize: z2.string().optional(),
+  strokeLengthMm: z2.number().nonnegative().optional(),
+  strokesPerMinute: z2.number().nonnegative().optional(),
+  hallId: z2.string().optional(),
+  location: z2.string().default("\u0633\u0627\u0644\u0646 \u067E\u0631\u0633"),
   status: MachineStatusEnum.default("ACTIVE"),
-  operatorName: z.string().optional()
+  operatorName: z2.string().optional()
 });
-var CreateProductionPlanSchema = z.object({
-  title: z.string().min(3, "\u0639\u0646\u0648\u0627\u0646 \u0628\u0631\u0646\u0627\u0645\u0647 \u062A\u0648\u0644\u06CC\u062F \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  partId: z.string().min(1, "\u0627\u0646\u062A\u062E\u0627\u0628 \u0642\u0637\u0639\u0647 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  plannedQty: z.number().int().positive("\u062A\u0639\u062F\u0627\u062F \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC \u0634\u062F\u0647 \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0635\u062D\u06CC\u062D \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
-  startDate: z.string().min(10, "\u062A\u0627\u0631\u06CC\u062E \u0634\u0631\u0648\u0639 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  endDate: z.string().min(10, "\u062A\u0627\u0631\u06CC\u062E \u067E\u0627\u06CC\u0627\u0646 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  priority: z.number().int().min(1).max(3).default(1),
-  notes: z.string().optional()
+var CreateProductionPlanSchema = z2.object({
+  title: z2.string().min(3, "\u0639\u0646\u0648\u0627\u0646 \u0628\u0631\u0646\u0627\u0645\u0647 \u062A\u0648\u0644\u06CC\u062F \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  partId: z2.string().min(1, "\u0627\u0646\u062A\u062E\u0627\u0628 \u0642\u0637\u0639\u0647 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  plannedQty: z2.number().int().positive("\u062A\u0639\u062F\u0627\u062F \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC \u0634\u062F\u0647 \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0635\u062D\u06CC\u062D \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
+  startDate: z2.string().min(10, "\u062A\u0627\u0631\u06CC\u062E \u0634\u0631\u0648\u0639 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  endDate: z2.string().min(10, "\u062A\u0627\u0631\u06CC\u062E \u067E\u0627\u06CC\u0627\u0646 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  priority: z2.number().int().min(1).max(3).default(1),
+  notes: z2.string().optional()
 });
-var CreateSapcoReceiptSchema = z.object({
-  receiptNumber: z.string().min(3, "\u0634\u0645\u0627\u0631\u0647 \u0631\u0633\u06CC\u062F \u062D\u0648\u0627\u0644\u0647 \u0633\u0627\u067E\u06A9\u0648 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  coilNumber: z.string().min(3, "\u0634\u0645\u0627\u0631\u0647 \u0633\u0631\u06CC\u0627\u0644 \u06A9\u0648\u06CC\u0644 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  partId: z.string().min(1, "\u0627\u0646\u062A\u062E\u0627\u0628 \u0645\u0627\u062F\u0647 \u0627\u0648\u0644\u06CC\u0647 \u0645\u0631\u062A\u0628\u0637 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  materialGrade: z.string().min(2, "\u06AF\u0631\u06CC\u062F \u0641\u0648\u0644\u0627\u062F \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
-  thicknessMm: z.number().positive("\u0636\u062E\u0627\u0645\u062A \u0648\u0631\u0642 \u0628\u0627\u06CC\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
-  widthMm: z.number().positive("\u0639\u0631\u0636 \u06A9\u0648\u06CC\u0644 \u0628\u0627\u06CC\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
-  receivedWeightKg: z.number().positive("\u0648\u0632\u0646 \u062F\u0631\u06CC\u0627\u0641\u062A\u06CC \u06A9\u0648\u06CC\u0644 \u0628\u0627\u06CC\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
-  heatNumber: z.string().optional()
+var CreateSapcoReceiptSchema = z2.object({
+  receiptNumber: z2.string().min(3, "\u0634\u0645\u0627\u0631\u0647 \u0631\u0633\u06CC\u062F \u062D\u0648\u0627\u0644\u0647 \u0633\u0627\u067E\u06A9\u0648 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  coilNumber: z2.string().min(3, "\u0634\u0645\u0627\u0631\u0647 \u0633\u0631\u06CC\u0627\u0644 \u06A9\u0648\u06CC\u0644 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  partId: z2.string().min(1, "\u0627\u0646\u062A\u062E\u0627\u0628 \u0645\u0627\u062F\u0647 \u0627\u0648\u0644\u06CC\u0647 \u0645\u0631\u062A\u0628\u0637 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  materialGrade: z2.string().min(2, "\u06AF\u0631\u06CC\u062F \u0641\u0648\u0644\u0627\u062F \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A"),
+  thicknessMm: z2.number().positive("\u0636\u062E\u0627\u0645\u062A \u0648\u0631\u0642 \u0628\u0627\u06CC\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
+  widthMm: z2.number().positive("\u0639\u0631\u0636 \u06A9\u0648\u06CC\u0644 \u0628\u0627\u06CC\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
+  receivedWeightKg: z2.number().positive("\u0648\u0632\u0646 \u062F\u0631\u06CC\u0627\u0641\u062A\u06CC \u06A9\u0648\u06CC\u0644 \u0628\u0627\u06CC\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F"),
+  heatNumber: z2.string().optional()
 });
 
 // src/utils/jalali.ts
@@ -24120,6 +24288,322 @@ function extractCalendarDayFromInstant(instant, timeZone) {
 function calendarDayNumberToIsoDate(dayNum) {
   return new Date(dayNum * MS_PER_CALENDAR_DAY).toISOString().slice(0, 10);
 }
+var MRP_MICRO_SCALE = 1000000n;
+var MRP_MICRO_DECIMALS = 6;
+function toMicro6(value) {
+  if (value === null || value === void 0) return 0n;
+  let raw;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return 0n;
+    raw = value.toFixed(MRP_MICRO_DECIMALS);
+  } else if (typeof value === "object" && value !== null && "toString" in value) {
+    raw = String(value.toString()).trim();
+  } else {
+    raw = String(value).trim();
+  }
+  if (!raw) return 0n;
+  let match = raw.match(/^([+-])?(\d+)(?:\.(\d+))?$/);
+  if (!match) {
+    const asNum = Number(raw);
+    if (!Number.isFinite(asNum)) return 0n;
+    raw = asNum.toFixed(MRP_MICRO_DECIMALS);
+    match = raw.match(/^([+-])?(\d+)(?:\.(\d+))?$/);
+    if (!match) return 0n;
+  }
+  const sign = match[1] === "-" ? -1n : 1n;
+  const intPart = BigInt(match[2]);
+  const fracRaw = match[3] || "";
+  const fracTrunc = fracRaw.slice(0, MRP_MICRO_DECIMALS).padEnd(MRP_MICRO_DECIMALS, "0");
+  const fracPart = BigInt(fracTrunc);
+  return sign * (intPart * MRP_MICRO_SCALE + fracPart);
+}
+function maxMicro(a, b) {
+  return a >= b ? a : b;
+}
+function minMicro(a, b) {
+  return a <= b ? a : b;
+}
+function clampZeroMicro(a) {
+  return a > 0n ? a : 0n;
+}
+function micro6ToNumber(micro) {
+  if (micro === 0n) return 0;
+  const neg = micro < 0n;
+  const abs = neg ? -micro : micro;
+  const intPart = abs / MRP_MICRO_SCALE;
+  const fracPart = abs % MRP_MICRO_SCALE;
+  const str = fracPart === 0n ? intPart.toString() : `${intPart.toString()}.${fracPart.toString().padStart(MRP_MICRO_DECIMALS, "0").replace(/0+$/, "")}`;
+  return Number(neg ? `-${str}` : str);
+}
+var PR_ELIGIBLE_STATUSES = /* @__PURE__ */ new Set(["APPROVED", "ORDERED", "PARTIALLY_RECEIVED"]);
+var PR_RELIABLE_QUALITY_STATUSES = /* @__PURE__ */ new Set(["AVAILABLE", "UNRESTRICTED"]);
+function resolvePrLineUnitValue(qtyVal, weightVal, lineUnitCode, targetUnitCode) {
+  const lineUnit = String(lineUnitCode || "").trim().toUpperCase();
+  const targetUnit = String(targetUnitCode || "").trim().toUpperCase();
+  if (targetUnit === "KG") {
+    if (lineUnit === "KG") {
+      return { value: qtyVal ?? "0", compatible: true };
+    }
+    if (weightVal !== null && weightVal !== void 0 && String(weightVal).trim() !== "") {
+      return { value: String(weightVal), compatible: true };
+    }
+    return { value: null, compatible: false };
+  }
+  if (lineUnit === targetUnit || !lineUnit) {
+    return { value: qtyVal ?? "0", compatible: true };
+  }
+  return { value: null, compatible: false };
+}
+function normalizeMaterialGrade(value) {
+  return String(value || "").trim().toUpperCase().replace(/[\s\-_]+/g, "");
+}
+function normalizePartCodeForMatch(value) {
+  return String(value || "").trim().toUpperCase();
+}
+function parseOptionalEpochMs(input) {
+  if (!input) return NaN;
+  if (input instanceof Date) return input.getTime();
+  const s = String(input).trim();
+  if (!s) return NaN;
+  return Date.parse(s);
+}
+function evaluateSapcoContractValidity(contract, todayDayNum) {
+  const statusUpper = String(contract.status || "").trim().toUpperCase();
+  const startDayNum = contract.startDate ? parseCalendarDayInFactoryTimezone(contract.startDate, KPIMS_FACTORY_TIMEZONE) : NaN;
+  const endDayNum = contract.endDate ? parseCalendarDayInFactoryTimezone(contract.endDate, KPIMS_FACTORY_TIMEZONE) : NaN;
+  const startMs = parseOptionalEpochMs(contract.startDate);
+  const endMs = parseOptionalEpochMs(contract.endDate);
+  const createdAtMs = parseOptionalEpochMs(contract.createdAt);
+  if (statusUpper !== "ACTIVE") {
+    return {
+      valid: false,
+      reason: `\u0648\u0636\u0639\u06CC\u062A \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u0627\u0633\u062A (${contract.status || "UNKNOWN"}).`,
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs
+    };
+  }
+  if (!Number.isFinite(endDayNum)) {
+    return {
+      valid: false,
+      reason: "\u062A\u0627\u0631\u06CC\u062E \u067E\u0627\u06CC\u0627\u0646 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u06CC\u0627 \u0646\u0627\u0645\u0634\u062E\u0635 \u0627\u0633\u062A.",
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs
+    };
+  }
+  if (endDayNum < todayDayNum) {
+    return {
+      valid: false,
+      reason: `\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u062F\u0631 \u062A\u0627\u0631\u06CC\u062E ${String(contract.endDate).slice(0, 10)} \u0645\u0646\u0642\u0636\u06CC \u0634\u062F\u0647 \u0627\u0633\u062A.`,
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs
+    };
+  }
+  if (!Number.isFinite(startDayNum)) {
+    return {
+      valid: false,
+      reason: "\u062A\u0627\u0631\u06CC\u062E \u0634\u0631\u0648\u0639 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u06CC\u0627 \u0646\u0627\u0645\u0634\u062E\u0635 \u0627\u0633\u062A.",
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs
+    };
+  }
+  if (startDayNum > todayDayNum) {
+    return {
+      valid: false,
+      reason: `\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0627\u0632 \u062A\u0627\u0631\u06CC\u062E ${String(contract.startDate).slice(0, 10)} \u0645\u0639\u062A\u0628\u0631 \u0645\u06CC\u200C\u0634\u0648\u062F \u0648 \u0647\u0646\u0648\u0632 \u0648\u0627\u0631\u062F \u0628\u0627\u0632\u0647 \u0627\u0639\u062A\u0628\u0627\u0631 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A.`,
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs
+    };
+  }
+  if (startDayNum > endDayNum) {
+    return {
+      valid: false,
+      reason: "\u0628\u0627\u0632\u0647 \u062A\u0627\u0631\u06CC\u062E \u0634\u0631\u0648\u0639 \u0648 \u067E\u0627\u06CC\u0627\u0646 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.",
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs
+    };
+  }
+  return {
+    valid: true,
+    startDayNum,
+    endDayNum,
+    startMs,
+    endMs,
+    createdAtMs
+  };
+}
+function evaluateSapcoContractTechnicalMatch(contract, req, materialPart, prLine) {
+  const reqGradeNorm = normalizeMaterialGrade(req.grade);
+  const partGradeNorm = normalizeMaterialGrade(materialPart?.materialGrade);
+  const prGradeNorm = normalizeMaterialGrade(prLine?.materialGrade);
+  if (prGradeNorm && reqGradeNorm && prGradeNorm !== reqGradeNorm) {
+    return {
+      matched: false,
+      reason: `\u06AF\u0631\u06CC\u062F \u0631\u062F\u06CC\u0641 PR (${prLine?.materialGrade}) \u0628\u0627 \u06AF\u0631\u06CC\u062F \u0645\u0627\u062F\u0647 \u0645\u0648\u0631\u062F \u0646\u06CC\u0627\u0632 (${req.grade}) \u0647\u0645\u200C\u062E\u0648\u0627\u0646\u06CC \u0646\u062F\u0627\u0631\u062F.`
+    };
+  }
+  const targetGradeNorm = reqGradeNorm || partGradeNorm || prGradeNorm;
+  const contractGradeNorm = normalizeMaterialGrade(contract.materialGrade);
+  if (!targetGradeNorm || !contractGradeNorm) {
+    return {
+      matched: false,
+      reason: "\u0627\u0637\u0644\u0627\u0639\u0627\u062A \u06AF\u0631\u06CC\u062F \u0645\u0627\u062F\u0647 \u06CC\u0627 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0631\u0627\u06CC \u0627\u062B\u0628\u0627\u062A \u062A\u0637\u0628\u06CC\u0642 \u0641\u0646\u06CC \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A."
+    };
+  }
+  if (contractGradeNorm !== targetGradeNorm) {
+    return {
+      matched: false,
+      reason: `\u0639\u062F\u0645 \u062A\u0637\u0628\u06CC\u0642 \u06AF\u0631\u06CC\u062F: \u0642\u0631\u0627\u0631\u062F\u0627\u062F \xAB${contract.materialGrade}\xBB \u0648 \u0645\u0627\u062F\u0647 \xAB${req.grade}\xBB.`
+    };
+  }
+  const coils = Array.isArray(contract.coils) ? contract.coils : [];
+  const coilGrades = coils.map((c) => normalizeMaterialGrade(c.materialGrade)).filter(Boolean);
+  if (coilGrades.length > 0 && !coilGrades.some((g) => g === targetGradeNorm)) {
+    return {
+      matched: false,
+      reason: `\u06AF\u0631\u06CC\u062F \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u062A\u062E\u0635\u06CC\u0635\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0627 \u06AF\u0631\u06CC\u062F \xAB${req.grade}\xBB \u0645\u0646\u0637\u0628\u0642 \u0646\u06CC\u0633\u062A.`
+    };
+  }
+  const allCommercialLines = Array.isArray(contract.commercialLines) ? contract.commercialLines : [];
+  const materialCommercialLines = allCommercialLines.filter(
+    (l) => l.lineType !== "FINISHED_PRODUCT_DELIVERY"
+  );
+  if (contract.contractType === "PRODUCT_DELIVERY" && materialCommercialLines.length === 0) {
+    return {
+      matched: false,
+      reason: "\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0627\u0632 \u0646\u0648\u0639 \u062A\u062D\u0648\u06CC\u0644 \u0645\u062D\u0635\u0648\u0644 \u0646\u0647\u0627\u06CC\u06CC \u0627\u0633\u062A \u0648 \u0631\u062F\u06CC\u0641 \u062A\u0623\u0645\u06CC\u0646 \u0645\u0648\u0627\u062F \u0646\u062F\u0627\u0631\u062F."
+    };
+  }
+  const normReqCode = normalizePartCodeForMatch(req.materialCode);
+  const normPrCode = normalizePartCodeForMatch(prLine?.partCode);
+  const lineMatch = materialCommercialLines.find(
+    (l) => materialPart?.id && l.partId && l.partId === materialPart.id || prLine?.partId && l.partId && l.partId === prLine.partId || normReqCode !== "" && normalizePartCodeForMatch(l.partCode) === normReqCode || normPrCode !== "" && normalizePartCodeForMatch(l.partCode) === normPrCode
+  );
+  const assocCodes = new Set(
+    (contract.associatedPartCodes || []).map((c) => normalizePartCodeForMatch(c)).filter(Boolean)
+  );
+  const hasAssociatedPartMatch = normReqCode !== "" && assocCodes.has(normReqCode) || normPrCode !== "" && assocCodes.has(normPrCode);
+  if (materialCommercialLines.length > 0 && !lineMatch && !hasAssociatedPartMatch) {
+    return {
+      matched: false,
+      reason: `\u0631\u062F\u06CC\u0641\u200C\u0647\u0627\u06CC \u062A\u062C\u0627\u0631\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0647 \u0627\u0642\u0644\u0627\u0645 \u062F\u06CC\u06AF\u0631\u06CC \u0627\u062E\u062A\u0635\u0627\u0635 \u062F\u0627\u0631\u0646\u062F \u0648 \u0628\u0627 \u0642\u0637\u0639\u0647 ${req.materialCode} \u0645\u0646\u0637\u0628\u0642 \u0646\u06CC\u0633\u062A\u0646\u062F.`
+    };
+  }
+  if (materialCommercialLines.length === 0 && assocCodes.size > 0 && !hasAssociatedPartMatch) {
+    return {
+      matched: false,
+      reason: `\u0641\u0647\u0631\u0633\u062A \u0642\u0637\u0639\u0627\u062A \u0645\u0631\u062A\u0628\u0637 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0634\u0627\u0645\u0644 \u0642\u0637\u0639\u0647 ${req.materialCode} \u0646\u06CC\u0633\u062A.`
+    };
+  }
+  if (lineMatch && lineMatch.unit) {
+    const lineUnitUpper = String(lineMatch.unit).trim().toUpperCase();
+    const reqUnitUpper = String(req.unitCode || "").trim().toUpperCase();
+    if (reqUnitUpper === "KG" && lineUnitUpper !== "KG" && !(Number(lineMatch.remainingKg) > 0)) {
+      return {
+        matched: false,
+        reason: `\u0631\u062F\u06CC\u0641 \u062A\u062C\u0627\u0631\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0641\u0627\u0642\u062F \u0645\u0627\u0646\u062F\u0647 \u0648\u0632\u0646\u06CC (KG) \u0628\u0631\u0627\u06CC \u0645\u0627\u062F\u0647 ${req.materialCode} \u0627\u0633\u062A.`
+      };
+    }
+    if (reqUnitUpper !== "KG" && lineUnitUpper !== reqUnitUpper) {
+      return {
+        matched: false,
+        reason: `\u0648\u0627\u062D\u062F \u0631\u062F\u06CC\u0641 \u062A\u062C\u0627\u0631\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F (${lineUnitUpper}) \u0628\u0627 \u0648\u0627\u062D\u062F \u0645\u0627\u062F\u0647 (${reqUnitUpper}) \u0647\u0645\u200C\u062E\u0648\u0627\u0646\u06CC \u0646\u062F\u0627\u0631\u062F.`
+      };
+    }
+  }
+  const targetThicknessMm = (prLine?.thicknessMm && Number(prLine.thicknessMm) > 0 ? Number(prLine.thicknessMm) : 0) || (req.thicknessMm && Number(req.thicknessMm) > 0 ? Number(req.thicknessMm) : 0) || (materialPart?.thicknessMm && Number(materialPart.thicknessMm) > 0 ? Number(materialPart.thicknessMm) : 0);
+  const headerThickness = typeof contract.thicknessMm === "number" && Number.isFinite(contract.thicknessMm) && contract.thicknessMm > 0 ? contract.thicknessMm : null;
+  const coilThicknesses = coils.map((c) => Number(c.thicknessMm || 0)).filter((t) => Number.isFinite(t) && t > 0);
+  if (targetThicknessMm > 0) {
+    if (headerThickness !== null) {
+      if (Math.abs(headerThickness - targetThicknessMm) >= 0.05) {
+        return {
+          matched: false,
+          reason: `\u0639\u062F\u0645 \u062A\u0637\u0628\u06CC\u0642 \u0636\u062E\u0627\u0645\u062A: \u0642\u0631\u0627\u0631\u062F\u0627\u062F ${headerThickness}mm \u0648 \u0645\u0627\u062F\u0647 ${targetThicknessMm}mm.`
+        };
+      }
+    } else if (coilThicknesses.length > 0) {
+      if (!coilThicknesses.some((t) => Math.abs(t - targetThicknessMm) < 0.05)) {
+        return {
+          matched: false,
+          reason: `\u0636\u062E\u0627\u0645\u062A \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0627 \u0636\u062E\u0627\u0645\u062A ${targetThicknessMm}mm \u0647\u0645\u200C\u062E\u0648\u0627\u0646\u06CC \u0646\u062F\u0627\u0631\u062F.`
+        };
+      }
+    } else if (!lineMatch && !hasAssociatedPartMatch) {
+      return {
+        matched: false,
+        reason: `\u0636\u062E\u0627\u0645\u062A \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0631\u0627\u06CC \u0627\u062B\u0628\u0627\u062A \u062A\u0637\u0628\u06CC\u0642 \u0641\u0646\u06CC \u0628\u0627 \u0645\u0627\u062F\u0647 ${targetThicknessMm}mm \u0645\u0634\u062E\u0635 \u0646\u06CC\u0633\u062A.`
+      };
+    }
+  } else if (req.unitCode === "KG" && !lineMatch && !hasAssociatedPartMatch) {
+    return {
+      matched: false,
+      reason: "\u0627\u0637\u0644\u0627\u0639\u0627\u062A \u0636\u062E\u0627\u0645\u062A \u0645\u0627\u062F\u0647 \u06CC\u0627 \u067E\u06CC\u0648\u0646\u062F \u0642\u0637\u0639\u0647 \u0628\u0631\u0627\u06CC \u0627\u062B\u0628\u0627\u062A \u062A\u0637\u0628\u06CC\u0642 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0628\u0627 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A."
+    };
+  }
+  const targetWidthMm = (prLine?.widthMm && Number(prLine.widthMm) > 0 ? Number(prLine.widthMm) : 0) || (req.widthMm && Number(req.widthMm) > 0 ? Number(req.widthMm) : 0);
+  const headerWidth = typeof contract.widthMm === "number" && Number.isFinite(contract.widthMm) && contract.widthMm > 0 ? contract.widthMm : null;
+  const coilWidths = coils.map((c) => Number(c.widthMm || 0)).filter((w) => Number.isFinite(w) && w > 0);
+  if (targetWidthMm > 0) {
+    if (headerWidth !== null && Math.abs(headerWidth - targetWidthMm) >= 1) {
+      return {
+        matched: false,
+        reason: `\u0639\u062F\u0645 \u062A\u0637\u0628\u06CC\u0642 \u0639\u0631\u0636: \u0642\u0631\u0627\u0631\u062F\u0627\u062F ${headerWidth}mm \u0648 \u0645\u0627\u062F\u0647 ${targetWidthMm}mm.`
+      };
+    }
+    if (headerWidth === null && coilWidths.length > 0 && !coilWidths.some((w) => Math.abs(w - targetWidthMm) < 1)) {
+      return {
+        matched: false,
+        reason: `\u0639\u0631\u0636 \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0627 \u0639\u0631\u0636 ${targetWidthMm}mm \u0647\u0645\u200C\u062E\u0648\u0627\u0646\u06CC \u0646\u062F\u0627\u0631\u062F.`
+      };
+    }
+  }
+  return {
+    matched: true,
+    lineMatch
+  };
+}
+function compareContractsFifo(a, b) {
+  if (a.endDayNum !== b.endDayNum) {
+    return a.endDayNum - b.endDayNum;
+  }
+  if (Number.isFinite(a.endMs) && Number.isFinite(b.endMs) && a.endMs !== b.endMs) {
+    return a.endMs - b.endMs;
+  }
+  if (a.startDayNum !== b.startDayNum) {
+    return a.startDayNum - b.startDayNum;
+  }
+  if (Number.isFinite(a.startMs) && Number.isFinite(b.startMs) && a.startMs !== b.startMs) {
+    return a.startMs - b.startMs;
+  }
+  const aCreated = Number.isFinite(a.createdAtMs) ? a.createdAtMs : Number.MAX_SAFE_INTEGER;
+  const bCreated = Number.isFinite(b.createdAtMs) ? b.createdAtMs : Number.MAX_SAFE_INTEGER;
+  if (aCreated !== bCreated) {
+    return aCreated - bCreated;
+  }
+  const numCmp = String(a.contract.contractNumber || "").localeCompare(
+    String(b.contract.contractNumber || "")
+  );
+  if (numCmp !== 0) return numCmp;
+  return String(a.contract.id || "").localeCompare(String(b.contract.id || ""));
+}
 var NON_PRODUCTION_RECEIPT_REF_TYPES = /* @__PURE__ */ new Set([
   "CUSTOMER_RETURN",
   "CUSTOMER_ORDER",
@@ -24676,6 +25160,17 @@ function runFullMrp(options) {
     }
   });
   const materialRows = [];
+  const prLinesInput = Array.isArray(liveSnapshot.purchaseRequisitionLines) ? liveSnapshot.purchaseRequisitionLines : [];
+  const consumedPrLineIds = /* @__PURE__ */ new Set();
+  let totalPlannedPrMaterialsCount = 0;
+  let totalOverduePrLinesCount = 0;
+  let totalOpenPrLinesCount = 0;
+  let totalBeyondHorizonPrLinesCount = 0;
+  let totalUndatedPrLinesCount = 0;
+  let totalQuarantinedPrLinesCount = 0;
+  let totalUnmatchedSapcoPrLinesCount = 0;
+  let totalUnmatchedSapcoPrQuantityMicro = 0n;
+  const sharedHeaderContractRemainingMicro = /* @__PURE__ */ new Map();
   rawMap.forEach((req) => {
     const materialPart = parts.find((p) => p.code === req.materialCode);
     const matchPhysicalCoils = physicalCoils.filter((pc) => {
@@ -24798,34 +25293,361 @@ function runFullMrp(options) {
     const reservedActive = activeRes.reduce((sum, r) => sum + (req.unitCode === "KG" ? r.quantityKg : r.quantity), 0);
     const effectiveStock = includeConsignment ? onHandOwned + onHandConsignment : onHandOwned;
     const netAvailable = Math.max(0, effectiveStock - reservedActive - legacyQcHold);
-    const matchingContracts = contracts.filter((c) => {
-      if (c.status !== "ACTIVE") return false;
-      const matchGrade = c.materialGrade && (c.materialGrade.toUpperCase().includes(req.grade.toUpperCase()) || req.grade.toUpperCase().includes(c.materialGrade.toUpperCase()));
-      return Boolean(matchGrade);
+    const normalizedReqCode = req.materialCode.trim().toUpperCase();
+    const matchingPrLines = prLinesInput.filter((prLine) => {
+      if (consumedPrLineIds.has(prLine.id)) return false;
+      if (materialPart && prLine.partId === materialPart.id) return true;
+      return String(prLine.partCode || "").trim().toUpperCase() === normalizedReqCode;
     });
-    let openContractQuantity = 0;
-    const contractInfo = [];
-    matchingContracts.forEach((c) => {
-      const lines = c.commercialLines || [];
-      const lineMatch = lines.find(
-        (l) => l.partCode === req.materialCode || l.partCode.includes(req.grade) || l.partName.includes(req.grade)
+    let openPrMicro = 0n;
+    let plannedPrMicro = 0n;
+    let plannedMarketPrMicro = 0n;
+    let plannedSapcoPrMicro = 0n;
+    let matchedSapcoPrMicro = 0n;
+    let unmatchedSapcoPrMicro = 0n;
+    let overduePrMicro = 0n;
+    let inHorizonFuturePrMicro = 0n;
+    let beyondHorizonPrMicro = 0n;
+    let undatedPrMicro = 0n;
+    let quarantinedPrMicro = 0n;
+    const prInfo = [];
+    const sapcoPrAllocCandidates = [];
+    for (const prLine of matchingPrLines) {
+      consumedPrLineIds.add(prLine.id);
+      const reqQtyResolved = resolvePrLineUnitValue(
+        prLine.requestedQty,
+        prLine.requestedWeightKg,
+        prLine.unitCode,
+        req.unitCode
       );
-      const remainingKg = lineMatch ? lineMatch.remainingKg : Math.max(0, c.allocatedWeightKg - c.totalReceivedKg);
-      if (remainingKg > 0) {
-        openContractQuantity += remainingKg;
+      if (!reqQtyResolved.compatible || reqQtyResolved.value === null) {
+        globalPlanningWarnings.push(
+          `\u0647\u0634\u062F\u0627\u0631 PR ${prLine.prNumber} (\u0631\u062F\u06CC\u0641 ${prLine.lineNumber}) \u0628\u0631\u0627\u06CC \u0645\u0627\u062F\u0647 ${req.materialCode}: \u0648\u0627\u062D\u062F \u0631\u062F\u06CC\u0641 (${prLine.unitCode}) \u0628\u062F\u0648\u0646 \u0648\u0632\u0646 \u0645\u0639\u0627\u062F\u0644 \u0628\u0627 \u0648\u0627\u062D\u062F MRP (${req.unitCode}) \u0642\u0627\u0628\u0644 \u062A\u0628\u062F\u06CC\u0644 \u0646\u0628\u0648\u062F \u0648 \u062F\u0631 \u0639\u0631\u0636\u0647 \u0644\u062D\u0627\u0638 \u0646\u0634\u062F.`
+        );
+        continue;
+      }
+      const recQtyResolved = resolvePrLineUnitValue(
+        prLine.receivedQty,
+        prLine.receivedWeightKg,
+        prLine.unitCode,
+        req.unitCode
+      );
+      const requestedMicro = clampZeroMicro(toMicro6(reqQtyResolved.value));
+      const lineReceivedMicro = recQtyResolved.compatible && recQtyResolved.value !== null ? clampZeroMicro(toMicro6(recQtyResolved.value)) : 0n;
+      let releasedLinkedMicro = 0n;
+      let quarantinedLinkedMicro = 0n;
+      for (const rl of prLine.receiptLinks || []) {
+        if (rl.isReversed || rl.documentIsReversed) continue;
+        const docPosting = String(rl.postingStatus || "").trim().toUpperCase();
+        if (docPosting && docPosting !== "POSTED") continue;
+        const docStatus = String(rl.documentStatus || "").trim().toUpperCase();
+        if (docStatus === "CANCELLED") continue;
+        const linkResolved = resolvePrLineUnitValue(
+          rl.creditedQty ?? rl.lineQuantity ?? "0",
+          rl.creditedWeightKg ?? rl.lineWeightKg ?? null,
+          prLine.unitCode,
+          req.unitCode
+        );
+        const linkMicro = linkResolved.compatible && linkResolved.value !== null ? clampZeroMicro(toMicro6(linkResolved.value)) : 0n;
+        if (linkMicro <= 0n) continue;
+        const qStatus = String(rl.lineQualityStatus || "AVAILABLE").trim().toUpperCase();
+        if (PR_RELIABLE_QUALITY_STATUSES.has(qStatus)) {
+          releasedLinkedMicro += linkMicro;
+        } else {
+          quarantinedLinkedMicro += linkMicro;
+        }
+      }
+      if (quarantinedLinkedMicro > 0n) {
+        quarantinedPrMicro += quarantinedLinkedMicro;
+        totalQuarantinedPrLinesCount++;
+      }
+      const totalActiveLinkedMicro = releasedLinkedMicro + quarantinedLinkedMicro;
+      const effectiveConsumedMicro = maxMicro(lineReceivedMicro, totalActiveLinkedMicro);
+      const remainingMicro = clampZeroMicro(requestedMicro - effectiveConsumedMicro);
+      const reqStatusUpper = String(prLine.requisitionStatus || "").trim().toUpperCase();
+      const lineStatusUpper = String(prLine.lineStatus || "").trim().toUpperCase();
+      const isCancelledOrClosed = reqStatusUpper === "CANCELLED" || reqStatusUpper === "CLOSED" || lineStatusUpper === "CANCELLED" || lineStatusUpper === "CLOSED";
+      const isOpenStatus = !isCancelledOrClosed && (reqStatusUpper === "OPEN" || lineStatusUpper === "OPEN");
+      const isEligibleStatus = !isCancelledOrClosed && !isOpenStatus && PR_ELIGIBLE_STATUSES.has(reqStatusUpper) && PR_ELIGIBLE_STATUSES.has(lineStatusUpper);
+      const prDayNum = prLine.requiredDate ? parseCalendarDayInFactoryTimezone(prLine.requiredDate, KPIMS_FACTORY_TIMEZONE) : NaN;
+      const isUndated = !prLine.requiredDate || Number.isNaN(prDayNum);
+      const isOverdue = !isUndated && prDayNum < todayDayNum;
+      const isBeyondHorizon = hasHorizonFilter && !isUndated && prDayNum > horizonCutoffDayNum;
+      const horizonBucket = isUndated ? "UNDATED" : isBeyondHorizon ? "BEYOND_HORIZON" : isOverdue ? "OVERDUE" : "IN_HORIZON";
+      let includedInPlannedSupply = false;
+      let eligibleLineMicro = 0n;
+      if (isOpenStatus) {
+        openPrMicro += remainingMicro;
+        totalOpenPrLinesCount++;
+      } else if (isEligibleStatus && remainingMicro > 0n) {
+        if (isUndated) {
+          undatedPrMicro += remainingMicro;
+          totalUndatedPrLinesCount++;
+        } else if (isBeyondHorizon) {
+          beyondHorizonPrMicro += remainingMicro;
+          totalBeyondHorizonPrLinesCount++;
+        } else {
+          includedInPlannedSupply = true;
+          eligibleLineMicro = remainingMicro;
+          plannedPrMicro += remainingMicro;
+          if (isOverdue) {
+            overduePrMicro += remainingMicro;
+            totalOverduePrLinesCount++;
+          } else {
+            inHorizonFuturePrMicro += remainingMicro;
+          }
+          if (prLine.supplySource === "SAPCO_CONTRACT") {
+            plannedSapcoPrMicro += remainingMicro;
+          } else {
+            plannedMarketPrMicro += remainingMicro;
+          }
+        }
+      }
+      const prInfoIdx = prInfo.length;
+      prInfo.push({
+        prNumber: prLine.prNumber,
+        requisitionId: prLine.requisitionId,
+        lineId: prLine.id,
+        lineNumber: prLine.lineNumber,
+        requisitionStatus: prLine.requisitionStatus,
+        lineStatus: prLine.lineStatus,
+        supplySource: prLine.supplySource,
+        materialContractId: prLine.materialContractId,
+        materialContractNumber: prLine.materialContractNumber ?? null,
+        unitCode: prLine.unitCode,
+        requestedQty: micro6ToNumber(requestedMicro),
+        receivedQty: micro6ToNumber(lineReceivedMicro),
+        quarantinedQty: micro6ToNumber(quarantinedLinkedMicro),
+        eligibleQty: micro6ToNumber(eligibleLineMicro),
+        requiredDate: prLine.requiredDate,
+        horizonBucket,
+        isIncludedInPlannedSupply: includedInPlannedSupply,
+        contractMatchStatus: includedInPlannedSupply && prLine.supplySource === "SAPCO_CONTRACT" ? "UNMATCHED" : "NOT_APPLICABLE"
+      });
+      if (includedInPlannedSupply && prLine.supplySource === "SAPCO_CONTRACT" && eligibleLineMicro > 0n) {
+        sapcoPrAllocCandidates.push({
+          prLine,
+          prInfoIdx,
+          remainingMicro: eligibleLineMicro,
+          prDayNum
+        });
+      }
+    }
+    if (plannedPrMicro > 0n) {
+      totalPlannedPrMaterialsCount++;
+    }
+    const contractRejectionReasonsById = /* @__PURE__ */ new Map();
+    const contractRejectionReasonsByNum = /* @__PURE__ */ new Map();
+    const contractWorkingEntries = [];
+    for (const c of contracts) {
+      const validity = evaluateSapcoContractValidity(c, todayDayNum);
+      if (!validity.valid) {
+        if (c.id) contractRejectionReasonsById.set(c.id, validity.reason || "\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0645\u0639\u062A\u0628\u0631 \u0646\u06CC\u0633\u062A.");
+        if (c.contractNumber) {
+          contractRejectionReasonsByNum.set(
+            c.contractNumber.trim().toUpperCase(),
+            validity.reason || "\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0645\u0639\u062A\u0628\u0631 \u0646\u06CC\u0633\u062A."
+          );
+        }
+        continue;
+      }
+      const techMatch = evaluateSapcoContractTechnicalMatch(c, req, materialPart, void 0);
+      if (!techMatch.matched) {
+        if (c.id) contractRejectionReasonsById.set(c.id, techMatch.reason || "\u0639\u062F\u0645 \u062A\u0637\u0628\u06CC\u0642 \u0641\u0646\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F.");
+        if (c.contractNumber) {
+          contractRejectionReasonsByNum.set(
+            c.contractNumber.trim().toUpperCase(),
+            techMatch.reason || "\u0639\u062F\u0645 \u062A\u0637\u0628\u06CC\u0642 \u0641\u0646\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F."
+          );
+        }
+        continue;
+      }
+      const rawRemaining = techMatch.lineMatch ? req.unitCode === "KG" ? techMatch.lineMatch.remainingKg : techMatch.lineMatch.remainingQty : Math.max(0, c.allocatedWeightKg - c.totalReceivedKg);
+      let remainingMicro = clampZeroMicro(toMicro6(rawRemaining));
+      if (!techMatch.lineMatch && c.id) {
+        if (sharedHeaderContractRemainingMicro.has(c.id)) {
+          remainingMicro = minMicro(remainingMicro, sharedHeaderContractRemainingMicro.get(c.id));
+        } else {
+          sharedHeaderContractRemainingMicro.set(c.id, remainingMicro);
+        }
+      }
+      contractWorkingEntries.push({
+        contract: c,
+        remainingMicro,
+        lineMatch: techMatch.lineMatch,
+        startDayNum: validity.startDayNum,
+        endDayNum: validity.endDayNum,
+        startMs: validity.startMs,
+        endMs: validity.endMs,
+        createdAtMs: validity.createdAtMs
+      });
+    }
+    contractWorkingEntries.sort(compareContractsFifo);
+    const comparePrCandidates = (a, b) => {
+      if (a.prDayNum !== b.prDayNum) return a.prDayNum - b.prDayNum;
+      const numCmp = String(a.prLine.prNumber || "").localeCompare(String(b.prLine.prNumber || ""));
+      if (numCmp !== 0) return numCmp;
+      if (a.prLine.lineNumber !== b.prLine.lineNumber) return a.prLine.lineNumber - b.prLine.lineNumber;
+      return String(a.prLine.id || "").localeCompare(String(b.prLine.id || ""));
+    };
+    const boundSapcoCandidates = sapcoPrAllocCandidates.filter((c) => Boolean(c.prLine.materialContractId || c.prLine.materialContractNumber)).sort(comparePrCandidates);
+    const unlinkedSapcoCandidates = sapcoPrAllocCandidates.filter((c) => !c.prLine.materialContractId && !c.prLine.materialContractNumber).sort(comparePrCandidates);
+    for (const candidate of boundSapcoCandidates) {
+      const { prLine, prInfoIdx, remainingMicro } = candidate;
+      const targetId = prLine.materialContractId ? String(prLine.materialContractId).trim() : "";
+      const targetNumUpper = prLine.materialContractNumber ? String(prLine.materialContractNumber).trim().toUpperCase() : "";
+      const matchingEntry = contractWorkingEntries.find(
+        (e) => targetId && e.contract.id === targetId || targetNumUpper && String(e.contract.contractNumber || "").trim().toUpperCase() === targetNumUpper
+      );
+      if (!matchingEntry) {
+        const specificReason = (targetId ? contractRejectionReasonsById.get(targetId) : void 0) || (targetNumUpper ? contractRejectionReasonsByNum.get(targetNumUpper) : void 0) || `\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0627\u0631\u062C\u0627\u0639\u200C\u0634\u062F\u0647 (${prLine.materialContractNumber || prLine.materialContractId}) \u062F\u0631 \u0641\u0647\u0631\u0633\u062A \u0642\u0631\u0627\u0631\u062F\u0627\u062F\u0647\u0627\u06CC \u0645\u0639\u062A\u0628\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`;
+        unmatchedSapcoPrMicro += remainingMicro;
+        totalUnmatchedSapcoPrLinesCount++;
+        prInfo[prInfoIdx] = {
+          ...prInfo[prInfoIdx],
+          contractMatchStatus: "UNMATCHED",
+          matchedContractNumbers: [],
+          matchedSapcoQty: 0,
+          unmatchedSapcoQty: micro6ToNumber(remainingMicro),
+          contractMatchReason: specificReason
+        };
+        globalPlanningWarnings.push(
+          `\u0647\u0634\u062F\u0627\u0631 \u0639\u062F\u0645 \u0627\u0646\u0637\u0628\u0627\u0642 \u0642\u0631\u0627\u0631\u062F\u0627\u062F PR ${prLine.prNumber} (\u0631\u062F\u06CC\u0641 ${prLine.lineNumber}) \u0628\u0631\u0627\u06CC \u0645\u0627\u062F\u0647 ${req.materialCode}: ${specificReason}`
+        );
+        continue;
+      }
+      const prTechMatch = evaluateSapcoContractTechnicalMatch(
+        matchingEntry.contract,
+        req,
+        materialPart,
+        prLine
+      );
+      if (!prTechMatch.matched) {
+        const reason = prTechMatch.reason || "\u0639\u062F\u0645 \u062A\u0637\u0628\u06CC\u0642 \u0641\u0646\u06CC \u0631\u062F\u06CC\u0641 PR \u0628\u0627 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647.";
+        unmatchedSapcoPrMicro += remainingMicro;
+        totalUnmatchedSapcoPrLinesCount++;
+        prInfo[prInfoIdx] = {
+          ...prInfo[prInfoIdx],
+          contractMatchStatus: "UNMATCHED",
+          matchedContractNumbers: [],
+          matchedSapcoQty: 0,
+          unmatchedSapcoQty: micro6ToNumber(remainingMicro),
+          contractMatchReason: reason
+        };
+        globalPlanningWarnings.push(
+          `\u0647\u0634\u062F\u0627\u0631 \u0639\u062F\u0645 \u0627\u0646\u0637\u0628\u0627\u0642 \u0641\u0646\u06CC PR ${prLine.prNumber} (\u0631\u062F\u06CC\u0641 ${prLine.lineNumber}) \u0628\u0627 \u0642\u0631\u0627\u0631\u062F\u0627\u062F ${matchingEntry.contract.contractNumber}: ${reason}`
+        );
+        continue;
+      }
+      const deducted = minMicro(matchingEntry.remainingMicro, remainingMicro);
+      matchingEntry.remainingMicro = clampZeroMicro(matchingEntry.remainingMicro - deducted);
+      if (!matchingEntry.lineMatch && matchingEntry.contract.id) {
+        sharedHeaderContractRemainingMicro.set(
+          matchingEntry.contract.id,
+          matchingEntry.remainingMicro
+        );
+      }
+      const unmatchedMicro = clampZeroMicro(remainingMicro - deducted);
+      matchedSapcoPrMicro += deducted;
+      unmatchedSapcoPrMicro += unmatchedMicro;
+      const matchStatus = unmatchedMicro === 0n ? "MATCHED" : deducted > 0n ? "PARTIALLY_MATCHED" : "UNMATCHED";
+      if (unmatchedMicro > 0n) {
+        totalUnmatchedSapcoPrLinesCount++;
+        globalPlanningWarnings.push(
+          `\u0647\u0634\u062F\u0627\u0631 \u0645\u0627\u0632\u0627\u062F \u0633\u0647\u0645\u06CC\u0647 PR ${prLine.prNumber} (\u0631\u062F\u06CC\u0641 ${prLine.lineNumber}) \u0631\u0648\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F ${matchingEntry.contract.contractNumber}: \u0645\u0642\u062F\u0627\u0631 ${micro6ToNumber(unmatchedMicro)} ${req.unitCode} \u0628\u06CC\u0634 \u0627\u0632 \u0645\u0627\u0646\u062F\u0647 \u0633\u0647\u0645\u06CC\u0647 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0627\u0633\u062A.`
+        );
+      }
+      prInfo[prInfoIdx] = {
+        ...prInfo[prInfoIdx],
+        contractMatchStatus: matchStatus,
+        matchedContractNumbers: deducted > 0n ? [matchingEntry.contract.contractNumber] : [],
+        matchedSapcoQty: micro6ToNumber(deducted),
+        unmatchedSapcoQty: micro6ToNumber(unmatchedMicro),
+        contractMatchReason: unmatchedMicro > 0n ? "\u0645\u0627\u0646\u062F\u0647 \u0633\u0647\u0645\u06CC\u0647 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 \u0628\u0631\u0627\u06CC \u067E\u0648\u0634\u0634 \u06A9\u0627\u0645\u0644 PR \u06A9\u0627\u0641\u06CC \u0646\u06CC\u0633\u062A." : void 0
+      };
+    }
+    for (const candidate of unlinkedSapcoCandidates) {
+      const { prLine, prInfoIdx, remainingMicro } = candidate;
+      let unallocated = remainingMicro;
+      let matchedMicro = 0n;
+      const matchedContractNumbers = [];
+      let hadTechnicallyEligibleContract = false;
+      let firstPrMismatchReason;
+      for (const entry of contractWorkingEntries) {
+        if (unallocated <= 0n) break;
+        const prTechMatch = evaluateSapcoContractTechnicalMatch(
+          entry.contract,
+          req,
+          materialPart,
+          prLine
+        );
+        if (!prTechMatch.matched) {
+          if (!firstPrMismatchReason) firstPrMismatchReason = prTechMatch.reason;
+          continue;
+        }
+        hadTechnicallyEligibleContract = true;
+        if (entry.remainingMicro <= 0n) continue;
+        const deducted = minMicro(entry.remainingMicro, unallocated);
+        if (deducted <= 0n) continue;
+        entry.remainingMicro = clampZeroMicro(entry.remainingMicro - deducted);
+        if (!entry.lineMatch && entry.contract.id) {
+          sharedHeaderContractRemainingMicro.set(entry.contract.id, entry.remainingMicro);
+        }
+        unallocated = clampZeroMicro(unallocated - deducted);
+        matchedMicro += deducted;
+        matchedContractNumbers.push(entry.contract.contractNumber);
+      }
+      matchedSapcoPrMicro += matchedMicro;
+      unmatchedSapcoPrMicro += unallocated;
+      const matchStatus = unallocated === 0n ? "MATCHED" : matchedMicro > 0n ? "PARTIALLY_MATCHED" : "UNMATCHED";
+      let unmatchedReason;
+      if (unallocated > 0n) {
+        totalUnmatchedSapcoPrLinesCount++;
+        if (!hadTechnicallyEligibleContract) {
+          unmatchedReason = firstPrMismatchReason || `\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0641\u0639\u0627\u0644 \u0648 \u0645\u0646\u0637\u0628\u0642 \u0627\u0632 \u0646\u0638\u0631 \u0641\u0646\u06CC (\u06AF\u0631\u06CC\u062F\u060C \u0636\u062E\u0627\u0645\u062A \u0648 \u0645\u0634\u062E\u0635\u0627\u062A \u0642\u0637\u0639\u0647) \u0628\u0631\u0627\u06CC \u0645\u0627\u062F\u0647 ${req.materialCode} \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`;
+        } else {
+          unmatchedReason = "\u0645\u0627\u0646\u062F\u0647 \u0633\u0647\u0645\u06CC\u0647 \u0642\u0631\u0627\u0631\u062F\u0627\u062F\u0647\u0627\u06CC \u0645\u0639\u062A\u0628\u0631 \u0648 \u0645\u0646\u0637\u0628\u0642 \u0633\u0627\u067E\u06A9\u0648 \u0628\u0631\u0627\u06CC \u067E\u0648\u0634\u0634 \u06A9\u0627\u0645\u0644 \u0627\u06CC\u0646 PR \u06A9\u0627\u0641\u06CC \u0646\u06CC\u0633\u062A.";
+        }
+      }
+      prInfo[prInfoIdx] = {
+        ...prInfo[prInfoIdx],
+        contractMatchStatus: matchStatus,
+        matchedContractNumbers,
+        matchedSapcoQty: micro6ToNumber(matchedMicro),
+        unmatchedSapcoQty: micro6ToNumber(unallocated),
+        contractMatchReason: unmatchedReason
+      };
+    }
+    totalUnmatchedSapcoPrQuantityMicro += unmatchedSapcoPrMicro;
+    let openContractMicro = 0n;
+    const contractInfo = [];
+    for (const entry of contractWorkingEntries) {
+      if (entry.remainingMicro > 0n) {
+        openContractMicro += entry.remainingMicro;
+        const c = entry.contract;
         contractInfo.push({
           contractNumber: c.contractNumber,
           supplierName: c.customerName || "\u0634\u0631\u06A9\u062A \u0633\u0627\u067E\u06A9\u0648 (\u062A\u0623\u0645\u06CC\u0646 \u0642\u0637\u0639\u0627\u062A \u0627\u06CC\u0631\u0627\u0646\u200C\u062E\u0648\u062F\u0631\u0648)",
           allocatedQuotaKg: c.allocatedWeightKg,
-          remainingKg,
+          remainingKg: micro6ToNumber(entry.remainingMicro),
           expectedDeliveryDate: c.endDate ? c.endDate.slice(0, 10) : "\u062F\u0631 \u062D\u0627\u0644 \u062A\u062D\u0648\u06CC\u0644"
         });
       }
-    });
+    }
     const demandInBaseUnit = req.unitCode === "KG" ? req.totalWeightKg : req.totalQuantity;
-    const shortageQuantity = Math.max(0, Math.round((demandInBaseUnit - netAvailable) * 10) / 10);
-    const coveredByContract = Math.min(shortageQuantity, openContractQuantity);
-    const hardShortageQuantity = Math.max(0, Math.round((shortageQuantity - coveredByContract) * 10) / 10);
+    const demandMicro = clampZeroMicro(toMicro6(demandInBaseUnit));
+    const netAvailableMicro = clampZeroMicro(toMicro6(netAvailable));
+    const shortageBeforePrMicro = clampZeroMicro(demandMicro - netAvailableMicro);
+    const coveredByPrMicro = minMicro(shortageBeforePrMicro, plannedPrMicro);
+    const shortageAfterPrMicro = clampZeroMicro(shortageBeforePrMicro - coveredByPrMicro);
+    const coveredByContractMicro = minMicro(shortageAfterPrMicro, openContractMicro);
+    const hardShortageMicro = clampZeroMicro(shortageAfterPrMicro - coveredByContractMicro);
+    const openContractQuantity = micro6ToNumber(openContractMicro);
+    const shortageBeforePr = micro6ToNumber(shortageBeforePrMicro);
+    const coveredByPr = micro6ToNumber(coveredByPrMicro);
+    const shortageQuantity = micro6ToNumber(shortageAfterPrMicro);
+    const coveredByContract = micro6ToNumber(coveredByContractMicro);
+    const hardShortageQuantity = micro6ToNumber(hardShortageMicro);
     let severity = "OK";
     if (shortageQuantity > 0) {
       severity = hardShortageQuantity === 0 ? "SHORTAGE_COVERED_BY_CONTRACT" : "HARD_SHORTAGE";
@@ -24845,13 +25667,27 @@ function runFullMrp(options) {
       onHandQuarantined: Math.round(onHandQuarantined * 10) / 10,
       reservedActive: Math.round(reservedActive * 10) / 10,
       netAvailable: Math.round(netAvailable * 10) / 10,
-      openContractQuantity: Math.round(openContractQuantity * 10) / 10,
+      openContractQuantity,
+      shortageBeforePr,
+      openPrQuantity: micro6ToNumber(openPrMicro),
+      plannedPrQuantity: micro6ToNumber(plannedPrMicro),
+      plannedMarketPrQuantity: micro6ToNumber(plannedMarketPrMicro),
+      plannedSapcoPrQuantity: micro6ToNumber(plannedSapcoPrMicro),
+      matchedSapcoPrQuantity: micro6ToNumber(matchedSapcoPrMicro),
+      unmatchedSapcoPrQuantity: micro6ToNumber(unmatchedSapcoPrMicro),
+      overduePrQuantity: micro6ToNumber(overduePrMicro),
+      inHorizonFuturePrQuantity: micro6ToNumber(inHorizonFuturePrMicro),
+      beyondHorizonPrQuantity: micro6ToNumber(beyondHorizonPrMicro),
+      undatedPrQuantity: micro6ToNumber(undatedPrMicro),
+      quarantinedPrQuantity: micro6ToNumber(quarantinedPrMicro),
+      coveredByPr,
       shortageQuantity,
       coveredByContract,
       hardShortageQuantity,
       severity,
       demandedByParts: req.demandedByParts,
       contractInfo,
+      prInfo: prInfo.length > 0 ? prInfo : void 0,
       matchingCoils: matchingCoilInfos
     });
   });
@@ -24877,6 +25713,36 @@ function runFullMrp(options) {
   if (undatedOrderLines > 0) {
     globalPlanningWarnings.push(
       `\u0647\u0634\u062F\u0627\u0631 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC: \u062A\u0639\u062F\u0627\u062F ${undatedOrderLines} \u0631\u062F\u06CC\u0641 \u0633\u0641\u0627\u0631\u0634 \u0645\u0634\u062A\u0631\u06CC (${totalUndatedDemandPieces} \u0639\u062F\u062F) \u0641\u0627\u0642\u062F \u062A\u0627\u0631\u06CC\u062E \u0633\u0631\u0631\u0633\u06CC\u062F \u0645\u0639\u062A\u0628\u0631 \u0628\u0648\u062F\u0647 \u0648 \u0628\u0647 \u0635\u0648\u0631\u062A \xAB\u062A\u0642\u0627\u0636\u0627\u06CC \u0628\u062F\u0648\u0646 \u062A\u0627\u0631\u06CC\u062E (Undated)\xBB \u062A\u0641\u06A9\u06CC\u06A9 \u0634\u062F\u0646\u062F\u061B \u0627\u06CC\u0646 \u0627\u0642\u0644\u0627\u0645 \u0628\u0647 \u0635\u0648\u0631\u062A \u062E\u0648\u062F\u06A9\u0627\u0631 \u0648\u0627\u0631\u062F \u0627\u0641\u0642 \u0632\u0645\u0627\u0646\u06CC \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC \u0646\u0634\u062F\u0647\u200C\u0627\u0646\u062F.`
+    );
+  }
+  if (totalOverduePrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `\u0647\u0634\u062F\u0627\u0631 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u0639\u0648\u0642 (Overdue PR): \u062A\u0639\u062F\u0627\u062F ${totalOverduePrLinesCount} \u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062A\u0623\u06CC\u06CC\u062F/\u0633\u0641\u0627\u0631\u0634\u200C\u0634\u062F\u0647 \u062F\u0627\u0631\u0627\u06CC \u062A\u0627\u0631\u06CC\u062E \u0646\u06CC\u0627\u0632 \u0633\u0631\u0631\u0633\u06CC\u062F\u06AF\u0630\u0634\u062A\u0647 \u0647\u0633\u062A\u0646\u062F \u0648 \u0646\u06CC\u0627\u0632\u0645\u0646\u062F \u067E\u06CC\u06AF\u06CC\u0631\u06CC \u062A\u062F\u0627\u0631\u06A9\u0627\u062A \u0645\u06CC\u200C\u0628\u0627\u0634\u0646\u062F.`
+    );
+  }
+  if (totalOpenPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `\u0627\u0637\u0644\u0627\u0639\u06CC\u0647 PR \u0628\u0627\u0632 (OPEN): \u062A\u0639\u062F\u0627\u062F ${totalOpenPrLinesCount} \u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062F\u0631 \u0648\u0636\u0639\u06CC\u062A OPEN \u0642\u0631\u0627\u0631 \u062F\u0627\u0631\u0646\u062F \u0648 \u062A\u0627 \u067E\u06CC\u0634 \u0627\u0632 \u062A\u0623\u06CC\u06CC\u062F \u0646\u0647\u0627\u06CC\u06CC \u0627\u0632 \u06A9\u0633\u0631\u06CC MRP \u06A9\u0633\u0631 \u0646\u0645\u06CC\u200C\u0634\u0648\u0646\u062F.`
+    );
+  }
+  if (totalQuarantinedPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `\u0647\u0634\u062F\u0627\u0631 \u06A9\u0646\u062A\u0631\u0644 \u06A9\u06CC\u0641\u06CC\u062A PR: \u062A\u0639\u062F\u0627\u062F ${totalQuarantinedPrLinesCount} \u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062F\u0627\u0631\u0627\u06CC \u0631\u0633\u06CC\u062F \u0642\u0631\u0646\u0637\u06CC\u0646\u0647\u200C\u0634\u062F\u0647/\u0645\u0633\u062F\u0648\u062F \u0647\u0633\u062A\u0646\u062F \u06A9\u0647 \u0628\u0647\u200C\u0639\u0646\u0648\u0627\u0646 \u0639\u0631\u0636\u0647 \u0642\u0627\u0628\u0644 \u0627\u062A\u06A9\u0627 \u0645\u062D\u0633\u0648\u0628 \u0646\u0634\u062F\u0647\u200C\u0627\u0646\u062F.`
+    );
+  }
+  if (totalBeyondHorizonPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `\u0627\u0637\u0644\u0627\u0639\u06CC\u0647 PR \u062E\u0627\u0631\u062C \u0627\u0632 \u0627\u0641\u0642: \u062A\u0639\u062F\u0627\u062F ${totalBeyondHorizonPrLinesCount} \u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062E\u0627\u0631\u062C \u0627\u0632 \u0627\u0641\u0642 \u0632\u0645\u0627\u0646\u06CC \u0641\u0639\u0644\u06CC \u0642\u0631\u0627\u0631 \u062F\u0627\u0634\u062A\u0647 \u0648 \u0627\u0632 \u06A9\u0633\u0631\u06CC \u0627\u0641\u0642 \u062C\u0627\u0631\u06CC \u06A9\u0633\u0631 \u0646\u0634\u062F\u0647\u200C\u0627\u0646\u062F.`
+    );
+  }
+  if (totalUndatedPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `\u0647\u0634\u062F\u0627\u0631 PR \u0628\u062F\u0648\u0646 \u062A\u0627\u0631\u06CC\u062E \u0645\u0639\u062A\u0628\u0631: \u062A\u0639\u062F\u0627\u062F ${totalUndatedPrLinesCount} \u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0641\u0627\u0642\u062F \u062A\u0627\u0631\u06CC\u062E \u0646\u06CC\u0627\u0632 \u0645\u0639\u062A\u0628\u0631 \u0628\u0648\u062F\u0647 \u0648 \u062F\u0631 \u0639\u0631\u0636\u0647 \u0627\u0641\u0642 \u062C\u0627\u0631\u06CC \u0644\u062D\u0627\u0638 \u0646\u0634\u062F\u0647\u200C\u0627\u0646\u062F.`
+    );
+  }
+  if (totalUnmatchedSapcoPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `\u0647\u0634\u062F\u0627\u0631 SAPCO PR \u0628\u062F\u0648\u0646 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0645\u0646\u0637\u0628\u0642: \u062A\u0639\u062F\u0627\u062F ${totalUnmatchedSapcoPrLinesCount} \u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u0633\u0627\u067E\u06A9\u0648 (\u0645\u062C\u0645\u0648\u0639\u0627\u064B ${micro6ToNumber(totalUnmatchedSapcoPrQuantityMicro)}) \u0628\u062F\u0648\u0646 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0641\u0639\u0627\u0644 \u0648 \u0645\u0646\u0637\u0628\u0642 \u0627\u0632 \u0646\u0638\u0631 \u0641\u0646\u06CC \u0628\u0648\u062F\u0647 \u06CC\u0627 \u0645\u0627\u0632\u0627\u062F \u0628\u0631 \u0633\u0647\u0645\u06CC\u0647 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0627\u0633\u062A.`
     );
   }
   const notes = [
@@ -24914,7 +25780,14 @@ function runFullMrp(options) {
       totalFinishedGoodsDemandPieces,
       totalUndatedDemandPieces,
       totalOpenDemandPieces,
-      totalNetProductionPieces
+      totalNetProductionPieces,
+      totalPlannedPrMaterialsCount,
+      totalOverduePrLinesCount,
+      totalOpenPrLinesCount,
+      totalBeyondHorizonPrLinesCount,
+      totalQuarantinedPrLinesCount,
+      totalUnmatchedSapcoPrLinesCount,
+      totalUnmatchedSapcoPrQuantity: micro6ToNumber(totalUnmatchedSapcoPrQuantityMicro)
     },
     notes
   };
@@ -34860,6 +35733,7 @@ function executeGlobalSearch(query, limitPerCategory = 6) {
 // src/server/relationalMrpReadModel.ts
 init_inventoryLedgerService();
 init_productionWipService();
+import { Prisma } from "@prisma/client";
 function mapDbPartToErpPart(dbPart, fallbackByCode) {
   const code = String(dbPart.partNumber || dbPart.code || dbPart.id);
   const existing = fallbackByCode.get(code.trim().toUpperCase());
@@ -34867,19 +35741,22 @@ function mapDbPartToErpPart(dbPart, fallbackByCode) {
   const category = rawCategory === "RAW_MATERIAL" || rawCategory === "WIP_PART" || rawCategory === "FINISHED_GOOD" || rawCategory === "CONSUMABLE" ? rawCategory : existing?.category || "FINISHED_GOOD";
   const unitCode = String(dbPart.unit?.code || existing?.unit || "PCS");
   const unit = unitCode === "KG" || unitCode === "M" ? unitCode : "PCS";
-  const rawGrossWeight = dbPart.weightGrossKg !== null && dbPart.weightGrossKg !== void 0 ? Number(dbPart.weightGrossKg) : dbPart.weightNetKg !== null && dbPart.weightNetKg !== void 0 ? Number(dbPart.weightNetKg) : existing?.weightPerUnitKg;
+  const rawGrossNum = dbPart.weightGrossKg !== null && dbPart.weightGrossKg !== void 0 ? Number(dbPart.weightGrossKg) : void 0;
+  const rawNetNum = dbPart.weightNetKg !== null && dbPart.weightNetKg !== void 0 ? Number(dbPart.weightNetKg) : void 0;
+  const resolvedWeightKg = rawGrossNum !== void 0 && Number.isFinite(rawGrossNum) && rawGrossNum > 0 ? rawGrossNum : rawNetNum !== void 0 && Number.isFinite(rawNetNum) && rawNetNum > 0 ? rawNetNum : rawGrossNum !== void 0 && Number.isFinite(rawGrossNum) ? rawGrossNum : existing?.weightPerUnitKg ?? 0;
+  const rawCarModel = typeof dbPart.carModel === "string" && dbPart.carModel.trim() !== "" ? dbPart.carModel.trim() : void 0;
   return {
     ...existing || {},
     id: dbPart.id,
     code,
     name: dbPart.name || existing?.name || code,
     category,
-    carModel: dbPart.carModel?.name || existing?.carModel || "\u0639\u0645\u0648\u0645\u06CC",
+    carModel: rawCarModel || existing?.carModel || "\u0639\u0645\u0648\u0645\u06CC",
     unit,
     materialGrade: dbPart.material?.grade || existing?.materialGrade,
     thicknessMm: dbPart.thicknessMm !== null && dbPart.thicknessMm !== void 0 ? Number(dbPart.thicknessMm) : existing?.thicknessMm,
-    weightPerUnitKg: rawGrossWeight !== void 0 && Number.isFinite(rawGrossWeight) ? rawGrossWeight : existing?.weightPerUnitKg ?? 0,
-    minStock: dbPart.minStockLevel !== null && dbPart.minStockLevel !== void 0 ? Number(dbPart.minStockLevel) : existing?.minStock ?? 0,
+    weightPerUnitKg: resolvedWeightKg,
+    minStock: dbPart.minSafetyStock !== null && dbPart.minSafetyStock !== void 0 ? Number(dbPart.minSafetyStock) : existing?.minStock ?? 0,
     leadTimeDays: dbPart.leadTimeDays !== null && dbPart.leadTimeDays !== void 0 ? Number(dbPart.leadTimeDays) : existing?.leadTimeDays
   };
 }
@@ -34908,18 +35785,13 @@ function mapDbPhysicalCoil(row) {
     allocations: Array.isArray(row.contractAllocations) ? row.contractAllocations.map((a) => ({
       id: a.id,
       coilId: row.coilId || row.id,
-      coilPackNumber: row.coilPackNumber || row.coilId || row.id,
       contractId: a.contractId,
       contractNumber: a.contract?.contractNumber || a.contractId,
       allocatedWeightKg: Number(a.allocatedWeightKg || 0),
-      consumedWeightKg: Number(a.consumedWeightKg || 0),
-      returnedWeightKg: Number(a.returnedWeightKg || 0),
-      remainingWeightKg: Math.max(
-        0,
-        Number(a.allocatedWeightKg || 0) - Number(a.consumedWeightKg || 0) - Number(a.returnedWeightKg || 0)
-      ),
       ownership: a.ownership || row.ownership || "COMPANY_OWNED",
-      allocatedAt: a.allocatedAt ? new Date(a.allocatedAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+      sourceDocumentId: a.sourceDocumentId || void 0,
+      notes: a.notes || void 0,
+      createdAt: a.createdAt ? new Date(a.createdAt).toISOString() : a.allocatedAt ? new Date(a.allocatedAt).toISOString() : row.receiptDate ? new Date(row.receiptDate).toISOString() : void 0
     })) : []
   };
 }
@@ -34964,7 +35836,7 @@ function mapDbCustomerOrderToPlanningOrder(order) {
     id: order.id,
     orderNumber: order.orderNumber || order.id,
     customerName: order.customer?.name || order.customerName || "\u0645\u0634\u062A\u0631\u06CC",
-    contractNumber: order.contractNumber || "",
+    contractNumber: order.customerContractNumber || order.contractNumber || "",
     orderDate: order.orderDate instanceof Date ? order.orderDate.toISOString().slice(0, 10) : typeof order.orderDate === "string" ? order.orderDate : "",
     dueDate: orderDueIso,
     priority,
@@ -35035,6 +35907,72 @@ async function safeFindMany2(delegate, args2) {
   const rows = await delegate.findMany(args2);
   return Array.isArray(rows) ? rows : [];
 }
+function decimalToExactString(val, fallback = "0") {
+  if (val === null || val === void 0) return fallback;
+  if (typeof val === "object" && val !== null && "toString" in val) {
+    return String(val.toString()).trim() || fallback;
+  }
+  const s = String(val).trim();
+  return s || fallback;
+}
+function decimalToNullableExactString(val) {
+  if (val === null || val === void 0) return null;
+  if (typeof val === "object" && val !== null && "toString" in val) {
+    const s2 = String(val.toString()).trim();
+    return s2 || null;
+  }
+  const s = String(val).trim();
+  return s || null;
+}
+function mapDbPrLineToSnapshot(row) {
+  const receiptLinks = Array.isArray(row.receiptLinks) ? row.receiptLinks.map((rl) => ({
+    id: String(rl.id),
+    inventoryDocumentId: String(rl.inventoryDocumentId),
+    inventoryDocumentNumber: rl.inventoryDocument?.documentNumber || void 0,
+    documentStatus: rl.inventoryDocument?.documentStatus || void 0,
+    postingStatus: rl.inventoryDocument?.postingStatus || void 0,
+    documentIsReversed: typeof rl.inventoryDocument?.isReversed === "boolean" ? rl.inventoryDocument.isReversed : void 0,
+    inventoryDocumentLineId: String(rl.inventoryDocumentLineId),
+    lineQuantity: rl.inventoryDocumentLine?.quantity !== void 0 && rl.inventoryDocumentLine?.quantity !== null ? decimalToExactString(rl.inventoryDocumentLine.quantity) : void 0,
+    lineWeightKg: rl.inventoryDocumentLine?.weightKg !== void 0 ? decimalToNullableExactString(rl.inventoryDocumentLine.weightKg) : null,
+    lineQualityStatus: rl.inventoryDocumentLine?.qualityStatus || void 0,
+    creditedQty: decimalToExactString(rl.creditedQty, "0"),
+    creditedWeightKg: decimalToNullableExactString(rl.creditedWeightKg),
+    isReversed: Boolean(rl.isReversed)
+  })) : [];
+  let requiredDate = null;
+  if (row.requiredDate instanceof Date && !Number.isNaN(row.requiredDate.getTime())) {
+    requiredDate = row.requiredDate.toISOString();
+  } else if (typeof row.requiredDate === "string" && row.requiredDate.trim()) {
+    requiredDate = row.requiredDate.trim();
+  }
+  return {
+    id: String(row.id),
+    requisitionId: String(row.requisitionId),
+    prNumber: String(row.requisition?.prNumber || row.requisitionId),
+    requisitionStatus: String(
+      row.requisition?.status || row.status || "OPEN"
+    ),
+    lineNumber: Number(row.lineNumber ?? 1),
+    lineStatus: String(row.status || "OPEN"),
+    partId: String(row.partId),
+    partCode: String(row.part?.partNumber || row.partCode || row.partId),
+    partName: String(row.part?.name || row.part?.partNumber || row.partId),
+    materialGrade: row.part?.material?.grade || null,
+    unitId: String(row.unitId),
+    unitCode: String(row.unit?.code || row.part?.unit?.code || "PCS"),
+    requestedQty: decimalToExactString(row.requestedQty, "0"),
+    requestedWeightKg: decimalToNullableExactString(row.requestedWeightKg),
+    receivedQty: decimalToExactString(row.receivedQty, "0"),
+    receivedWeightKg: decimalToNullableExactString(row.receivedWeightKg),
+    requiredDate,
+    supplySource: String(row.supplySource || "MARKET_PURCHASE"),
+    materialContractId: row.materialContractId ? String(row.materialContractId) : null,
+    materialContractNumber: row.materialContract?.contractNumber || null,
+    materialContractStatus: row.materialContract?.status || null,
+    receiptLinks
+  };
+}
 async function loadSnapshotUsingClient(tx, context) {
   const [
     balanceResult,
@@ -35046,7 +35984,8 @@ async function loadSnapshotUsingClient(tx, context) {
     dbMos,
     dbTransfers,
     dbCustomerOrders,
-    dbProductionFgTxs
+    dbProductionFgTxs,
+    dbPurchaseRequisitionLines
   ] = await Promise.all([
     queryDetailedStockBalancesFromDb(tx),
     queryInventoryDocumentsFromDb(tx, context.mapDbDocumentToInventoryDocument),
@@ -35054,7 +35993,7 @@ async function loadSnapshotUsingClient(tx, context) {
     queryContractsAndSapcoAccountFromDb(tx),
     safeFindMany2(tx.part, {
       where: { active: true },
-      include: { unit: true, material: true, carModel: true }
+      include: { unit: true, material: true }
     }),
     safeFindMany2(tx.physicalCoil, {
       include: {
@@ -35067,12 +36006,19 @@ async function loadSnapshotUsingClient(tx, context) {
     }),
     safeFindMany2(tx.manufacturingOrder, {
       include: {
-        part: { include: { carModel: true } },
+        part: { include: { unit: true } },
+        route: { select: { id: true, version: true } },
+        parentMo: { select: { id: true, moNumber: true } },
+        outputWarehouse: true,
+        outputLocation: true,
         operations: {
           orderBy: [{ sequence: "asc" }, { stepNumber: "asc" }],
           include: {
             operation: true,
             plannedMachine: true,
+            plannedDie: true,
+            warehouse: true,
+            location: true,
             routeOperation: true
           }
         },
@@ -35114,6 +36060,61 @@ async function loadSnapshotUsingClient(tx, context) {
         part: { select: { id: true, partNumber: true } },
         manufacturingOrder: { select: { id: true, moNumber: true } }
       }
+    }),
+    safeFindMany2(tx.purchaseRequisitionLine, {
+      include: {
+        requisition: {
+          select: {
+            id: true,
+            prNumber: true,
+            status: true,
+            createdAt: true
+          }
+        },
+        part: {
+          include: {
+            unit: true,
+            material: true
+          }
+        },
+        unit: {
+          select: {
+            id: true,
+            code: true,
+            name: true
+          }
+        },
+        materialContract: {
+          select: {
+            id: true,
+            contractNumber: true,
+            status: true,
+            materialId: true
+          }
+        },
+        receiptLinks: {
+          include: {
+            inventoryDocument: {
+              select: {
+                id: true,
+                documentNumber: true,
+                documentStatus: true,
+                postingStatus: true,
+                isReversed: true
+              }
+            },
+            inventoryDocumentLine: {
+              select: {
+                id: true,
+                quantity: true,
+                weightKg: true,
+                qualityStatus: true
+              }
+            }
+          }
+        }
+      },
+      orderBy: [{ createdAt: "asc" }, { lineNumber: "asc" }]
     })
   ]);
   const fallbackParts = context.fallbackParts || [];
@@ -35138,15 +36139,18 @@ async function loadSnapshotUsingClient(tx, context) {
         initialInputQuantity: Number(row.initialInputQty ?? row.targetQty ?? row.targetQuantity ?? 0),
         completedQuantity: Number(row.completedQty ?? row.completedQuantity ?? 0),
         totalScrapQuantity: Number(row.scrapQty ?? row.scrapQuantity ?? 0),
-        totalReworkQuantity: Number(row.reworkQty ?? 0),
-        totalRejectedQuantity: Number(row.rejectedQty ?? 0),
-        routingId: row.routingId || "",
-        routingVersion: row.routingVersion || "V1",
+        totalReworkQuantity: Number(row.totalReworkQty ?? 0),
+        totalRejectedQuantity: Number(row.totalRejectedQty ?? 0),
+        routingId: row.routeId || "",
+        routingVersion: row.route?.version || "V1",
+        parentMoId: row.parentMoId || void 0,
+        parentMoNumber: row.parentMo?.moNumber || void 0,
+        bomId: row.bomId || void 0,
         status: row.status || "IN_PROGRESS",
         startDate: row.scheduledStartDate ? new Date(row.scheduledStartDate).toISOString().slice(0, 10) : "",
         dueDate: row.scheduledEndDate ? new Date(row.scheduledEndDate).toISOString().slice(0, 10) : "",
         operations: [],
-        createdBy: "SYSTEM",
+        createdBy: row.createdByName || "SYSTEM",
         createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : nowIso2,
         updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : nowIso2
       };
@@ -35164,20 +36168,20 @@ async function loadSnapshotUsingClient(tx, context) {
         partId: row.partId,
         partCode: row.part?.partNumber || row.partId,
         partName: row.part?.name || row.partId,
-        fromOperationId: row.fromOperationId || "",
+        fromOperationId: row.fromStageOperationId || "",
         fromStepNumber: Number(row.fromStepNumber || 0),
         fromStepName: row.fromStepName || "",
-        fromLocation: row.fromLocation?.code || row.fromWarehouse?.code || row.fromWarehouseId || "",
-        toOperationId: row.toOperationId || "",
+        fromLocation: row.fromLocationCode || row.fromLocation?.code || row.fromWarehouse?.code || row.fromWarehouseId || "",
+        toOperationId: row.toStageOperationId || "",
         toStepNumber: Number(row.toStepNumber || 0),
         toStepName: row.toStepName || "",
-        toLocation: row.toLocation?.code || row.toWarehouse?.code || row.toWarehouseId || "",
+        toLocation: row.toLocationCode || row.toLocation?.code || row.toWarehouse?.code || row.toWarehouseId || "",
         quantity: Number(row.quantity || 0),
         status: row.status,
         dispatchedAt: row.dispatchedAt ? new Date(row.dispatchedAt).toISOString() : "",
         receivedAt: row.receivedAt ? new Date(row.receivedAt).toISOString() : void 0,
-        dispatchedBy: row.dispatchedBy || "",
-        receivedBy: row.receivedBy || void 0,
+        dispatchedBy: row.dispatchedByName || "",
+        receivedBy: row.receivedByName || void 0,
         notes: row.notes || void 0
       };
     }
@@ -35219,6 +36223,7 @@ async function loadSnapshotUsingClient(tx, context) {
     });
   }
   const stockBalances = Array.isArray(balanceResult?.balances) ? balanceResult.balances : [];
+  const purchaseRequisitionLines = dbPurchaseRequisitionLines.map(mapDbPrLineToSnapshot);
   return {
     parts,
     routings: context.fallbackRoutings || [],
@@ -35236,12 +36241,18 @@ async function loadSnapshotUsingClient(tx, context) {
     // In PostgreSQL mode, StockBalance rows already carry authoritative qualityStatus per warehouse/lot/coil.
     qcHolds: {},
     productionFgReceipts,
+    purchaseRequisitionLines,
     dataSource: "POSTGRESQL"
   };
 }
 async function loadMrpRuntimeSnapshotFromDb(prisma, context) {
   if (typeof prisma?.$transaction === "function") {
-    return prisma.$transaction(async (tx) => loadSnapshotUsingClient(tx, context));
+    return prisma.$transaction(
+      async (tx) => loadSnapshotUsingClient(tx, context),
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead
+      }
+    );
   }
   return loadSnapshotUsingClient(prisma, context);
 }

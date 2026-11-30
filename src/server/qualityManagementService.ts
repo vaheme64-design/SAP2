@@ -48,6 +48,7 @@ import {
   saveDbQualityIdempotencyInTx,
   syncLinkedEntityQualityStatusInTx,
 } from './relationalQualityService';
+import { syncAffectedPrLinesForInventoryTargetsInTx } from './services/prReceiptReconciliation';
 
 export { __setQualityPrismaForTests, isQualityPostgresPersistenceActive };
 
@@ -523,7 +524,7 @@ function resolveMatchingBalance(
   }
 ): DetailedStockBalance | undefined {
   if (ref.balanceId) {
-    const byId = bridge.balances.find(b => b.id === ref.balanceId);
+    const byId = bridge.balances.find(b => b.id === ref.balanceId && b.physicalQty > EPS);
     if (byId) return byId;
   }
   return bridge.balances.find(
@@ -2817,7 +2818,7 @@ async function applyInspectionDecisionInTx(
   const matchedBalance = resolveMatchingBalance(bridge, {
     balanceId: existingRow.balanceId || undefined,
     partId,
-    warehouseId: existingRow.warehouseId || existingRow.warehouseRefId || undefined,
+    warehouseId: existingRow.warehouseRefId || existingRow.warehouseId || undefined,
     lotNumber: existingRow.lotNumber || undefined,
     coilId: existingRow.coilId || undefined,
   });
@@ -3089,6 +3090,17 @@ async function applyInspectionDecisionInTx(
       linkedNcrNumber: createdNcrDto?.ncrNumber,
     },
   });
+
+  if (typeof tx?.purchaseRequisitionReceiptLink?.findMany === 'function') {
+    await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+      documentIds: qmDocDbId ? [qmDocDbId] : [],
+      physicalCoilIds: updatedInspectionRow.physicalCoilId ? [updatedInspectionRow.physicalCoilId] : [],
+      materialLotIds: updatedInspectionRow.materialLotId ? [updatedInspectionRow.materialLotId] : [],
+      partIds: updatedInspectionRow.partId ? [updatedInspectionRow.partId] : [],
+      reason: `همگام‌سازی خودکار پس از تصمیم بازرسی کیفی ${inspectionDto.inspectionNumber} (${inspectionDto.decision})`,
+      auditAction: 'PR_RECEIPT_SYNC',
+    });
+  }
 
   return { inspection: inspectionDto, ncr: createdNcrDto, qmDocument };
 }
@@ -3433,7 +3445,7 @@ async function applyNcrContainmentInTx(
   const matchedBalance = resolveMatchingBalance(bridge, {
     balanceId: existingNcrRow.balanceId || undefined,
     partId,
-    warehouseId: existingNcrRow.warehouseId || existingNcrRow.warehouseRefId || undefined,
+    warehouseId: existingNcrRow.warehouseRefId || existingNcrRow.warehouseId || undefined,
     lotNumber: existingNcrRow.lotNumber || undefined,
     coilId: existingNcrRow.coilId || undefined,
   });
@@ -3715,6 +3727,15 @@ async function containNonconformanceInDb(
       throw new QualityTxAbortError(404, `گزارش عدم انطباق «${ncrIdOrNumber}» یافت نشد.`);
     }
     const containOut = await applyNcrContainmentInTx(tx, existingRow, input, bridge);
+    if (typeof tx?.purchaseRequisitionReceiptLink?.findMany === 'function') {
+      await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+        physicalCoilIds: existingRow.physicalCoilId ? [existingRow.physicalCoilId] : [],
+        materialLotIds: existingRow.materialLotId ? [existingRow.materialLotId] : [],
+        partIds: existingRow.partId ? [existingRow.partId] : [],
+        reason: `همگام‌سازی خودکار پس از مهار عدم انطباق ${existingRow.ncrNumber}`,
+        auditAction: 'PR_RECEIPT_SYNC',
+      });
+    }
     const responsePayload = { ncr: containOut.ncr, qmDocument: containOut.qmDocument };
     await saveDbQualityIdempotencyInTx(tx, 'CONTAIN_NCR', input.idempotencyKey, fpPayload, 200, responsePayload);
     return { ok: true, statusCode: 200, idempotentReplay: false, ...responsePayload };
@@ -3779,7 +3800,7 @@ async function dispositionNonconformanceInDb(
     const matchedBalance = resolveMatchingBalance(bridge, {
       balanceId: existingNcr.balanceId || undefined,
       partId,
-      warehouseId: existingNcr.warehouseId || existingNcr.warehouseRefId || undefined,
+      warehouseId: existingNcr.warehouseRefId || existingNcr.warehouseId || undefined,
       lotNumber: existingNcr.lotNumber || undefined,
       coilId: existingNcr.coilId || undefined,
     });
@@ -4143,6 +4164,17 @@ async function dispositionNonconformanceInDb(
       },
     });
 
+    if (typeof tx?.purchaseRequisitionReceiptLink?.findMany === 'function') {
+      await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+        documentIds: dispositionDocDbId ? [dispositionDocDbId] : [],
+        physicalCoilIds: updatedNcrRow.physicalCoilId ? [updatedNcrRow.physicalCoilId] : [],
+        materialLotIds: updatedNcrRow.materialLotId ? [updatedNcrRow.materialLotId] : [],
+        partIds: updatedNcrRow.partId ? [updatedNcrRow.partId] : [],
+        reason: `همگام‌سازی خودکار پس از تعیین تکلیف عدم انطباق ${ncrDto.ncrNumber} (${ncrDto.disposition})`,
+        auditAction: input.disposition === 'RETURN_TO_SUPPLIER' ? 'PR_RETURN' : 'PR_RECEIPT_SYNC',
+      });
+    }
+
     const responsePayload = { ncr: ncrDto, reworkOrder: reworkOrderDto, document: resultDoc };
     await saveDbQualityIdempotencyInTx(tx, 'DISPOSITION_NCR', input.idempotencyKey, fpPayload, 200, responsePayload);
     return { ok: true, statusCode: 200, idempotentReplay: false, ...responsePayload };
@@ -4212,7 +4244,7 @@ async function completeReworkOrderInDb(
     const matchedBalance = resolveMatchingBalance(bridge, {
       balanceId: existingRw.balanceId || undefined,
       partId,
-      warehouseId: existingRw.warehouseId || existingRw.warehouseRefId || undefined,
+      warehouseId: existingRw.warehouseRefId || existingRw.warehouseId || undefined,
       lotNumber: existingRw.lotNumber || undefined,
       coilId: existingRw.coilId || undefined,
     });
@@ -4389,6 +4421,17 @@ async function completeReworkOrderInDb(
         ncrStatus: updatedNcrDto?.status,
       },
     });
+
+    if (typeof tx?.purchaseRequisitionReceiptLink?.findMany === 'function') {
+      await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+        documentIds: [returnDocDbId, scrapDocDbId].filter((x): x is string => Boolean(x)),
+        physicalCoilIds: updatedRwRow.physicalCoilId ? [updatedRwRow.physicalCoilId] : [],
+        materialLotIds: updatedRwRow.materialLotId ? [updatedRwRow.materialLotId] : [],
+        partIds: updatedRwRow.partId ? [updatedRwRow.partId] : [],
+        reason: `همگام‌سازی خودکار پس از تکمیل دستور دوباره‌کاری ${rwDto.reworkNumber}`,
+        auditAction: 'PR_RECEIPT_SYNC',
+      });
+    }
 
     const responsePayload = {
       reworkOrder: rwDto,

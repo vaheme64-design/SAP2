@@ -110,6 +110,7 @@ enum DocReferenceType {
   SCRAP_REPORT         // گزارش ضایعات سالن تولید
   PHYSICAL_COUNT       // برگه شمارش انبارگردانی
   MANUAL               // سند دستی با تایید مدیر
+  PURCHASE_REQUISITION // درخواست خرید مواد MRP
 }
 
 enum TransactionType {
@@ -247,10 +248,11 @@ model UnitOfMeasure {
   active      Boolean  @default(true)
   createdAt   DateTime @default(now())
 
-  parts                   Part[]
-  inventoryDocLines       InventoryDocumentLine[]
-  inventoryTransactions  InventoryTransaction[]
-  productionTransfers     ProductionTransfer[]
+  parts                    Part[]
+  inventoryDocLines        InventoryDocumentLine[]
+  inventoryTransactions    InventoryTransaction[]
+  productionTransfers      ProductionTransfer[]
+  purchaseRequisitionLines PurchaseRequisitionLine[]
 
   @@map("units_of_measure")
 }
@@ -322,9 +324,12 @@ model Part {
   coilIssueReturnRecords CoilIssueReturnRecord[]
   attributeValues      ItemAttributeValue[]
   trackingProfile      ItemTrackingProfile?
-  qualityInspections   QualityInspection[]
-  qualityNonconformances QualityNonconformance[]
-  qualityReworkOrders  QualityReworkOrder[]
+  qualityInspections       QualityInspection[]
+  qualityNonconformances   QualityNonconformance[]
+  qualityReworkOrders      QualityReworkOrder[]
+  purchaseRequisitionLines PurchaseRequisitionLine[]
+  assembledBoms            Bom[]                      @relation("BomAssemblyPart")
+  usedInBomItems           BomItem[]                  @relation("BomComponentPart")
 
   @@index([category, active])
   @@index([carModel])
@@ -337,6 +342,11 @@ model Operation {
   code                         String             @unique // OP-BLANK, OP-DRAW, OP-BEND, OP-TRIM, OP-SPOT-WELD
   name                         String             // بلنکینگ اولیه، کشش پوسته، خم‌کاری، دوربری، جوش نقطه‌ای
   processType                  ProcessType
+  stationType                  String?            // PRESS_LINE, WELD_CELL, QC_BENCH, COATING_LINE
+  defaultCycleTimeSec          Int?               @default(30)
+  defaultSetupTimeMin          Int?               @default(30)
+  category                     String?            // PRESSING, WELDING, COATING, QC, LOGISTICS
+  description                  String?
   standardLaborCostPerHour     Decimal?
   standardMachineCostPerHour   Decimal?
   active                       Boolean            @default(true)
@@ -396,6 +406,62 @@ model RouteOperation {
 
   @@unique([routeId, stepNumber])
   @@map("route_operations")
+}
+
+// ساختار درخت محصول مهندسی چندسطحی (BOM Header)
+model Bom {
+  id                     String      @id @default(uuid())
+  assemblyPartId         String
+  assemblyPart           Part        @relation("BomAssemblyPart", fields: [assemblyPartId], references: [id])
+  version                String      @default("V1.0")
+  isActive               Boolean     @default(true)
+  carModel               String?
+  effectiveDate          String?
+  totalNetWeightKg       Decimal     @default(0)
+  totalGrossWeightKg     Decimal     @default(0)
+  yieldEfficiencyPercent Decimal     @default(100)
+  notes                  String?
+  approvedBy             String?
+  createdAt              DateTime    @default(now())
+  updatedAt              DateTime    @updatedAt
+
+  items                  BomItem[]
+
+  @@unique([assemblyPartId, version])
+  @@index([assemblyPartId, isActive])
+  @@map("boms")
+}
+
+// اقلام و اجزای ساختار درخت محصول (BOM Component Lines)
+model BomItem {
+  id                    String    @id @default(uuid())
+  bomId                 String
+  bom                   Bom       @relation(fields: [bomId], references: [id], onDelete: Cascade)
+  parentBomItemId       String?
+  parentBomItem         BomItem?  @relation("BomItemHierarchy", fields: [parentBomItemId], references: [id], onDelete: SetNull)
+  childBomItems         BomItem[] @relation("BomItemHierarchy")
+  componentPartId       String
+  componentPart         Part      @relation("BomComponentPart", fields: [componentPartId], references: [id])
+  componentType         String    @default("SUB_COMPONENT") // MAIN_SHEET | SUB_COMPONENT | FASTENER | COATING_MATERIAL
+  quantityPerAssembly   Decimal
+  unit                  String    @default("PCS")
+  grossWeightKg         Decimal   @default(0)
+  netWeightKg           Decimal   @default(0)
+  scrapAllowancePercent Decimal   @default(0)
+  joiningProcess        String?   @default("NONE")
+  subMoRequired         Boolean   @default(false)
+  subRoutingId          String?
+  stageJoinedStepNumber Int?
+  supplierSource        String?
+  level                 Int       @default(1)
+  isSubAssembly         Boolean   @default(false)
+  notes                 String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([bomId])
+  @@index([componentPartId])
+  @@map("bom_items")
 }
 
 // ماشین‌آلات و خطوط پرس
@@ -1054,8 +1120,9 @@ model InventoryDocument {
   qualityInspectionQmDocs QualityInspection[]   @relation("QualityInspectionQmDoc")
   ncrContainmentQmDocs    QualityNonconformance[] @relation("NcrContainmentQmDoc")
   ncrDispositionDocs      QualityNonconformance[] @relation("NcrDispositionDoc")
-  reworkReturnDocs        QualityReworkOrder[]  @relation("ReworkReturnDoc")
-  reworkScrapDocs         QualityReworkOrder[]  @relation("ReworkScrapDoc")
+  reworkReturnDocs                 QualityReworkOrder[]             @relation("ReworkReturnDoc")
+  reworkScrapDocs                  QualityReworkOrder[]             @relation("ReworkScrapDoc")
+  purchaseRequisitionReceiptLinks  PurchaseRequisitionReceiptLink[]
 
   @@index([documentType, documentDate])
   @@index([warehouseId, postingStatus])
@@ -1088,8 +1155,10 @@ model InventoryDocumentLine {
   contractId         String?
   contractNumber     String?
   qualityStatus      String   @default("AVAILABLE")
-  unitCost           Decimal?
-  notes              String?
+  unitCost                       Decimal?
+  notes                          String?
+
+  purchaseRequisitionReceiptLink PurchaseRequisitionReceiptLink?
 
   @@unique([documentId, lineNumber])
   @@index([partId, materialLotId])
@@ -1288,9 +1357,10 @@ model MaterialContract {
   coilIssueReturnRecords  CoilIssueReturnRecord[]
   commercialLines         ContractCommercialLine[]
   inventoryReservations   InventoryReservation[]
-  qualityInspections      QualityInspection[]
-  qualityNonconformances  QualityNonconformance[]
-  qualityReworkOrders     QualityReworkOrder[]
+  qualityInspections       QualityInspection[]
+  qualityNonconformances   QualityNonconformance[]
+  qualityReworkOrders      QualityReworkOrder[]
+  purchaseRequisitionLines PurchaseRequisitionLine[]
 
   @@index([supplierCustomerId, status])
   @@map("material_contracts")
@@ -1338,8 +1408,12 @@ model User {
   createdReservations    InventoryReservation[] @relation("ReservationCreator")
   operatorReports        ProductionReport[]     @relation("ReportOperator")
   supervisorReports      ProductionReport[]     @relation("ReportSupervisor")
-  machineAssignments     MachineAssignment[]    @relation("OperatorAssignments")
-  auditLogs              AuditLog[]
+  machineAssignments            MachineAssignment[]   @relation("OperatorAssignments")
+  auditLogs                     AuditLog[]
+  requestedPurchaseRequisitions PurchaseRequisition[] @relation("PrRequester")
+  approvedPurchaseRequisitions  PurchaseRequisition[] @relation("PrApprover")
+  orderedPurchaseRequisitions   PurchaseRequisition[] @relation("PrOrderer")
+  cancelledPurchaseRequisitions PurchaseRequisition[] @relation("PrCanceller")
 
   @@map("users")
 }
@@ -2357,5 +2431,140 @@ model QualityIdempotencyRecord {
   @@index([createdAt])
   @@map("quality_idempotency_records")
 }
+
+// =========================================================================
+// 8. KPIMS WP-MRP-2: POSTGRESQL-PERSISTED MRP PURCHASE REQUISITIONS (PR)
+// =========================================================================
+
+enum PurchaseRequisitionStatus {
+  OPEN
+  APPROVED
+  ORDERED
+  PARTIALLY_RECEIVED
+  CLOSED
+  CANCELLED
+}
+
+enum PurchaseRequisitionLineStatus {
+  OPEN
+  APPROVED
+  ORDERED
+  PARTIALLY_RECEIVED
+  CLOSED
+  CANCELLED
+}
+
+enum PrSupplySource {
+  MARKET_PURCHASE
+  SAPCO_CONTRACT
+}
+
+// سربرگ درخواست خرید مواد مورد نیاز MRP
+model PurchaseRequisition {
+  id                   String                    @id @default(uuid())
+  prNumber             String                    @unique // e.g. PR-1405-0001 (atomic via DocumentSequence)
+  status               PurchaseRequisitionStatus @default(OPEN)
+  mrpRunRef            String?
+  mrpHorizonDays       Int?
+  mrpReferenceDate     DateTime?
+  mrpInputSnapshot     Json?
+
+  requestedByUserId    String?
+  requestedByUser      User?                     @relation("PrRequester", fields: [requestedByUserId], references: [id], onDelete: SetNull)
+  requestedByName      String?
+
+  approvedByUserId     String?
+  approvedByUser       User?                     @relation("PrApprover", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  approvedByName       String?
+  approvedAt           DateTime?
+
+  orderedByUserId      String?
+  orderedByUser        User?                     @relation("PrOrderer", fields: [orderedByUserId], references: [id], onDelete: SetNull)
+  orderedByName        String?
+  orderedAt            DateTime?
+  externalOrderRef     String?
+
+  cancelledByUserId    String?
+  cancelledByUser      User?                     @relation("PrCanceller", fields: [cancelledByUserId], references: [id], onDelete: SetNull)
+  cancelledByName      String?
+  cancelledAt          DateTime?
+  cancellationReason   String?
+
+  notes                String?
+  idempotencyKey       String?                   @unique
+  requestFingerprint   String?                   @db.Text
+  version              Int                       @default(1)
+  createdAt            DateTime                  @default(now())
+  updatedAt            DateTime                  @updatedAt
+
+  lines                PurchaseRequisitionLine[]
+
+  @@index([status, createdAt])
+  @@index([mrpRunRef])
+  @@index([requestedByUserId])
+  @@map("purchase_requisitions")
+}
+
+// ردیف‌های درخواست خرید مواد MRP با اتصال رابطه‌ای به کاتالوگ قطعات و واحد سنجش
+model PurchaseRequisitionLine {
+  id                     String                        @id @default(uuid())
+  requisitionId          String
+  requisition            PurchaseRequisition           @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+  lineNumber             Int
+
+  partId                 String
+  part                   Part                          @relation(fields: [partId], references: [id], onDelete: Restrict)
+  unitId                 String
+  unit                   UnitOfMeasure                 @relation(fields: [unitId], references: [id], onDelete: Restrict)
+
+  requestedQty           Decimal                       @db.Decimal(18, 6)
+  requestedWeightKg      Decimal?                      @db.Decimal(18, 6) // NULL = unknown weight (never coerced to 0)
+  receivedQty            Decimal                       @default(0) @db.Decimal(18, 6)
+  receivedWeightKg       Decimal?                      @db.Decimal(18, 6) // NULL = unknown/unrecorded received weight
+  mrpShortageAtCreation  Decimal?                      @db.Decimal(18, 6)
+
+  requiredDate           DateTime
+  supplySource           PrSupplySource                @default(MARKET_PURCHASE)
+  materialContractId     String?
+  materialContract       MaterialContract?             @relation(fields: [materialContractId], references: [id], onDelete: SetNull)
+
+  status                 PurchaseRequisitionLineStatus @default(OPEN)
+  demandTraceSnapshot    Json?
+  notes                  String?
+  version                Int                           @default(1)
+  createdAt              DateTime                      @default(now())
+  updatedAt              DateTime                      @updatedAt
+
+  receiptLinks           PurchaseRequisitionReceiptLink[]
+
+  @@unique([requisitionId, lineNumber])
+  @@index([partId, status, requiredDate])
+  @@index([materialContractId, status])
+  @@index([status, requiredDate])
+  @@map("purchase_requisition_lines")
+}
+
+// جدول اتصال اتمیک ردیف‌های رسید انبار به ردیف‌های درخواست خرید (آماده برای WP-MRP-2D)
+model PurchaseRequisitionReceiptLink {
+  id                      String                  @id @default(uuid())
+  requisitionLineId       String
+  requisitionLine         PurchaseRequisitionLine @relation(fields: [requisitionLineId], references: [id], onDelete: Restrict)
+  inventoryDocumentId     String
+  inventoryDocument       InventoryDocument       @relation(fields: [inventoryDocumentId], references: [id], onDelete: Restrict)
+  inventoryDocumentLineId String                  @unique
+  inventoryDocumentLine   InventoryDocumentLine   @relation(fields: [inventoryDocumentLineId], references: [id], onDelete: Restrict)
+
+  creditedQty             Decimal                 @db.Decimal(18, 6)
+  creditedWeightKg        Decimal?                @db.Decimal(18, 6) // NULL = unknown receipt weight
+  isReversed              Boolean                 @default(false)
+  reversedAt              DateTime?
+  createdAt               DateTime                @default(now())
+  updatedAt               DateTime                @updatedAt
+
+  @@index([requisitionLineId, isReversed])
+  @@index([inventoryDocumentId])
+  @@map("purchase_requisition_receipt_links")
+}
+
 
 

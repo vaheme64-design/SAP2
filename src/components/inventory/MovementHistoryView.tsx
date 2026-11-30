@@ -178,6 +178,14 @@ export const MovementHistoryView: React.FC<MovementHistoryViewProps> = ({
       label: 'تعدیل انبارگردانی',
       colorClass: 'text-[var(--fiori-critical)]',
     },
+    RETURN: {
+      label: 'برگشت خرید به تأمین‌کننده',
+      colorClass: 'text-[var(--fiori-negative)]',
+    },
+    SCRAP: {
+      label: 'اسقاط و ضایعات قطعی',
+      colorClass: 'text-[var(--fiori-negative)]',
+    },
     REVERSAL: {
       label: 'سند ابطال / برگشتی',
       colorClass: 'text-[var(--fiori-negative)]',

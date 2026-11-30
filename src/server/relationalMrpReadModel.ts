@@ -35,6 +35,17 @@ import { CustomerOrder } from '../types/productionPlanning';
 import { ManufacturingOrder, WipTransfer } from '../types/productionWip';
 import { AdvancedBomDefinition } from '../types/bomAndParallelFlow';
 import {
+  mapDbBomToAdvancedBom,
+  mapDbPartRouteToRouting,
+} from './services/engineeringMasterDataService';
+import {
+  MrpPurchaseRequisitionLineSnapshot,
+  MrpPurchaseRequisitionReceiptLinkSnapshot,
+  PurchaseRequisitionLineStatus,
+  PurchaseRequisitionStatus,
+  PrSupplySource,
+} from '../types/mrp';
+import {
   MrpProductionFgReceiptRecord,
   MrpRuntimeStoresSnapshot,
 } from './mrpEngine';
@@ -48,6 +59,11 @@ import {
   mapRelationalMoToWipDto,
   mapRelationalTransferToDto,
 } from './services/productionWipService';
+import {
+  loadPrTrackingContextInTx,
+  reconcilePrLinesWithTrackingContext,
+  ReconciledPrLineResult,
+} from './services/prReceiptReconciliation';
 
 export interface LoadMrpSnapshotContext {
   mapDbDocumentToInventoryDocument: (
@@ -306,6 +322,108 @@ async function safeFindMany(delegate: any, args: any): Promise<any[]> {
   return Array.isArray(rows) ? rows : [];
 }
 
+function decimalToExactString(val: unknown, fallback = '0'): string {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val === 'object' && val !== null && 'toString' in val) {
+    return String((val as { toString: () => string }).toString()).trim() || fallback;
+  }
+  const s = String(val).trim();
+  return s || fallback;
+}
+
+function decimalToNullableExactString(val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'object' && val !== null && 'toString' in val) {
+    const s = String((val as { toString: () => string }).toString()).trim();
+    return s || null;
+  }
+  const s = String(val).trim();
+  return s || null;
+}
+
+function mapDbPrLineToSnapshot(
+  row: any,
+  reconciled?: ReconciledPrLineResult
+): MrpPurchaseRequisitionLineSnapshot {
+  const receiptLinks: MrpPurchaseRequisitionReceiptLinkSnapshot[] = Array.isArray(row.receiptLinks)
+    ? row.receiptLinks.map((rl: any) => {
+        const recLink = reconciled?.links.get(String(rl.id));
+        return {
+          id: String(rl.id),
+          inventoryDocumentId: String(rl.inventoryDocumentId),
+          inventoryDocumentNumber: rl.inventoryDocument?.documentNumber || undefined,
+          documentStatus: rl.inventoryDocument?.documentStatus || undefined,
+          postingStatus: rl.inventoryDocument?.postingStatus || undefined,
+          documentIsReversed:
+            typeof rl.inventoryDocument?.isReversed === 'boolean'
+              ? rl.inventoryDocument.isReversed
+              : undefined,
+          inventoryDocumentLineId: String(rl.inventoryDocumentLineId),
+          lineQuantity:
+            rl.inventoryDocumentLine?.quantity !== undefined &&
+            rl.inventoryDocumentLine?.quantity !== null
+              ? decimalToExactString(rl.inventoryDocumentLine.quantity)
+              : undefined,
+          lineWeightKg:
+            rl.inventoryDocumentLine?.weightKg !== undefined
+              ? decimalToNullableExactString(rl.inventoryDocumentLine.weightKg)
+              : null,
+          lineQualityStatus: rl.inventoryDocumentLine?.qualityStatus || undefined,
+          physicalCoilId: rl.inventoryDocumentLine?.physicalCoilId ?? null,
+          materialLotId: rl.inventoryDocumentLine?.materialLotId ?? null,
+          creditedQty: decimalToExactString(rl.creditedQty, '0'),
+          creditedWeightKg: decimalToNullableExactString(rl.creditedWeightKg),
+          isReversed: Boolean(rl.isReversed),
+          effectiveAcceptedQty: recLink?.breakdown.acceptedQty,
+          effectiveQuarantinedQty: recLink?.breakdown.quarantinedQty,
+          effectiveRejectedQty: recLink?.breakdown.rejectedQty,
+          effectiveScrapQty: recLink?.breakdown.scrapQty,
+          effectiveReturnedQty: recLink?.breakdown.returnedQty,
+          effectiveQualityStatus: recLink?.effectiveQualityStatus,
+        };
+      })
+    : [];
+
+  let requiredDate: string | null = null;
+  if (row.requiredDate instanceof Date && !Number.isNaN(row.requiredDate.getTime())) {
+    requiredDate = row.requiredDate.toISOString();
+  } else if (typeof row.requiredDate === 'string' && row.requiredDate.trim()) {
+    requiredDate = row.requiredDate.trim();
+  }
+
+  return {
+    id: String(row.id),
+    requisitionId: String(row.requisitionId),
+    prNumber: String(row.requisition?.prNumber || row.requisitionId),
+    requisitionStatus: String(
+      row.requisition?.status || row.status || 'OPEN'
+    ) as PurchaseRequisitionStatus,
+    lineNumber: Number(row.lineNumber ?? 1),
+    lineStatus: String(row.status || 'OPEN') as PurchaseRequisitionLineStatus,
+    partId: String(row.partId),
+    partCode: String(row.part?.partNumber || row.partCode || row.partId),
+    partName: String(row.part?.name || row.part?.partNumber || row.partId),
+    materialGrade: row.part?.material?.grade || null,
+    thicknessMm:
+      row.part?.thicknessMm !== null && row.part?.thicknessMm !== undefined
+        ? Number(row.part.thicknessMm)
+        : null,
+    unitId: String(row.unitId),
+    unitCode: String(row.unit?.code || row.part?.unit?.code || 'PCS'),
+    requestedQty: decimalToExactString(row.requestedQty, '0'),
+    requestedWeightKg: decimalToNullableExactString(row.requestedWeightKg),
+    receivedQty: decimalToExactString(row.receivedQty, '0'),
+    receivedWeightKg: decimalToNullableExactString(row.receivedWeightKg),
+    effectiveBreakdown: reconciled?.breakdown,
+    requiredDate,
+    supplySource: String(row.supplySource || 'MARKET_PURCHASE') as PrSupplySource,
+    materialContractId: row.materialContractId ? String(row.materialContractId) : null,
+    materialContractNumber: row.materialContract?.contractNumber || null,
+    materialContractStatus: row.materialContract?.status || null,
+    receiptLinks,
+  };
+}
+
 async function loadSnapshotUsingClient(
   tx: any,
   context: LoadMrpSnapshotContext
@@ -321,6 +439,7 @@ async function loadSnapshotUsingClient(
     dbTransfers,
     dbCustomerOrders,
     dbProductionFgTxs,
+    dbPurchaseRequisitionLines,
   ] = await Promise.all([
     queryDetailedStockBalancesFromDb(tx),
     queryInventoryDocumentsFromDb(tx, context.mapDbDocumentToInventoryDocument),
@@ -395,6 +514,64 @@ async function loadSnapshotUsingClient(
         part: { select: { id: true, partNumber: true } },
         manufacturingOrder: { select: { id: true, moNumber: true } },
       },
+    }),
+    safeFindMany(tx.purchaseRequisitionLine, {
+      include: {
+        requisition: {
+          select: {
+            id: true,
+            prNumber: true,
+            status: true,
+            createdAt: true,
+          },
+        },
+        part: {
+          include: {
+            unit: true,
+            material: true,
+          },
+        },
+        unit: {
+          select: {
+            id: true,
+            code: true,
+            name: true,
+          },
+        },
+        materialContract: {
+          select: {
+            id: true,
+            contractNumber: true,
+            status: true,
+            materialId: true,
+          },
+        },
+        receiptLinks: {
+          include: {
+            inventoryDocument: {
+              select: {
+                id: true,
+                documentNumber: true,
+                documentStatus: true,
+                postingStatus: true,
+                isReversed: true,
+              },
+            },
+            inventoryDocumentLine: {
+              select: {
+                id: true,
+                partId: true,
+                physicalCoilId: true,
+                materialLotId: true,
+                quantity: true,
+                weightKg: true,
+                qualityStatus: true,
+              },
+            },
+          },
+        },
+      },
+      orderBy: [{ createdAt: 'asc' }, { lineNumber: 'asc' }],
     }),
   ]);
 
@@ -523,9 +700,88 @@ async function loadSnapshotUsingClient(
     ? balanceResult.balances
     : [];
 
+  let reconciledPrMap = new Map<string, ReconciledPrLineResult>();
+  if (dbPurchaseRequisitionLines.length > 0) {
+    const hasAnyPrLinks = dbPurchaseRequisitionLines.some(
+      (line: any) => Array.isArray(line.receiptLinks) && line.receiptLinks.length > 0
+    );
+    if (hasAnyPrLinks) {
+      const prPartIds = new Set<string>();
+      const prCoilIds = new Set<string>();
+      const prLotIds = new Set<string>();
+      for (const line of dbPurchaseRequisitionLines) {
+        if (line.partId) prPartIds.add(String(line.partId));
+        for (const rl of line.receiptLinks || []) {
+          if (rl.inventoryDocumentLine?.partId) prPartIds.add(String(rl.inventoryDocumentLine.partId));
+          if (rl.inventoryDocumentLine?.physicalCoilId) prCoilIds.add(String(rl.inventoryDocumentLine.physicalCoilId));
+          if (rl.inventoryDocumentLine?.materialLotId) prLotIds.add(String(rl.inventoryDocumentLine.materialLotId));
+        }
+      }
+      const prTrackingCtx = await loadPrTrackingContextInTx(tx, {
+        partIds: [...prPartIds],
+        physicalCoilIds: [...prCoilIds],
+        materialLotIds: [...prLotIds],
+      });
+      reconciledPrMap = reconcilePrLinesWithTrackingContext(dbPurchaseRequisitionLines, prTrackingCtx);
+    } else {
+      reconciledPrMap = reconcilePrLinesWithTrackingContext(dbPurchaseRequisitionLines, null);
+    }
+  }
+
+  const purchaseRequisitionLines: MrpPurchaseRequisitionLineSnapshot[] =
+    dbPurchaseRequisitionLines.map((row: any) =>
+      mapDbPrLineToSnapshot(row, reconciledPrMap.get(String(row.id)))
+    );
+
+  let routings: Routing[] = context.fallbackRoutings || [];
+  if (typeof tx.partRoute?.findMany === 'function') {
+    try {
+      const dbRoutes = await tx.partRoute.findMany({
+        include: {
+          part: true,
+          operations: {
+            include: {
+              operation: true,
+              machine: true,
+              die: true,
+            },
+            orderBy: { stepNumber: 'asc' },
+          },
+        },
+      });
+      if (Array.isArray(dbRoutes) && dbRoutes.length > 0) {
+        routings = dbRoutes.map(mapDbPartRouteToRouting);
+      }
+    } catch {
+      // Fallback to context.fallbackRoutings if mock tx lacks partRoute relations
+    }
+  }
+
+  let boms: AdvancedBomDefinition[] | undefined = context.fallbackBoms;
+  if (typeof tx.bom?.findMany === 'function') {
+    try {
+      const dbBoms = await tx.bom.findMany({
+        include: {
+          assemblyPart: true,
+          items: {
+            include: {
+              componentPart: true,
+            },
+            orderBy: [{ level: 'asc' }, { createdAt: 'asc' }],
+          },
+        },
+      });
+      if (Array.isArray(dbBoms) && dbBoms.length > 0) {
+        boms = dbBoms.map(mapDbBomToAdvancedBom);
+      }
+    } catch {
+      // Fallback to context.fallbackBoms if mock tx lacks bom relations
+    }
+  }
+
   return {
     parts,
-    routings: context.fallbackRoutings || [],
+    routings,
     coils: context.fallbackCoils || [],
     physicalCoils,
     contracts,
@@ -536,10 +792,11 @@ async function loadSnapshotUsingClient(
     customerOrders,
     manufacturingOrders,
     wipTransfers,
-    boms: context.fallbackBoms,
+    boms,
     // In PostgreSQL mode, StockBalance rows already carry authoritative qualityStatus per warehouse/lot/coil.
     qcHolds: {},
     productionFgReceipts,
+    purchaseRequisitionLines,
     dataSource: 'POSTGRESQL',
   };
 }

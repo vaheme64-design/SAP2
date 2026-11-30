@@ -427,6 +427,8 @@ export type InventoryDocType =
   | 'SHIPMENT_CUSTOMER'
   | 'TRANSFER'
   | 'STOCK_STATUS_TRANSFER'
+  | 'RETURN'
+  | 'SCRAP'
   | 'ADJUSTMENT'
   | 'REVERSAL';
 
@@ -508,6 +510,10 @@ export function resolveSapMovementType(
       return '321';
     case 'ADJUSTMENT':
       return (options?.totalQuantity ?? 0) < 0 ? '702' : '701';
+    case 'RETURN':
+      return '102';
+    case 'SCRAP':
+      return '702';
     case 'REVERSAL':
       if (options?.reversalOfDocType) {
         const orig = resolveSapMovementType(options.reversalOfDocType);
@@ -582,6 +588,12 @@ export interface InventoryDocumentLine {
   qmStatusTarget?: 'UNRESTRICTED' | 'QUALITY_INSPECTION' | 'BLOCKED';
   unitCost?: number;
   manufacturingOrderId?: string;
+  purchaseRequisitionLineId?: string;
+  prNumber?: string;
+  prLineNumber?: number;
+  allowPrOverReceipt?: boolean;
+  returnOfDocumentLineId?: string;
+  returnOfReceiptLinkId?: string;
   notes?: string;
 }
 
@@ -623,6 +635,7 @@ export interface InventoryDocument {
   reversalOfDocNumber?: string;
   reversalOfDocumentNumber?: string;
   reversalDisposition?: ReversalPhysicalDisposition;
+  allowPrOverReceipt?: boolean;
   idempotencyKey?: string;
   documentFlowLinks?: DocumentFlowLink[];
   adjustmentReason?: string;
@@ -722,15 +735,21 @@ export interface SapcoContract {
   status: 'ACTIVE' | 'FULFILLED' | 'EXPIRED' | 'SUSPENDED' | 'TERMINATED';
   startDate: string;
   endDate: string;
+  createdAt?: string;
+  thicknessMm?: number | null;
+  widthMm?: number | null;
   notes?: string;
   commercialLines?: ContractCommercialLine[];
   coils?: {
     coilId: string;
     coilPackNumber?: string;
     allocatedWeightKg: number;
+    remainingWeightKg?: number;
     thicknessMm?: number;
     widthMm?: number;
     materialGrade?: string;
+    partCode?: string;
+    warehouseName?: string;
   }[];
   revisions?: ContractRevisionEntry[];
 }

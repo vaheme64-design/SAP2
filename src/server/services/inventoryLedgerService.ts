@@ -11,6 +11,8 @@ import {
   InventoryDashboardMetrics,
   SapcoContract,
   SapcoContractLedgerEntry,
+  ContractCommercialLine,
+  UnitOfMeasure,
   PhysicalCoil,
   CoilIssueReturnRecord,
   CoilContractAllocationSegment,
@@ -23,6 +25,15 @@ import {
 } from '../../types/inventory';
 import { getPrismaClient, isDatabaseUrlConfigured } from '../db/prisma';
 import { calculateBomComponentDemand } from '../bomDemandCalculator';
+import {
+  PurchaseRequisitionError,
+  convertQuantityBetweenUnits,
+  formatMicroToFixed6,
+  loadPrTrackingContextInTx,
+  numberToMicroSafe,
+  reconcilePrLinesWithTrackingContext,
+  syncAffectedPrLinesForInventoryTargetsInTx,
+} from './prReceiptReconciliation';
 
 const EPS = 1e-6;
 const round6 = (val: number): number => Math.round(val * 1_000_000) / 1_000_000;
@@ -85,6 +96,8 @@ const DOC_TYPE_MAP: Record<InventoryDocType, string> = {
   SHIPMENT_CUSTOMER: 'ISSUE',
   TRANSFER: 'WIP_TRANSFER',
   STOCK_STATUS_TRANSFER: 'COUNT_ADJUSTMENT',
+  RETURN: 'RETURN',
+  SCRAP: 'SCRAP',
   ADJUSTMENT: 'COUNT_ADJUSTMENT',
   REVERSAL: 'COUNT_ADJUSTMENT',
 };
@@ -155,37 +168,44 @@ export function buildDocumentRequestFingerprint(
     contractId: document.contractId || null,
     reversalOfDocumentId: document.reversalOfDocumentId || null,
     reversalOfDocumentNumber: document.reversalOfDocumentNumber || document.reversalOfDocNumber || null,
-    reversalDisposition: isReversalDocumentRequest(document)
-      ? String(document.reversalDisposition || 'PHYSICAL_REVERSAL').trim().toUpperCase()
-      : null,
-    adjustmentReason: isReversalDocumentRequest(document) ? String(document.adjustmentReason || '').trim() || null : null,
-    lines: (document.lines || []).map(l => ({
-      lineNumber: Number(l.lineNumber),
-      partId: l.partId || null,
-      partCode: l.partCode || null,
-      physicalCoilId: l.physicalCoilId || null,
-      coilId: l.coilId || null,
-      coilPackNumber: l.coilPackNumber || null,
-      materialLotId: l.materialLotId || null,
-      lotNumber: l.lotNumber || null,
-      locationCode: l.locationCode || null,
-      targetLocationCode: l.targetLocationCode || null,
-      quantity: round6(Number(l.quantity)),
-      unit: l.unit || null,
-      quantityKg: round6(Number(l.quantityKg)),
-      ownership: l.ownership || document.ownership || 'COMPANY_OWNED',
-      contractId: l.contractId || document.contractId || null,
-      qualityStatus: l.qualityStatus || 'AVAILABLE',
-      sourceQualityStatus: l.sourceQualityStatus || null,
-      targetQualityStatus: l.targetQualityStatus || null,
-      contractAllocations: (l.contractAllocations || []).map(a => ({
-        contractId: a.contractId,
-        contractNumber: a.contractNumber || null,
-        allocatedWeightKg: round6(Number(a.allocatedWeightKg)),
-        ownership: a.ownership || null,
+      reversalDisposition: isReversalDocumentRequest(document)
+        ? String(document.reversalDisposition || 'PHYSICAL_REVERSAL').trim().toUpperCase()
+        : null,
+      allowPrOverReceipt: Boolean(document.allowPrOverReceipt),
+      adjustmentReason: isReversalDocumentRequest(document) ? String(document.adjustmentReason || '').trim() || null : null,
+      lines: (document.lines || []).map(l => ({
+        lineNumber: Number(l.lineNumber),
+        partId: l.partId || null,
+        partCode: l.partCode || null,
+        physicalCoilId: l.physicalCoilId || null,
+        coilId: l.coilId || null,
+        coilPackNumber: l.coilPackNumber || null,
+        materialLotId: l.materialLotId || null,
+        lotNumber: l.lotNumber || null,
+        locationCode: l.locationCode || null,
+        targetLocationCode: l.targetLocationCode || null,
+        quantity: round6(Number(l.quantity)),
+        unit: l.unit || null,
+        quantityKg: round6(Number(l.quantityKg)),
+        ownership: l.ownership || document.ownership || 'COMPANY_OWNED',
+        contractId: l.contractId || document.contractId || null,
+        qualityStatus: l.qualityStatus || 'AVAILABLE',
+        sourceQualityStatus: l.sourceQualityStatus || null,
+        targetQualityStatus: l.targetQualityStatus || null,
+        purchaseRequisitionLineId: l.purchaseRequisitionLineId || null,
+        prNumber: l.prNumber || null,
+        prLineNumber: l.prLineNumber || null,
+        allowPrOverReceipt: Boolean(l.allowPrOverReceipt),
+        returnOfReceiptLinkId: l.returnOfReceiptLinkId || null,
+        returnOfDocumentLineId: l.returnOfDocumentLineId || null,
+        contractAllocations: (l.contractAllocations || []).map(a => ({
+          contractId: a.contractId,
+          contractNumber: a.contractNumber || null,
+          allocatedWeightKg: round6(Number(a.allocatedWeightKg)),
+          ownership: a.ownership || null,
+        })),
       })),
-    })),
-  };
+    };
   if (includeDocumentNumber) {
     canonical.documentNumber = String(document.documentNumber || '').trim();
   }
@@ -216,6 +236,7 @@ export function mapToPrismaDocReferenceType(
   | 'SCRAP_REPORT'
   | 'PHYSICAL_COUNT'
   | 'MANUAL'
+  | 'PURCHASE_REQUISITION'
   | undefined {
   const normalized = String(rawReferenceType || '').trim().toUpperCase();
   if (
@@ -224,7 +245,8 @@ export function mapToPrismaDocReferenceType(
     normalized === 'MANUFACTURING_ORDER' ||
     normalized === 'SCRAP_REPORT' ||
     normalized === 'PHYSICAL_COUNT' ||
-    normalized === 'MANUAL'
+    normalized === 'MANUAL' ||
+    normalized === 'PURCHASE_REQUISITION'
   ) {
     return normalized;
   }
@@ -233,6 +255,12 @@ export function mapToPrismaDocReferenceType(
   }
   if (normalized === 'CUSTOMER_RETURN') {
     return 'CUSTOMER_ORDER';
+  }
+  if (normalized === 'QUALITY_SCRAP') {
+    return 'SCRAP_REPORT';
+  }
+  if (normalized === 'PR_RETURN') {
+    return 'PURCHASE_REQUISITION';
   }
   return undefined;
 }
@@ -1412,6 +1440,36 @@ export async function postInventoryDocumentInTransaction(
             }
           }
 
+          // Mark PurchaseRequisitionReceiptLink rows reversed and re-sync any affected PRs
+          // (handles direct receipt reversals, QM 321/322/344 reversals, and scrap/return reversals).
+          if (typeof tx.purchaseRequisitionReceiptLink?.findMany === 'function') {
+            const directLinks = await tx.purchaseRequisitionReceiptLink.findMany({
+              where: { inventoryDocumentId: targetDoc.id, isReversed: false },
+              include: { requisitionLine: { select: { requisitionId: true } } },
+            });
+            const directPrIds = directLinks
+              .map((rl: any) => rl.requisitionLine?.requisitionId)
+              .filter((x: unknown): x is string => typeof x === 'string' && Boolean(x));
+
+            if (directLinks.length > 0) {
+              await tx.purchaseRequisitionReceiptLink.updateMany({
+                where: { inventoryDocumentId: targetDoc.id, isReversed: false },
+                data: { isReversed: true, reversedAt: now },
+              });
+            }
+
+            await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+              documentIds: [targetDoc.id],
+              requisitionIds: directPrIds,
+              physicalCoilIds: postedOriginalTrxs.map((t: any) => t.physicalCoilId),
+              materialLotIds: postedOriginalTrxs.map((t: any) => t.materialLotId),
+              partIds: postedOriginalTrxs.map((t: any) => t.partId),
+              actorUserId: dbUser.id,
+              reason: `ابطال معکوس سند انبار ${targetDoc.documentNumber}`,
+              auditAction: 'PR_RECEIPT_SYNC',
+            });
+          }
+
           const normalizedReversalDisposition = String(
             attemptDoc.reversalDisposition || 'PHYSICAL_REVERSAL'
           )
@@ -1526,6 +1584,187 @@ export async function postInventoryDocumentInTransaction(
           attemptDoc.documentType === 'DELIVERY_CUSTOMER' ||
           attemptDoc.documentType === 'SHIPMENT_CUSTOMER';
 
+        const isReturnDoc = attemptDoc.documentType === 'RETURN';
+        const isScrapDoc = attemptDoc.documentType === 'SCRAP';
+
+        const docRefTypeUpperHeader = String(attemptDoc.referenceType || '').trim().toUpperCase();
+        const touchedPrIds = new Set<string>();
+        const pendingPrCreditedMicroByLineId = new Map<string, bigint>();
+        const touchedPartIds = new Set<string>();
+        const touchedCoilIds = new Set<string>();
+        const touchedLotIds = new Set<string>();
+
+        const resolveValidatedPrReceiptLinkInTx = async (args: {
+          line: InventoryDocumentLine;
+          part: any;
+          unit: any;
+          qty: number;
+          kg: number;
+          lineContractId: string | null;
+          explicitAllocationContractIds?: string[];
+        }): Promise<{
+          prLine: any;
+          creditedQtyMicro: bigint;
+          creditedWeightKgMicro: bigint | null;
+        } | null> => {
+          if (!isReceiptDoc || attemptDoc.documentType === 'OPENING_BALANCE') return null;
+          const line = args.line;
+          const hasExplicitPrRef = Boolean(
+            line.purchaseRequisitionLineId ||
+              line.prNumber ||
+              line.prLineNumber ||
+              docRefTypeUpperHeader === 'PURCHASE_REQUISITION'
+          );
+          if (!hasExplicitPrRef) return null;
+
+          if (typeof tx.purchaseRequisitionLine?.findFirst !== 'function') {
+            throw new InventoryPostingError(
+              'PR_SUBSYSTEM_UNAVAILABLE',
+              503,
+              'زیرسیستم درخواست خرید MRP در کلاینت پایگاه داده در دسترس نیست.'
+            );
+          }
+
+          const prLineInclude = {
+            requisition: true,
+            part: { include: { unit: true } },
+            unit: true,
+            receiptLinks: {
+              include: {
+                inventoryDocument: { select: { id: true, isReversed: true, postingStatus: true } },
+                inventoryDocumentLine: {
+                  select: { id: true, partId: true, physicalCoilId: true, materialLotId: true, qualityStatus: true },
+                },
+              },
+            },
+          };
+
+          let prLine: any = null;
+          if (line.purchaseRequisitionLineId) {
+            prLine = await tx.purchaseRequisitionLine.findUnique({
+              where: { id: line.purchaseRequisitionLineId },
+              include: prLineInclude,
+            });
+          } else {
+            const prNumberKey = String(line.prNumber || attemptDoc.referenceNumber || '').trim();
+            if (!prNumberKey) {
+              throw new InventoryPostingError(
+                'PR_LINE_REQUIRED',
+                400,
+                `برای رسید با مرجع PURCHASE_REQUISITION در ردیف ${line.lineNumber}، شناسه ردیف درخواست خرید (purchaseRequisitionLineId) یا شماره PR الزامی است.`
+              );
+            }
+            if (line.prLineNumber !== undefined && line.prLineNumber !== null) {
+              prLine = await tx.purchaseRequisitionLine.findFirst({
+                where: {
+                  lineNumber: Number(line.prLineNumber),
+                  requisition: { OR: [{ prNumber: prNumberKey }, { id: prNumberKey }] },
+                },
+                include: prLineInclude,
+              });
+            } else {
+              const candidates = await tx.purchaseRequisitionLine.findMany({
+                where: {
+                  partId: args.part.id,
+                  requisition: { OR: [{ prNumber: prNumberKey }, { id: prNumberKey }] },
+                },
+                include: prLineInclude,
+              });
+              if (candidates.length === 1) {
+                prLine = candidates[0];
+              } else if (candidates.length > 1) {
+                throw new InventoryPostingError(
+                  'PR_LINE_AMBIGUOUS',
+                  400,
+                  `در درخواست خرید «${prNumberKey}» بیش از یک ردیف برای قطعه «${args.part.partNumber}» وجود دارد؛ لطفاً شماره ردیف PR یا شناسه ردیف را دقیق مشخص کنید.`
+                );
+              }
+            }
+          }
+
+          if (!prLine) {
+            throw new InventoryPostingError(
+              'PR_NOT_FOUND',
+              404,
+              `ردیف درخواست خرید مرتبط با ردیف ${line.lineNumber} رسید یافت نشد.`
+            );
+          }
+
+          const eligibleStatuses = new Set(['APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED']);
+          if (!eligibleStatuses.has(String(prLine.status)) || !eligibleStatuses.has(String(prLine.requisition?.status))) {
+            throw new InventoryPostingError(
+              'PR_INVALID_STATUS_TRANSITION',
+              409,
+              `امکان ثبت رسید برای درخواست خرید «${prLine.requisition?.prNumber || prLine.requisitionId}» ردیف ${prLine.lineNumber} در وضعیت «${prLine.status}» وجود ندارد.`
+            );
+          }
+
+          if (prLine.partId !== args.part.id) {
+            throw new InventoryPostingError(
+              'PR_PART_MISMATCH',
+              400,
+              `قطعه رسید («${args.part.partNumber}») با قطعه ردیف ${prLine.lineNumber} درخواست خرید («${prLine.part?.partNumber || prLine.partId}») مطابقت ندارد.`
+            );
+          }
+
+          if (prLine.materialContractId) {
+            const allocIds = (args.explicitAllocationContractIds || []).filter(Boolean);
+            const hasConflictingPrimary = args.lineContractId && args.lineContractId !== prLine.materialContractId;
+            const hasConflictingAlloc =
+              allocIds.length > 0 && !allocIds.includes(prLine.materialContractId);
+            if (hasConflictingPrimary || hasConflictingAlloc) {
+              throw new InventoryPostingError(
+                'PR_CONTRACT_MISMATCH',
+                409,
+                `قرارداد ساپکو انتخاب‌شده در رسید با قرارداد متصل به ردیف ${prLine.lineNumber} درخواست خرید «${prLine.requisition?.prNumber}» مطابقت ندارد.`
+              );
+            }
+          }
+
+          const converted = convertQuantityBetweenUnits({
+            qtyMicro: numberToMicroSafe(Math.abs(args.qty)),
+            weightKgMicro: Math.abs(args.kg) > EPS ? numberToMicroSafe(Math.abs(args.kg)) : null,
+            sourceUnitCode: args.unit.code,
+            targetUnitCode: prLine.unit?.code || 'KG',
+            part: prLine.part || args.part,
+            prLine,
+          });
+
+          const ctx = await loadPrTrackingContextInTx(tx, {
+            partIds: [prLine.partId],
+            physicalCoilIds: (prLine.receiptLinks || [])
+              .map((rl: any) => rl.inventoryDocumentLine?.physicalCoilId)
+              .filter(Boolean),
+            materialLotIds: (prLine.receiptLinks || [])
+              .map((rl: any) => rl.inventoryDocumentLine?.materialLotId)
+              .filter(Boolean),
+          });
+          const reconciled = reconcilePrLinesWithTrackingContext([prLine], ctx).get(prLine.id);
+          const reqMicro = numberToMicroSafe(prLine.requestedQty);
+          const alreadyFulfilledMicro = reconciled ? reconciled.effectiveFulfilledMicro : numberToMicroSafe(prLine.receivedQty ?? 0);
+          const pendingMicro = pendingPrCreditedMicroByLineId.get(prLine.id) || 0n;
+          const totalUsed = alreadyFulfilledMicro + pendingMicro;
+          const remainingMicro = reqMicro > totalUsed ? reqMicro - totalUsed : 0n;
+
+          const allowOver = Boolean(line.allowPrOverReceipt ?? attemptDoc.allowPrOverReceipt);
+          if (converted.creditedQtyMicro > remainingMicro && !allowOver) {
+            throw new InventoryPostingError(
+              'PR_OVER_RECEIPT_FORBIDDEN',
+              409,
+              `مقدار رسید (${Math.abs(args.qty)} ${args.unit.code}) از مانده قابل دریافت ردیف ${prLine.lineNumber} درخواست خرید «${prLine.requisition?.prNumber}» بیشتر است. برای دریافت مازاد تأییدشده، allowPrOverReceipt را فعال کنید.`
+            );
+          }
+
+          pendingPrCreditedMicroByLineId.set(prLine.id, pendingMicro + converted.creditedQtyMicro);
+          touchedPrIds.add(prLine.requisitionId);
+
+          return {
+            prLine,
+            creditedQtyMicro: converted.creditedQtyMicro,
+            creditedWeightKgMicro: converted.creditedWeightKgMicro,
+          };
+        };
+
         // Track aggregated multi-contract coil transfer totals across all lines so
         // full multi-segment coil transfers succeed and each PhysicalCoil updates once.
         const deferredCoilTransfers = new Map<
@@ -1552,6 +1791,7 @@ export async function postInventoryDocumentInTransaction(
               `کد کالا «${line.partCode}» در Master Data دیتابیس وجود ندارد یا غیرفعال است.`
             );
           }
+          touchedPartIds.add(part.id);
 
           const unit = await tx.unitOfMeasure.findUnique({ where: { code: line.unit } });
           if (!unit) {
@@ -1571,7 +1811,7 @@ export async function postInventoryDocumentInTransaction(
               `مقدار ردیف ${line.lineNumber} برای قطعه «${line.partCode}» نامعتبر یا صفر است.`
             );
           }
-          if ((isReceiptDoc || isIssueDoc || document.documentType === 'TRANSFER' || document.documentType === 'STOCK_STATUS_TRANSFER') && (qty <= 0 || kg < 0)) {
+          if ((isReceiptDoc || isIssueDoc || isReturnDoc || isScrapDoc || document.documentType === 'TRANSFER' || document.documentType === 'STOCK_STATUS_TRANSFER') && (qty <= 0 || kg < 0)) {
             throw new InventoryPostingError(
               'NEGATIVE_QUANTITY_FORBIDDEN',
               400,
@@ -1838,6 +2078,17 @@ export async function postInventoryDocumentInTransaction(
               });
             }
 
+            // Validate PR receipt linkage (if requested on document/line) BEFORE persisting segments
+            const prLinkResolution = await resolveValidatedPrReceiptLinkInTx({
+              line,
+              part,
+              unit,
+              qty,
+              kg,
+              lineContractId,
+              explicitAllocationContractIds: resolvedAllocations.map(a => a.contract.id),
+            });
+
             // Build stock-balance segments (allocated contracts + unallocated remainder if any)
             const segments: Array<{
               weightKg: number;
@@ -1860,6 +2111,9 @@ export async function postInventoryDocumentInTransaction(
                 contractNumber: resolvedAllocations.length === 0 ? lineContractNumber : null,
               });
             }
+
+            touchedCoilIds.add(createdCoil.id);
+            touchedLotIds.add(createdLot.id);
 
             for (let segIdx = 0; segIdx < segments.length; segIdx++) {
               const seg = segments[segIdx];
@@ -1886,6 +2140,36 @@ export async function postInventoryDocumentInTransaction(
                     `رسید کلاف ${coilCode} (پکینگ ${coilPackNumber})${seg.contractNumber ? ` — قرارداد ${seg.contractNumber}` : ''}`,
                 },
               });
+
+              if (prLinkResolution && typeof tx.purchaseRequisitionReceiptLink?.create === 'function') {
+                const segConverted =
+                  segments.length === 1
+                    ? {
+                        creditedQtyMicro: prLinkResolution.creditedQtyMicro,
+                        creditedWeightKgMicro: prLinkResolution.creditedWeightKgMicro,
+                      }
+                    : convertQuantityBetweenUnits({
+                        qtyMicro: numberToMicroSafe(seg.weightKg),
+                        weightKgMicro: numberToMicroSafe(seg.weightKg),
+                        sourceUnitCode: unit.code,
+                        targetUnitCode: prLinkResolution.prLine.unit?.code || 'KG',
+                        part: prLinkResolution.prLine.part || part,
+                        prLine: prLinkResolution.prLine,
+                      });
+                await tx.purchaseRequisitionReceiptLink.create({
+                  data: {
+                    requisitionLineId: prLinkResolution.prLine.id,
+                    inventoryDocumentId: dbDocument.id,
+                    inventoryDocumentLineId: dbLine.id,
+                    creditedQty: formatMicroToFixed6(segConverted.creditedQtyMicro),
+                    creditedWeightKg:
+                      segConverted.creditedWeightKgMicro !== null
+                        ? formatMicroToFixed6(segConverted.creditedWeightKgMicro)
+                        : null,
+                    isReversed: false,
+                  },
+                });
+              }
 
               await applyStockMovement({
                 documentId: dbDocument.id,
@@ -1999,8 +2283,34 @@ export async function postInventoryDocumentInTransaction(
 
           const lotId: string | null = resolvedLot?.id || null;
           const coilId: string | null = resolvedCoil?.id || null;
-          if (coilId) line.physicalCoilId = coilId;
-          if (lotId) line.materialLotId = lotId;
+          if (coilId) {
+            line.physicalCoilId = coilId;
+            touchedCoilIds.add(coilId);
+          }
+          if (lotId) {
+            line.materialLotId = lotId;
+            touchedLotIds.add(lotId);
+          }
+
+          // Validate PR receipt linkage BEFORE inserting dbLine / stock balance
+          const prLinkResolution6B = isReceiptDoc
+            ? await resolveValidatedPrReceiptLinkInTx({
+                line,
+                part,
+                unit,
+                qty,
+                kg,
+                lineContractId,
+              })
+            : null;
+
+          // Ensure supplier return notes carry correlation tag if returnOfReceiptLinkId was supplied
+          let lineNotesForDb = line.notes || null;
+          if (isReturnDoc && line.returnOfReceiptLinkId) {
+            if (!lineNotesForDb || !lineNotesForDb.includes(`[PR_LINK:${line.returnOfReceiptLinkId}]`)) {
+              lineNotesForDb = `${lineNotesForDb ? `${lineNotesForDb} ` : ''}[PR_LINK:${line.returnOfReceiptLinkId}]`;
+            }
+          }
 
           const targetLocation =
             document.documentType === 'TRANSFER' && targetWarehouse
@@ -2025,9 +2335,25 @@ export async function postInventoryDocumentInTransaction(
               contractNumber: lineContractNumber,
               qualityStatus: lineQualityStatus,
               unitCost: line.unitCost,
-              notes: line.notes,
+              notes: lineNotesForDb,
             },
           });
+
+          if (prLinkResolution6B && typeof tx.purchaseRequisitionReceiptLink?.create === 'function') {
+            await tx.purchaseRequisitionReceiptLink.create({
+              data: {
+                requisitionLineId: prLinkResolution6B.prLine.id,
+                inventoryDocumentId: dbDocument.id,
+                inventoryDocumentLineId: dbLine.id,
+                creditedQty: formatMicroToFixed6(prLinkResolution6B.creditedQtyMicro),
+                creditedWeightKg:
+                  prLinkResolution6B.creditedWeightKgMicro !== null
+                    ? formatMicroToFixed6(prLinkResolution6B.creditedWeightKgMicro)
+                    : null,
+                isReversed: false,
+              },
+            });
+          }
 
           // ----------------------------------------------------------------
           // 6C. PAIRED OUT/IN FOR STOCK_STATUS_TRANSFER (QM 321 / 322 / 344)
@@ -2274,16 +2600,19 @@ export async function postInventoryDocumentInTransaction(
           }
 
           // ----------------------------------------------------------------
-          // 6E. RECEIPT / ISSUE / OPENING_BALANCE / ADJUSTMENT
+          // 6E. RECEIPT / ISSUE / RETURN / SCRAP / OPENING_BALANCE / ADJUSTMENT
           // ----------------------------------------------------------------
           let sign = Math.sign(qty || kg);
           let movementType: 'INBOUND' | 'OUTBOUND' | 'ADJUSTMENT_POS' | 'ADJUSTMENT_NEG';
           if (isReceiptDoc) {
             sign = 1;
             movementType = 'INBOUND';
-          } else if (isIssueDoc) {
+          } else if (isIssueDoc || isReturnDoc) {
             sign = -1;
             movementType = 'OUTBOUND';
+          } else if (isScrapDoc) {
+            sign = -1;
+            movementType = 'ADJUSTMENT_NEG';
           } else {
             movementType = sign > 0 ? 'ADJUSTMENT_POS' : 'ADJUSTMENT_NEG';
           }
@@ -2353,6 +2682,23 @@ export async function postInventoryDocumentInTransaction(
             }
           }
 
+          // Strict non-available deduction policy: ONLY authorized quality scrap write-offs
+          // and supplier returns (RETURN/SCRAP/SCRAP_REPORT/SUPPLIER_RETURN) may deduct non-AVAILABLE stock.
+          // Production issues and customer shipments remain strictly blocked from QUARANTINE/BLOCKED/REJECTED.
+          const isAuthorizedScrapOrSupplierReturn =
+            signedQuantity < 0 &&
+            (isReturnDoc ||
+              isScrapDoc ||
+              docRefTypeUpper === 'SCRAP_REPORT' ||
+              docRefTypeUpper === 'QUALITY_SCRAP' ||
+              docRefTypeUpper === 'PR_RETURN' ||
+              String(attemptDoc.referenceNumber || '').toUpperCase().includes('SCRAP') ||
+              String(attemptDoc.auditNote || '').includes('QUALITY_SCRAP') ||
+              String(attemptDoc.auditNote || '').includes('SUPPLIER_RETURN') ||
+              String(attemptDoc.auditNote || '').includes('RETURN_TO_SUPPLIER') ||
+              String(line.notes || '').includes('QUALITY_SCRAP') ||
+              String(line.notes || '').includes('SUPPLIER_RETURN'));
+
           await applyStockMovement({
             documentId: dbDocument.id,
             documentNumber: document.documentNumber,
@@ -2374,7 +2720,43 @@ export async function postInventoryDocumentInTransaction(
             suffix: 'POST',
             movementType,
             createdByUserId: dbUser.id,
+            allowNonAvailableDeduction: isAuthorizedScrapOrSupplierReturn,
           });
+
+          // If supplier return deducts from a contract-allocated coil, return contract quota proportionally
+          if (isReturnDoc && coilId && lineContractId && Math.abs(kg) > EPS && typeof tx.contractCoilAllocation?.findMany === 'function') {
+            const allocs = await tx.contractCoilAllocation.findMany({
+              where: { coilId, contractId: lineContractId },
+            });
+            const totalAllocKg = allocs.reduce((acc: number, a: any) => round6(acc + Number(a.allocatedWeightKg || 0)), 0);
+            const returnContractKg = round6(Math.min(Math.abs(kg), totalAllocKg));
+            if (returnContractKg > EPS) {
+              const contract = await tx.materialContract.findUnique({ where: { id: lineContractId } });
+              if (contract && round6(Number(contract.receivedWeightKg || 0)) >= returnContractKg - EPS) {
+                await tx.materialContract.updateMany({
+                  where: {
+                    id: contract.id,
+                    receivedWeightKg: { gte: round6(returnContractKg - EPS) },
+                  },
+                  data: {
+                    receivedWeightKg: { decrement: returnContractKg },
+                    updatedAt: now,
+                  },
+                });
+                await tx.materialContractTransaction.create({
+                  data: {
+                    contractId: contract.id,
+                    lotId,
+                    transactionType: 'RETURN',
+                    weightKg: returnContractKg,
+                    waybillNumber: attemptDoc.documentNumber,
+                    receiptDate: now,
+                    notes: `برگشت خرید از رسید با سند ${attemptDoc.documentNumber}`,
+                  },
+                });
+              }
+            }
+          }
 
           if (linkedMo) {
             await tx.inventoryTransaction.updateMany({
@@ -2484,6 +2866,24 @@ export async function postInventoryDocumentInTransaction(
           }
         }
 
+        // Reconcile any Purchase Requisitions impacted by PR receipts, QM transfers, scrap, or supplier returns
+        if (typeof tx.purchaseRequisitionReceiptLink?.findMany === 'function') {
+          await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+            documentIds: [dbDocument.id],
+            requisitionIds: [...touchedPrIds],
+            physicalCoilIds: [...touchedCoilIds],
+            materialLotIds: [...touchedLotIds],
+            partIds: [...touchedPartIds],
+            actorUserId: dbUser.id,
+            reason: isReturnDoc
+              ? `ثبت سند برگشت خرید ${dbDocument.documentNumber}`
+              : isScrapDoc
+              ? `ثبت سند اسقاط ${dbDocument.documentNumber}`
+              : `ثبت سند انبار ${dbDocument.documentNumber}`,
+            auditAction: isReturnDoc ? 'PR_RETURN' : 'PR_RECEIPT_SYNC',
+          });
+        }
+
         const committedSnapshot: InventoryDocument = JSON.parse(
           JSON.stringify({
             ...attemptDoc,
@@ -2574,6 +2974,16 @@ export async function postInventoryDocumentInTransaction(
       }
 
       if (err instanceof InventoryPostingError) {
+        return {
+          success: false,
+          statusCode: err.statusCode,
+          errorCode: err.code,
+          error: err.message,
+          attempts: attempt,
+        };
+      }
+
+      if (err instanceof PurchaseRequisitionError) {
         return {
           success: false,
           statusCode: err.statusCode,
@@ -6287,12 +6697,16 @@ export async function queryContractsAndSapcoAccountFromDb(prisma: any): Promise<
       include: {
         supplierCustomer: true,
         material: true,
+        commercialLines: {
+          orderBy: { createdAt: 'asc' },
+        },
         contractCoilAllocations: {
           include: {
             coil: {
               include: {
                 warehouse: true,
                 material: true,
+                part: true,
               },
             },
           },
@@ -6506,10 +6920,19 @@ export async function queryContractsAndSapcoAccountFromDb(prisma: any): Promise<
 
       if (tx.transactionType === 'INBOUND') {
         if (tx.isReversal) {
-          // Reversal of an OUTBOUND consumption issue -> restores contract balance and reduces totalConsumedKg
-          operationType = 'ADJUSTMENT';
-          delta = absKg;
-          totalConsumedKg = Math.max(0, round6(totalConsumedKg - absKg));
+          const origTx = tx.reversalOfTrxId ? txById.get(tx.reversalOfTrxId) : undefined;
+          const origDocType = String(origTx?.document?.documentType || '').toUpperCase();
+          if (origDocType === 'RETURN') {
+            // Reversal of a supplier return -> restores totalReceivedKg
+            operationType = 'ADJUSTMENT';
+            delta = absKg;
+            totalReceivedKg = round6(totalReceivedKg + absKg);
+          } else {
+            // Reversal of an OUTBOUND consumption issue -> restores contract balance and reduces totalConsumedKg
+            operationType = 'ADJUSTMENT';
+            delta = absKg;
+            totalConsumedKg = Math.max(0, round6(totalConsumedKg - absKg));
+          }
         } else if (docType === 'INITIAL_BALANCE') {
           operationType = 'OPENING';
           delta = absKg;
@@ -6525,8 +6948,8 @@ export async function queryContractsAndSapcoAccountFromDb(prisma: any): Promise<
           totalReceivedKg = round6(totalReceivedKg + absKg);
         }
       } else if (tx.transactionType === 'OUTBOUND') {
-        if (tx.isReversal) {
-          // Reversal of an INBOUND receipt -> reduces totalReceivedKg and contract balance
+        if (tx.isReversal || docType === 'RETURN') {
+          // Reversal of an INBOUND receipt or explicit supplier return (RETURN / 122) -> reduces totalReceivedKg
           operationType = 'RETURN';
           delta = -absKg;
           totalReceivedKg = Math.max(0, round6(totalReceivedKg - absKg));
@@ -6596,25 +7019,108 @@ export async function queryContractsAndSapcoAccountFromDb(prisma: any): Promise<
       (openingBalanceKg + totalReceivedKg - totalConsumedKg + netAdjustmentKg).toFixed(3)
     );
 
-    const coils = (c.contractCoilAllocations || []).map((alloc: any) => ({
-      coilId: alloc.coil?.coilId || alloc.coilId,
-      coilPackNumber: alloc.coil?.coilPackNumber || alloc.coil?.coilId || alloc.coilId,
-      allocatedWeightKg: Number(alloc.allocatedWeightKg || 0),
-      remainingWeightKg: Number(alloc.coil?.remainingWeightKg ?? alloc.allocatedWeightKg ?? 0),
-      thicknessMm: Number(alloc.coil?.thicknessMm || c.thicknessMm || 0),
-      widthMm: Number(alloc.coil?.widthMm || 0),
-      materialGrade: alloc.coil?.material?.grade || c.material?.grade || 'DC04',
-      warehouseName: alloc.coil?.warehouse?.name || '',
-    }));
+    const parsePositiveNumberOrNull = (val: unknown): number | null => {
+      if (val === null || val === undefined || val === '') return null;
+      const num = Number(val);
+      return Number.isFinite(num) && num > 0 ? num : null;
+    };
+
+    const toValidIsoDateString = (val: unknown): string => {
+      if (val instanceof Date) {
+        return Number.isNaN(val.getTime()) ? '' : val.toISOString();
+      }
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (!trimmed) return '';
+        return Number.isNaN(Date.parse(trimmed)) ? '' : trimmed;
+      }
+      return '';
+    };
+
+    const commercialLines: ContractCommercialLine[] | undefined = Array.isArray(c.commercialLines)
+      ? c.commercialLines.map((line: any) => {
+          const rawLineType = String(line.lineType || '').trim().toUpperCase();
+          const lineType: ContractCommercialLine['lineType'] =
+            rawLineType === 'FINISHED_PRODUCT_DELIVERY'
+              ? 'FINISHED_PRODUCT_DELIVERY'
+              : rawLineType === 'SUPPLIER_PURCHASE'
+                ? 'SUPPLIER_PURCHASE'
+                : 'CUSTOMER_SUPPLIED_MATERIAL';
+          const partCode = typeof line.partCode === 'string' ? line.partCode.trim() : '';
+          if (partCode && lineType !== 'FINISHED_PRODUCT_DELIVERY') {
+            associatedPartsSet.add(partCode);
+          }
+          const rawUnit = String(line.unit || 'KG').trim().toUpperCase();
+          const unit: UnitOfMeasure = rawUnit === 'PCS' ? 'PCS' : 'KG';
+          return {
+            id: String(line.id || ''),
+            contractId: String(line.contractId || c.id),
+            lineType,
+            partId:
+              typeof line.partId === 'string' && line.partId.trim() !== ''
+                ? line.partId.trim()
+                : undefined,
+            partCode,
+            partName: typeof line.partName === 'string' ? line.partName : partCode,
+            contractQty: Number(line.contractQty || 0),
+            contractWeightKg: Number(line.contractWeightKg || 0),
+            deliveredOrReceivedQty: Number(line.deliveredOrReceivedQty || 0),
+            deliveredOrReceivedKg: Number(line.deliveredOrReceivedKg || 0),
+            remainingQty: Number(line.remainingQty || 0),
+            remainingKg: Number(line.remainingKg || 0),
+            unit,
+            notes:
+              typeof line.notes === 'string' && line.notes.trim() !== ''
+                ? line.notes
+                : undefined,
+          };
+        })
+      : undefined;
+
+    const coils = (c.contractCoilAllocations || []).map((alloc: any) => {
+      const coil = alloc.coil;
+      const coilThickness = parsePositiveNumberOrNull(coil?.thicknessMm);
+      const coilWidth = parsePositiveNumberOrNull(coil?.widthMm);
+      const rawCoilGrade =
+        typeof coil?.material?.grade === 'string' && coil.material.grade.trim() !== ''
+          ? coil.material.grade.trim()
+          : typeof coil?.materialGrade === 'string' && coil.materialGrade.trim() !== ''
+            ? coil.materialGrade.trim()
+            : undefined;
+      const coilPartCode =
+        typeof coil?.part?.partNumber === 'string' && coil.part.partNumber.trim() !== ''
+          ? coil.part.partNumber.trim()
+          : undefined;
+      if (coilPartCode) {
+        associatedPartsSet.add(coilPartCode);
+      }
+      return {
+        coilId: coil?.coilId || alloc.coilId,
+        coilPackNumber: coil?.coilPackNumber || coil?.coilId || alloc.coilId,
+        allocatedWeightKg: Number(alloc.allocatedWeightKg || 0),
+        remainingWeightKg: Number(coil?.remainingWeightKg ?? alloc.allocatedWeightKg ?? 0),
+        thicknessMm: coilThickness ?? undefined,
+        widthMm: coilWidth ?? undefined,
+        materialGrade: rawCoilGrade,
+        partCode: coilPartCode,
+        warehouseName: coil?.warehouse?.name || '',
+      };
+    });
+
+    const contractMaterialGrade =
+      typeof c.material?.grade === 'string' && c.material.grade.trim() !== ''
+        ? c.material.grade.trim()
+        : '';
+    const createdAtIso = toValidIsoDateString(c.createdAt);
 
     return {
       id: c.id,
       contractNumber: c.contractNumber,
       title: c.title,
       customerName: c.supplierCustomer?.name || 'شرکت ساپکو',
-      contractType: 'HYBRID',
-      ownership: 'SAPCO_SUPPLIER_OWNED',
-      materialGrade: c.material?.grade || 'DC04',
+      contractType: (c as any).contractType || 'HYBRID',
+      ownership: (c as any).ownership || 'SAPCO_SUPPLIER_OWNED',
+      materialGrade: contractMaterialGrade,
       allocatedWeightKg: allocatedKg,
       openingBalanceKg: Number(openingBalanceKg.toFixed(3)),
       totalReceivedKg: Number(totalReceivedKg.toFixed(3)),
@@ -6622,9 +7128,13 @@ export async function queryContractsAndSapcoAccountFromDb(prisma: any): Promise<
       closingBalanceKg,
       associatedPartCodes: Array.from(associatedPartsSet),
       status: c.status || 'ACTIVE',
-      startDate: (c.startDate instanceof Date ? c.startDate : new Date()).toISOString(),
-      endDate: (c.endDate instanceof Date ? c.endDate : new Date()).toISOString(),
+      startDate: toValidIsoDateString(c.startDate),
+      endDate: toValidIsoDateString(c.endDate),
+      createdAt: createdAtIso || undefined,
+      thicknessMm: parsePositiveNumberOrNull(c.thicknessMm),
+      widthMm: parsePositiveNumberOrNull((c as any).widthMm),
       notes: c.notes || undefined,
+      commercialLines,
       coils,
     };
   });

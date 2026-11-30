@@ -12,6 +12,9 @@ import {
   MrpMatchingCoilInfo,
   MrpContractCoverage,
   MrpMaterialDemandSource,
+  MrpPrCoverage,
+  MrpPrHorizonBucket,
+  MrpPurchaseRequisitionLineSnapshot,
 } from '../types/mrp';
 import { INITIAL_PARTS, INITIAL_SAPCO_COILS, INITIAL_ROUTINGS } from './sampleData';
 import { customerOrdersStore } from './productionPlanningEngine';
@@ -104,6 +107,11 @@ export interface MrpRuntimeStoresSnapshot {
    * directly into `stock_balances` + `inventory_transactions` in PostgreSQL without a separate document).
    */
   productionFgReceipts?: MrpProductionFgReceiptRecord[];
+  /**
+   * Authoritative PostgreSQL Purchase Requisition lines loaded in the same RepeatableRead snapshot transaction.
+   * When undefined (in-memory legacy fallback), legacy behavior without relational PR supply is preserved.
+   */
+  purchaseRequisitionLines?: MrpPurchaseRequisitionLineSnapshot[];
   dataSource?: 'POSTGRESQL' | 'IN_MEMORY_FALLBACK';
 }
 
@@ -547,6 +555,492 @@ export {
   type BomComponentDemandCalculation,
   type BomContractValidationIssue,
 } from './bomDemandCalculator';
+
+const MRP_MICRO_SCALE = 1_000_000n;
+const MRP_MICRO_DECIMALS = 6;
+
+function toMicro6(value: unknown): bigint {
+  if (value === null || value === undefined) return 0n;
+  let raw: string;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return 0n;
+    raw = value.toFixed(MRP_MICRO_DECIMALS);
+  } else if (typeof value === 'object' && value !== null && 'toString' in value) {
+    raw = String((value as { toString: () => string }).toString()).trim();
+  } else {
+    raw = String(value).trim();
+  }
+  if (!raw) return 0n;
+  let match = raw.match(/^([+-])?(\d+)(?:\.(\d+))?$/);
+  if (!match) {
+    const asNum = Number(raw);
+    if (!Number.isFinite(asNum)) return 0n;
+    raw = asNum.toFixed(MRP_MICRO_DECIMALS);
+    match = raw.match(/^([+-])?(\d+)(?:\.(\d+))?$/);
+    if (!match) return 0n;
+  }
+  const sign = match[1] === '-' ? -1n : 1n;
+  const intPart = BigInt(match[2]);
+  const fracRaw = match[3] || '';
+  const fracTrunc = fracRaw.slice(0, MRP_MICRO_DECIMALS).padEnd(MRP_MICRO_DECIMALS, '0');
+  const fracPart = BigInt(fracTrunc);
+  return sign * (intPart * MRP_MICRO_SCALE + fracPart);
+}
+
+function maxMicro(a: bigint, b: bigint): bigint {
+  return a >= b ? a : b;
+}
+
+function minMicro(a: bigint, b: bigint): bigint {
+  return a <= b ? a : b;
+}
+
+function clampZeroMicro(a: bigint): bigint {
+  return a > 0n ? a : 0n;
+}
+
+function micro6ToNumber(micro: bigint): number {
+  if (micro === 0n) return 0;
+  const neg = micro < 0n;
+  const abs = neg ? -micro : micro;
+  const intPart = abs / MRP_MICRO_SCALE;
+  const fracPart = abs % MRP_MICRO_SCALE;
+  const str =
+    fracPart === 0n
+      ? intPart.toString()
+      : `${intPart.toString()}.${fracPart.toString().padStart(MRP_MICRO_DECIMALS, '0').replace(/0+$/, '')}`;
+  return Number(neg ? `-${str}` : str);
+}
+
+const PR_ELIGIBLE_STATUSES = new Set(['APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED']);
+const PR_RELIABLE_QUALITY_STATUSES = new Set(['AVAILABLE', 'UNRESTRICTED']);
+
+function resolvePrLineUnitValue(
+  qtyVal: string | undefined,
+  weightVal: string | null | undefined,
+  lineUnitCode: string,
+  targetUnitCode: string
+): { value: string | null; compatible: boolean } {
+  const lineUnit = String(lineUnitCode || '').trim().toUpperCase();
+  const targetUnit = String(targetUnitCode || '').trim().toUpperCase();
+
+  if (targetUnit === 'KG') {
+    if (lineUnit === 'KG') {
+      return { value: qtyVal ?? '0', compatible: true };
+    }
+    if (weightVal !== null && weightVal !== undefined && String(weightVal).trim() !== '') {
+      return { value: String(weightVal), compatible: true };
+    }
+    return { value: null, compatible: false };
+  }
+
+  if (lineUnit === targetUnit || !lineUnit) {
+    return { value: qtyVal ?? '0', compatible: true };
+  }
+  return { value: null, compatible: false };
+}
+
+function normalizeMaterialGrade(value?: string | null): string {
+  return String(value || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s\-_]+/g, '');
+}
+
+function normalizePartCodeForMatch(value?: string | null): string {
+  return String(value || '').trim().toUpperCase();
+}
+
+function parseOptionalEpochMs(input?: string | Date | null): number {
+  if (!input) return NaN;
+  if (input instanceof Date) return input.getTime();
+  const s = String(input).trim();
+  if (!s) return NaN;
+  return Date.parse(s);
+}
+
+interface ContractValidityEvaluation {
+  valid: boolean;
+  reason?: string;
+  startDayNum: number;
+  endDayNum: number;
+  startMs: number;
+  endMs: number;
+  createdAtMs: number;
+}
+
+function evaluateSapcoContractValidity(
+  contract: SapcoContract,
+  todayDayNum: number
+): ContractValidityEvaluation {
+  const statusUpper = String(contract.status || '').trim().toUpperCase();
+  const startDayNum = contract.startDate
+    ? parseCalendarDayInFactoryTimezone(contract.startDate, KPIMS_FACTORY_TIMEZONE)
+    : NaN;
+  const endDayNum = contract.endDate
+    ? parseCalendarDayInFactoryTimezone(contract.endDate, KPIMS_FACTORY_TIMEZONE)
+    : NaN;
+  const startMs = parseOptionalEpochMs(contract.startDate);
+  const endMs = parseOptionalEpochMs(contract.endDate);
+  const createdAtMs = parseOptionalEpochMs(contract.createdAt);
+
+  if (statusUpper !== 'ACTIVE') {
+    return {
+      valid: false,
+      reason: `وضعیت قرارداد غیرفعال است (${contract.status || 'UNKNOWN'}).`,
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs,
+    };
+  }
+  if (!Number.isFinite(endDayNum)) {
+    return {
+      valid: false,
+      reason: 'تاریخ پایان قرارداد نامعتبر یا نامشخص است.',
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs,
+    };
+  }
+  if (endDayNum < todayDayNum) {
+    return {
+      valid: false,
+      reason: `قرارداد در تاریخ ${String(contract.endDate).slice(0, 10)} منقضی شده است.`,
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs,
+    };
+  }
+  if (!Number.isFinite(startDayNum)) {
+    return {
+      valid: false,
+      reason: 'تاریخ شروع قرارداد نامعتبر یا نامشخص است.',
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs,
+    };
+  }
+  if (startDayNum > todayDayNum) {
+    return {
+      valid: false,
+      reason: `قرارداد از تاریخ ${String(contract.startDate).slice(0, 10)} معتبر می‌شود و هنوز وارد بازه اعتبار نشده است.`,
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs,
+    };
+  }
+  if (startDayNum > endDayNum) {
+    return {
+      valid: false,
+      reason: 'بازه تاریخ شروع و پایان قرارداد نامعتبر است.',
+      startDayNum,
+      endDayNum,
+      startMs,
+      endMs,
+      createdAtMs,
+    };
+  }
+
+  return {
+    valid: true,
+    startDayNum,
+    endDayNum,
+    startMs,
+    endMs,
+    createdAtMs,
+  };
+}
+
+interface ContractTechnicalMatchResult {
+  matched: boolean;
+  reason?: string;
+  lineMatch?: NonNullable<SapcoContract['commercialLines']>[number];
+}
+
+function evaluateSapcoContractTechnicalMatch(
+  contract: SapcoContract,
+  req: {
+    materialCode: string;
+    grade: string;
+    thicknessMm: number;
+    widthMm: number;
+    unitCode: string;
+  },
+  materialPart?: Part,
+  prLine?: MrpPurchaseRequisitionLineSnapshot
+): ContractTechnicalMatchResult {
+  // 1. Strict normalized materialGrade equality (never use substring `.includes()`)
+  const reqGradeNorm = normalizeMaterialGrade(req.grade);
+  const partGradeNorm = normalizeMaterialGrade(materialPart?.materialGrade);
+  const prGradeNorm = normalizeMaterialGrade(prLine?.materialGrade);
+
+  if (prGradeNorm && reqGradeNorm && prGradeNorm !== reqGradeNorm) {
+    return {
+      matched: false,
+      reason: `گرید ردیف PR (${prLine?.materialGrade}) با گرید ماده مورد نیاز (${req.grade}) هم‌خوانی ندارد.`,
+    };
+  }
+
+  const targetGradeNorm = reqGradeNorm || partGradeNorm || prGradeNorm;
+  const contractGradeNorm = normalizeMaterialGrade(contract.materialGrade);
+  if (!targetGradeNorm || !contractGradeNorm) {
+    return {
+      matched: false,
+      reason: 'اطلاعات گرید ماده یا قرارداد برای اثبات تطبیق فنی موجود نیست.',
+    };
+  }
+  if (contractGradeNorm !== targetGradeNorm) {
+    return {
+      matched: false,
+      reason: `عدم تطبیق گرید: قرارداد «${contract.materialGrade}» و ماده «${req.grade}».`,
+    };
+  }
+
+  const coils = Array.isArray(contract.coils) ? contract.coils : [];
+  const coilGrades = coils
+    .map(c => normalizeMaterialGrade(c.materialGrade))
+    .filter(Boolean);
+  if (coilGrades.some(g => g !== contractGradeNorm || g !== targetGradeNorm)) {
+    return {
+      matched: false,
+      reason: `تناقض گرید بین قرارداد (${contract.materialGrade}) و کلاف‌های تخصیصی وجود دارد.`,
+    };
+  }
+
+  // 2. Part / commercialLines / associatedPartCodes validation (exact codes/IDs, no `.includes()`)
+  const allCommercialLines = Array.isArray(contract.commercialLines) ? contract.commercialLines : [];
+  const materialCommercialLines = allCommercialLines.filter(
+    l => l.lineType !== 'FINISHED_PRODUCT_DELIVERY'
+  );
+  if (
+    materialCommercialLines.length === 0 &&
+    (contract.contractType === 'PRODUCT_DELIVERY' || allCommercialLines.length > 0)
+  ) {
+    return {
+      matched: false,
+      reason: 'قرارداد فاقد ردیف تجاری تأمین مواد است (فقط تحویل محصول دارد).',
+    };
+  }
+
+  const normReqCode = normalizePartCodeForMatch(req.materialCode);
+  const normPrCode = normalizePartCodeForMatch(prLine?.partCode);
+  const lineMatch = materialCommercialLines.find(
+    l =>
+      (materialPart?.id && l.partId && l.partId === materialPart.id) ||
+      (prLine?.partId && l.partId && l.partId === prLine.partId) ||
+      (normReqCode !== '' && normalizePartCodeForMatch(l.partCode) === normReqCode) ||
+      (normPrCode !== '' && normalizePartCodeForMatch(l.partCode) === normPrCode)
+  );
+
+  const assocCodes = new Set(
+    (contract.associatedPartCodes || []).map(c => normalizePartCodeForMatch(c)).filter(Boolean)
+  );
+  const hasAssociatedPartMatch =
+    (normReqCode !== '' && assocCodes.has(normReqCode)) ||
+    (normPrCode !== '' && assocCodes.has(normPrCode));
+
+  if (materialCommercialLines.length > 0 && !lineMatch && !hasAssociatedPartMatch) {
+    return {
+      matched: false,
+      reason: `ردیف‌های تجاری قرارداد به اقلام دیگری اختصاص دارند و با قطعه ${req.materialCode} منطبق نیستند.`,
+    };
+  }
+  if (materialCommercialLines.length === 0 && assocCodes.size > 0 && !hasAssociatedPartMatch) {
+    return {
+      matched: false,
+      reason: `فهرست قطعات مرتبط قرارداد شامل قطعه ${req.materialCode} نیست.`,
+    };
+  }
+
+  // 3. Unit check on matched commercial line when present
+  if (lineMatch && lineMatch.unit) {
+    const lineUnitUpper = String(lineMatch.unit).trim().toUpperCase();
+    const reqUnitUpper = String(req.unitCode || '').trim().toUpperCase();
+    if (reqUnitUpper === 'KG' && lineUnitUpper !== 'KG' && !(Number(lineMatch.remainingKg) > 0)) {
+      return {
+        matched: false,
+        reason: `ردیف تجاری قرارداد فاقد مانده وزنی (KG) برای ماده ${req.materialCode} است.`,
+      };
+    }
+    if (reqUnitUpper !== 'KG' && lineUnitUpper !== reqUnitUpper) {
+      return {
+        matched: false,
+        reason: `واحد ردیف تجاری قرارداد (${lineUnitUpper}) با واحد ماده (${reqUnitUpper}) هم‌خوانی ندارد.`,
+      };
+    }
+  }
+
+  // 4. Header-vs-coil consistency checks + thicknessMm / widthMm verification
+  const targetThicknessMm =
+    (prLine?.thicknessMm && Number(prLine.thicknessMm) > 0 ? Number(prLine.thicknessMm) : 0) ||
+    (req.thicknessMm && Number(req.thicknessMm) > 0 ? Number(req.thicknessMm) : 0) ||
+    (materialPart?.thicknessMm && Number(materialPart.thicknessMm) > 0 ? Number(materialPart.thicknessMm) : 0);
+
+  const headerThickness =
+    typeof contract.thicknessMm === 'number' &&
+    Number.isFinite(contract.thicknessMm) &&
+    contract.thicknessMm > 0
+      ? contract.thicknessMm
+      : null;
+  const coilThicknesses = coils
+    .map(c => Number(c.thicknessMm || 0))
+    .filter(t => Number.isFinite(t) && t > 0);
+
+  if (
+    headerThickness !== null &&
+    coilThicknesses.some(t => Math.abs(t - headerThickness) >= 0.05)
+  ) {
+    return {
+      matched: false,
+      reason: `تناقض ضخامت بین مشخصات قرارداد (${headerThickness}mm) و کلاف‌های تخصیصی وجود دارد.`,
+    };
+  }
+
+  const targetWidthMm =
+    (prLine?.widthMm && Number(prLine.widthMm) > 0 ? Number(prLine.widthMm) : 0) ||
+    (req.widthMm && Number(req.widthMm) > 0 ? Number(req.widthMm) : 0);
+  const headerWidth =
+    typeof contract.widthMm === 'number' &&
+    Number.isFinite(contract.widthMm) &&
+    contract.widthMm > 0
+      ? contract.widthMm
+      : null;
+  const coilWidths = coils
+    .map(c => Number(c.widthMm || 0))
+    .filter(w => Number.isFinite(w) && w > 0);
+
+  if (headerWidth !== null && coilWidths.some(w => Math.abs(w - headerWidth) >= 1)) {
+    return {
+      matched: false,
+      reason: `تناقض عرض بین مشخصات قرارداد (${headerWidth}mm) و کلاف‌های تخصیصی وجود دارد.`,
+    };
+  }
+
+  if (headerWidth !== null && targetWidthMm > 0 && Math.abs(headerWidth - targetWidthMm) >= 1) {
+    return {
+      matched: false,
+      reason: `عدم تطبیق عرض: قرارداد ${headerWidth}mm و ماده ${targetWidthMm}mm.`,
+    };
+  }
+
+  const requireCoilWidthMatch = targetWidthMm > 0 && headerWidth === null && coilWidths.length > 0;
+
+  if (targetThicknessMm > 0) {
+    if (headerThickness !== null) {
+      if (Math.abs(headerThickness - targetThicknessMm) >= 0.05) {
+        return {
+          matched: false,
+          reason: `عدم تطبیق ضخامت: قرارداد ${headerThickness}mm و ماده ${targetThicknessMm}mm.`,
+        };
+      }
+      if (requireCoilWidthMatch) {
+        const hasCoherentWidthCoil = coils.some(c => {
+          const w = Number(c.widthMm || 0);
+          const t = Number(c.thicknessMm || 0);
+          const thkOk = !(Number.isFinite(t) && t > 0) || Math.abs(t - targetThicknessMm) < 0.05;
+          return thkOk && Number.isFinite(w) && w > 0 && Math.abs(w - targetWidthMm) < 1;
+        });
+        if (!hasCoherentWidthCoil) {
+          return {
+            matched: false,
+            reason: `عرض کلاف‌های قرارداد با عرض ${targetWidthMm}mm هم‌خوانی ندارد.`,
+          };
+        }
+      }
+    } else if (coilThicknesses.length > 0) {
+      const hasCoherentCoil = coils.some(c => {
+        const t = Number(c.thicknessMm || 0);
+        const w = Number(c.widthMm || 0);
+        const thkOk = Number.isFinite(t) && t > 0 && Math.abs(t - targetThicknessMm) < 0.05;
+        if (!thkOk) return false;
+        if (!requireCoilWidthMatch) return true;
+        return Number.isFinite(w) && w > 0 && Math.abs(w - targetWidthMm) < 1;
+      });
+      if (!hasCoherentCoil) {
+        return {
+          matched: false,
+          reason: requireCoilWidthMatch
+            ? `هیچ‌یک از کلاف‌های قرارداد هم‌زمان ضخامت ${targetThicknessMm}mm و عرض ${targetWidthMm}mm ندارند.`
+            : `ضخامت کلاف‌های قرارداد با ضخامت ${targetThicknessMm}mm هم‌خوانی ندارد.`,
+        };
+      }
+    } else if (!lineMatch && !hasAssociatedPartMatch) {
+      return {
+        matched: false,
+        reason: `ضخامت قرارداد برای اثبات تطبیق فنی با ماده ${targetThicknessMm}mm مشخص نیست.`,
+      };
+    } else if (requireCoilWidthMatch && !coilWidths.some(w => Math.abs(w - targetWidthMm) < 1)) {
+      return {
+        matched: false,
+        reason: `عرض کلاف‌های قرارداد با عرض ${targetWidthMm}mm هم‌خوانی ندارد.`,
+      };
+    }
+  } else {
+    if (req.unitCode === 'KG' && !lineMatch && !hasAssociatedPartMatch) {
+      return {
+        matched: false,
+        reason: 'اطلاعات ضخامت ماده یا پیوند قطعه برای اثبات تطبیق خودکار با قرارداد موجود نیست.',
+      };
+    }
+    if (requireCoilWidthMatch && !coilWidths.some(w => Math.abs(w - targetWidthMm) < 1)) {
+      return {
+        matched: false,
+        reason: `عرض کلاف‌های قرارداد با عرض ${targetWidthMm}mm هم‌خوانی ندارد.`,
+      };
+    }
+  }
+
+  return {
+    matched: true,
+    lineMatch,
+  };
+}
+
+interface ContractWorkingEntry {
+  contract: SapcoContract;
+  remainingMicro: bigint;
+  lineMatch?: NonNullable<SapcoContract['commercialLines']>[number];
+  startDayNum: number;
+  endDayNum: number;
+  startMs: number;
+  endMs: number;
+  createdAtMs: number;
+}
+
+function compareContractsFifo(a: ContractWorkingEntry, b: ContractWorkingEntry): number {
+  if (a.endDayNum !== b.endDayNum) {
+    return a.endDayNum - b.endDayNum;
+  }
+  if (Number.isFinite(a.endMs) && Number.isFinite(b.endMs) && a.endMs !== b.endMs) {
+    return a.endMs - b.endMs;
+  }
+  if (a.startDayNum !== b.startDayNum) {
+    return a.startDayNum - b.startDayNum;
+  }
+  if (Number.isFinite(a.startMs) && Number.isFinite(b.startMs) && a.startMs !== b.startMs) {
+    return a.startMs - b.startMs;
+  }
+  const aCreated = Number.isFinite(a.createdAtMs) ? a.createdAtMs : Number.MAX_SAFE_INTEGER;
+  const bCreated = Number.isFinite(b.createdAtMs) ? b.createdAtMs : Number.MAX_SAFE_INTEGER;
+  if (aCreated !== bCreated) {
+    return aCreated - bCreated;
+  }
+  const numCmp = String(a.contract.contractNumber || '').localeCompare(
+    String(b.contract.contractNumber || '')
+  );
+  if (numCmp !== 0) return numCmp;
+  return String(a.contract.id || '').localeCompare(String(b.contract.id || ''));
+}
 
 const NON_PRODUCTION_RECEIPT_REF_TYPES = new Set([
   'CUSTOMER_RETURN',
@@ -1364,8 +1858,22 @@ export function runFullMrp(options?: {
     }
   });
 
-  // 4. Netting against Live On-Hand Stock (Physical Coils + Warehouse Ledger), Consignment, QC Hold & Contracts
+  // 4. Netting against Live On-Hand Stock (Physical Coils + Warehouse Ledger), Consignment, QC Hold,
+  // Planned Purchase Requisitions (PR) & Contracts
   const materialRows: MrpMaterialRow[] = [];
+  const prLinesInput = Array.isArray(liveSnapshot.purchaseRequisitionLines)
+    ? liveSnapshot.purchaseRequisitionLines
+    : [];
+  const consumedPrLineIds = new Set<string>();
+  let totalPlannedPrMaterialsCount = 0;
+  let totalOverduePrLinesCount = 0;
+  let totalOpenPrLinesCount = 0;
+  let totalBeyondHorizonPrLinesCount = 0;
+  let totalUndatedPrLinesCount = 0;
+  let totalQuarantinedPrLinesCount = 0;
+  let totalUnmatchedSapcoPrLinesCount = 0;
+  let totalUnmatchedSapcoPrQuantityMicro = 0n;
+  const sharedHeaderContractRemainingMicro = new Map<string, bigint>();
 
   rawMap.forEach((req) => {
     const materialPart = parts.find(p => p.code === req.materialCode);
@@ -1392,17 +1900,22 @@ export function runFullMrp(options?: {
     let onHandQuarantined = 0;
     const matchingLotNumbers = new Set<string>();
     const matchingCoilInfos: MrpMatchingCoilInfo[] = [];
+    const countedCoilIds = new Set<string>();
+    const blockedCoilIds = new Set<string>();
 
     if (matchPhysicalCoils.length > 0) {
       matchPhysicalCoils.forEach(pc => {
+        if (pc.id) countedCoilIds.add(pc.id);
         if (pc.coilId) matchingLotNumbers.add(pc.coilId);
         if (pc.coilPackNumber) matchingLotNumbers.add(pc.coilPackNumber);
         const remainingKg = Math.max(0, pc.remainingWeightKg || 0);
         const isBlocked =
           pc.qualityStatus === 'QUALITY_BLOCKED' ||
           pc.qualityStatus === 'QUARANTINE' ||
+          pc.qualityStatus === 'REJECTED' ||
           pc.physicalStatus === 'BLOCKED';
         if (isBlocked) {
+          if (pc.id) blockedCoilIds.add(pc.id);
           onHandQuarantined += remainingKg;
         } else if (pc.physicalStatus !== 'CONSUMED' && remainingKg > 0) {
           if (pc.ownership === 'COMPANY_OWNED') {
@@ -1480,7 +1993,21 @@ export function runFullMrp(options?: {
       });
     } else if (ledgerRaw.length > 0) {
       ledgerRaw.forEach(lr => {
-        onHandQuarantined += lr.qualityBlockedQty || 0;
+        const blockedVal = (req.unitCode === 'KG' ? (lr.qualityBlockedKg || lr.qualityBlockedQty) : lr.qualityBlockedQty) || 0;
+        if (blockedVal <= 0) return;
+        if (lr.physicalCoilId && blockedCoilIds.has(lr.physicalCoilId)) {
+          // Entire coil remainingWeightKg was already counted as onHandQuarantined in matchPhysicalCoils.
+          return;
+        }
+        if (lr.physicalCoilId && countedCoilIds.has(lr.physicalCoilId)) {
+          // Partial hold on a coil whose aggregate status is AVAILABLE: move blocked slice from unrestricted to quarantined.
+          if (lr.ownership === 'COMPANY_OWNED') {
+            onHandOwned = Math.max(0, onHandOwned - blockedVal);
+          } else {
+            onHandConsignment = Math.max(0, onHandConsignment - blockedVal);
+          }
+        }
+        onHandQuarantined += blockedVal;
       });
     }
 
@@ -1506,42 +2033,563 @@ export function runFullMrp(options?: {
     const effectiveStock = includeConsignment ? onHandOwned + onHandConsignment : onHandOwned;
     const netAvailable = Math.max(0, effectiveStock - reservedActive - legacyQcHold);
 
-    // 4.2. Open Contracts with SAPCO / Suppliers
-    const matchingContracts = contracts.filter(c => {
-      if (c.status !== 'ACTIVE') return false;
-      const matchGrade =
-        c.materialGrade &&
-        (c.materialGrade.toUpperCase().includes(req.grade.toUpperCase()) ||
-          req.grade.toUpperCase().includes(c.materialGrade.toUpperCase()));
-      return Boolean(matchGrade);
+    // 4.2. Planned Supply from PostgreSQL Purchase Requisitions (strict status, QC, horizon & receipt rules)
+    const normalizedReqCode = req.materialCode.trim().toUpperCase();
+    const matchingPrLines = prLinesInput.filter(prLine => {
+      if (consumedPrLineIds.has(prLine.id)) return false;
+      if (materialPart && prLine.partId === materialPart.id) return true;
+      return String(prLine.partCode || '').trim().toUpperCase() === normalizedReqCode;
     });
 
-    let openContractQuantity = 0;
+    let openPrMicro = 0n;
+    let plannedPrMicro = 0n;
+    let plannedMarketPrMicro = 0n;
+    let plannedSapcoPrMicro = 0n;
+    let matchedSapcoPrMicro = 0n;
+    let unmatchedSapcoPrMicro = 0n;
+    let overduePrMicro = 0n;
+    let inHorizonFuturePrMicro = 0n;
+    let beyondHorizonPrMicro = 0n;
+    let undatedPrMicro = 0n;
+    let quarantinedPrMicro = 0n;
+    let rejectedPrMicro = 0n;
+    let scrapPrMicro = 0n;
+    let returnedPrMicro = 0n;
+    const prInfo: MrpPrCoverage[] = [];
+    const sapcoPrAllocCandidates: {
+      prLine: MrpPurchaseRequisitionLineSnapshot;
+      prInfoIdx: number;
+      remainingMicro: bigint;
+      prDayNum: number;
+    }[] = [];
+
+    for (const prLine of matchingPrLines) {
+      consumedPrLineIds.add(prLine.id);
+
+      const reqQtyResolved = resolvePrLineUnitValue(
+        prLine.requestedQty,
+        prLine.requestedWeightKg,
+        prLine.unitCode,
+        req.unitCode
+      );
+      if (!reqQtyResolved.compatible || reqQtyResolved.value === null) {
+        globalPlanningWarnings.push(
+          `هشدار PR ${prLine.prNumber} (ردیف ${prLine.lineNumber}) برای ماده ${req.materialCode}: واحد ردیف (${prLine.unitCode}) بدون وزن معادل با واحد MRP (${req.unitCode}) قابل تبدیل نبود و در عرضه لحاظ نشد.`
+        );
+        continue;
+      }
+
+      const recQtyResolved = resolvePrLineUnitValue(
+        prLine.receivedQty,
+        prLine.receivedWeightKg,
+        prLine.unitCode,
+        req.unitCode
+      );
+
+      const requestedMicro = clampZeroMicro(toMicro6(reqQtyResolved.value));
+      const lineReceivedMicro = recQtyResolved.compatible && recQtyResolved.value !== null
+        ? clampZeroMicro(toMicro6(recQtyResolved.value))
+        : 0n;
+
+      const sameCanonicalPrUnit =
+        String(prLine.unitCode || '').trim().toUpperCase() ===
+        String(req.unitCode || '').trim().toUpperCase();
+      const rawPrReqMicro = clampZeroMicro(toMicro6(prLine.requestedQty));
+      const convertPrLineMetricToReqUnit = (rawVal: string | number | undefined | null): bigint => {
+        const m = clampZeroMicro(toMicro6(rawVal ?? '0'));
+        if (m <= 0n) return 0n;
+        if (sameCanonicalPrUnit || rawPrReqMicro <= 0n) return m;
+        return (m * requestedMicro + rawPrReqMicro / 2n) / rawPrReqMicro;
+      };
+
+      // Inspect live WP-MRP-2D reconciliation breakdown (or per-link breakdown fallback)
+      // so released receipts are NEVER double-counted, quarantined stock keeps remaining supply=0
+      // without closing the PR, and rejected/scrapped/returned/reversed qty reopens supply need.
+      let activeReceivedMicro = 0n;
+      let acceptedLinkedMicro = 0n;
+      let quarantinedLinkedMicro = 0n;
+      let rejectedLinkedMicro = 0n;
+      let scrapLinkedMicro = 0n;
+      let returnedLinkedMicro = 0n;
+      let effectiveConsumedMicro = 0n;
+
+      if (prLine.effectiveBreakdown && (prLine.receiptLinks?.length || 0) > 0) {
+        const bd = prLine.effectiveBreakdown;
+        activeReceivedMicro = convertPrLineMetricToReqUnit(bd.activeReceivedQty);
+        acceptedLinkedMicro = convertPrLineMetricToReqUnit(bd.acceptedQty);
+        quarantinedLinkedMicro = convertPrLineMetricToReqUnit(bd.quarantinedQty);
+        rejectedLinkedMicro = convertPrLineMetricToReqUnit(bd.rejectedQty);
+        scrapLinkedMicro = convertPrLineMetricToReqUnit(bd.scrapQty);
+        returnedLinkedMicro = convertPrLineMetricToReqUnit(bd.reversedOrReturnedQty);
+        effectiveConsumedMicro = acceptedLinkedMicro + quarantinedLinkedMicro;
+      } else {
+        for (const rl of prLine.receiptLinks || []) {
+          const linkResolved = resolvePrLineUnitValue(
+            rl.creditedQty ?? rl.lineQuantity ?? '0',
+            rl.creditedWeightKg ?? rl.lineWeightKg ?? null,
+            prLine.unitCode,
+            req.unitCode
+          );
+          const linkMicro =
+            linkResolved.compatible && linkResolved.value !== null
+              ? clampZeroMicro(toMicro6(linkResolved.value))
+              : 0n;
+
+          const docPosting = String(rl.postingStatus || '').trim().toUpperCase();
+          if (rl.isReversed || rl.documentIsReversed || docPosting === 'REVERSED') {
+            returnedLinkedMicro += linkMicro;
+            continue;
+          }
+          if (docPosting && docPosting !== 'POSTED') continue;
+          const docStatus = String(rl.documentStatus || '').trim().toUpperCase();
+          if (docStatus === 'CANCELLED') continue;
+          if (linkMicro <= 0n) continue;
+
+          activeReceivedMicro += linkMicro;
+
+          if (
+            rl.effectiveAcceptedQty !== undefined ||
+            rl.effectiveQuarantinedQty !== undefined ||
+            rl.effectiveRejectedQty !== undefined ||
+            rl.effectiveScrapQty !== undefined ||
+            rl.effectiveReturnedQty !== undefined
+          ) {
+            acceptedLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveAcceptedQty);
+            quarantinedLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveQuarantinedQty);
+            rejectedLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveRejectedQty);
+            scrapLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveScrapQty);
+            returnedLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveReturnedQty);
+            continue;
+          }
+
+          const qStatus = String(rl.lineQualityStatus || 'AVAILABLE').trim().toUpperCase();
+          if (qStatus === 'REJECTED') {
+            rejectedLinkedMicro += linkMicro;
+          } else if (qStatus === 'SCRAP') {
+            scrapLinkedMicro += linkMicro;
+          } else if (qStatus === 'RETURNED') {
+            returnedLinkedMicro += linkMicro;
+          } else if (PR_RELIABLE_QUALITY_STATUSES.has(qStatus)) {
+            acceptedLinkedMicro += linkMicro;
+          } else {
+            quarantinedLinkedMicro += linkMicro;
+          }
+        }
+
+        const totalActiveFulfilledMicro = acceptedLinkedMicro + quarantinedLinkedMicro;
+        const hasNonFulfilledOutcome =
+          rejectedLinkedMicro > 0n ||
+          scrapLinkedMicro > 0n ||
+          (returnedLinkedMicro > 0n && activeReceivedMicro === 0n && lineReceivedMicro === 0n);
+        effectiveConsumedMicro = hasNonFulfilledOutcome
+          ? totalActiveFulfilledMicro
+          : maxMicro(lineReceivedMicro, totalActiveFulfilledMicro);
+      }
+
+      if (quarantinedLinkedMicro > 0n) {
+        quarantinedPrMicro += quarantinedLinkedMicro;
+        totalQuarantinedPrLinesCount++;
+      }
+      if (rejectedLinkedMicro > 0n) rejectedPrMicro += rejectedLinkedMicro;
+      if (scrapLinkedMicro > 0n) scrapPrMicro += scrapLinkedMicro;
+      if (returnedLinkedMicro > 0n) returnedPrMicro += returnedLinkedMicro;
+
+      const remainingMicro = clampZeroMicro(requestedMicro - effectiveConsumedMicro);
+
+      const reqStatusUpper = String(prLine.requisitionStatus || '').trim().toUpperCase();
+      const lineStatusUpper = String(prLine.lineStatus || '').trim().toUpperCase();
+      const isCancelledOrClosed =
+        reqStatusUpper === 'CANCELLED' ||
+        reqStatusUpper === 'CLOSED' ||
+        lineStatusUpper === 'CANCELLED' ||
+        lineStatusUpper === 'CLOSED';
+      const isOpenStatus =
+        !isCancelledOrClosed &&
+        (reqStatusUpper === 'OPEN' || lineStatusUpper === 'OPEN');
+      const isEligibleStatus =
+        !isCancelledOrClosed &&
+        !isOpenStatus &&
+        PR_ELIGIBLE_STATUSES.has(reqStatusUpper) &&
+        PR_ELIGIBLE_STATUSES.has(lineStatusUpper);
+
+      const prDayNum = prLine.requiredDate
+        ? parseCalendarDayInFactoryTimezone(prLine.requiredDate, KPIMS_FACTORY_TIMEZONE)
+        : NaN;
+      const isUndated = !prLine.requiredDate || Number.isNaN(prDayNum);
+      const isOverdue = !isUndated && prDayNum < todayDayNum;
+      const isBeyondHorizon = hasHorizonFilter && !isUndated && prDayNum > horizonCutoffDayNum;
+
+      const horizonBucket: MrpPrHorizonBucket = isUndated
+        ? 'UNDATED'
+        : isBeyondHorizon
+          ? 'BEYOND_HORIZON'
+          : isOverdue
+            ? 'OVERDUE'
+            : 'IN_HORIZON';
+
+      let includedInPlannedSupply = false;
+      let eligibleLineMicro = 0n;
+
+      if (isOpenStatus) {
+        openPrMicro += remainingMicro;
+        totalOpenPrLinesCount++;
+      } else if (isEligibleStatus && remainingMicro > 0n) {
+        if (isUndated) {
+          undatedPrMicro += remainingMicro;
+          totalUndatedPrLinesCount++;
+        } else if (isBeyondHorizon) {
+          beyondHorizonPrMicro += remainingMicro;
+          totalBeyondHorizonPrLinesCount++;
+        } else {
+          includedInPlannedSupply = true;
+          eligibleLineMicro = remainingMicro;
+          plannedPrMicro += remainingMicro;
+
+          if (isOverdue) {
+            overduePrMicro += remainingMicro;
+            totalOverduePrLinesCount++;
+          } else {
+            inHorizonFuturePrMicro += remainingMicro;
+          }
+
+          if (prLine.supplySource === 'SAPCO_CONTRACT') {
+            plannedSapcoPrMicro += remainingMicro;
+          } else {
+            plannedMarketPrMicro += remainingMicro;
+          }
+        }
+      }
+
+      const prInfoIdx = prInfo.length;
+      prInfo.push({
+        prNumber: prLine.prNumber,
+        requisitionId: prLine.requisitionId,
+        lineId: prLine.id,
+        lineNumber: prLine.lineNumber,
+        requisitionStatus: prLine.requisitionStatus,
+        lineStatus: prLine.lineStatus,
+        supplySource: prLine.supplySource,
+        materialContractId: prLine.materialContractId,
+        materialContractNumber: prLine.materialContractNumber ?? null,
+        unitCode: prLine.unitCode,
+        requestedQty: micro6ToNumber(requestedMicro),
+        activeReceivedQty: micro6ToNumber(activeReceivedMicro),
+        acceptedQty: micro6ToNumber(acceptedLinkedMicro),
+        receivedQty: micro6ToNumber(lineReceivedMicro),
+        quarantinedQty: micro6ToNumber(quarantinedLinkedMicro),
+        rejectedQty: micro6ToNumber(rejectedLinkedMicro),
+        scrapQty: micro6ToNumber(scrapLinkedMicro),
+        reversedOrReturnedQty: micro6ToNumber(returnedLinkedMicro),
+        remainingSupplyNeedQty: micro6ToNumber(remainingMicro),
+        effectiveQualityStatus: prLine.effectiveBreakdown?.effectiveQualityStatus,
+        eligibleQty: micro6ToNumber(eligibleLineMicro),
+        requiredDate: prLine.requiredDate,
+        horizonBucket,
+        isIncludedInPlannedSupply: includedInPlannedSupply,
+        contractMatchStatus:
+          includedInPlannedSupply && prLine.supplySource === 'SAPCO_CONTRACT'
+            ? 'UNMATCHED'
+            : 'NOT_APPLICABLE',
+      });
+
+      if (includedInPlannedSupply && prLine.supplySource === 'SAPCO_CONTRACT' && eligibleLineMicro > 0n) {
+        sapcoPrAllocCandidates.push({
+          prLine,
+          prInfoIdx,
+          remainingMicro: eligibleLineMicro,
+          prDayNum,
+        });
+      }
+    }
+
+    if (plannedPrMicro > 0n) {
+      totalPlannedPrMaterialsCount++;
+    }
+
+    // 4.3. Open Contracts with SAPCO / Suppliers
+    // Enforce contract validity window, strict normalized technical matching, and true deterministic FIFO
+    // (1. endDate ASC, 2. startDate ASC, 3. createdAt ASC) before deducting bound & unlinked SAPCO PRs.
+    const contractRejectionReasonsById = new Map<string, string>();
+    const contractRejectionReasonsByNum = new Map<string, string>();
+    const contractWorkingEntries: ContractWorkingEntry[] = [];
+
+    for (const c of contracts) {
+      const validity = evaluateSapcoContractValidity(c, todayDayNum);
+      if (!validity.valid) {
+        if (c.id) contractRejectionReasonsById.set(c.id, validity.reason || 'قرارداد معتبر نیست.');
+        if (c.contractNumber) {
+          contractRejectionReasonsByNum.set(
+            c.contractNumber.trim().toUpperCase(),
+            validity.reason || 'قرارداد معتبر نیست.'
+          );
+        }
+        continue;
+      }
+
+      const techMatch = evaluateSapcoContractTechnicalMatch(c, req, materialPart, undefined);
+      if (!techMatch.matched) {
+        if (c.id) contractRejectionReasonsById.set(c.id, techMatch.reason || 'عدم تطبیق فنی قرارداد.');
+        if (c.contractNumber) {
+          contractRejectionReasonsByNum.set(
+            c.contractNumber.trim().toUpperCase(),
+            techMatch.reason || 'عدم تطبیق فنی قرارداد.'
+          );
+        }
+        continue;
+      }
+
+      const rawRemaining = techMatch.lineMatch
+        ? req.unitCode === 'KG'
+          ? techMatch.lineMatch.remainingKg
+          : techMatch.lineMatch.remainingQty
+        : Math.max(0, c.allocatedWeightKg - c.totalReceivedKg);
+      let remainingMicro = clampZeroMicro(toMicro6(rawRemaining));
+
+      if (!techMatch.lineMatch && c.id) {
+        if (sharedHeaderContractRemainingMicro.has(c.id)) {
+          remainingMicro = minMicro(remainingMicro, sharedHeaderContractRemainingMicro.get(c.id)!);
+        } else {
+          sharedHeaderContractRemainingMicro.set(c.id, remainingMicro);
+        }
+      }
+
+      contractWorkingEntries.push({
+        contract: c,
+        remainingMicro,
+        lineMatch: techMatch.lineMatch,
+        startDayNum: validity.startDayNum,
+        endDayNum: validity.endDayNum,
+        startMs: validity.startMs,
+        endMs: validity.endMs,
+        createdAtMs: validity.createdAtMs,
+      });
+    }
+
+    // Deterministic FIFO sort: 1) endDate ASC, 2) startDate ASC, 3) createdAt ASC, 4) contractNumber/id ASC
+    contractWorkingEntries.sort(compareContractsFifo);
+
+    const comparePrCandidates = (
+      a: (typeof sapcoPrAllocCandidates)[number],
+      b: (typeof sapcoPrAllocCandidates)[number]
+    ) => {
+      if (a.prDayNum !== b.prDayNum) return a.prDayNum - b.prDayNum;
+      const numCmp = String(a.prLine.prNumber || '').localeCompare(String(b.prLine.prNumber || ''));
+      if (numCmp !== 0) return numCmp;
+      if (a.prLine.lineNumber !== b.prLine.lineNumber) return a.prLine.lineNumber - b.prLine.lineNumber;
+      return String(a.prLine.id || '').localeCompare(String(b.prLine.id || ''));
+    };
+
+    const boundSapcoCandidates = sapcoPrAllocCandidates
+      .filter(c => Boolean(c.prLine.materialContractId || c.prLine.materialContractNumber))
+      .sort(comparePrCandidates);
+    const unlinkedSapcoCandidates = sapcoPrAllocCandidates
+      .filter(c => !c.prLine.materialContractId && !c.prLine.materialContractNumber)
+      .sort(comparePrCandidates);
+
+    // Pass 1: Bound SAPCO PRs (with materialContractId / materialContractNumber) — validate contract & specs BEFORE deducting
+    for (const candidate of boundSapcoCandidates) {
+      const { prLine, prInfoIdx, remainingMicro } = candidate;
+      const targetId = prLine.materialContractId ? String(prLine.materialContractId).trim() : '';
+      const targetNumUpper = prLine.materialContractNumber
+        ? String(prLine.materialContractNumber).trim().toUpperCase()
+        : '';
+
+      const matchingEntry = contractWorkingEntries.find(
+        e =>
+          (targetId && e.contract.id === targetId) ||
+          (targetNumUpper && String(e.contract.contractNumber || '').trim().toUpperCase() === targetNumUpper)
+      );
+
+      if (!matchingEntry) {
+        const specificReason =
+          (targetId ? contractRejectionReasonsById.get(targetId) : undefined) ||
+          (targetNumUpper ? contractRejectionReasonsByNum.get(targetNumUpper) : undefined) ||
+          `قرارداد ارجاع‌شده (${prLine.materialContractNumber || prLine.materialContractId}) در فهرست قراردادهای معتبر یافت نشد.`;
+
+        unmatchedSapcoPrMicro += remainingMicro;
+        totalUnmatchedSapcoPrLinesCount++;
+        prInfo[prInfoIdx] = {
+          ...prInfo[prInfoIdx],
+          contractMatchStatus: 'UNMATCHED',
+          matchedContractNumbers: [],
+          matchedSapcoQty: 0,
+          unmatchedSapcoQty: micro6ToNumber(remainingMicro),
+          contractMatchReason: specificReason,
+        };
+        globalPlanningWarnings.push(
+          `هشدار عدم انطباق قرارداد PR ${prLine.prNumber} (ردیف ${prLine.lineNumber}) برای ماده ${req.materialCode}: ${specificReason}`
+        );
+        continue;
+      }
+
+      const prTechMatch = evaluateSapcoContractTechnicalMatch(
+        matchingEntry.contract,
+        req,
+        materialPart,
+        prLine
+      );
+      if (!prTechMatch.matched) {
+        const reason = prTechMatch.reason || 'عدم تطبیق فنی ردیف PR با قرارداد انتخاب‌شده.';
+        unmatchedSapcoPrMicro += remainingMicro;
+        totalUnmatchedSapcoPrLinesCount++;
+        prInfo[prInfoIdx] = {
+          ...prInfo[prInfoIdx],
+          contractMatchStatus: 'UNMATCHED',
+          matchedContractNumbers: [],
+          matchedSapcoQty: 0,
+          unmatchedSapcoQty: micro6ToNumber(remainingMicro),
+          contractMatchReason: reason,
+        };
+        globalPlanningWarnings.push(
+          `هشدار عدم انطباق فنی PR ${prLine.prNumber} (ردیف ${prLine.lineNumber}) با قرارداد ${matchingEntry.contract.contractNumber}: ${reason}`
+        );
+        continue;
+      }
+
+      const deducted = minMicro(matchingEntry.remainingMicro, remainingMicro);
+      matchingEntry.remainingMicro = clampZeroMicro(matchingEntry.remainingMicro - deducted);
+      if (!matchingEntry.lineMatch && matchingEntry.contract.id) {
+        sharedHeaderContractRemainingMicro.set(
+          matchingEntry.contract.id,
+          matchingEntry.remainingMicro
+        );
+      }
+
+      const unmatchedMicro = clampZeroMicro(remainingMicro - deducted);
+      matchedSapcoPrMicro += deducted;
+      unmatchedSapcoPrMicro += unmatchedMicro;
+
+      const matchStatus: MrpPrCoverage['contractMatchStatus'] =
+        unmatchedMicro === 0n
+          ? 'MATCHED'
+          : deducted > 0n
+            ? 'PARTIALLY_MATCHED'
+            : 'UNMATCHED';
+
+      if (unmatchedMicro > 0n) {
+        totalUnmatchedSapcoPrLinesCount++;
+        globalPlanningWarnings.push(
+          `هشدار مازاد سهمیه PR ${prLine.prNumber} (ردیف ${prLine.lineNumber}) روی قرارداد ${matchingEntry.contract.contractNumber}: مقدار ${micro6ToNumber(unmatchedMicro)} ${req.unitCode} بیش از مانده سهمیه قرارداد است.`
+        );
+      }
+
+      prInfo[prInfoIdx] = {
+        ...prInfo[prInfoIdx],
+        contractMatchStatus: matchStatus,
+        matchedContractNumbers: deducted > 0n ? [matchingEntry.contract.contractNumber] : [],
+        matchedSapcoQty: micro6ToNumber(deducted),
+        unmatchedSapcoQty: micro6ToNumber(unmatchedMicro),
+        contractMatchReason:
+          unmatchedMicro > 0n
+            ? 'مانده سهمیه قرارداد انتخاب‌شده برای پوشش کامل PR کافی نیست.'
+            : undefined,
+      };
+    }
+
+    // Pass 2: Unlinked SAPCO_CONTRACT PRs — allocate FIFO only across technically proven & valid contracts
+    for (const candidate of unlinkedSapcoCandidates) {
+      const { prLine, prInfoIdx, remainingMicro } = candidate;
+      let unallocated = remainingMicro;
+      let matchedMicro = 0n;
+      const matchedContractNumbers: string[] = [];
+      let hadTechnicallyEligibleContract = false;
+      let firstPrMismatchReason: string | undefined;
+
+      for (const entry of contractWorkingEntries) {
+        if (unallocated <= 0n) break;
+        const prTechMatch = evaluateSapcoContractTechnicalMatch(
+          entry.contract,
+          req,
+          materialPart,
+          prLine
+        );
+        if (!prTechMatch.matched) {
+          if (!firstPrMismatchReason) firstPrMismatchReason = prTechMatch.reason;
+          continue;
+        }
+        hadTechnicallyEligibleContract = true;
+        if (entry.remainingMicro <= 0n) continue;
+
+        const deducted = minMicro(entry.remainingMicro, unallocated);
+        if (deducted <= 0n) continue;
+        entry.remainingMicro = clampZeroMicro(entry.remainingMicro - deducted);
+        if (!entry.lineMatch && entry.contract.id) {
+          sharedHeaderContractRemainingMicro.set(entry.contract.id, entry.remainingMicro);
+        }
+        unallocated = clampZeroMicro(unallocated - deducted);
+        matchedMicro += deducted;
+        matchedContractNumbers.push(entry.contract.contractNumber);
+      }
+
+      matchedSapcoPrMicro += matchedMicro;
+      unmatchedSapcoPrMicro += unallocated;
+
+      const matchStatus: MrpPrCoverage['contractMatchStatus'] =
+        unallocated === 0n
+          ? 'MATCHED'
+          : matchedMicro > 0n
+            ? 'PARTIALLY_MATCHED'
+            : 'UNMATCHED';
+
+      let unmatchedReason: string | undefined;
+      if (unallocated > 0n) {
+        totalUnmatchedSapcoPrLinesCount++;
+        if (!hadTechnicallyEligibleContract) {
+          unmatchedReason =
+            firstPrMismatchReason ||
+            `قرارداد فعال و منطبق از نظر فنی (گرید، ضخامت و مشخصات قطعه) برای ماده ${req.materialCode} یافت نشد.`;
+        } else {
+          unmatchedReason =
+            'مانده سهمیه قراردادهای معتبر و منطبق ساپکو برای پوشش کامل این PR کافی نیست.';
+        }
+      }
+
+      prInfo[prInfoIdx] = {
+        ...prInfo[prInfoIdx],
+        contractMatchStatus: matchStatus,
+        matchedContractNumbers,
+        matchedSapcoQty: micro6ToNumber(matchedMicro),
+        unmatchedSapcoQty: micro6ToNumber(unallocated),
+        contractMatchReason: unmatchedReason,
+      };
+    }
+
+    totalUnmatchedSapcoPrQuantityMicro += unmatchedSapcoPrMicro;
+
+    let openContractMicro = 0n;
     const contractInfo: MrpContractCoverage[] = [];
 
-    matchingContracts.forEach(c => {
-      const lines = c.commercialLines || [];
-      const lineMatch = lines.find(
-        l => l.partCode === req.materialCode || l.partCode.includes(req.grade) || l.partName.includes(req.grade)
-      );
-      const remainingKg = lineMatch ? lineMatch.remainingKg : Math.max(0, c.allocatedWeightKg - c.totalReceivedKg);
-      if (remainingKg > 0) {
-        openContractQuantity += remainingKg;
+    for (const entry of contractWorkingEntries) {
+      if (entry.remainingMicro > 0n) {
+        openContractMicro += entry.remainingMicro;
+        const c = entry.contract;
         contractInfo.push({
           contractNumber: c.contractNumber,
           supplierName: c.customerName || 'شرکت ساپکو (تأمین قطعات ایران‌خودرو)',
           allocatedQuotaKg: c.allocatedWeightKg,
-          remainingKg,
+          remainingKg: micro6ToNumber(entry.remainingMicro),
           expectedDeliveryDate: c.endDate ? c.endDate.slice(0, 10) : 'در حال تحویل',
         });
       }
-    });
+    }
 
-    // Compare in the material's native MRP demand unit (KG for coils/sheets, PCS for fasteners/sub-assemblies)
+    // Compare in the material's native MRP demand unit using exact DECIMAL(18,6) BigInt arithmetic
     const demandInBaseUnit = req.unitCode === 'KG' ? req.totalWeightKg : req.totalQuantity;
-    const shortageQuantity = Math.max(0, Math.round((demandInBaseUnit - netAvailable) * 10) / 10);
-    const coveredByContract = Math.min(shortageQuantity, openContractQuantity);
-    const hardShortageQuantity = Math.max(0, Math.round((shortageQuantity - coveredByContract) * 10) / 10);
+    const demandMicro = clampZeroMicro(toMicro6(demandInBaseUnit));
+    const netAvailableMicro = clampZeroMicro(toMicro6(netAvailable));
+
+    const shortageBeforePrMicro = clampZeroMicro(demandMicro - netAvailableMicro);
+    const coveredByPrMicro = minMicro(shortageBeforePrMicro, plannedPrMicro);
+    const shortageAfterPrMicro = clampZeroMicro(shortageBeforePrMicro - coveredByPrMicro);
+    const coveredByContractMicro = minMicro(shortageAfterPrMicro, openContractMicro);
+    const hardShortageMicro = clampZeroMicro(shortageAfterPrMicro - coveredByContractMicro);
+
+    const openContractQuantity = micro6ToNumber(openContractMicro);
+    const shortageBeforePr = micro6ToNumber(shortageBeforePrMicro);
+    const coveredByPr = micro6ToNumber(coveredByPrMicro);
+    const shortageQuantity = micro6ToNumber(shortageAfterPrMicro);
+    const coveredByContract = micro6ToNumber(coveredByContractMicro);
+    const hardShortageQuantity = micro6ToNumber(hardShortageMicro);
 
     let severity: 'OK' | 'SHORTAGE_COVERED_BY_CONTRACT' | 'HARD_SHORTAGE' = 'OK';
     if (shortageQuantity > 0) {
@@ -1563,13 +2611,30 @@ export function runFullMrp(options?: {
       onHandQuarantined: Math.round(onHandQuarantined * 10) / 10,
       reservedActive: Math.round(reservedActive * 10) / 10,
       netAvailable: Math.round(netAvailable * 10) / 10,
-      openContractQuantity: Math.round(openContractQuantity * 10) / 10,
+      openContractQuantity,
+      shortageBeforePr,
+      openPrQuantity: micro6ToNumber(openPrMicro),
+      plannedPrQuantity: micro6ToNumber(plannedPrMicro),
+      plannedMarketPrQuantity: micro6ToNumber(plannedMarketPrMicro),
+      plannedSapcoPrQuantity: micro6ToNumber(plannedSapcoPrMicro),
+      matchedSapcoPrQuantity: micro6ToNumber(matchedSapcoPrMicro),
+      unmatchedSapcoPrQuantity: micro6ToNumber(unmatchedSapcoPrMicro),
+      overduePrQuantity: micro6ToNumber(overduePrMicro),
+      inHorizonFuturePrQuantity: micro6ToNumber(inHorizonFuturePrMicro),
+      beyondHorizonPrQuantity: micro6ToNumber(beyondHorizonPrMicro),
+      undatedPrQuantity: micro6ToNumber(undatedPrMicro),
+      quarantinedPrQuantity: micro6ToNumber(quarantinedPrMicro),
+      rejectedPrQuantity: micro6ToNumber(rejectedPrMicro),
+      scrapPrQuantity: micro6ToNumber(scrapPrMicro),
+      returnedPrQuantity: micro6ToNumber(returnedPrMicro),
+      coveredByPr,
       shortageQuantity,
       coveredByContract,
       hardShortageQuantity,
       severity,
       demandedByParts: req.demandedByParts,
       contractInfo,
+      prInfo: prInfo.length > 0 ? prInfo : undefined,
       matchingCoils: matchingCoilInfos,
     });
   });
@@ -1598,6 +2663,36 @@ export function runFullMrp(options?: {
   if (undatedOrderLines > 0) {
     globalPlanningWarnings.push(
       `هشدار برنامه‌ریزی: تعداد ${undatedOrderLines} ردیف سفارش مشتری (${totalUndatedDemandPieces} عدد) فاقد تاریخ سررسید معتبر بوده و به صورت «تقاضای بدون تاریخ (Undated)» تفکیک شدند؛ این اقلام به صورت خودکار وارد افق زمانی برنامه‌ریزی نشده‌اند.`
+    );
+  }
+  if (totalOverduePrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `هشدار درخواست خرید معوق (Overdue PR): تعداد ${totalOverduePrLinesCount} ردیف درخواست خرید تأیید/سفارش‌شده دارای تاریخ نیاز سررسیدگذشته هستند و نیازمند پیگیری تدارکات می‌باشند.`
+    );
+  }
+  if (totalOpenPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `اطلاعیه PR باز (OPEN): تعداد ${totalOpenPrLinesCount} ردیف درخواست خرید در وضعیت OPEN قرار دارند و تا پیش از تأیید نهایی از کسری MRP کسر نمی‌شوند.`
+    );
+  }
+  if (totalQuarantinedPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `هشدار کنترل کیفیت PR: تعداد ${totalQuarantinedPrLinesCount} ردیف درخواست خرید دارای رسید قرنطینه‌شده/مسدود هستند که به‌عنوان عرضه قابل اتکا محسوب نشده‌اند.`
+    );
+  }
+  if (totalBeyondHorizonPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `اطلاعیه PR خارج از افق: تعداد ${totalBeyondHorizonPrLinesCount} ردیف درخواست خرید خارج از افق زمانی فعلی قرار داشته و از کسری افق جاری کسر نشده‌اند.`
+    );
+  }
+  if (totalUndatedPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `هشدار PR بدون تاریخ معتبر: تعداد ${totalUndatedPrLinesCount} ردیف درخواست خرید فاقد تاریخ نیاز معتبر بوده و در عرضه افق جاری لحاظ نشده‌اند.`
+    );
+  }
+  if (totalUnmatchedSapcoPrLinesCount > 0) {
+    globalPlanningWarnings.push(
+      `هشدار SAPCO PR بدون قرارداد منطبق: تعداد ${totalUnmatchedSapcoPrLinesCount} ردیف درخواست ساپکو (مجموعاً ${micro6ToNumber(totalUnmatchedSapcoPrQuantityMicro)}) بدون قرارداد فعال و منطبق از نظر فنی بوده یا مازاد بر سهمیه قرارداد است.`
     );
   }
 
@@ -1638,6 +2733,13 @@ export function runFullMrp(options?: {
       totalUndatedDemandPieces,
       totalOpenDemandPieces,
       totalNetProductionPieces,
+      totalPlannedPrMaterialsCount,
+      totalOverduePrLinesCount,
+      totalOpenPrLinesCount,
+      totalBeyondHorizonPrLinesCount,
+      totalQuarantinedPrLinesCount,
+      totalUnmatchedSapcoPrLinesCount,
+      totalUnmatchedSapcoPrQuantity: micro6ToNumber(totalUnmatchedSapcoPrQuantityMicro),
     },
     notes,
   };

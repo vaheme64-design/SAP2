@@ -312,6 +312,19 @@ import {
   parseStrictReferenceDate,
 } from './mrpEngine';
 import { loadMrpRuntimeSnapshotFromDb } from './relationalMrpReadModel';
+import {
+  PurchaseRequisitionError,
+  approvePurchaseRequisition,
+  cancelPurchaseRequisition,
+  createPurchaseRequisition,
+  deletePurchaseRequisition,
+  getPurchaseRequisitionByIdOrNumber,
+  listPurchaseRequisitions,
+  markPurchaseRequisitionOrdered,
+  returnPurchaseRequisitionReceipt,
+  updatePurchaseRequisition,
+} from './services/purchaseRequisitionService';
+import type { PrActorContext, PurchaseRequisitionStatus } from '../types/mrp';
 import { ReportFilterParams } from '../types/managementReports';
 import {
   getAllBoms,
@@ -330,6 +343,25 @@ import {
   reconcileBomEngineWithParts,
   removePartReferencesFromBomEngine,
 } from './bomAndParallelEngine';
+import {
+  EngineeringMasterDataError,
+  isEngineeringPostgresActive,
+  listMasterOperationsFromDb,
+  upsertMasterOperationInDb,
+  deleteMasterOperationInDb,
+  listRoutingsFromDb,
+  getRoutingByIdFromDb,
+  upsertRoutingInDb,
+  deleteRoutingInDb,
+  listBomsFromDb,
+  getBomForPartFromDb,
+  upsertBomInDb,
+  deleteBomInDb,
+  evaluatePreMoPreflightFromDb,
+  type PreMoPreflightResponse,
+  type PreflightComponentEvaluation,
+  type PreflightWipStageBuffer,
+} from './services/engineeringMasterDataService';
 import {
   getMachineUtilizationReport,
   logMachineDowntimeOrRuntime,
@@ -3288,43 +3320,125 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
 });
 
 /**
- * 7. Routings Endpoints
+ * 7. Routings Endpoints (PostgreSQL Single Source of Truth: part_routes + route_operations)
  */
-apiRouter.get('/routings', (req: Request, res: Response) => {
-  const { partId } = req.query;
+apiRouter.get('/routings', async (req: Request, res: Response) => {
+  const partId = typeof req.query.partId === 'string' ? req.query.partId.trim() : undefined;
+  const partCode = typeof req.query.partCode === 'string' ? req.query.partCode.trim() : undefined;
+
+  if (isEngineeringPostgresActive()) {
+    try {
+      const dbRoutings = await listRoutingsFromDb({ partId, partCode });
+      if (!partId && !partCode) {
+        routingsStore = [...dbRoutings];
+      }
+      return res.json({ success: true, count: dbRoutings.length, data: dbRoutings });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || 'خطا در خواندن مسیرهای تولید از پایگاه داده PostgreSQL',
+      });
+    }
+  }
+
   let result = [...routingsStore];
-  if (partId && typeof partId === 'string') {
-    result = result.filter(r => r.partId === partId);
+  if (partId) {
+    result = result.filter(r => r.partId === partId || r.partCode === partId);
+  }
+  if (partCode) {
+    result = result.filter(r => r.partCode === partCode || r.partId === partCode);
   }
   res.json({ success: true, count: result.length, data: result });
 });
 
-apiRouter.post('/routings', async (req: Request, res: Response) => {
-  const payload: Partial<Routing> = req.body;
-  if (!payload.partId || !payload.operations || payload.operations.length === 0) {
+apiRouter.get('/routings/:id', async (req: Request, res: Response) => {
+  const { id } = req.params;
+  if (isEngineeringPostgresActive()) {
+    try {
+      const found =
+        (await getRoutingByIdFromDb(id)) ||
+        (await listRoutingsFromDb({ partId: id, partCode: id }))[0] ||
+        null;
+      if (!found) {
+        return res.status(404).json({ success: false, error: 'مسیر تولید یافت نشد.' });
+      }
+      return res.json({ success: true, data: found });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({ success: false, error: err?.message || 'خطا در خواندن مسیر تولید' });
+    }
+  }
+
+  const found = routingsStore.find(r => r.id === id || r.partId === id || r.partCode === id);
+  if (!found) {
+    return res.status(404).json({ success: false, error: 'مسیر تولید یافت نشد.' });
+  }
+  return res.json({ success: true, data: found });
+});
+
+const handleUpsertRouting = async (req: Request, res: Response, explicitId?: string) => {
+  const payload: Partial<Routing> & { partCode?: string; operations?: any[] } = req.body || {};
+  if ((!payload.partId && !payload.partCode) || !Array.isArray(payload.operations) || payload.operations.length === 0) {
     return res.status(400).json({ success: false, error: 'انتخاب قطعه و حداقل یک عملیات الزامی است.' });
   }
 
-  const part = partsStore.find(p => p.id === payload.partId);
+  if (isEngineeringPostgresActive()) {
+    try {
+      const targetId = explicitId || (payload.id ? String(payload.id).trim() : undefined);
+      const existedBefore = targetId
+        ? Boolean(await getRoutingByIdFromDb(targetId))
+        : false;
+
+      const persisted = await upsertRoutingInDb(payload as any, explicitId, partsStore);
+
+      const idx = routingsStore.findIndex(r => r.id === persisted.id || (r.partId === persisted.partId && r.version === persisted.version));
+      if (idx >= 0) {
+        routingsStore[idx] = persisted;
+      } else {
+        routingsStore.unshift(persisted);
+      }
+
+      return res.status(existedBefore ? 200 : 201).json({
+        success: true,
+        message: existedBefore ? 'مسیر تولید در پایگاه داده PostgreSQL به‌روزرسانی شد.' : 'مسیر تولید جدید در پایگاه داده PostgreSQL ثبت گردید.',
+        data: persisted,
+      });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : undefined,
+        error: err?.message || 'خطا در ذخیره‌سازی مسیر تولید در پایگاه داده PostgreSQL',
+      });
+    }
+  }
+
+  const part = partsStore.find(p => p.id === payload.partId || (payload.partCode && p.code === payload.partCode));
   const now = new Date().toISOString();
-  const existingIndex = routingsStore.findIndex(r => r.id === payload.id || r.partId === payload.partId);
+  const targetId = explicitId || payload.id;
+  const existingIndex = routingsStore.findIndex(
+    r => (targetId && r.id === targetId) || (payload.partId && r.partId === payload.partId && (!payload.version || r.version === payload.version))
+  );
 
   if (existingIndex >= 0) {
     routingsStore[existingIndex] = {
       ...routingsStore[existingIndex],
       ...payload,
-      partCode: part ? part.code : routingsStore[existingIndex].partCode,
-      partName: part ? part.name : routingsStore[existingIndex].partName,
+      id: routingsStore[existingIndex].id,
+      partId: part ? part.id : (payload.partId || routingsStore[existingIndex].partId),
+      partCode: part ? part.code : (payload.partCode || routingsStore[existingIndex].partCode),
+      partName: part ? part.name : (payload.partName || routingsStore[existingIndex].partName),
       updatedAt: now,
     };
     await persistInventoryAppState();
     return res.json({ success: true, message: 'مسیر تولید به‌روزرسانی شد.', data: routingsStore[existingIndex] });
   } else {
     const newRouting: Routing = {
-      id: payload.id || `RTG-${Date.now()}`,
-      partId: payload.partId,
-      partCode: part ? part.code : 'UNKNOWN',
-      partName: part ? part.name : 'UNKNOWN',
+      id: targetId || `RTG-${Date.now()}`,
+      partId: part ? part.id : (payload.partId || ''),
+      partCode: part ? part.code : (payload.partCode || 'UNKNOWN'),
+      partName: part ? part.name : (payload.partName || 'UNKNOWN'),
       version: payload.version || 'V1.0',
       operations: payload.operations,
       notes: payload.notes || '',
@@ -3336,61 +3450,578 @@ apiRouter.post('/routings', async (req: Request, res: Response) => {
     await persistInventoryAppState();
     return res.status(201).json({ success: true, message: 'مسیر تولید جدید تعریف گردید.', data: newRouting });
   }
+};
+
+apiRouter.post('/routings', async (req: Request, res: Response) => {
+  return handleUpsertRouting(req, res);
 });
 
-apiRouter.delete('/routings/:id', async (req: Request, res: Response) => {
+apiRouter.put('/routings/:id', async (req: Request, res: Response) => {
+  return handleUpsertRouting(req, res, req.params.id);
+});
+
+apiRouter.put('/routings', async (req: Request, res: Response) => {
+  const id = String(req.body?.id || req.query.id || '').trim() || undefined;
+  return handleUpsertRouting(req, res, id);
+});
+
+const handleDeleteRouting = async (req: Request, res: Response, rawId?: string) => {
   if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER'], 'حذف مسیر تولید')) return;
-  const { id } = req.params;
+  const id = String(rawId || req.params.id || req.query.id || req.body?.id || '').trim();
+  if (!id) {
+    return res.status(400).json({ success: false, error: 'شناسه مسیر تولید جهت حذف الزامی است.' });
+  }
+
+  if (isEngineeringPostgresActive()) {
+    try {
+      const deleted = await deleteRoutingInDb(id);
+      routingsStore = routingsStore.filter(r => r.id !== deleted.deletedId);
+      return res.json({
+        success: true,
+        message: 'مسیر تولید از پایگاه داده PostgreSQL حذف گردید.',
+        data: deleted,
+      });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : undefined,
+        error: err?.message || 'خطا در حذف مسیر تولید از پایگاه داده PostgreSQL',
+      });
+    }
+  }
+
   const initialLength = routingsStore.length;
   routingsStore = routingsStore.filter(r => r.id !== id);
   if (routingsStore.length < initialLength) {
     await persistInventoryAppState();
-    res.json({ success: true, message: 'مسیر تولید حذف گردید.' });
+    return res.json({ success: true, message: 'مسیر تولید حذف گردید.' });
   } else {
-    res.status(404).json({ success: false, error: 'مسیر تولید یافت نشد.' });
+    return res.status(404).json({ success: false, error: 'مسیر تولید یافت نشد.' });
   }
+};
+
+apiRouter.delete('/routings/:id', async (req: Request, res: Response) => {
+  return handleDeleteRouting(req, res, req.params.id);
+});
+
+apiRouter.delete('/routings', async (req: Request, res: Response) => {
+  return handleDeleteRouting(req, res);
 });
 
 /**
- * 7.1. Advanced Multi-Level BOM Endpoints
+ * 7.1. Advanced Multi-Level BOM Endpoints (PostgreSQL Single Source of Truth: boms + bom_items)
  */
-apiRouter.get('/production/boms', (_req: Request, res: Response) => {
-  const boms = getAllBoms();
+apiRouter.get('/production/boms', async (req: Request, res: Response) => {
+  const partId = typeof req.query.partId === 'string' ? req.query.partId.trim() : undefined;
+  const partCode = typeof req.query.partCode === 'string' ? req.query.partCode.trim() : undefined;
+
+  if (isEngineeringPostgresActive()) {
+    try {
+      const dbBoms = await listBomsFromDb({ partId, partCode });
+      if (!partId && !partCode) {
+        setAllBoms(dbBoms);
+      }
+      return res.json({ success: true, count: dbBoms.length, data: dbBoms });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || 'خطا در خواندن ساختارهای BOM از پایگاه داده PostgreSQL',
+      });
+    }
+  }
+
+  let boms = getAllBoms();
+  if (partId) {
+    boms = boms.filter(b => b.assemblyPartId === partId || b.assemblyPartCode === partId);
+  }
+  if (partCode) {
+    boms = boms.filter(b => b.assemblyPartCode === partCode || b.assemblyPartId === partCode);
+  }
   res.json({ success: true, count: boms.length, data: boms });
 });
 
-apiRouter.get('/production/boms/:partId', (req: Request, res: Response) => {
+apiRouter.get('/production/boms/:partId', async (req: Request, res: Response) => {
   const { partId } = req.params;
-  const bom = getBomByPartId(partId);
+  if (isEngineeringPostgresActive()) {
+    try {
+      const bom = await getBomForPartFromDb(partId);
+      if (!bom) {
+        return res.status(404).json({ success: false, error: 'BOM برای این قطعه در پایگاه داده یافت نشد.' });
+      }
+      return res.json({ success: true, data: bom });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || 'خطا در خواندن BOM از پایگاه داده PostgreSQL',
+      });
+    }
+  }
+
+  const bom = getBomByPartId(partId) || getAllBoms().find(b => b.id === partId);
   if (!bom) {
     return res.status(404).json({ success: false, error: 'BOM برای این قطعه یافت نشد.' });
   }
   res.json({ success: true, data: bom });
 });
 
-apiRouter.post('/production/boms', async (req: Request, res: Response) => {
+const handleUpsertBom = async (req: Request, res: Response, explicitId?: string) => {
+  if (isEngineeringPostgresActive()) {
+    try {
+      const targetId = explicitId || (req.body?.id ? String(req.body.id).trim() : undefined);
+      const existedBefore = targetId ? Boolean(await getBomForPartFromDb(targetId)) : false;
+
+      const saved = await upsertBomInDb(req.body || {}, explicitId, partsStore);
+      const allDbBoms = await listBomsFromDb();
+      setAllBoms(allDbBoms);
+
+      return res.status(existedBefore ? 200 : 201).json({
+        success: true,
+        message: 'ساختار درخت محصول (BOM) با موفقیت در پایگاه داده PostgreSQL ذخیره شد.',
+        data: saved,
+      });
+    } catch (err: any) {
+      const status =
+        err instanceof EngineeringMasterDataError
+          ? err.statusCode
+          : err instanceof MrpValidationError || err?.statusCode === 400
+            ? 400
+            : 500;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : undefined,
+        error: err?.message || 'خطا در ثبت BOM در پایگاه داده PostgreSQL',
+      });
+    }
+  }
+
   try {
-    const saved = saveAdvancedBom(req.body);
+    const payload = explicitId ? { ...(req.body || {}), id: explicitId } : req.body;
+    const saved = saveAdvancedBom(payload);
     await persistInventoryAppState();
-    res.json({ success: true, message: 'ساختار درخت محصول (BOM) با موفقیت ذخیره شد.', data: saved });
+    return res.json({ success: true, message: 'ساختار درخت محصول (BOM) با موفقیت ذخیره شد.', data: saved });
   } catch (err: any) {
     const status =
       err instanceof MrpValidationError || err?.statusCode === 400 ? 400 : 500;
-    res.status(status).json({ success: false, error: err?.message || 'خطا در ثبت BOM' });
+    return res.status(status).json({ success: false, error: err?.message || 'خطا در ثبت BOM' });
   }
+};
+
+apiRouter.post('/production/boms', async (req: Request, res: Response) => {
+  return handleUpsertBom(req, res);
 });
 
-apiRouter.delete('/production/boms/:id', async (req: Request, res: Response) => {
+apiRouter.put('/production/boms/:id', async (req: Request, res: Response) => {
+  return handleUpsertBom(req, res, req.params.id);
+});
+
+apiRouter.put('/production/boms', async (req: Request, res: Response) => {
+  const id = String(req.body?.id || req.query.id || '').trim() || undefined;
+  return handleUpsertBom(req, res, id);
+});
+
+const handleDeleteBom = async (req: Request, res: Response, rawId?: string) => {
   if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER'], 'حذف درخت محصول (BOM)')) return;
-  const { id } = req.params;
+  const id = String(rawId || req.params.id || req.query.id || req.body?.id || '').trim();
+  if (!id) {
+    return res.status(400).json({ success: false, error: 'شناسه BOM جهت حذف الزامی است.' });
+  }
+
+  if (isEngineeringPostgresActive()) {
+    try {
+      const deleted = await deleteBomInDb(id);
+      const allDbBoms = await listBomsFromDb();
+      setAllBoms(allDbBoms);
+      return res.json({
+        success: true,
+        message: 'درخت محصول (BOM) با موفقیت از پایگاه داده PostgreSQL حذف گردید.',
+        data: deleted,
+      });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : undefined,
+        error: err?.message || 'خطا در حذف BOM از پایگاه داده PostgreSQL',
+      });
+    }
+  }
+
   const deleted = deleteAdvancedBom(id);
   if (deleted) {
     await persistInventoryAppState();
-    res.json({ success: true, message: 'درخت محصول (BOM) با موفقیت حذف گردید.' });
+    return res.json({ success: true, message: 'درخت محصول (BOM) با موفقیت حذف گردید.' });
   } else {
-    res.status(404).json({ success: false, error: 'BOM مورد نظر یافت نشد.' });
+    return res.status(404).json({ success: false, error: 'BOM مورد نظر یافت نشد.' });
   }
+};
+
+apiRouter.delete('/production/boms/:id', async (req: Request, res: Response) => {
+  return handleDeleteBom(req, res, req.params.id);
 });
+
+apiRouter.delete('/production/boms', async (req: Request, res: Response) => {
+  return handleDeleteBom(req, res);
+});
+
+/**
+ * 7.1b. Pre-MO Inspection & Material/WIP Preflight Endpoint (Phase 2E)
+ * GET / POST /api/wip/mo-preflight
+ * Eliminates browser/server imports, fake math, and BOM-ECU-ANTI-THEFT fallbacks.
+ */
+const handleMoPreflight = async (req: Request, res: Response) => {
+  try {
+    const rawPartId = String(req.query.partId ?? req.body?.partId ?? '').trim();
+    const rawPartCode = String(req.query.partCode ?? req.body?.partCode ?? '').trim();
+    const rawQty =
+      req.query.targetQuantity ??
+      req.query.targetQty ??
+      req.query.quantity ??
+      req.query.qty ??
+      req.body?.targetQuantity ??
+      req.body?.targetQty ??
+      req.body?.quantity ??
+      req.body?.qty;
+
+    if (!rawPartId && !rawPartCode) {
+      return res.status(400).json({
+        success: false,
+        code: 'PREFLIGHT_PART_REQUIRED',
+        error: 'شناسه یا کد قطعه (partId / partCode) برای بررسی پیش‌نیاز دستور ساخت الزامی است.',
+      });
+    }
+
+    const targetQuantity = Number(rawQty);
+    if (rawQty === undefined || rawQty === null || String(rawQty).trim() === '' || !Number.isFinite(targetQuantity) || targetQuantity <= 0) {
+      return res.status(400).json({
+        success: false,
+        code: 'PREFLIGHT_INVALID_QUANTITY',
+        error: 'تعداد هدف دستور ساخت (targetQuantity) باید عددی معتبر و بزرگتر از صفر باشد.',
+      });
+    }
+
+    let subMoOverrides: Record<string, number> | undefined;
+    const rawOverrides = req.body?.subMoOverrides ?? req.query.subMoOverrides;
+    if (rawOverrides) {
+      if (typeof rawOverrides === 'string') {
+        try {
+          subMoOverrides = JSON.parse(rawOverrides);
+        } catch {
+          return res.status(400).json({
+            success: false,
+            code: 'INVALID_SUB_MO_OVERRIDES_JSON',
+            error: 'فرمت subMoOverrides نامعتبر است.',
+          });
+        }
+      } else if (typeof rawOverrides === 'object') {
+        subMoOverrides = rawOverrides as Record<string, number>;
+      }
+    }
+
+    if (isEngineeringPostgresActive()) {
+      const result = await evaluatePreMoPreflightFromDb(
+        {
+          partId: rawPartId || undefined,
+          partCode: rawPartCode || undefined,
+          targetQuantity,
+          subMoOverrides,
+        },
+        partsStore
+      );
+      return res.json({ success: true, data: result });
+    }
+
+    // Fallback when running in offline Hybrid Disk mode (still 100% real catalog/ledger/WIP, zero ECU fallback or fake math)
+    const matchedPart = partsStore.find(
+      p =>
+        (rawPartId && (p.id === rawPartId || p.code === rawPartId)) ||
+        (rawPartCode && (p.code === rawPartCode || p.id === rawPartCode))
+    );
+    if (!matchedPart) {
+      return res.status(404).json({
+        success: false,
+        code: 'PREFLIGHT_PART_NOT_FOUND',
+        error: `قطعه مورد نظر (${rawPartCode || rawPartId}) در کاتالوگ قطعات یافت نشد.`,
+      });
+    }
+
+    // Strict lookup: NEVER fall back to BOM-ECU-ANTI-THEFT or any other part's BOM!
+    const bom =
+      getAllBoms().find(
+        b =>
+          b.isActive &&
+          (b.assemblyPartId === matchedPart.id ||
+            b.assemblyPartCode === matchedPart.code ||
+            (rawPartId && (b.assemblyPartId === rawPartId || b.assemblyPartCode === rawPartId)) ||
+            (rawPartCode && (b.assemblyPartCode === rawPartCode || b.assemblyPartId === rawPartCode)))
+      ) ||
+      getAllBoms().find(
+        b =>
+          b.assemblyPartId === matchedPart.id ||
+          b.assemblyPartCode === matchedPart.code
+      ) ||
+      null;
+
+    const activeParentRouting =
+      routingsStore.find(r => r.partId === matchedPart.id || r.partCode === matchedPart.code) || null;
+
+    const warnings: string[] = [];
+    if (!bom || !Array.isArray(bom.components) || bom.components.length === 0) {
+      warnings.push(
+        `برای قطعه «${matchedPart.name}» (${matchedPart.code}) هیچ ساختار درخت محصول (BOM) ثبت نشده است. لطفاً ابتدا BOM قطعه را ثبت نمایید.`
+      );
+      const emptyResponse: PreMoPreflightResponse = {
+        partId: matchedPart.id,
+        partCode: matchedPart.code,
+        partName: matchedPart.name,
+        carModel: matchedPart.carModel || 'عمومی',
+        targetQuantity,
+        hasBom: false,
+        bomStatus: 'MISSING_BOM',
+        bomId: null,
+        bomVersion: null,
+        hasActiveRouting: Boolean(activeParentRouting),
+        routingId: activeParentRouting?.id || null,
+        routingVersion: activeParentRouting?.version || null,
+        components: [],
+        summary: {
+          totalComponentsCount: 0,
+          subAssemblyComponentsCount: 0,
+          componentsWithShortageCount: 0,
+          subMoRequiredCount: 0,
+          allMaterialsReady: false,
+          totalBlockedOrQuarantinedQty: 0,
+          totalReservedQty: 0,
+        },
+        warnings,
+        evaluatedAt: new Date().toISOString(),
+      };
+      return res.json({ success: true, data: emptyResponse });
+    }
+
+    const { balances: detailedBalances } = calculateDetailedStockBalances(
+      inventoryDocsStore,
+      reservationsStore,
+      partsStore,
+      serverQcHoldStore
+    );
+
+    const evaluatedComponents: PreflightComponentEvaluation[] = [];
+    let totalBlockedOrQuarantinedQty = 0;
+    let totalReservedQty = 0;
+
+    for (const comp of bom.components) {
+      const requiredPerUnit = Number(comp.quantityPerAssembly || 0);
+      const scrapAllowancePercent = Number(comp.scrapAllowancePercent || 0);
+      const isDiscrete = String(comp.unit || 'PCS').toUpperCase() === 'PCS';
+      const rawBaseReq = targetQuantity * requiredPerUnit;
+      const baseRequiredQty = isDiscrete ? Math.ceil(rawBaseReq) : Number(rawBaseReq.toFixed(3));
+      const totalRequiredQty = baseRequiredQty;
+
+      const compBalances = detailedBalances.filter(
+        (b: any) => b.partId === comp.componentPartId || b.partCode === comp.componentPartCode
+      );
+
+      let availableWarehouseQty = 0;
+      let reservedWarehouseQty = 0;
+      let blockedOrQuarantinedQty = 0;
+      let wipWarehouseQty = 0;
+
+      for (const sb of compBalances as any[]) {
+        const onHand = Math.max(0, Number(sb.onHandQty ?? sb.physicalQty ?? 0));
+        const reserved = Math.max(0, Number(sb.reservedQty ?? 0));
+        const avail = Math.max(0, Number(sb.availableQty ?? onHand - reserved));
+        const qStatus = String(sb.qualityStatus || 'AVAILABLE').toUpperCase();
+        const isWipWh = String(sb.warehouseId || '').toUpperCase().includes('WIP');
+
+        reservedWarehouseQty += reserved;
+        if (qStatus !== 'AVAILABLE') {
+          blockedOrQuarantinedQty += onHand;
+        } else if (isWipWh) {
+          wipWarehouseQty += avail;
+        } else {
+          availableWarehouseQty += avail;
+        }
+      }
+
+      const compRouting =
+        (comp.subRoutingId ? routingsStore.find(r => r.id === comp.subRoutingId) : undefined) ||
+        routingsStore.find(r => r.partId === comp.componentPartId || r.partCode === comp.componentPartCode) ||
+        null;
+
+      const activeCompMos = manufacturingOrdersStore.filter(
+        m =>
+          (m.partId === comp.componentPartId || m.partCode === comp.componentPartCode) &&
+          ['RELEASED', 'IN_PROGRESS'].includes(String(m.status))
+      );
+
+      const stageMap = new Map<number, PreflightWipStageBuffer>();
+      if (compRouting && Array.isArray(compRouting.operations)) {
+        for (const op of compRouting.operations) {
+          stageMap.set(Number(op.stepNumber), {
+            stepNumber: Number(op.stepNumber),
+            operationName: op.stepName,
+            workstation: op.machineName || 'ایستگاه تولید',
+            availableWipQty: 0,
+            inProcessQty: 0,
+            status: 'SHORTAGE',
+          });
+        }
+      }
+
+      let shopFloorAvailableWipQty = 0;
+      for (const mo of activeCompMos) {
+        const ops = Array.isArray(mo.operations) ? mo.operations : [];
+        for (let i = 0; i < ops.length; i++) {
+          const op: any = ops[i];
+          const stepNum = Number(op.stepNumber);
+          const buffered = Math.max(
+            0,
+            Number(op.availableNextInputQty ?? op.completedQuantity ?? op.completedQty ?? 0)
+          );
+          const inProc = Math.max(0, Number(op.inProcessQuantity ?? op.inProcessQty ?? 0));
+          const existing = stageMap.get(stepNum) || {
+            stepNumber: stepNum,
+            operationName: op.stepName,
+            workstation: op.machineName || 'ایستگاه کارگاهی',
+            availableWipQty: 0,
+            inProcessQty: 0,
+            status: 'SHORTAGE' as const,
+          };
+          existing.availableWipQty += buffered;
+          existing.inProcessQty += inProc;
+          stageMap.set(stepNum, existing);
+          if (i === ops.length - 1) {
+            shopFloorAvailableWipQty += buffered;
+          }
+        }
+      }
+
+      const availableWipQty = Number((wipWarehouseQty + shopFloorAvailableWipQty).toFixed(3));
+      const totalAvailableQty = Number((availableWarehouseQty + availableWipQty).toFixed(3));
+      const rawShortage = Math.max(0, Number((totalRequiredQty - totalAvailableQty).toFixed(3)));
+
+      const overrideSubMoRaw =
+        subMoOverrides &&
+        (subMoOverrides[comp.id] !== undefined
+          ? subMoOverrides[comp.id]
+          : subMoOverrides[comp.componentPartId] !== undefined
+            ? subMoOverrides[comp.componentPartId]
+            : subMoOverrides[comp.componentPartCode]);
+
+      if (overrideSubMoRaw !== undefined) {
+        const parsedOverride = Number(overrideSubMoRaw);
+        if (!Number.isFinite(parsedOverride) || parsedOverride < 0) {
+          return res.status(400).json({
+            success: false,
+            code: 'INVALID_SUB_MO_QUANTITY',
+            error: `تعداد دستور ساخت فرعی (Sub-MO) برای قطعه "${comp.componentPartName}" باید عددی معتبر و غیرمنفی باشد.`,
+          });
+        }
+      }
+
+      const isSubMoCandidate = Boolean(comp.subMoRequired || comp.componentType === 'WIP_SUB_PART');
+      const proposedSubMoQty =
+        overrideSubMoRaw !== undefined
+          ? Number(overrideSubMoRaw)
+          : isSubMoCandidate
+            ? rawShortage
+            : 0;
+      const effectiveCoverage = totalAvailableQty + (overrideSubMoRaw !== undefined ? Number(overrideSubMoRaw) : 0);
+      const shortageQty =
+        overrideSubMoRaw !== undefined
+          ? Math.max(0, Number((totalRequiredQty - effectiveCoverage).toFixed(3)))
+          : rawShortage;
+
+      const stages = Array.from(stageMap.values())
+        .sort((a, b) => a.stepNumber - b.stepNumber)
+        .map(st => ({
+          ...st,
+          status: (st.availableWipQty >= totalRequiredQty
+            ? 'SUFFICIENT'
+            : st.availableWipQty > 0 || st.inProcessQty > 0
+              ? 'PARTIAL'
+              : 'SHORTAGE') as 'SUFFICIENT' | 'PARTIAL' | 'SHORTAGE',
+        }));
+
+      totalBlockedOrQuarantinedQty += blockedOrQuarantinedQty;
+      totalReservedQty += reservedWarehouseQty;
+
+      evaluatedComponents.push({
+        componentId: comp.id,
+        componentPartId: comp.componentPartId,
+        componentCode: comp.componentPartCode,
+        componentName: comp.componentPartName,
+        componentType: comp.componentType,
+        joiningProcess: comp.joiningProcess,
+        stageJoinedStepNumber: comp.stageJoinedStepNumber,
+        requiredPerUnit,
+        unit: comp.unit,
+        scrapAllowancePercent,
+        baseRequiredQty,
+        totalRequiredQty,
+        availableWarehouseQty: Number(availableWarehouseQty.toFixed(3)),
+        reservedWarehouseQty: Number(reservedWarehouseQty.toFixed(3)),
+        blockedOrQuarantinedQty: Number(blockedOrQuarantinedQty.toFixed(3)),
+        availableWipQty,
+        totalAvailableQty,
+        shortageQty,
+        coveragePercent:
+          totalRequiredQty > 0 ? Math.min(100, Math.round((totalAvailableQty / totalRequiredQty) * 100)) : 100,
+        subMoRequired: isSubMoCandidate,
+        proposedSubMoQty,
+        hasActiveRouting: Boolean(compRouting),
+        activeRoutingId: compRouting?.id,
+        stages,
+      });
+    }
+
+    const componentsWithShortageCount = evaluatedComponents.filter(c => c.shortageQty > 0).length;
+    const subMoRequiredCount = evaluatedComponents.filter(c => c.subMoRequired && c.shortageQty > 0).length;
+    const subAssemblyComponentsCount = evaluatedComponents.filter(c => c.subMoRequired).length;
+
+    const responseData: PreMoPreflightResponse = {
+      partId: matchedPart.id,
+      partCode: matchedPart.code,
+      partName: matchedPart.name,
+      carModel: matchedPart.carModel || bom.carModel || 'عمومی',
+      targetQuantity,
+      hasBom: true,
+      bomStatus: 'ACTIVE_BOM',
+      bomId: bom.id,
+      bomVersion: bom.version,
+      hasActiveRouting: Boolean(activeParentRouting),
+      routingId: activeParentRouting?.id || null,
+      routingVersion: activeParentRouting?.version || null,
+      components: evaluatedComponents,
+      summary: {
+        totalComponentsCount: evaluatedComponents.length,
+        subAssemblyComponentsCount,
+        componentsWithShortageCount,
+        subMoRequiredCount,
+        allMaterialsReady: componentsWithShortageCount === 0,
+        totalBlockedOrQuarantinedQty: Number(totalBlockedOrQuarantinedQty.toFixed(3)),
+        totalReservedQty: Number(totalReservedQty.toFixed(3)),
+      },
+      warnings,
+      evaluatedAt: new Date().toISOString(),
+    };
+
+    return res.json({ success: true, data: responseData });
+  } catch (err: any) {
+    const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof EngineeringMasterDataError ? err.code : undefined,
+      error: err?.message || 'خطا در بررسی پیش‌نیاز و موجودی دستور ساخت (Pre-MO Preflight)',
+    });
+  }
+};
+
+apiRouter.get('/wip/mo-preflight', handleMoPreflight);
+apiRouter.post('/wip/mo-preflight', handleMoPreflight);
 
 apiRouter.get('/production/product-structures', (_req: Request, res: Response) => {
   reconcileAllPartReferencesFromCatalog();
@@ -4300,30 +4931,87 @@ apiRouter.delete('/car-models/:id', async (req: Request, res: Response) => {
 
 /**
  * 11.6. Standard Operations Master Data (عملیات و ایستگاه‌های استاندارد تولید)
+ * Supports both /api/operations and /api/master-data/operations (PostgreSQL table: operations)
  */
-apiRouter.get('/operations', (_req: Request, res: Response) => {
-  res.json({ success: true, count: operationsStore.length, data: operationsStore });
-});
+const handleListMasterOperations = async (_req: Request, res: Response) => {
+  if (isEngineeringPostgresActive()) {
+    try {
+      const dbOps = await listMasterOperationsFromDb();
+      operationsStore = [...dbOps];
+      return res.json({ success: true, count: dbOps.length, data: dbOps });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || 'خطا در دریافت لیست عملیات استاندارد از پایگاه داده PostgreSQL',
+      });
+    }
+  }
+  return res.json({ success: true, count: operationsStore.length, data: operationsStore });
+};
 
-apiRouter.post('/operations', async (req: Request, res: Response) => {
-  const payload: Partial<OperationDefinition> = req.body;
+const handleUpsertMasterOperation = async (req: Request, res: Response, explicitId?: string) => {
+  const payload: Partial<OperationDefinition> & { processType?: string; isActive?: boolean } = req.body || {};
   if (!payload.name) {
     return res.status(400).json({ success: false, error: 'عنوان عملیات الزامی است.' });
   }
 
-  const existingIndex = operationsStore.findIndex(o => o.id === payload.id || (payload.code && o.code === payload.code));
+  if (isEngineeringPostgresActive()) {
+    try {
+      const targetId = explicitId || (payload.id ? String(payload.id).trim() : undefined);
+      const existingOps = await listMasterOperationsFromDb();
+      const existedBefore = existingOps.some(
+        o => (targetId && o.id === targetId) || (payload.code && o.code === String(payload.code).trim())
+      );
+
+      const saved = await upsertMasterOperationInDb(payload, explicitId);
+      const updatedOps = await listMasterOperationsFromDb();
+      operationsStore = [...updatedOps];
+
+      return res.status(existedBefore ? 200 : 201).json({
+        success: true,
+        message: existedBefore
+          ? 'مشخصات عملیات استاندارد در پایگاه داده PostgreSQL به‌روزرسانی شد.'
+          : 'عملیات استاندارد جدید در پایگاه داده PostgreSQL ثبت شد.',
+        data: saved,
+      });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : undefined,
+        error: err?.message || 'خطا در ثبت عملیات استاندارد در پایگاه داده PostgreSQL',
+      });
+    }
+  }
+
+  const targetId = explicitId || payload.id;
+  const existingIndex = operationsStore.findIndex(
+    o => (targetId && o.id === targetId) || (payload.code && o.code === payload.code)
+  );
   if (existingIndex >= 0) {
     operationsStore[existingIndex] = {
       ...operationsStore[existingIndex],
       ...payload,
-      cycleTimeSec: Number(payload.cycleTimeSec) || operationsStore[existingIndex].cycleTimeSec,
-      setupTimeMin: Number(payload.setupTimeMin) || operationsStore[existingIndex].setupTimeMin,
+      id: operationsStore[existingIndex].id,
+      cycleTimeSec:
+        payload.cycleTimeSec !== undefined
+          ? Number(payload.cycleTimeSec)
+          : operationsStore[existingIndex].cycleTimeSec,
+      setupTimeMin:
+        payload.setupTimeMin !== undefined
+          ? Number(payload.setupTimeMin)
+          : operationsStore[existingIndex].setupTimeMin,
     };
     await persistInventoryAppState();
-    return res.json({ success: true, message: 'مشخصات عملیات با موفقیت به‌روزرسانی شد.', data: operationsStore[existingIndex] });
+    return res.json({
+      success: true,
+      message: 'مشخصات عملیات با موفقیت به‌روزرسانی شد.',
+      data: operationsStore[existingIndex],
+    });
   } else {
     const newOperation: OperationDefinition = {
-      id: payload.id || `OP-${Date.now().toString().slice(-4)}`,
+      id: targetId || `OP-${Date.now().toString().slice(-4)}`,
       code: payload.code || `OP-${Date.now().toString().slice(-3)}`,
       name: payload.name,
       stationType: payload.stationType || 'پرس یا ایستگاه مونتاژ',
@@ -4335,22 +5023,71 @@ apiRouter.post('/operations', async (req: Request, res: Response) => {
     };
     operationsStore.push(newOperation);
     await persistInventoryAppState();
-    return res.status(201).json({ success: true, message: 'عملیات استاندارد جدید با موفقیت ثبت شد.', data: newOperation });
+    return res.status(201).json({
+      success: true,
+      message: 'عملیات استاندارد جدید با موفقیت ثبت شد.',
+      data: newOperation,
+    });
   }
-});
+};
 
-apiRouter.delete('/operations/:id', async (req: Request, res: Response) => {
+const handleDeleteMasterOperation = async (req: Request, res: Response, rawId?: string) => {
   if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER'], 'حذف عملیات استاندارد')) return;
-  const { id } = req.params;
+  const id = String(rawId || req.params.id || req.query.id || req.body?.id || req.body?.code || '').trim();
+  if (!id) {
+    return res.status(400).json({ success: false, error: 'شناسه یا کد عملیات جهت حذف الزامی است.' });
+  }
+
+  if (isEngineeringPostgresActive()) {
+    try {
+      const deleted = await deleteMasterOperationInDb(id);
+      operationsStore = operationsStore.filter(o => o.id !== deleted.deletedId && o.code !== deleted.code);
+      return res.json({
+        success: true,
+        message: 'عملیات استاندارد با موفقیت از پایگاه داده PostgreSQL حذف گردید.',
+        data: deleted,
+      });
+    } catch (err: any) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : undefined,
+        error: err?.message || 'خطا در حذف عملیات استاندارد از پایگاه داده PostgreSQL',
+      });
+    }
+  }
+
   const initialCount = operationsStore.length;
   operationsStore = operationsStore.filter(o => o.id !== id && o.code !== id);
   if (operationsStore.length < initialCount) {
     await persistInventoryAppState();
-    res.json({ success: true, message: 'عملیات استاندارد با موفقیت حذف گردید.' });
+    return res.json({ success: true, message: 'عملیات استاندارد با موفقیت حذف گردید.' });
   } else {
-    res.status(404).json({ success: false, error: 'عملیات مورد نظر یافت نشد.' });
+    return res.status(404).json({ success: false, error: 'عملیات مورد نظر یافت نشد.' });
   }
-});
+};
+
+apiRouter.get('/operations', handleListMasterOperations);
+apiRouter.post('/operations', (req: Request, res: Response) => handleUpsertMasterOperation(req, res));
+apiRouter.put('/operations/:id', (req: Request, res: Response) => handleUpsertMasterOperation(req, res, req.params.id));
+apiRouter.put('/operations', (req: Request, res: Response) =>
+  handleUpsertMasterOperation(req, res, String(req.body?.id || req.query.id || '').trim() || undefined)
+);
+apiRouter.delete('/operations/:id', (req: Request, res: Response) => handleDeleteMasterOperation(req, res, req.params.id));
+apiRouter.delete('/operations', (req: Request, res: Response) => handleDeleteMasterOperation(req, res));
+
+apiRouter.get('/master-data/operations', handleListMasterOperations);
+apiRouter.post('/master-data/operations', (req: Request, res: Response) => handleUpsertMasterOperation(req, res));
+apiRouter.put('/master-data/operations/:id', (req: Request, res: Response) =>
+  handleUpsertMasterOperation(req, res, req.params.id)
+);
+apiRouter.put('/master-data/operations', (req: Request, res: Response) =>
+  handleUpsertMasterOperation(req, res, String(req.body?.id || req.query.id || '').trim() || undefined)
+);
+apiRouter.delete('/master-data/operations/:id', (req: Request, res: Response) =>
+  handleDeleteMasterOperation(req, res, req.params.id)
+);
+apiRouter.delete('/master-data/operations', (req: Request, res: Response) => handleDeleteMasterOperation(req, res));
 
 /**
  * 12. Safe Sample Data Reset & Clean
@@ -6239,6 +6976,8 @@ apiRouter.post('/inventory/documents', async (req: Request, res: Response) => {
       STOCK_STATUS_TRANSFER: 'QM-TRF',
       ADJUSTMENT: 'ADJ',
       REVERSAL: 'REV',
+      RETURN: 'RET',
+      SCRAP: 'SCRP',
     };
     if (!Object.prototype.hasOwnProperty.call(prefixMap, String(payload.documentType))) {
       return res.status(400).json({
@@ -6323,6 +7062,21 @@ apiRouter.post('/inventory/documents', async (req: Request, res: Response) => {
         qualityStatus: l.qualityStatus || 'AVAILABLE',
         sourceQualityStatus: l.sourceQualityStatus,
         targetQualityStatus: l.targetQualityStatus,
+        purchaseRequisitionLineId: l.purchaseRequisitionLineId
+          ? String(l.purchaseRequisitionLineId).trim()
+          : undefined,
+        prNumber: l.prNumber ? String(l.prNumber).trim() : undefined,
+        prLineNumber:
+          l.prLineNumber !== undefined && l.prLineNumber !== null && l.prLineNumber !== ''
+            ? Number(l.prLineNumber)
+            : undefined,
+        allowPrOverReceipt: l.allowPrOverReceipt === true,
+        returnOfDocumentLineId: l.returnOfDocumentLineId
+          ? String(l.returnOfDocumentLineId).trim()
+          : undefined,
+        returnOfReceiptLinkId: l.returnOfReceiptLinkId
+          ? String(l.returnOfReceiptLinkId).trim()
+          : undefined,
         unitCost: l.unitCost ? Number(l.unitCost) : undefined,
         notes: l.notes,
       };
@@ -6339,6 +7093,8 @@ apiRouter.post('/inventory/documents', async (req: Request, res: Response) => {
         'SHIPMENT_CUSTOMER',
         'TRANSFER',
         'STOCK_STATUS_TRANSFER',
+        'RETURN',
+        'SCRAP',
       ].includes(payload.documentType)
     ) {
       const invalidLine = lines.find(l => !Number.isFinite(l.quantity) || l.quantity <= 0);
@@ -6394,6 +7150,7 @@ apiRouter.post('/inventory/documents', async (req: Request, res: Response) => {
       contractNumber: payload.contractNumber,
       referenceType: payload.referenceType,
       referenceNumber: payload.referenceNumber,
+      allowPrOverReceipt: payload.allowPrOverReceipt === true,
       adjustmentReason: payload.adjustmentReason,
       auditNote: payload.auditNote,
       lines,
@@ -17963,17 +18720,245 @@ apiRouter.post('/mrp/mos/:id/reserve', async (req: Request, res: Response) => {
   }
 });
 
-// 20.6 MRP Purchase Requisitions (PR) CRUD & Server Persistence
-apiRouter.get('/mrp/purchase-requisitions', (_req: Request, res: Response) => {
-  res.json({
-    success: true,
-    count: mrpPurchaseRequisitionsStore.length,
-    data: mrpPurchaseRequisitionsStore,
+// 20.6 MRP Purchase Requisitions (PR) — PostgreSQL Relational Endpoints + Offline Fallback
+function extractPrActorContext(req: Request): PrActorContext {
+  const roleHeader = req.header('x-kpims-role') || req.body?.userRole || req.body?.user?.role || null;
+  const userIdHeader = req.header('x-kpims-user-id') || req.body?.user?.uid || req.body?.requestedByUserId || null;
+  const userNameHeader =
+    req.header('x-kpims-user-name') ||
+    req.body?.user?.displayName ||
+    req.body?.requestedByName ||
+    req.body?.requestedBy ||
+    null;
+  return {
+    role: roleHeader ? String(roleHeader).trim().toUpperCase() : null,
+    userId: userIdHeader ? String(userIdHeader).trim() : null,
+    userName: userNameHeader ? String(userNameHeader).trim() : null,
+    ipAddress: req.ip || null,
+    userAgent: req.header('user-agent') || null,
+  };
+}
+
+function sendPrServiceError(res: Response, error: unknown, fallbackMessage: string) {
+  if (error instanceof PurchaseRequisitionError) {
+    return res.status(error.statusCode).json({
+      ok: false,
+      success: false,
+      errorCode: error.code,
+      error: error.message,
+      ...(error.details ? { details: error.details } : {}),
+    });
+  }
+  return res.status(500).json({
+    ok: false,
+    success: false,
+    errorCode: 'PR_INTERNAL_ERROR',
+    error: error instanceof Error ? error.message : fallbackMessage,
   });
+}
+
+apiRouter.get('/mrp/purchase-requisitions', async (req: Request, res: Response) => {
+  try {
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const statusRaw = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : undefined;
+      const partIdRaw = typeof req.query.partId === 'string' ? req.query.partId.trim() : undefined;
+      const mrpRunRefRaw = typeof req.query.mrpRunRef === 'string' ? req.query.mrpRunRef.trim() : undefined;
+      const limitRaw = typeof req.query.limit === 'string' && req.query.limit.trim() ? Number(req.query.limit) : undefined;
+      const offsetRaw = typeof req.query.offset === 'string' && req.query.offset.trim() ? Number(req.query.offset) : undefined;
+
+      const rows = await listPurchaseRequisitions(
+        {
+          status: statusRaw as PurchaseRequisitionStatus | undefined,
+          partId: partIdRaw,
+          mrpRunRef: mrpRunRefRaw,
+          limit: limitRaw,
+          offset: offsetRaw,
+        },
+        actor
+      );
+      return res.json({
+        ok: true,
+        success: true,
+        count: rows.length,
+        data: rows,
+      });
+    }
+
+    return res.json({
+      ok: true,
+      success: true,
+      count: mrpPurchaseRequisitionsStore.length,
+      data: mrpPurchaseRequisitionsStore,
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, 'خطا در دریافت فهرست درخواست‌های خرید (PR)');
+  }
+});
+
+apiRouter.get('/mrp/purchase-requisitions/:id', async (req: Request, res: Response) => {
+  try {
+    const key = decodeURIComponent(req.params.id);
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const pr = await getPurchaseRequisitionByIdOrNumber(key, actor);
+      if (!pr) {
+        return res.status(404).json({
+          ok: false,
+          success: false,
+          errorCode: 'PR_NOT_FOUND',
+          error: `درخواست خرید «${key}» یافت نشد.`,
+        });
+      }
+      return res.json({
+        ok: true,
+        success: true,
+        data: pr,
+      });
+    }
+
+    const found = mrpPurchaseRequisitionsStore.find(p => p.id === key || p.prNumber === key);
+    if (!found) {
+      return res.status(404).json({
+        ok: false,
+        success: false,
+        errorCode: 'PR_NOT_FOUND',
+        error: 'درخواست خرید یافت نشد.',
+      });
+    }
+    return res.json({ ok: true, success: true, data: found });
+  } catch (error) {
+    return sendPrServiceError(res, error, 'خطا در مشاهده جزئیات درخواست خرید (PR)');
+  }
+});
+
+apiRouter.get('/mrp/purchase-requisitions/:id/receipts', async (req: Request, res: Response) => {
+  try {
+    const key = decodeURIComponent(req.params.id);
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const pr = await getPurchaseRequisitionByIdOrNumber(key, actor);
+      if (!pr) {
+        return res.status(404).json({
+          ok: false,
+          success: false,
+          errorCode: 'PR_NOT_FOUND',
+          error: `درخواست خرید «${key}» یافت نشد.`,
+        });
+      }
+      return res.json({
+        ok: true,
+        success: true,
+        data: {
+          requisitionId: pr.id,
+          prNumber: pr.prNumber,
+          status: pr.status,
+          version: pr.version,
+          lines: pr.lines.map(l => ({
+            lineId: l.id,
+            lineNumber: l.lineNumber,
+            partId: l.partId,
+            partCode: l.partCode,
+            partName: l.partName,
+            unitCode: l.unitCode,
+            requestedQty: l.requestedQty,
+            receivedQty: l.receivedQty,
+            activeReceivedQty: l.activeReceivedQty,
+            acceptedQty: l.acceptedQty,
+            quarantinedQty: l.quarantinedQty,
+            rejectedQty: l.rejectedQty,
+            scrapQty: l.scrapQty,
+            reversedOrReturnedQty: l.reversedOrReturnedQty,
+            remainingSupplyNeedQty: l.remainingSupplyNeedQty,
+            effectiveQualityStatus: l.effectiveQualityStatus,
+            receiptLinks: l.receiptLinks || [],
+          })),
+        },
+      });
+    }
+
+    const found = mrpPurchaseRequisitionsStore.find(p => p.id === key || p.prNumber === key);
+    if (!found) {
+      return res.status(404).json({ ok: false, success: false, errorCode: 'PR_NOT_FOUND', error: 'درخواست خرید یافت نشد.' });
+    }
+    return res.json({ ok: true, success: true, data: { requisitionId: found.id, prNumber: found.prNumber, status: found.status, lines: [] } });
+  } catch (error) {
+    return sendPrServiceError(res, error, 'خطا در دریافت وضعیت رسیدهای درخواست خرید');
+  }
 });
 
 apiRouter.post('/mrp/purchase-requisitions', async (req: Request, res: Response) => {
   try {
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const idempotencyKey =
+        String(req.header('idempotency-key') || req.body?.idempotencyKey || '').trim() || undefined;
+      const body = { ...(req.body || {}) };
+      if (idempotencyKey && !body.idempotencyKey) {
+        body.idempotencyKey = idempotencyKey;
+      }
+
+      // If caller submitted flat legacy shape { materialCode, quantity, unit }, resolve Part+Unit strictly in DB
+      if (!Array.isArray(body.lines) && body.materialCode && body.quantity !== undefined) {
+        const prisma = getPrismaClient();
+        const code = String(body.materialCode).trim();
+        const part = await prisma.part.findFirst({
+          where: { OR: [{ partNumber: code }, { id: code }], active: true },
+          include: { unit: true },
+        });
+        if (!part) {
+          return res.status(404).json({
+            ok: false,
+            success: false,
+            errorCode: 'PR_PART_NOT_FOUND',
+            error: `قطعه یا ماده اولیه «${code}» در اطلاعات پایه یافت نشد.`,
+          });
+        }
+        const unitCodeInput = body.unit ? String(body.unit).trim() : part.unit?.code;
+        const unitRow = unitCodeInput
+          ? await prisma.unitOfMeasure.findFirst({
+              where: { OR: [{ code: unitCodeInput }, { id: unitCodeInput }], active: true },
+            })
+          : part.unit;
+        if (!unitRow) {
+          return res.status(400).json({
+            ok: false,
+            success: false,
+            errorCode: 'PR_UNIT_NOT_FOUND',
+            error: `واحد سنجش معتبر برای قطعه «${code}» یافت نشد.`,
+          });
+        }
+        body.lines = [
+          {
+            partId: part.id,
+            unitId: unitRow.id,
+            requestedQty: String(body.quantity),
+            requiredDate: body.requiredDate || new Date().toISOString(),
+            supplySource: body.supplySource || 'MARKET_PURCHASE',
+            materialContractId: body.materialContractId || null,
+            notes: body.notes || null,
+          },
+        ];
+        delete body.materialCode;
+        delete body.materialName;
+        delete body.materialGrade;
+        delete body.quantity;
+        delete body.unit;
+        delete body.requestedBy;
+      }
+
+      const result = await createPurchaseRequisition(body, actor);
+      return res.status(result.idempotentReplay ? 200 : 201).json({
+        ok: true,
+        success: true,
+        idempotentReplay: result.idempotentReplay,
+        message: result.idempotentReplay
+          ? `درخواست تکراری برای درخواست خرید «${result.requisition.prNumber}» به صورت ایمن بازپخش شد.`
+          : `درخواست خرید «${result.requisition.prNumber}» با موفقیت در PostgreSQL ثبت شد.`,
+        data: result.requisition,
+      });
+    }
+
     const { prNumber, materialCode, materialName, materialGrade, quantity, unit, notes, requestedBy } = req.body || {};
     const numQty = Number(quantity) || 0;
     if (!materialCode || !materialName || numQty <= 0) {
@@ -18032,25 +19017,141 @@ apiRouter.post('/mrp/purchase-requisitions', async (req: Request, res: Response)
     });
 
     await persistInventoryAppState();
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: `درخواست خرید ${record.prNumber} با موفقیت ثبت و ذخیره شد.`,
       data: record,
     });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error instanceof Error ? error.message : 'خطا در صدور درخواست خرید (PR)',
+    return sendPrServiceError(res, error, 'خطا در صدور درخواست خرید (PR)');
+  }
+});
+
+apiRouter.patch('/mrp/purchase-requisitions/:id', async (req: Request, res: Response) => {
+  try {
+    if (!isDatabaseUrlConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        errorCode: 'PR_DATABASE_UNAVAILABLE',
+        error: 'ویرایش درخواست خرید فقط در حالت پایگاه داده PostgreSQL پشتیبانی می‌شود.',
+      });
+    }
+    const actor = extractPrActorContext(req);
+    const key = decodeURIComponent(req.params.id);
+    const updatedPr = await updatePurchaseRequisition(key, req.body || {}, actor);
+    return res.json({
+      ok: true,
+      success: true,
+      message: `درخواست خرید «${updatedPr.prNumber}» با موفقیت به‌روزرسانی شد.`,
+      data: updatedPr,
     });
+  } catch (error) {
+    return sendPrServiceError(res, error, 'خطا در ویرایش درخواست خرید (PR)');
+  }
+});
+
+apiRouter.post('/mrp/purchase-requisitions/:id/approve', async (req: Request, res: Response) => {
+  try {
+    if (!isDatabaseUrlConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        errorCode: 'PR_DATABASE_UNAVAILABLE',
+        error: 'تأیید درخواست خرید فقط در حالت پایگاه داده PostgreSQL پشتیبانی می‌شود.',
+      });
+    }
+    const actor = extractPrActorContext(req);
+    const key = decodeURIComponent(req.params.id);
+    const updatedPr = await approvePurchaseRequisition(key, req.body || {}, actor);
+    return res.json({
+      ok: true,
+      success: true,
+      message: `درخواست خرید «${updatedPr.prNumber}» با موفقیت تأیید شد.`,
+      data: updatedPr,
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, 'خطا در تأیید درخواست خرید (PR)');
+  }
+});
+
+apiRouter.post('/mrp/purchase-requisitions/:id/order', async (req: Request, res: Response) => {
+  try {
+    if (!isDatabaseUrlConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        errorCode: 'PR_DATABASE_UNAVAILABLE',
+        error: 'سفارش‌گذاری درخواست خرید فقط در حالت پایگاه داده PostgreSQL پشتیبانی می‌شود.',
+      });
+    }
+    const actor = extractPrActorContext(req);
+    const key = decodeURIComponent(req.params.id);
+    const updatedPr = await markPurchaseRequisitionOrdered(key, req.body || {}, actor);
+    return res.json({
+      ok: true,
+      success: true,
+      message: `درخواست خرید «${updatedPr.prNumber}» به وضعیت سفارش‌گذاری‌شده تغییر یافت.`,
+      data: updatedPr,
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, 'خطا در ثبت سفارش درخواست خرید (PR)');
+  }
+});
+
+apiRouter.post('/mrp/purchase-requisitions/:id/cancel', async (req: Request, res: Response) => {
+  try {
+    const key = decodeURIComponent(req.params.id);
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const updatedPr = await cancelPurchaseRequisition(key, req.body || {}, actor);
+      return res.json({
+        ok: true,
+        success: true,
+        message: `درخواست خرید «${updatedPr.prNumber}» با موفقیت ابطال شد.`,
+        data: updatedPr,
+      });
+    }
+    return res.status(503).json({
+      ok: false,
+      success: false,
+      errorCode: 'PR_DATABASE_UNAVAILABLE',
+      error: 'لطفاً در حالت آفلاین از مسیر /reverse استفاده کنید.',
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, 'خطا در ابطال درخواست خرید (PR)');
   }
 });
 
 apiRouter.post('/mrp/purchase-requisitions/:prNumber/reverse', async (req: Request, res: Response) => {
   try {
+    const key = decodeURIComponent(req.params.prNumber);
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const updatedPr = await cancelPurchaseRequisition(
+        key,
+        {
+          reason: String(
+            req.body?.cancellationReason || req.body?.reason || 'ابطال درخواست خرید از طریق کارتابل MRP'
+          ).trim(),
+          expectedVersion: req.body?.expectedVersion,
+          ...(req.body?.forceCancelOrdered !== undefined
+            ? { forceCancelOrdered: Boolean(req.body.forceCancelOrdered) }
+            : {}),
+        },
+        actor
+      );
+      return res.json({
+        ok: true,
+        success: true,
+        message: `درخواست خرید «${updatedPr.prNumber}» با ثبت تاریخچه ممیزی ابطال شد.`,
+        data: updatedPr,
+      });
+    }
+
     if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER'], 'ابطال درخواست خرید MRP')) {
       return;
     }
-    const key = decodeURIComponent(req.params.prNumber);
     const reason = String(req.body?.reason || 'ابطال درخواست خرید از طریق کارتابل MRP').trim();
     const record = mrpPurchaseRequisitionsStore.find(
       p => p.prNumber === key || p.id === key || p.materialCode === key
@@ -18073,20 +19174,63 @@ apiRouter.post('/mrp/purchase-requisitions/:prNumber/reverse', async (req: Reque
       timestamp: new Date().toISOString(),
     });
     await persistInventoryAppState();
-    res.json({ success: true, message: `درخواست خرید ${record.prNumber} با ثبت تاریخچه ممیزی ابطال شد.`, data: record });
+    return res.json({ success: true, message: `درخواست خرید ${record.prNumber} با ثبت تاریخچه ممیزی ابطال شد.`, data: record });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error instanceof Error ? error.message : 'خطا در ابطال درخواست خرید',
+    return sendPrServiceError(res, error, 'خطا در ابطال درخواست خرید');
+  }
+});
+
+apiRouter.post('/mrp/purchase-requisitions/:id/receipts/:linkId/return', async (req: Request, res: Response) => {
+  try {
+    if (!isDatabaseUrlConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        errorCode: 'PR_DATABASE_UNAVAILABLE',
+        error: 'ثبت برگشت از رسید درخواست خرید فقط در حالت پایگاه داده PostgreSQL پشتیبانی می‌شود.',
+      });
+    }
+    const actor = extractPrActorContext(req);
+    const idOrPrNumber = decodeURIComponent(req.params.id);
+    const receiptLinkId = decodeURIComponent(req.params.linkId);
+    const idempotencyKey =
+      String(req.header('idempotency-key') || req.body?.idempotencyKey || '').trim() || undefined;
+    const body = { ...(req.body || {}) };
+    if (idempotencyKey && !body.idempotencyKey) {
+      body.idempotencyKey = idempotencyKey;
+    }
+
+    const result = await returnPurchaseRequisitionReceipt(idOrPrNumber, receiptLinkId, body, actor);
+    return res.status(result.idempotentReplay ? 200 : 201).json({
+      ok: true,
+      success: true,
+      idempotentReplay: result.idempotentReplay,
+      returnDocumentId: result.returnDocumentId ?? null,
+      returnDocumentNumber: result.returnDocumentNumber ?? null,
+      message: result.idempotentReplay
+        ? `درخواست تکراری برگشت از رسید درخواست خرید «${result.requisition.prNumber}» به صورت ایمن بازپخش شد.`
+        : `سند برگشت خرید «${result.returnDocumentNumber || ''}» برای درخواست خرید «${result.requisition.prNumber}» با موفقیت ثبت شد.`,
+      data: result.requisition,
     });
+  } catch (error) {
+    return sendPrServiceError(res, error, 'خطا در ثبت برگشت از رسید درخواست خرید');
   }
 });
 
 apiRouter.delete('/mrp/purchase-requisitions/:prNumber', async (_req: Request, res: Response) => {
-  return res.status(405).json({
-    success: false,
-    error: 'حذف مستقیم درخواست خرید مجاز نیست؛ از ابطال غیرتخریبی (Reversal) استفاده کنید.',
-  });
+  try {
+    if (isDatabaseUrlConfigured()) {
+      deletePurchaseRequisition(decodeURIComponent(_req.params.prNumber));
+    }
+    return res.status(405).json({
+      ok: false,
+      success: false,
+      errorCode: 'PR_PHYSICAL_DELETE_FORBIDDEN',
+      error: 'حذف مستقیم درخواست خرید مجاز نیست؛ از ابطال غیرتخریبی (CANCEL/Reversal) استفاده کنید.',
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, 'حذف مستقیم درخواست خرید مجاز نیست.');
+  }
 });
 
 // =========================================================================
