@@ -25,6 +25,8 @@
     "test:db:seed-master": "tsx scripts/run-test-db.ts seed-master",
     "test:db:verify-migrations": "tsx scripts/verify-prisma-migrations.ts --check-test-db",
     "test:db:integration": "tsx scripts/run-test-db.ts test",
+    "test:fiori-error-boundary": "tsx scripts/test-fiori-error-boundary.ts",
+    "playwright:install:chromium": "playwright install chromium",
     "test": "tsx scripts/test-inventory.ts && tsx scripts/test-wip-reconciliation.ts && tsx scripts/test-production-planning.ts && tsx scripts/test-management-reports.ts"
   },
   "prisma": {
@@ -58,6 +60,7 @@
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
+    "playwright": "^1.65.1",
     "prisma": "^6.4.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",

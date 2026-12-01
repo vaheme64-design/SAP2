@@ -2,18 +2,52 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import esbuild from 'esbuild';
+import fs from 'node:fs';
+import { chromium, type BrowserType } from 'playwright';
 import { FioriErrorBoundary, FioriErrorBoundaryScope } from '../src/components/fiori/ui/FioriErrorBoundary';
+
+/**
+ * Browser installation requirement:
+ *   npx playwright install chromium
+ *
+ * When running in container environments with pre-provisioned Playwright binaries
+ * (e.g., /ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell) or
+ * an explicit PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH override, resolve the binary cleanly.
+ */
+function resolveChromiumExecutablePath(browserType: BrowserType): string | undefined {
+  const envPath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath;
+  }
+
+  try {
+    const defaultPath = browserType.executablePath();
+    if (defaultPath && fs.existsSync(defaultPath)) {
+      return undefined; // Let Playwright use its default installed browser
+    }
+  } catch {
+    // Fall through to container binary probe
+  }
+
+  const preinstalledCandidates = [
+    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ];
+  for (const candidate of preinstalledCandidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return undefined;
+}
 
 async function runRealDomReconciliationTest(): Promise<void> {
   // Use esbuild (already in project dependencies) to bundle a self-contained React 19 DOM test harness
   // and execute it inside a real headless Chromium browser DOM via Playwright.
-  let chromium: any;
-  try {
-    const pw: any = await import('/usr/local/share/bun-global/node_modules/playwright/index.js');
-    chromium = pw.chromium || pw.default?.chromium;
-  } catch {
-    throw new Error('Playwright Chromium runtime unavailable for real React DOM reconciliation test.');
-  }
+  const executablePath = resolveChromiumExecutablePath(chromium);
 
   const entrySource = `
     import React, { useState } from 'react';
@@ -70,7 +104,10 @@ async function runRealDomReconciliationTest(): Promise<void> {
   });
 
   const bundleCode = buildResult.outputFiles[0].text;
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+  });
   try {
     const page = await browser.newPage();
     await page.setContent('<!DOCTYPE html><html><body><div id="root"></div></body></html>');
