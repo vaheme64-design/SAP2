@@ -59,6 +59,7 @@ import {
   isValidPostgresUrlSyntax,
   getDefaultDeviceLabel,
   resolveCandidateDbUrl,
+  enrichPoolerParameters,
   syncPartToEmbeddedSapPpStore,
   reconcileEmbeddedSapPpItems,
 } from './db/prisma';
@@ -3404,6 +3405,7 @@ const handleUpsertRouting = async (req: Request, res: Response, explicitId?: str
       } else {
         routingsStore.unshift(persisted);
       }
+      await persistInventoryAppState().catch(() => {});
 
       return res.status(existedBefore ? 200 : 201).json({
         success: true,
@@ -3482,6 +3484,7 @@ const handleDeleteRouting = async (req: Request, res: Response, rawId?: string) 
     try {
       const deleted = await deleteRoutingInDb(id);
       routingsStore = routingsStore.filter(r => r.id !== deleted.deletedId);
+      await persistInventoryAppState().catch(() => {});
       return res.json({
         success: true,
         message: 'مسیر تولید از پایگاه داده PostgreSQL حذف گردید.',
@@ -3583,6 +3586,7 @@ const handleUpsertBom = async (req: Request, res: Response, explicitId?: string)
       const saved = await upsertBomInDb(req.body || {}, explicitId, partsStore);
       const allDbBoms = await listBomsFromDb();
       setAllBoms(allDbBoms);
+      await persistInventoryAppState().catch(() => {});
 
       return res.status(existedBefore ? 200 : 201).json({
         success: true,
@@ -3641,6 +3645,7 @@ const handleDeleteBom = async (req: Request, res: Response, rawId?: string) => {
       const deleted = await deleteBomInDb(id);
       const allDbBoms = await listBomsFromDb();
       setAllBoms(allDbBoms);
+      await persistInventoryAppState().catch(() => {});
       return res.json({
         success: true,
         message: 'درخت محصول (BOM) با موفقیت از پایگاه داده PostgreSQL حذف گردید.',
@@ -4977,6 +4982,7 @@ const handleUpsertMasterOperation = async (req: Request, res: Response, explicit
       const saved = await upsertMasterOperationInDb(payload, explicitId);
       const updatedOps = await listMasterOperationsFromDb();
       operationsStore = [...updatedOps];
+      await persistInventoryAppState().catch(() => {});
 
       return res.status(existedBefore ? 200 : 201).json({
         success: true,
@@ -5052,6 +5058,7 @@ const handleDeleteMasterOperation = async (req: Request, res: Response, rawId?: 
     try {
       const deleted = await deleteMasterOperationInDb(id);
       operationsStore = operationsStore.filter(o => o.id !== deleted.deletedId && o.code !== deleted.code);
+      await persistInventoryAppState().catch(() => {});
       return res.json({
         success: true,
         message: 'عملیات استاندارد با موفقیت از پایگاه داده PostgreSQL حذف گردید.',
@@ -5356,7 +5363,159 @@ apiRouter.post('/db/test', async (req: Request, res: Response) => {
   }
 });
 
-async function evaluateCloudSyncStatus(force = false): Promise<CloudSyncCheckResult> {
+/**
+ * Refreshes process-local in-memory stores from the active PostgreSQL relational tables
+ * so Cloud Push and local Git-sync checks always capture authoritative persisted data
+ * (contracts, BOMs, routings, operations, physical coils, inventory documents, customer orders, MOs).
+ */
+async function refreshInMemoryStoresFromActivePostgres(): Promise<void> {
+  if (!isDatabaseUrlConfigured()) return;
+  const prisma = getPrismaClient();
+
+  await Promise.allSettled([
+    (async () => {
+      try {
+        const dbOps = await listMasterOperationsFromDb();
+        if (dbOps.length > 0) {
+          operationsStore.splice(0, operationsStore.length, ...dbOps);
+        }
+      } catch {
+        // optional if table not yet migrated
+      }
+    })(),
+    (async () => {
+      try {
+        const dbRoutings = await listRoutingsFromDb();
+        if (dbRoutings.length > 0) {
+          routingsStore.splice(0, routingsStore.length, ...dbRoutings);
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbBoms = await listBomsFromDb();
+        if (dbBoms.length > 0) {
+          setAllBoms(dbBoms);
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const { contracts } = await queryContractsAndSapcoAccountFromDb(prisma);
+        if (contracts.length > 0) {
+          contractsStore.splice(0, contractsStore.length, ...contracts);
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const rows = await prisma.physicalCoil.findMany({
+          include: {
+            part: { select: { id: true, partNumber: true, name: true } },
+            material: { select: { grade: true } },
+            warehouse: { select: { id: true, code: true, name: true } },
+            warehouseLocation: { select: { code: true } },
+            contractAllocations: {
+              include: { contract: { select: { id: true, contractNumber: true } } },
+              orderBy: { createdAt: 'asc' },
+            },
+          },
+          orderBy: { receiptDate: 'asc' },
+        });
+        if (rows.length > 0) {
+          const mapped = rows.map((row: any) => {
+            const appPart = partsStore.find(part => part.code === row.part?.partNumber);
+            return {
+              id: row.id,
+              coilId: row.coilId,
+              coilPackNumber: row.coilPackNumber,
+              partId: appPart?.id || row.partId || '',
+              partCode: row.part?.partNumber || '',
+              partName: row.part?.name || '',
+              materialGrade: row.material?.grade || '',
+              heatNumber: row.heatNumber || '',
+              thicknessMm: Number(row.thicknessMm),
+              widthMm: Number(row.widthMm),
+              originalWeightKg: Number(row.originalWeightKg),
+              remainingWeightKg: Number(row.remainingWeightKg),
+              warehouseId: row.warehouse?.code || row.warehouseId,
+              warehouseName: row.warehouse?.name || '',
+              warehouseLocationCode: row.warehouseLocation?.code || '',
+              ownership: row.ownership,
+              qualityStatus: row.qualityStatus,
+              physicalStatus: row.physicalStatus,
+              supplierName: row.supplierName || '',
+              receiptDate: row.receiptDate instanceof Date ? row.receiptDate.toISOString() : String(row.receiptDate),
+              allocations: (row.contractAllocations || []).map((allocation: any) => ({
+                contractId: allocation.contractId,
+                contractNumber: allocation.contract?.contractNumber || allocation.contractId,
+                coilId: row.id,
+                allocatedWeightKg: Number(allocation.allocatedWeightKg),
+                ownership: allocation.ownership,
+                notes: allocation.notes || undefined,
+              })),
+            } as PhysicalCoil;
+          });
+          physicalCoilsStore.splice(0, physicalCoilsStore.length, ...mapped);
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const docs = await queryInventoryDocumentsFromDb(prisma, mapDbDocumentToInventoryDocument);
+        if (docs.length > 0) {
+          inventoryDocsStore.splice(0, inventoryDocsStore.length, ...docs);
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const rows = await prisma.customerOrder.findMany({
+          include: { customer: true, orderLines: { include: { part: true }, orderBy: { lineNumber: 'asc' } } },
+          orderBy: [{ orderDate: 'desc' }, { createdAt: 'desc' }],
+        });
+        if (rows.length > 0) {
+          customerOrdersStore.splice(0, customerOrdersStore.length, ...rows.map(mapRelationalCustomerOrder));
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        await syncWipReadCacheFromPostgres();
+      } catch {
+        // optional
+      }
+    })(),
+  ]);
+}
+
+async function evaluateCloudSyncStatus(
+  force = false,
+  opts?: { skipPgRefresh?: boolean },
+): Promise<CloudSyncCheckResult> {
+  if (force && !opts?.skipPgRefresh && isDatabaseUrlConfigured() && !skipDbPartsMergeAfterPull) {
+    try {
+      const activeDbStatus = await checkDatabaseConnection(false);
+      // Only refresh from active PG during check when active DB is Local PG (never pull Cloud state into local hash during check)
+      if (activeDbStatus.dualLinks?.resolvedTarget !== 'CLOUD') {
+        await refreshInMemoryStoresFromActivePostgres();
+      }
+    } catch {
+      // keep existing memory state if probe fails
+    }
+  }
   const cfg = readDualDbStoredConfig();
   const localInfo = computeLocalSyncSnapshotInfo();
   const localRevision = recordLocalStateFingerprint(localInfo.hash);
@@ -5990,6 +6149,9 @@ apiRouter.post('/db/sync/push', async (req: Request, res: Response) => {
         ? req.body.deviceLabel.trim().slice(0, 48)
         : cfg.deviceLabel || getDefaultDeviceLabel();
 
+    // Refresh in-memory stores from active PostgreSQL relational tables first so Push uploads authoritative data
+    await refreshInMemoryStoresFromActivePostgres();
+
     // Ensure all cross-module references reflect the latest part catalog before snapshotting & pushing
     const healedBeforePush = reconcileAllPartReferencesFromCatalog();
     if (healedBeforePush.totalUpdated > 0) {
@@ -6036,7 +6198,7 @@ apiRouter.post('/db/sync/push', async (req: Request, res: Response) => {
         );
       } else {
         const tempCloudPrisma = new PrismaClient({
-          datasources: { db: { url: cfg.cloudDbUrl } },
+          datasources: { db: { url: enrichPoolerParameters(cfg.cloudDbUrl) } },
         });
         try {
           cloudRelationalSync = await syncSnapshotBundleToRelationalPostgres(
@@ -6070,7 +6232,7 @@ apiRouter.post('/db/sync/push', async (req: Request, res: Response) => {
     recordCloudSyncCompleted(writeRes.manifest, localInfo.hash, summary);
     setCloudManifestCache(cfg.cloudDbUrl, writeRes.manifest, writeRes.latencyMs);
 
-    const checkResult = await evaluateCloudSyncStatus(false);
+    const checkResult = await evaluateCloudSyncStatus(false, { skipPgRefresh: true });
     res.json({
       success: true,
       message: summary,
@@ -6194,12 +6356,13 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
     };
 
     // Synchronize pulled snapshot entities (contracts, BOMs, routings, operations, machines, dies, etc.)
-    // into the active PostgreSQL relational tables so all PostgreSQL-backed endpoints immediately serve the pulled data!
+    // into the active Local PostgreSQL relational tables so all PostgreSQL-backed endpoints immediately serve the pulled data.
+    // When activeIsCloud is true, we already pulled from Cloud DB so we avoid redundantly writing back to Cloud DB.
     let activeRelationalSync: RelationalSyncSummary | null = null;
     let activeRelationalWarning: string | undefined;
-    if (isDatabaseUrlConfigured()) {
+    if (!activeIsCloud && isDatabaseUrlConfigured()) {
       try {
-        await syncPartsToPostgres(partsStore);
+        await syncPartsToPostgres(partsStore, undefined, { deactivateMissing: true });
         activeRelationalSync = await syncSnapshotBundleToRelationalPostgres(
           getPrismaClient(),
           pulled.invPayload || postPullInfo.inventoryPayload,
@@ -6219,6 +6382,7 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
     let localPgWarning: string | undefined;
     let localRelationalSynced = 0;
     let localDeactivatedCount = 0;
+    let localRelationalSync: RelationalSyncSummary | null = null;
     if (isValidPostgresUrlSyntax(cfg.localDbUrl)) {
       try {
         const localWriteRes = await writeFullSnapshotBundleToPgUrl(
@@ -6234,16 +6398,22 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
         if (localWriteRes.relationalSyncWarning) {
           localPgWarning = localWriteRes.relationalSyncWarning;
         }
-        if (activeIsCloud) {
+        // Run relational sync against Local PostgreSQL whenever active DB is Cloud or active relational sync didn't run
+        // (e.g. HYBRID_DISK fallback mode), so Local PostgreSQL relational tables always match the pulled data.
+        if (activeIsCloud || !activeRelationalSync) {
           const tempLocalPrisma = new PrismaClient({
-            datasources: { db: { url: cfg.localDbUrl } },
+            datasources: { db: { url: enrichPoolerParameters(cfg.localDbUrl) } },
           });
           try {
-            await syncSnapshotBundleToRelationalPostgres(
+            localRelationalSync = await syncSnapshotBundleToRelationalPostgres(
               tempLocalPrisma,
               pulled.invPayload || postPullInfo.inventoryPayload,
               pulled.wipPayload || postPullInfo.wipPayload,
             );
+            if (localRelationalSync.warnings.length > 0) {
+              const relWarn = localRelationalSync.warnings.slice(0, 3).join(' | ');
+              localPgWarning = [localPgWarning, relWarn].filter(Boolean).join(' | ');
+            }
           } finally {
             await tempLocalPrisma.$disconnect().catch(() => {});
           }
@@ -6253,18 +6423,24 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
       }
     }
 
-    // Protect freshly-pulled snapshot from being overwritten by un-updated local or legacy cloud relational "parts" rows
-    skipDbPartsMergeAfterPull = !activeRelationalSync && (!localPgUpdated || Boolean(localPgWarning));
+    const effectiveRelationalSync = activeRelationalSync || localRelationalSync;
+    const hasRelationalSyncSucceeded = Boolean(
+      (activeRelationalSync && !activeRelationalWarning) ||
+      (localPgUpdated && !localPgWarning),
+    );
+    // Protect freshly-pulled snapshot from being overwritten by un-updated local relational "parts" rows if sync had warnings
+    skipDbPartsMergeAfterPull = !activeIsCloud && !hasRelationalSyncSucceeded;
 
     const deactivatedNote = localDeactivatedCount > 0 ? `، ${localDeactivatedCount} قطعه حذف‌شده پاکسازی شد` : '';
-    const relSyncNote = activeRelationalSync
-      ? ` + به‌روزرسانی جداول رابطه‌ای (${activeRelationalSync.contractsSynced} قرارداد، ${activeRelationalSync.bomsSynced} BOM، ${activeRelationalSync.routingsSynced} مسیر، ${activeRelationalSync.operationsSynced} عملیات)`
+    const relSyncNote = effectiveRelationalSync
+      ? ` + به‌روزرسانی جداول رابطه‌ای (${effectiveRelationalSync.contractsSynced} قرارداد، ${effectiveRelationalSync.bomsSynced} BOM، ${effectiveRelationalSync.routingsSynced} مسیر، ${effectiveRelationalSync.operationsSynced} عملیات)`
       : '';
+    const combinedPullWarning = [activeRelationalWarning, localPgWarning].filter(Boolean).join(' | ') || undefined;
     const summary = `به‌روزرسانی محلی (Pull #${resolvedManifest.revision}) از «${resolvedManifest.deviceLabel}» با موفقیت انجام شد (${postPullInfo.counts.parts} قطعه، ${postPullInfo.counts.manufacturingOrders} دستور تولید${relSyncNote}${localPgUpdated ? ` + ذخیره در PostgreSQL محلی${deactivatedNote}` : ''}).`;
     recordCloudSyncCompleted(resolvedManifest, postPullInfo.hash, summary);
     setCloudManifestCache(cfg.cloudDbUrl, resolvedManifest, pullLatencyMs);
 
-    const checkResult = await evaluateCloudSyncStatus(false);
+    const checkResult = await evaluateCloudSyncStatus(false, { skipPgRefresh: true });
     res.json({
       success: true,
       message: summary,
@@ -6272,8 +6448,8 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
       localPgUpdated,
       localRelationalSynced,
       localDeactivatedCount,
-      localPgWarning: [activeRelationalWarning, localPgWarning].filter(Boolean).join(' | ') || undefined,
-      relationalSync: activeRelationalSync,
+      localPgWarning: combinedPullWarning,
+      relationalSync: effectiveRelationalSync,
       counts: postPullInfo.counts,
       checkResult,
       status: await checkDatabaseConnection(false),

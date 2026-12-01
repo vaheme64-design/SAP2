@@ -486,7 +486,7 @@ function AppContent() {
       await loadAllData();
       window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'CLOUD_PULL' } }));
       const warnText = json.localPgWarning ? ` (هشدار دیتابیس محلی: ${json.localPgWarning})` : '';
-      setCloudSyncToast({ ok: true, text: `${json.message}${warnText}` });
+      setCloudSyncToast({ ok: !json.localPgWarning, text: `${json.message}${warnText}` });
     } catch (err) {
       setCloudSyncToast({
         ok: false,

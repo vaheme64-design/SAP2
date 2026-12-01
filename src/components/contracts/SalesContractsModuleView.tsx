@@ -188,6 +188,14 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
     fetchAllData();
   }, [fetchAllData]);
 
+  useEffect(() => {
+    const onMasterDataUpdated = () => {
+      void fetchAllData();
+    };
+    window.addEventListener('kpims-master-data-updated', onMasterDataUpdated);
+    return () => window.removeEventListener('kpims-master-data-updated', onMasterDataUpdated);
+  }, [fetchAllData]);
+
   const activeDrawerOrder = useMemo(
     () => customerOrders.find(o => o.id === editingOrderId) || null,
     [customerOrders, editingOrderId]

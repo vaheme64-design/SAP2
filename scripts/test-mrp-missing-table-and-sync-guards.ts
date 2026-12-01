@@ -150,16 +150,70 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
     return true;
   };
 
+  const ALLOWED_FIELDS: Record<string, Set<string>> = {
+    units: new Set(['id', 'code', 'name', 'symbol', 'isBase', 'active', 'createdAt']),
+    materials: new Set([
+      'id', 'code', 'name', 'grade', 'standard', 'densityKgM3',
+      'tensileStrengthMpa', 'yieldStrengthMpa', 'elongationPercent', 'active', 'createdAt', 'updatedAt',
+    ]),
+    warehouses: new Set(['id', 'code', 'name', 'type', 'address', 'managerName', 'active', 'createdAt', 'updatedAt']),
+    warehouseLocations: new Set([
+      'id', 'warehouseId', 'code', 'aisle', 'rack', 'shelf', 'bin', 'maxCapacityKg', 'active', 'createdAt',
+    ]),
+    customers: new Set([
+      'id', 'code', 'name', 'commercialCode', 'nationalId', 'economicCode',
+      'phone', 'contactPerson', 'address', 'active', 'createdAt', 'updatedAt',
+    ]),
+    shifts: new Set([
+      'id', 'code', 'name', 'startTime', 'endTime', 'breakDurationMin', 'productiveHours', 'active', 'createdAt',
+    ]),
+    machines: new Set([
+      'id', 'code', 'name', 'machineType', 'tonnageCapacity', 'bolsterLengthMm', 'bolsterWidthMm',
+      'strokeLengthMm', 'maxStrokesPerMinute', 'shutHeightMm', 'hallLocation', 'status', 'active',
+      'createdAt', 'updatedAt',
+    ]),
+    dies: new Set([
+      'id', 'code', 'name', 'partId', 'dieType', 'tonnageRequired', 'shutHeightMm',
+      'upperWeightKg', 'lowerWeightKg', 'totalWeightKg', 'totalStrokeTarget', 'currentStrokes',
+      'lastMaintenanceStrokes', 'strokesBetweenSharpening', 'status', 'storageLocation', 'active',
+      'createdAt', 'updatedAt',
+    ]),
+    contracts: new Set([
+      'id', 'contractNumber', 'supplierCustomerId', 'title', 'materialId', 'thicknessMm',
+      'totalAllocatedWeightKg', 'receivedWeightKg', 'startDate', 'endDate', 'status', 'notes',
+      'createdAt', 'updatedAt',
+    ]),
+    commercialLines: new Set([
+      'id', 'contractId', 'lineType', 'partId', 'partCode', 'partName', 'contractQty',
+      'contractWeightKg', 'deliveredOrReceivedQty', 'deliveredOrReceivedKg', 'remainingQty',
+      'remainingKg', 'unit', 'notes', 'createdAt',
+    ]),
+  };
+
+  db.warehouseLocations = [];
+
+  const assertSchemaFields = (key: string, data: Record<string, any>) => {
+    const allowed = ALLOWED_FIELDS[key];
+    if (!allowed) return;
+    for (const field of Object.keys(data)) {
+      if (!allowed.has(field)) {
+        throw new Error(`Invalid prisma.${key} invocation: Unknown argument \`${field}\`.`);
+      }
+    }
+  };
+
   const makeModel = (key: string) => ({
     findMany: async (args?: any) => db[key].filter(r => matches(r, args?.where)),
     findFirst: async (args?: any) => db[key].find(r => matches(r, args?.where)) || null,
     findUnique: async (args?: any) => db[key].find(r => matches(r, args?.where)) || null,
     create: async (args: any) => {
+      assertSchemaFields(key, args.data || {});
       const row = { id: args.data.id || `${key}-${db[key].length + 1}`, ...args.data };
       db[key].push(row);
       return row;
     },
     update: async (args: any) => {
+      assertSchemaFields(key, args.data || {});
       const idx = db[key].findIndex(r => matches(r, args.where));
       if (idx >= 0) {
         db[key][idx] = { ...db[key][idx], ...args.data };
@@ -178,6 +232,7 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
     unitOfMeasure: makeModel('units'),
     material: makeModel('materials'),
     warehouse: makeModel('warehouses'),
+    warehouseLocation: makeModel('warehouseLocations'),
     customer: makeModel('customers'),
     shift: makeModel('shifts'),
     part: makeModel('parts'),
@@ -230,9 +285,28 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
   const snapshot = {
     units: [{ id: 'U-KG', symbol: 'KG', title: 'کیلوگرم', isBaseUnit: false }],
     materialGrades: [{ code: 'ST14', name: 'ST14' }],
-    warehouses: [{ id: 'WH-RAW', code: 'WH-RAW', name: 'انبار ورق' }],
+    warehouses: [
+      {
+        id: 'WH-RAW',
+        code: 'WH-RAW',
+        name: 'انبار مرکزی رول و ورق مواد اولیه',
+        type: 'RAW_MATERIALS',
+        location: 'سالن ۱',
+        managerName: 'مسئول انبار مواد اولیه',
+        locations: ['LOC-RAW-A1', 'LOC-RAW-B1'],
+      },
+    ],
     customers: [{ id: 'CUST-SAPCO', code: 'CUST-SAPCO', name: 'ساپکو' }],
-    shifts: [{ id: 'SH-1', code: 'SHIFT-A', name: 'شیفت صبح', startTime: '07:00', endTime: '15:00' }],
+    shifts: [
+      {
+        id: 'SH-1',
+        code: 'SHIFT-A',
+        name: 'شیفت صبح',
+        startTime: '07:00',
+        endTime: '15:00',
+        effectiveMinutes: 450,
+      },
+    ],
     operations: [{ id: 'OP-10', code: 'OP-10', name: 'برش رول', category: 'SHEARING', cycleTimeSec: 10, setupTimeMin: 30 }],
     machines: [{ id: 'MCH-80T', code: 'PRS-80T-401', name: 'پرس 80تن', tonnage: 80 }],
     dies: [
@@ -292,28 +366,117 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
         title: 'تولید قطعه کمربند YG',
         supplierName: 'شرکت ساپکو',
         materialGrade: 'S235JR',
+        thicknessMm: 1.5,
         allocatedWeightKg: 30000,
         totalReceivedKg: 0,
         status: 'ACTIVE',
+        commercialLines: [
+          {
+            id: 'CL-215205-1',
+            lineType: 'FINISHED_PRODUCT_DELIVERY',
+            partId: 'P-611402',
+            partCode: '611402',
+            contractQty: 1000,
+            contractWeightKg: 1200,
+            deliveredOrReceivedQty: 100,
+            deliveredOrReceivedKg: 120,
+            remainingQty: 900,
+            remainingKg: 1080,
+            unit: 'PCS',
+          },
+        ],
       },
     ],
   };
 
   const result = await syncSnapshotBundleToRelationalPostgres(mockPrisma, snapshot, {});
 
+  assert.equal(result.warehousesSynced, 1, 'Warehouse WH-RAW must sync without invalid `location` column');
+  assert.equal(result.shiftsSynced, 1, 'Shift SHIFT-A must sync without invalid `effectiveMinutes` column');
   assert.equal(result.contractsSynced, 1, 'Real contract 215205 must be synced');
   assert.equal(result.bomsSynced, 1, 'Real BOM 611402 must be synced');
   assert.equal(result.routingsSynced, 1, 'Real Routing 611402 must be synced');
   assert.equal(result.diesSynced, 1, 'Real Die 611402 must be synced');
   assert.equal(result.machinesSynced, 1, 'Real Machine PRS-80T-401 must be synced');
   assert.equal(result.operationsSynced, 1, 'Real Operation OP-10 must be synced');
+  assert.equal(db.warehouses.length, 1);
+  assert.equal(db.warehouses[0].address, 'سالن ۱');
+  assert.equal(db.warehouseLocations.length, 2, 'Warehouse locations must also be synced');
+  assert.equal(db.shifts.length, 1);
+  assert.equal(Number(db.shifts[0].productiveHours), 7.5, 'effectiveMinutes=450 must map to productiveHours=7.5');
   assert.equal(db.contracts.length, 1);
   assert.equal(db.contracts[0].contractNumber, '215205');
+  assert.equal(db.commercialLines.length, 1);
   assert.equal(db.boms.length, 1);
   assert.equal(db.partRoutes.length, 1);
   assert.equal(db.dies.length, 1);
   assert.ok(result.skippedOrphans.length >= 3, 'Legacy ECU orphans should be skipped cleanly without failing');
   assert.equal(result.warnings.length, 0, `Unexpected warnings: ${result.warnings.join('; ')}`);
+
+  // Pass 2: Simulate receiving updated data on Pull (verify existing rows are UPDATED, not silently skipped)
+  const updatedSnapshot = {
+    ...snapshot,
+    warehouses: [
+      {
+        id: 'WH-RAW',
+        code: 'WH-RAW',
+        name: 'انبار مرکزی ورق (به‌روزرسانی‌شده)',
+        type: 'RAW_MATERIALS',
+        address: 'سالن ۲',
+        managerName: 'مدیر جدید',
+        locations: ['LOC-RAW-A1', 'LOC-RAW-B1', 'LOC-RAW-C1'],
+      },
+    ],
+    shifts: [
+      {
+        id: 'SH-1',
+        code: 'SHIFT-A',
+        name: 'شیفت صبح جدید',
+        startTime: '06:30',
+        endTime: '15:00',
+        breakDurationMin: 45,
+        productiveHours: 7.75,
+      },
+    ],
+    machines: [{ id: 'MCH-80T', code: 'PRS-80T-401', name: 'پرس 80تن اصلاح‌شده', tonnage: 100 }],
+    dies: [
+      { id: 'DIE-REAL', code: 'DIE-611402-675', name: 'پانچ YG جدید', partId: 'P-611402', partCode: '611402', currentStrokes: 12500 },
+    ],
+    contracts: [
+      {
+        ...snapshot.contracts[0],
+        title: 'تولید قطعه کمربند YG (الحاقیه ۲)',
+        thicknessMm: 2.0,
+        allocatedWeightKg: 45000,
+        totalReceivedKg: 12000,
+        commercialLines: [
+          {
+            ...snapshot.contracts[0].commercialLines[0],
+            contractQty: 1500,
+            deliveredOrReceivedQty: 400,
+            remainingQty: 1100,
+          },
+        ],
+      },
+    ],
+  };
+
+  const result2 = await syncSnapshotBundleToRelationalPostgres(mockPrisma, updatedSnapshot, {});
+  assert.equal(result2.warnings.length, 0, `Unexpected warnings on update pass: ${result2.warnings.join('; ')}`);
+  assert.equal(db.warehouses[0].name, 'انبار مرکزی ورق (به‌روزرسانی‌شده)');
+  assert.equal(db.warehouses[0].address, 'سالن ۲');
+  assert.equal(db.warehouseLocations.length, 3, 'New warehouse location must be added on Pull update');
+  assert.equal(db.shifts[0].name, 'شیفت صبح جدید');
+  assert.equal(db.shifts[0].breakDurationMin, 45);
+  assert.equal(Number(db.shifts[0].productiveHours), 7.75);
+  assert.equal(db.machines[0].name, 'پرس 80تن اصلاح‌شده');
+  assert.equal(Number(db.machines[0].tonnageCapacity), 100);
+  assert.equal(db.dies[0].currentStrokes, 12500);
+  assert.equal(db.contracts[0].title, 'تولید قطعه کمربند YG (الحاقیه ۲)');
+  assert.equal(Number(db.contracts[0].thicknessMm), 2);
+  assert.equal(Number(db.contracts[0].totalAllocatedWeightKg), 45000);
+  assert.equal(Number(db.commercialLines[0].contractQty), 1500);
+  assert.equal(Number(db.commercialLines[0].remainingQty), 1100);
 
   console.log('PASS: testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData');
 }

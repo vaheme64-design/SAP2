@@ -337,6 +337,14 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
     loadInventoryData(false);
   }, [loadInventoryData]);
 
+  useEffect(() => {
+    const onMasterDataUpdated = () => {
+      void loadInventoryData(true);
+    };
+    window.addEventListener('kpims-master-data-updated', onMasterDataUpdated);
+    return () => window.removeEventListener('kpims-master-data-updated', onMasterDataUpdated);
+  }, [loadInventoryData]);
+
   const handleOptimisticQmApplied = useCallback(
     (payload: { balances?: DetailedStockBalance[]; metrics?: InventoryDashboardMetrics; message?: string }) => {
       if (Array.isArray(payload.balances)) {

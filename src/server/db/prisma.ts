@@ -786,12 +786,15 @@ const readDatabaseUrlFromDotEnv = (): string => {
   return '';
 };
 
-const enrichPoolerParameters = (rawUrl: string): string => {
+export const enrichPoolerParameters = (rawUrl: string): string => {
   if (!rawUrl) return rawUrl;
   try {
     const parsed = new URL(rawUrl);
     const host = parsed.hostname.toLowerCase();
     if (host.includes('pooler.supabase.com')) {
+      if (parsed.port === '6543' && !parsed.searchParams.has('pgbouncer')) {
+        parsed.searchParams.set('pgbouncer', 'true');
+      }
       if (!parsed.searchParams.has('connection_limit')) {
         parsed.searchParams.set('connection_limit', '3');
       }

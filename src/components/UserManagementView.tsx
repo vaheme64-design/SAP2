@@ -432,16 +432,19 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const executeGitAction = async (mode: 'CHECK' | 'PUSH' | 'PULL') => {
     setDbFeedback(null);
     if (mode === 'CHECK' && onCheckCloudUpdates) {
+      setLocalCheckOverride(null);
       await onCheckCloudUpdates(true);
       await fetchDbStatus(false);
       return;
     }
     if (mode === 'PUSH' && onCloudPush) {
+      setLocalCheckOverride(null);
       await onCloudPush(deviceLabel.trim() || undefined);
       await fetchDbStatus(false);
       return;
     }
     if (mode === 'PULL' && onCloudPull) {
+      setLocalCheckOverride(null);
       await onCloudPull();
       await fetchDbStatus(false);
       return;
@@ -472,7 +475,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         if (!res.ok || !json.success) throw new Error(json.error || 'خطا در به‌روزرسانی از دیتابیس آنلاین');
         if (json.checkResult) setLocalCheckOverride(json.checkResult);
         const warnText = json.localPgWarning ? ` (هشدار دیتابیس محلی: ${json.localPgWarning})` : '';
-        setDbFeedback({ ok: true, text: `${json.message}${warnText}` });
+        setDbFeedback({ ok: !json.localPgWarning, text: `${json.message}${warnText}` });
         await onRefreshData?.();
         window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'CLOUD_PULL' } }));
         await fetchDbStatus(false);

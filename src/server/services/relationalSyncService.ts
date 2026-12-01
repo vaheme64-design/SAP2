@@ -186,16 +186,24 @@ export async function syncSnapshotBundleToRelationalPostgres(
     if (!code) continue;
     try {
       const existing = await prisma.unitOfMeasure.findFirst({ where: { code } });
+      const unitData = {
+        name: String(u.title || u.name || code),
+        symbol: code.toLowerCase(),
+        isBase: Boolean(u.isBaseUnit ?? u.isBase),
+        active: u.active !== undefined ? Boolean(u.active) : true,
+      };
       if (!existing) {
         await prisma.unitOfMeasure.create({
           data: {
             id: u.id ? String(u.id) : `UNIT-${code}`,
             code,
-            name: String(u.title || u.name || code),
-            symbol: code.toLowerCase(),
-            isBase: Boolean(u.isBaseUnit),
-            active: true,
+            ...unitData,
           },
+        });
+      } else {
+        await prisma.unitOfMeasure.update({
+          where: { id: existing.id },
+          data: unitData,
         });
       }
       summary.unitsSynced += 1;
@@ -235,55 +243,140 @@ export async function syncSnapshotBundleToRelationalPostgres(
   for (const [gradeUpper, m] of gradesToEnsure.entries()) {
     const grade = String(m.code || m.grade || gradeUpper).trim();
     const code = gradeUpper.startsWith('MAT-') ? gradeUpper : `MAT-${gradeUpper}`;
-    if (materialByGradeUpper.has(gradeUpper) || materialByGradeUpper.has(code)) {
-      summary.materialsSynced += 1;
-      continue;
-    }
+    const existingMat = materialByGradeUpper.get(gradeUpper) || materialByGradeUpper.get(code);
     try {
-      const created = await prisma.material.create({
-        data: {
-          code,
-          name: String(m.name || `ورق فولادی گرید ${grade}`),
-          grade,
-          standard: m.standard ? String(m.standard) : null,
-          densityKgM3: toDec(m.densityKgM3 ?? 7850, '7850'),
-          yieldStrengthMpa:
-            m.yieldStrengthMpa !== undefined && m.yieldStrengthMpa !== null
-              ? toDec(m.yieldStrengthMpa)
-              : null,
-          tensileStrengthMpa:
-            m.tensileStrengthMpa !== undefined && m.tensileStrengthMpa !== null
-              ? toDec(m.tensileStrengthMpa)
-              : null,
-          active: true,
-        },
-      });
-      materialByGradeUpper.set(gradeUpper, created);
-      materialByGradeUpper.set(code, created);
+      if (!existingMat) {
+        const created = await prisma.material.create({
+          data: {
+            code,
+            name: String(m.name || `ورق فولادی گرید ${grade}`),
+            grade,
+            standard: m.standard ? String(m.standard) : null,
+            densityKgM3: toDec(m.densityKgM3 ?? 7850, '7850'),
+            yieldStrengthMpa:
+              m.yieldStrengthMpa !== undefined && m.yieldStrengthMpa !== null
+                ? toDec(m.yieldStrengthMpa)
+                : null,
+            tensileStrengthMpa:
+              m.tensileStrengthMpa !== undefined && m.tensileStrengthMpa !== null
+                ? toDec(m.tensileStrengthMpa)
+                : null,
+            active: m.active !== undefined ? Boolean(m.active) : true,
+          },
+        });
+        materialByGradeUpper.set(gradeUpper, created);
+        materialByGradeUpper.set(code, created);
+      } else {
+        const updated = await prisma.material.update({
+          where: { id: existingMat.id },
+          data: {
+            name: m.name ? String(m.name) : existingMat.name,
+            standard: m.standard !== undefined ? (m.standard ? String(m.standard) : null) : existingMat.standard,
+            densityKgM3:
+              m.densityKgM3 !== undefined && m.densityKgM3 !== null
+                ? toDec(m.densityKgM3, '7850')
+                : existingMat.densityKgM3,
+            yieldStrengthMpa:
+              m.yieldStrengthMpa !== undefined
+                ? m.yieldStrengthMpa !== null
+                  ? toDec(m.yieldStrengthMpa)
+                  : null
+                : existingMat.yieldStrengthMpa,
+            tensileStrengthMpa:
+              m.tensileStrengthMpa !== undefined
+                ? m.tensileStrengthMpa !== null
+                  ? toDec(m.tensileStrengthMpa)
+                  : null
+                : existingMat.tensileStrengthMpa,
+            active: m.active !== undefined ? Boolean(m.active) : true,
+          },
+        });
+        materialByGradeUpper.set(gradeUpper, updated);
+        materialByGradeUpper.set(code, updated);
+      }
       summary.materialsSynced += 1;
     } catch (err) {
       summary.warnings.push(`Material ${grade}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  // 3. Warehouses
+  // 3. Warehouses & WarehouseLocations (matches Prisma Warehouse schema: address, managerName, active — no `location` column)
   const warehouses: any[] = Array.isArray(inventoryPayload.warehouses) ? inventoryPayload.warehouses : [];
   for (const w of warehouses) {
     const code = String(w.code || w.id || '').trim().toUpperCase();
     if (!code) continue;
     try {
       const existing = await prisma.warehouse.findFirst({ where: { code } });
+      const resolvedAddress =
+        w.address !== undefined
+          ? w.address
+            ? String(w.address)
+            : null
+          : w.location !== undefined
+            ? w.location
+              ? String(w.location)
+              : null
+            : existing?.address ?? null;
+      const resolvedManagerName =
+        w.managerName !== undefined
+          ? w.managerName
+            ? String(w.managerName)
+            : null
+          : existing?.managerName ?? null;
+      const whData = {
+        name: String(w.name || code),
+        type: inferWarehouseType(w.type, code),
+        address: resolvedAddress,
+        managerName: resolvedManagerName,
+        active: w.active !== undefined ? Boolean(w.active) : true,
+      };
+      let dbWarehouse = existing;
       if (!existing) {
-        await prisma.warehouse.create({
+        dbWarehouse = await prisma.warehouse.create({
           data: {
             id: w.id ? String(w.id) : undefined,
             code,
-            name: String(w.name || code),
-            type: inferWarehouseType(w.type, code),
-            location: w.location ? String(w.location) : null,
-            active: w.active !== undefined ? Boolean(w.active) : true,
+            ...whData,
           },
         });
+      } else {
+        dbWarehouse = await prisma.warehouse.update({
+          where: { id: existing.id },
+          data: whData,
+        });
+      }
+
+      // Sync child WarehouseLocation records when provided
+      const whLocModel = (prisma as any).warehouseLocation;
+      if (dbWarehouse && whLocModel && Array.isArray(w.locations) && w.locations.length > 0) {
+        for (const locEntry of w.locations) {
+          const locCode =
+            typeof locEntry === 'string'
+              ? locEntry.trim()
+              : String(locEntry?.code || '').trim();
+          if (!locCode) continue;
+          const existingLoc = await whLocModel.findFirst({
+            where: { warehouseId: dbWarehouse.id, code: locCode },
+          });
+          if (!existingLoc) {
+            await whLocModel.create({
+              data: {
+                warehouseId: dbWarehouse.id,
+                code: locCode,
+                aisle: typeof locEntry === 'object' && locEntry?.aisle ? String(locEntry.aisle) : null,
+                rack: typeof locEntry === 'object' && locEntry?.rack ? String(locEntry.rack) : null,
+                shelf: typeof locEntry === 'object' && locEntry?.shelf ? String(locEntry.shelf) : null,
+                bin: typeof locEntry === 'object' && locEntry?.bin ? String(locEntry.bin) : null,
+                active: true,
+              },
+            });
+          } else if (existingLoc.active === false) {
+            await whLocModel.update({
+              where: { id: existingLoc.id },
+              data: { active: true },
+            });
+          }
+        }
       }
       summary.warehousesSynced += 1;
     } catch (err) {
@@ -300,48 +393,105 @@ export async function syncSnapshotBundleToRelationalPostgres(
   for (const cu of customers) {
     const code = String(cu.code || cu.id || '').trim().toUpperCase();
     if (!code) continue;
-    if (customerByCodeUpper.has(code) || (cu.id && customerById.has(String(cu.id)))) {
-      summary.customersSynced += 1;
-      continue;
-    }
+    const existingCust = customerByCodeUpper.get(code) || (cu.id ? customerById.get(String(cu.id)) : undefined);
     try {
-      const created = await prisma.customer.create({
-        data: {
-          id: cu.id ? String(cu.id) : undefined,
-          code,
-          name: String(cu.name || code),
-          phone: cu.phone ? String(cu.phone) : null,
-          active: true,
-        },
-      });
-      customerByCodeUpper.set(code, created);
-      customerById.set(created.id, created);
+      if (!existingCust) {
+        const created = await prisma.customer.create({
+          data: {
+            id: cu.id ? String(cu.id) : undefined,
+            code,
+            name: String(cu.name || code),
+            commercialCode: cu.commercialCode ? String(cu.commercialCode) : null,
+            nationalId: cu.nationalId ? String(cu.nationalId) : null,
+            economicCode: cu.economicCode ? String(cu.economicCode) : null,
+            phone: cu.phone ? String(cu.phone) : null,
+            contactPerson: cu.contactPerson ? String(cu.contactPerson) : null,
+            address: cu.address ? String(cu.address) : null,
+            active: cu.active !== undefined ? Boolean(cu.active) : true,
+          },
+        });
+        customerByCodeUpper.set(code, created);
+        customerById.set(created.id, created);
+      } else {
+        const updated = await prisma.customer.update({
+          where: { id: existingCust.id },
+          data: {
+            name: String(cu.name || existingCust.name),
+            commercialCode:
+              cu.commercialCode !== undefined
+                ? cu.commercialCode
+                  ? String(cu.commercialCode)
+                  : null
+                : existingCust.commercialCode,
+            nationalId:
+              cu.nationalId !== undefined
+                ? cu.nationalId
+                  ? String(cu.nationalId)
+                  : null
+                : existingCust.nationalId,
+            economicCode:
+              cu.economicCode !== undefined
+                ? cu.economicCode
+                  ? String(cu.economicCode)
+                  : null
+                : existingCust.economicCode,
+            phone: cu.phone !== undefined ? (cu.phone ? String(cu.phone) : null) : existingCust.phone,
+            contactPerson:
+              cu.contactPerson !== undefined
+                ? cu.contactPerson
+                  ? String(cu.contactPerson)
+                  : null
+                : existingCust.contactPerson,
+            address: cu.address !== undefined ? (cu.address ? String(cu.address) : null) : existingCust.address,
+            active: cu.active !== undefined ? Boolean(cu.active) : true,
+          },
+        });
+        customerByCodeUpper.set(code, updated);
+        customerById.set(updated.id, updated);
+      }
       summary.customersSynced += 1;
     } catch (err) {
       summary.warnings.push(`Customer ${code}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  // 5. Shifts
+  // 5. Shifts (matches Prisma Shift schema: startTime, endTime, breakDurationMin, productiveHours, active — no `effectiveMinutes`)
   const shifts: any[] = Array.isArray(inventoryPayload.shifts) ? inventoryPayload.shifts : [];
   for (const s of shifts) {
     const code = String(s.code || s.id || '').trim().toUpperCase();
     if (!code) continue;
     try {
       const existing = await prisma.shift.findFirst({ where: { code } });
+      const breakDurationMin =
+        s.breakDurationMin !== undefined && Number.isFinite(Number(s.breakDurationMin))
+          ? Math.max(0, Math.round(Number(s.breakDurationMin)))
+          : existing?.breakDurationMin ?? 60;
+      const derivedProductiveHours =
+        s.productiveHours !== undefined && Number.isFinite(Number(s.productiveHours))
+          ? toDec(s.productiveHours, '7.5')
+          : s.effectiveMinutes !== undefined && Number.isFinite(Number(s.effectiveMinutes))
+            ? toDec(Number((Number(s.effectiveMinutes) / 60).toFixed(2)), '7.5')
+            : existing?.productiveHours ?? toDec(7.5, '7.5');
+      const shiftData = {
+        name: String(s.name || code),
+        startTime: String(s.startTime || existing?.startTime || '07:00'),
+        endTime: String(s.endTime || existing?.endTime || '15:00'),
+        breakDurationMin,
+        productiveHours: derivedProductiveHours,
+        active: s.active !== undefined ? Boolean(s.active) : true,
+      };
       if (!existing) {
         await prisma.shift.create({
           data: {
             id: s.id ? String(s.id) : undefined,
             code,
-            name: String(s.name || code),
-            startTime: String(s.startTime || '07:00'),
-            endTime: String(s.endTime || '15:00'),
-            effectiveMinutes: Number.isFinite(Number(s.effectiveMinutes))
-              ? Math.round(Number(s.effectiveMinutes))
-              : 450,
-            active: s.active !== undefined ? Boolean(s.active) : true,
+            ...shiftData,
           },
+        });
+      } else {
+        await prisma.shift.update({
+          where: { id: existing.id },
+          data: shiftData,
         });
       }
       summary.shiftsSynced += 1;
@@ -386,29 +536,40 @@ export async function syncSnapshotBundleToRelationalPostgres(
   for (const m of machines) {
     const code = String(m.code || m.id || '').trim().toUpperCase();
     if (!code) continue;
-    if (machineByCodeUpper.has(code) || (m.id && machineById.has(String(m.id)))) {
-      summary.machinesSynced += 1;
-      continue;
-    }
+    const existingMachine = machineByCodeUpper.get(code) || (m.id ? machineById.get(String(m.id)) : undefined);
     try {
       const tonnage =
         m.tonnage !== undefined && m.tonnage !== null && Number.isFinite(Number(m.tonnage))
           ? toDec(m.tonnage)
-          : null;
-      const created = await prisma.machine.create({
-        data: {
-          id: m.id ? String(m.id) : undefined,
-          code,
-          name: String(m.name || code),
-          machineType: mapMachineType(m),
-          tonnageCapacity: tonnage,
-          hallLocation: String(m.location || 'سالن پرس'),
-          status: mapMachineStatus(m.status),
-          active: true,
-        },
-      });
-      machineByCodeUpper.set(code, created);
-      machineById.set(created.id, created);
+          : m.tonnageCapacity !== undefined && m.tonnageCapacity !== null && Number.isFinite(Number(m.tonnageCapacity))
+            ? toDec(m.tonnageCapacity)
+            : existingMachine?.tonnageCapacity ?? null;
+      const machineData = {
+        name: String(m.name || existingMachine?.name || code),
+        machineType: mapMachineType(m),
+        tonnageCapacity: tonnage,
+        hallLocation: String(m.hallLocation || m.location || existingMachine?.hallLocation || 'سالن پرس'),
+        status: mapMachineStatus(m.status ?? existingMachine?.status),
+        active: m.active !== undefined ? Boolean(m.active) : true,
+      };
+      if (!existingMachine) {
+        const created = await prisma.machine.create({
+          data: {
+            id: m.id ? String(m.id) : undefined,
+            code,
+            ...machineData,
+          },
+        });
+        machineByCodeUpper.set(code, created);
+        machineById.set(created.id, created);
+      } else {
+        const updated = await prisma.machine.update({
+          where: { id: existingMachine.id },
+          data: machineData,
+        });
+        machineByCodeUpper.set(code, updated);
+        machineById.set(updated.id, updated);
+      }
       summary.machinesSynced += 1;
     } catch (err) {
       summary.warnings.push(`Machine ${code}: ${err instanceof Error ? err.message : String(err)}`);
@@ -424,37 +585,55 @@ export async function syncSnapshotBundleToRelationalPostgres(
   for (const d of dies) {
     const code = String(d.code || d.id || '').trim().toUpperCase();
     if (!code) continue;
-    if (dieByCodeUpper.has(code) || (d.id && dieById.has(String(d.id)))) {
-      summary.diesSynced += 1;
-      continue;
-    }
+    const existingDie = dieByCodeUpper.get(code) || (d.id ? dieById.get(String(d.id)) : undefined);
     const part = resolveExistingDbPart(d.partId, d.partCode);
-    if (!part) {
+    if (!existingDie && !part) {
       summary.skippedOrphans.push(`Die ${code} (missing part ${d.partCode || d.partId})`);
       continue;
     }
     try {
-      const created = await prisma.die.create({
-        data: {
-          id: d.id ? String(d.id) : undefined,
-          code,
-          name: String(d.name || code),
-          partId: part.id,
-          dieType: mapDieType(d),
-          tonnageRequired: toDec(d.requiredTonnage ?? d.tonnageRequired ?? 0),
-          totalStrokeTarget: Number.isFinite(Number(d.strokeLifeTarget))
-            ? Math.round(Number(d.strokeLifeTarget))
-            : 200000,
-          currentStrokes: Number.isFinite(Number(d.currentStrokes))
-            ? Math.round(Number(d.currentStrokes))
-            : 0,
-          status: mapDieStatus(d.status),
-          storageLocation: d.location ? String(d.location) : null,
-          active: true,
-        },
-      });
-      dieByCodeUpper.set(code, created);
-      dieById.set(created.id, created);
+      const dieData = {
+        name: String(d.name || existingDie?.name || code),
+        partId: part ? part.id : existingDie!.partId,
+        dieType: mapDieType(d),
+        tonnageRequired: toDec(d.requiredTonnage ?? d.tonnageRequired ?? existingDie?.tonnageRequired ?? 0),
+        totalStrokeTarget: Number.isFinite(Number(d.strokeLifeTarget ?? d.totalStrokeTarget))
+          ? Math.round(Number(d.strokeLifeTarget ?? d.totalStrokeTarget))
+          : existingDie?.totalStrokeTarget ?? 200000,
+        currentStrokes: Number.isFinite(Number(d.currentStrokes))
+          ? Math.round(Number(d.currentStrokes))
+          : existingDie?.currentStrokes ?? 0,
+        status: mapDieStatus(d.status ?? existingDie?.status),
+        storageLocation:
+          d.storageLocation !== undefined
+            ? d.storageLocation
+              ? String(d.storageLocation)
+              : null
+            : d.location !== undefined
+              ? d.location
+                ? String(d.location)
+                : null
+              : existingDie?.storageLocation ?? null,
+        active: d.active !== undefined ? Boolean(d.active) : true,
+      };
+      if (!existingDie) {
+        const created = await prisma.die.create({
+          data: {
+            id: d.id ? String(d.id) : undefined,
+            code,
+            ...dieData,
+          },
+        });
+        dieByCodeUpper.set(code, created);
+        dieById.set(created.id, created);
+      } else {
+        const updated = await prisma.die.update({
+          where: { id: existingDie.id },
+          data: dieData,
+        });
+        dieByCodeUpper.set(code, updated);
+        dieById.set(updated.id, updated);
+      }
       summary.diesSynced += 1;
     } catch (err) {
       summary.warnings.push(`Die ${code}: ${err instanceof Error ? err.message : String(err)}`);
@@ -579,6 +758,11 @@ export async function syncSnapshotBundleToRelationalPostgres(
         continue;
       }
 
+      const resolvedThickness =
+        c.thicknessMm !== undefined && c.thicknessMm !== null && Number.isFinite(Number(c.thicknessMm))
+          ? toDec(c.thicknessMm)
+          : dbContract?.thicknessMm ?? null;
+
       if (!dbContract) {
         dbContract = await prisma.materialContract.create({
           data: {
@@ -587,10 +771,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
             supplierCustomerId: cust.id,
             title: String(c.title || contractNumber),
             materialId: mat.id,
-            thicknessMm:
-              c.thicknessMm !== undefined && c.thicknessMm !== null && Number.isFinite(Number(c.thicknessMm))
-                ? toDec(c.thicknessMm)
-                : null,
+            thicknessMm: resolvedThickness,
             totalAllocatedWeightKg: toDec(c.allocatedWeightKg ?? c.totalAllocatedWeightKg ?? 0),
             receivedWeightKg: toDec(c.totalReceivedKg ?? c.receivedWeightKg ?? 0),
             startDate: parseDateSafe(c.startDate),
@@ -602,20 +783,26 @@ export async function syncSnapshotBundleToRelationalPostgres(
         contractByNumber.set(contractNumber, dbContract);
         contractById.set(dbContract.id, dbContract);
       } else {
-        await prisma.materialContract.update({
+        dbContract = await prisma.materialContract.update({
           where: { id: dbContract.id },
           data: {
+            supplierCustomerId: cust.id,
             title: String(c.title || dbContract.title),
             materialId: mat.id,
+            thicknessMm: resolvedThickness,
             totalAllocatedWeightKg: toDec(c.allocatedWeightKg ?? c.totalAllocatedWeightKg ?? dbContract.totalAllocatedWeightKg),
             receivedWeightKg: toDec(c.totalReceivedKg ?? c.receivedWeightKg ?? dbContract.receivedWeightKg),
+            startDate: c.startDate ? parseDateSafe(c.startDate, dbContract.startDate) : dbContract.startDate,
+            endDate: c.endDate ? parseDateSafe(c.endDate, dbContract.endDate) : dbContract.endDate,
             status: mapContractStatus(c.status),
             notes: c.notes !== undefined ? (c.notes ? String(c.notes) : null) : dbContract.notes,
           },
         });
+        contractByNumber.set(contractNumber, dbContract);
+        contractById.set(dbContract.id, dbContract);
       }
 
-      // Sync commercial lines if present
+      // Sync commercial lines if present (create or update so modified quantities/weights always propagate)
       const commercialLines: any[] = Array.isArray(c.commercialLines) ? c.commercialLines : [];
       for (let idx = 0; idx < commercialLines.length; idx++) {
         const cl = commercialLines[idx];
@@ -623,24 +810,32 @@ export async function syncSnapshotBundleToRelationalPostgres(
         if (!clPart) continue;
         const clId = String(cl.id || `${dbContract.id}-${clPart.partNumber}-${idx}`);
         const existingLine = await prisma.contractCommercialLine.findFirst({ where: { id: clId } });
+        const lineData = {
+          lineType: String(cl.lineType || 'CUSTOMER_SUPPLIED_MATERIAL'),
+          partId: clPart.id,
+          partCode: clPart.partNumber,
+          partName: String(cl.partName || clPart.name),
+          contractQty: toDec(cl.contractQty ?? 0),
+          contractWeightKg: toDec(cl.contractWeightKg ?? 0),
+          deliveredOrReceivedQty: toDec(cl.deliveredOrReceivedQty ?? 0),
+          deliveredOrReceivedKg: toDec(cl.deliveredOrReceivedKg ?? 0),
+          remainingQty: toDec(cl.remainingQty ?? 0),
+          remainingKg: toDec(cl.remainingKg ?? 0),
+          unit: String(cl.unit || 'KG'),
+          notes: cl.notes ? String(cl.notes) : null,
+        };
         if (!existingLine) {
           await prisma.contractCommercialLine.create({
             data: {
               id: clId,
               contractId: dbContract.id,
-              lineType: String(cl.lineType || 'CUSTOMER_SUPPLIED_MATERIAL'),
-              partId: clPart.id,
-              partCode: clPart.partNumber,
-              partName: String(cl.partName || clPart.name),
-              contractQty: toDec(cl.contractQty ?? 0),
-              contractWeightKg: toDec(cl.contractWeightKg ?? 0),
-              deliveredOrReceivedQty: toDec(cl.deliveredOrReceivedQty ?? 0),
-              deliveredOrReceivedKg: toDec(cl.deliveredOrReceivedKg ?? 0),
-              remainingQty: toDec(cl.remainingQty ?? 0),
-              remainingKg: toDec(cl.remainingKg ?? 0),
-              unit: String(cl.unit || 'KG'),
-              notes: cl.notes ? String(cl.notes) : null,
+              ...lineData,
             },
+          });
+        } else {
+          await prisma.contractCommercialLine.update({
+            where: { id: existingLine.id },
+            data: lineData,
           });
         }
       }
