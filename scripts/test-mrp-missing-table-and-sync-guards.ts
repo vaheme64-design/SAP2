@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { loadMrpRuntimeSnapshotFromDb } from '../src/server/relationalMrpReadModel';
 import { syncSnapshotBundleToRelationalPostgres } from '../src/server/services/relationalSyncService';
+import { resolveLocationByCodeOrId } from '../src/server/services/productionWipService';
 
 async function testMrpReadModelMissingPrTableGuard() {
   let prQueryCalled = false;
@@ -624,9 +625,85 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
   console.log('PASS: testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData');
 }
 
+async function testCanonicalWipLocationAutoProvisioning() {
+  const warehouses: any[] = [
+    { id: 'WH-1', code: 'WH-WIP-STAMP', name: 'انبار پای کار سالن پرس (WIP)', type: 'WIP', active: true },
+    { id: 'WH-2', code: 'WH-WIP-WELD', name: 'انبار پای کار جوشکاری و مونتاژ', type: 'WIP', active: true },
+  ];
+  const locations: any[] = [];
+
+  const mockTx: any = {
+    warehouse: {
+      findFirst: async (args?: any) =>
+        warehouses.find(w =>
+          Object.entries(args?.where || {}).every(([k, v]) => w[k] === v)
+        ) || null,
+      create: async (args: any) => {
+        const created = { id: `WH-${warehouses.length + 1}`, ...args.data };
+        warehouses.push(created);
+        return created;
+      },
+      update: async (args: any) => {
+        const idx = warehouses.findIndex(w => w.id === args.where.id);
+        warehouses[idx] = { ...warehouses[idx], ...args.data };
+        return warehouses[idx];
+      },
+    },
+    warehouseLocation: {
+      findFirst: async (args?: any) => {
+        const row = locations.find(l =>
+          Object.entries(args?.where || {}).every(([k, v]) => l[k] === v)
+        );
+        return row ? { ...row, warehouse: warehouses.find(w => w.id === row.warehouseId) } : null;
+      },
+      findMany: async (args?: any) =>
+        locations
+          .filter(l => Object.entries(args?.where || {}).every(([k, v]) => l[k] === v))
+          .map(l => ({ ...l, warehouse: warehouses.find(w => w.id === l.warehouseId) })),
+      create: async (args: any) => {
+        const created = { id: `LOC-${locations.length + 1}`, ...args.data };
+        locations.push(created);
+        return { ...created, warehouse: warehouses.find(w => w.id === created.warehouseId) };
+      },
+      update: async (args: any) => {
+        const idx = locations.findIndex(l => l.id === args.where.id);
+        locations[idx] = { ...locations[idx], ...args.data };
+        return { ...locations[idx], warehouse: warehouses.find(w => w.id === locations[idx].warehouseId) };
+      },
+    },
+  };
+
+  // 1. Missing canonical LOC-WIP-BEND must auto-provision under WH-WIP-STAMP
+  const bendLoc = await resolveLocationByCodeOrId(mockTx, 'LOC-WIP-BEND');
+  assert.equal(bendLoc.code, 'LOC-WIP-BEND');
+  assert.equal(bendLoc.warehouseId, 'WH-1');
+  assert.equal(locations.length, 1);
+
+  // 2. Second lookup reuses the same location without creating duplicates
+  const bendLocAgain = await resolveLocationByCodeOrId(mockTx, 'LOC-WIP-BEND');
+  assert.equal(bendLocAgain.id, bendLoc.id);
+  assert.equal(locations.length, 1);
+
+  // 3. Invalid non-canonical code MUST still be rejected
+  await assert.rejects(
+    () => resolveLocationByCodeOrId(mockTx, 'INVALID-UNKNOWN-CODE'),
+    /باید دقیقاً به یک لوکیشن فعال متصل شود/
+  );
+
+  // 4. Ambiguous duplicate active locations (>1) MUST still be rejected
+  locations.push({ id: 'LOC-DUP', warehouseId: 'WH-2', code: 'LOC-WIP-BEND', active: true });
+  await assert.rejects(
+    () => resolveLocationByCodeOrId(mockTx, 'LOC-WIP-BEND'),
+    /تعداد یافت‌شده: 2/
+  );
+
+  console.log('PASS: testCanonicalWipLocationAutoProvisioning');
+}
+
 (async () => {
   await testMrpReadModelMissingPrTableGuard();
   await testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData();
+  await testCanonicalWipLocationAutoProvisioning();
   console.log('ALL REGRESSION TESTS PASSED');
 })().catch(err => {
   console.error('TEST FAILED:', err);

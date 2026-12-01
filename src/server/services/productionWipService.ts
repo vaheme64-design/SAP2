@@ -426,6 +426,57 @@ export async function resolvePostingUser(tx: any, requestedUserId?: string) {
   return anyUser;
 }
 
+const CANONICAL_LOCATION_DEFAULTS: Array<{
+  prefix: string;
+  warehouseCode: string;
+  warehouseName: string;
+  warehouseType: 'RAW_MATERIALS' | 'WIP' | 'FINISHED_GOODS' | 'SCRAP';
+  aisle: string;
+}> = [
+  {
+    prefix: 'LOC-RAW-',
+    warehouseCode: 'WH-RAW',
+    warehouseName: 'انبار مرکزی رول و ورق مواد اولیه',
+    warehouseType: 'RAW_MATERIALS',
+    aisle: 'B',
+  },
+  {
+    prefix: 'LOC-WELD-',
+    warehouseCode: 'WH-WIP-WELD',
+    warehouseName: 'انبار پای کار جوشکاری و مونتاژ',
+    warehouseType: 'WIP',
+    aisle: 'W',
+  },
+  {
+    prefix: 'LOC-PAINT-',
+    warehouseCode: 'WH-WIP-WELD',
+    warehouseName: 'انبار پای کار جوشکاری و مونتاژ',
+    warehouseType: 'WIP',
+    aisle: 'W',
+  },
+  {
+    prefix: 'LOC-WIP-',
+    warehouseCode: 'WH-WIP-STAMP',
+    warehouseName: 'انبار پای کار سالن پرس (WIP)',
+    warehouseType: 'WIP',
+    aisle: 'P',
+  },
+  {
+    prefix: 'LOC-FIN-',
+    warehouseCode: 'WH-FINISHED',
+    warehouseName: 'انبار محصول نهایی',
+    warehouseType: 'FINISHED_GOODS',
+    aisle: 'F',
+  },
+  {
+    prefix: 'LOC-SCRAP-',
+    warehouseCode: 'WH-SCRAP',
+    warehouseName: 'انبار ضایعات و قراضه',
+    warehouseType: 'SCRAP',
+    aisle: 'S',
+  },
+];
+
 export async function resolveLocationByCodeOrId(tx: any, codeOrId: string) {
   if (!codeOrId || !codeOrId.trim()) {
     throw new WipServiceError('کد موقعیت انبار الزامی است.', 400);
@@ -441,13 +492,84 @@ export async function resolveLocationByCodeOrId(tx: any, codeOrId: string) {
     where: { code: key, active: true },
     include: { warehouse: true },
   });
-  if (rows.length !== 1) {
+  if (rows.length === 1) {
+    return rows[0];
+  }
+  if (rows.length > 1) {
     throw new WipServiceError(
       `موقعیت انبار با کد «${key}» باید دقیقاً به یک لوکیشن فعال متصل شود (تعداد یافت‌شده: ${rows.length}).`,
       400,
     );
   }
-  return rows[0];
+
+  // When a canonical shop-floor/WIP location (e.g. LOC-WIP-BEND, LOC-WIP-TRIM, LOC-WELD-IN)
+  // has not been seeded yet in this database, reactivate or deterministically provision it
+  // under its canonical warehouse inside the same transaction so MO release & shop-floor ops succeed.
+  const upperKey = key.toUpperCase();
+  const canonicalSpec = CANONICAL_LOCATION_DEFAULTS.find(spec => upperKey.startsWith(spec.prefix));
+  if (!canonicalSpec) {
+    throw new WipServiceError(
+      `موقعیت انبار با کد «${key}» باید دقیقاً به یک لوکیشن فعال متصل شود (تعداد یافت‌شده: 0).`,
+      400,
+    );
+  }
+
+  // 1. Check if an inactive row with this exact code already exists -> reactivate safely
+  const inactiveRows = await tx.warehouseLocation.findMany({
+    where: { code: key },
+    include: { warehouse: true },
+  });
+  if (inactiveRows.length === 1 && inactiveRows[0].warehouse?.active) {
+    return tx.warehouseLocation.update({
+      where: { id: inactiveRows[0].id },
+      data: { active: true },
+      include: { warehouse: true },
+    });
+  }
+
+  // 2. Resolve canonical active warehouse (by code -> by type -> create canonical warehouse)
+  let targetWarehouse = await tx.warehouse.findFirst({
+    where: { code: canonicalSpec.warehouseCode, active: true },
+  });
+  if (!targetWarehouse) {
+    targetWarehouse = await tx.warehouse.findFirst({
+      where: { type: canonicalSpec.warehouseType, active: true },
+      orderBy: { code: 'asc' },
+    });
+  }
+  if (!targetWarehouse) {
+    const existingInactiveWh = await tx.warehouse.findFirst({
+      where: { code: canonicalSpec.warehouseCode },
+    });
+    if (existingInactiveWh) {
+      targetWarehouse = await tx.warehouse.update({
+        where: { id: existingInactiveWh.id },
+        data: { active: true },
+      });
+    } else {
+      targetWarehouse = await tx.warehouse.create({
+        data: {
+          code: canonicalSpec.warehouseCode,
+          name: canonicalSpec.warehouseName,
+          type: canonicalSpec.warehouseType,
+          active: true,
+        },
+      });
+    }
+  }
+
+  const suffix = upperKey.slice(canonicalSpec.prefix.length) || 'GEN';
+  return tx.warehouseLocation.create({
+    data: {
+      warehouseId: targetWarehouse.id,
+      code: key,
+      aisle: canonicalSpec.aisle,
+      rack: suffix.slice(0, 16),
+      bin: suffix.slice(0, 8),
+      active: true,
+    },
+    include: { warehouse: true },
+  });
 }
 
 export async function resolveOutputDestination(tx: any, mo: any, part: any) {
