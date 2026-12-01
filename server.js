@@ -36,6 +36,10 @@ function resolveSapMovementType(docType, options) {
       return "321";
     case "ADJUSTMENT":
       return (options?.totalQuantity ?? 0) < 0 ? "702" : "701";
+    case "RETURN":
+      return "102";
+    case "SCRAP":
+      return "702";
     case "REVERSAL":
       if (options?.reversalOfDocType) {
         const orig = resolveSapMovementType(options.reversalOfDocType);
@@ -2525,6 +2529,7 @@ var init_prisma = __esm({
       }
     };
     isDatabaseUrlConfigured = () => {
+      if (global.__kpimsTestPrismaClientOverride) return true;
       if (global.__kpimsDbReachable !== true) return false;
       return isDatabaseUrlSyntaxValid();
     };
@@ -2579,6 +2584,11 @@ var init_prisma = __esm({
           get(_target, prop) {
             if (prop === "then" || prop === "catch" || prop === "finally") {
               return void 0;
+            }
+            if (global.__kpimsTestPrismaClientOverride) {
+              const testClient = global.__kpimsTestPrismaClientOverride;
+              const val = testClient[prop];
+              return typeof val === "function" ? val.bind(testClient) : val;
             }
             if (global.__kpimsDbReachable === true) {
               const client = getOrCreateRealPrismaClient();
@@ -2811,6 +2821,1103 @@ var init_bomDemandCalculator = __esm({
   }
 });
 
+// src/server/services/prReceiptReconciliation.ts
+function parseDecimalToMicro(value) {
+  if (value === null || value === void 0) {
+    throw new PurchaseRequisitionError("PR_VALIDATION_ERROR", 400, "\u0645\u0642\u062F\u0627\u0631 \u0639\u062F\u062F\u06CC \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u06CC\u0627 \u062E\u0627\u0644\u06CC \u0627\u0633\u062A.");
+  }
+  const raw = typeof value === "object" && value !== null && "toString" in value ? String(value.toString()).trim() : String(value).trim();
+  if (!raw) {
+    throw new PurchaseRequisitionError("PR_VALIDATION_ERROR", 400, "\u0645\u0642\u062F\u0627\u0631 \u0639\u062F\u062F\u06CC \u0646\u0628\u0627\u06CC\u062F \u062E\u0627\u0644\u06CC \u0628\u0627\u0634\u062F.");
+  }
+  const match = raw.match(/^([+-])?(\d+)(?:\.(\d+))?$/);
+  if (!match) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      "\u0641\u0631\u0645\u062A \u0639\u062F\u062F \u0627\u0639\u0634\u0627\u0631\u06CC \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A (\u062D\u062F\u0627\u06A9\u062B\u0631 \u06F6 \u0631\u0642\u0645 \u0627\u0639\u0634\u0627\u0631 \u0645\u062C\u0627\u0632 \u0627\u0633\u062A)."
+    );
+  }
+  const sign = match[1] === "-" ? -1n : 1n;
+  const intPartStr = match[2];
+  const fracPartRaw = match[3] || "";
+  const fracTrimmed = fracPartRaw.replace(/0+$/, "");
+  if (fracTrimmed.length > MICRO_DECIMALS) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      "\u062F\u0642\u062A \u0627\u0639\u0634\u0627\u0631\u06CC \u0645\u0642\u062F\u0627\u0631 \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06F6 \u0631\u0642\u0645 \u0627\u0639\u0634\u0627\u0631 (DECIMAL(18,6)) \u0628\u0627\u0634\u062F."
+    );
+  }
+  const fracPadded = fracTrimmed.padEnd(MICRO_DECIMALS, "0");
+  const total = sign * (BigInt(intPartStr) * MICRO_SCALE + BigInt(fracPadded));
+  if (total > MAX_DECIMAL_18_6_MICRO || total < -MAX_DECIMAL_18_6_MICRO) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      "\u0645\u0642\u062F\u0627\u0631 \u062E\u0627\u0631\u062C \u0627\u0632 \u0645\u062D\u062F\u0648\u062F\u0647 \u0645\u062C\u0627\u0632 DECIMAL(18,6) \u0627\u0633\u062A."
+    );
+  }
+  return total;
+}
+function numberToMicroSafe(value) {
+  if (value === null || value === void 0 || value === "") return 0n;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new PurchaseRequisitionError("PR_VALIDATION_ERROR", 400, "\u0645\u0642\u062F\u0627\u0631 \u0639\u062F\u062F\u06CC \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.");
+    }
+    const fixed = value.toFixed(MICRO_DECIMALS);
+    return parseDecimalToMicro(fixed);
+  }
+  const str = typeof value === "object" && value !== null && "toString" in value ? String(value.toString()).trim() : String(value).trim();
+  if (/^[+-]?\d+(\.\d{1,6})?$/.test(str)) {
+    return parseDecimalToMicro(str);
+  }
+  const num5 = Number(str);
+  if (!Number.isFinite(num5)) {
+    throw new PurchaseRequisitionError("PR_VALIDATION_ERROR", 400, "\u0645\u0642\u062F\u0627\u0631 \u0639\u062F\u062F\u06CC \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.");
+  }
+  return parseDecimalToMicro(num5.toFixed(MICRO_DECIMALS));
+}
+function formatMicroToDecimalString(micro) {
+  const negative = micro < 0n;
+  const abs = negative ? -micro : micro;
+  const intPart = abs / MICRO_SCALE;
+  const fracPart = abs % MICRO_SCALE;
+  const prefix = negative ? "-" : "";
+  if (fracPart === 0n) {
+    return `${prefix}${intPart.toString()}`;
+  }
+  const fracStr = fracPart.toString().padStart(MICRO_DECIMALS, "0").replace(/0+$/, "");
+  return `${prefix}${intPart.toString()}.${fracStr}`;
+}
+function formatMicroToFixed6(micro) {
+  const negative = micro < 0n;
+  const abs = negative ? -micro : micro;
+  const intPart = abs / MICRO_SCALE;
+  const fracPart = abs % MICRO_SCALE;
+  const prefix = negative ? "-" : "";
+  return `${prefix}${intPart.toString()}.${fracPart.toString().padStart(MICRO_DECIMALS, "0")}`;
+}
+function microToNumber(micro) {
+  return Number(formatMicroToDecimalString(micro));
+}
+function normalizeDecimalNullable(value) {
+  if (value === null || value === void 0) return null;
+  return formatMicroToDecimalString(parseDecimalToMicro(value));
+}
+function divRoundHalfUp(numerator, denominator) {
+  if (denominator <= 0n) {
+    throw new PurchaseRequisitionError("PR_VALIDATION_ERROR", 400, "\u0645\u062E\u0631\u062C \u062A\u0628\u062F\u06CC\u0644 \u0648\u0627\u062D\u062F \u0628\u0627\u06CC\u062F \u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.");
+  }
+  if (numerator <= 0n) return 0n;
+  return (numerator + denominator / 2n) / denominator;
+}
+function normalizeCanonicalUnitCode(raw) {
+  const code = String(raw || "").trim().toUpperCase();
+  if (!code) return "OTHER";
+  if (code === "KG" || code === "KGS" || code === "KILOGRAM" || code === "KILOGRAMS" || code === "\u06A9\u06CC\u0644\u0648\u06AF\u0631\u0645") {
+    return "KG";
+  }
+  if (code === "PCS" || code === "PC" || code === "PIECE" || code === "PIECES" || code === "EA" || code === "UNIT" || code === "NOS" || code === "NO" || code === "\u0639\u062F\u062F") {
+    return "PCS";
+  }
+  if (code === "TON" || code === "TONS" || code === "MT" || code === "TONNE" || code === "\u062A\u0646") {
+    return "TON";
+  }
+  if (code === "M" || code === "METER" || code === "METRE" || code === "\u0645\u062A\u0631") {
+    return "M";
+  }
+  if (code === "L" || code === "LITER" || code === "LITRE" || code === "\u0644\u06CC\u062A\u0631") {
+    return "L";
+  }
+  return "OTHER";
+}
+function convertQuantityBetweenUnits(args2) {
+  if (args2.qtyMicro <= 0n) {
+    throw new PurchaseRequisitionError("PR_VALIDATION_ERROR", 400, "\u0645\u0642\u062F\u0627\u0631 \u0631\u0633\u06CC\u062F/\u0628\u0631\u06AF\u0634\u062A \u0628\u0631\u0627\u06CC \u062A\u0637\u0628\u06CC\u0642 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0628\u0627\u06CC\u062F \u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.");
+  }
+  const srcRaw = String(args2.sourceUnitCode || "").trim().toUpperCase();
+  const dstRaw = String(args2.targetUnitCode || "").trim().toUpperCase();
+  const srcCanon = normalizeCanonicalUnitCode(srcRaw);
+  const dstCanon = normalizeCanonicalUnitCode(dstRaw);
+  const partWeightNetMicro = args2.part?.weightNetKg !== null && args2.part?.weightNetKg !== void 0 ? numberToMicroSafe(args2.part.weightNetKg) : 0n;
+  const partWeightGrossMicro = args2.part?.weightGrossKg !== null && args2.part?.weightGrossKg !== void 0 ? numberToMicroSafe(args2.part.weightGrossKg) : 0n;
+  const unitWeightFromPartMicro = partWeightNetMicro > 0n ? partWeightNetMicro : partWeightGrossMicro;
+  const prReqMicro = args2.prLine?.requestedQty !== null && args2.prLine?.requestedQty !== void 0 ? numberToMicroSafe(args2.prLine.requestedQty) : 0n;
+  const prReqWeightMicro = args2.prLine?.requestedWeightKg !== null && args2.prLine?.requestedWeightKg !== void 0 ? numberToMicroSafe(args2.prLine.requestedWeightKg) : 0n;
+  const resolvePieceWeightRatio = () => {
+    if (unitWeightFromPartMicro > 0n) {
+      return { numKgMicro: unitWeightFromPartMicro, denPcsMicro: MICRO_SCALE };
+    }
+    if (dstCanon === "PCS" && prReqMicro > 0n && prReqWeightMicro > 0n) {
+      return { numKgMicro: prReqWeightMicro, denPcsMicro: prReqMicro };
+    }
+    if (srcCanon === "PCS" && prReqMicro > 0n && prReqWeightMicro > 0n) {
+      return { numKgMicro: prReqWeightMicro, denPcsMicro: prReqMicro };
+    }
+    return null;
+  };
+  if (srcCanon !== "OTHER" && srcCanon === dstCanon || srcRaw && dstRaw && srcRaw === dstRaw) {
+    let resolvedWeightKg = args2.weightKgMicro && args2.weightKgMicro > 0n ? args2.weightKgMicro : null;
+    if (resolvedWeightKg === null) {
+      if (dstCanon === "KG") {
+        resolvedWeightKg = args2.qtyMicro;
+      } else if (dstCanon === "TON") {
+        resolvedWeightKg = args2.qtyMicro * 1000n;
+      } else if (dstCanon === "PCS") {
+        const ratio = resolvePieceWeightRatio();
+        if (ratio) {
+          resolvedWeightKg = divRoundHalfUp(args2.qtyMicro * ratio.numKgMicro, ratio.denPcsMicro);
+        }
+      }
+    }
+    return {
+      creditedQtyMicro: args2.qtyMicro,
+      creditedWeightKgMicro: resolvedWeightKg
+    };
+  }
+  if (srcCanon === "TON" && dstCanon === "KG") {
+    const kg = args2.weightKgMicro && args2.weightKgMicro > 0n ? args2.weightKgMicro : args2.qtyMicro * 1000n;
+    return { creditedQtyMicro: kg, creditedWeightKgMicro: kg };
+  }
+  if (srcCanon === "KG" && dstCanon === "TON") {
+    const ton = divRoundHalfUp(args2.qtyMicro, 1000n);
+    return { creditedQtyMicro: ton, creditedWeightKgMicro: args2.weightKgMicro && args2.weightKgMicro > 0n ? args2.weightKgMicro : args2.qtyMicro };
+  }
+  if (srcCanon === "PCS" && dstCanon === "KG") {
+    if (args2.weightKgMicro && args2.weightKgMicro > 0n) {
+      return {
+        creditedQtyMicro: args2.weightKgMicro,
+        creditedWeightKgMicro: args2.weightKgMicro
+      };
+    }
+    const ratio = resolvePieceWeightRatio();
+    if (ratio) {
+      const kgMicro = divRoundHalfUp(args2.qtyMicro * ratio.numKgMicro, ratio.denPcsMicro);
+      if (kgMicro > 0n) {
+        return {
+          creditedQtyMicro: kgMicro,
+          creditedWeightKgMicro: kgMicro
+        };
+      }
+    }
+    throw new PurchaseRequisitionError(
+      "PR_UNIT_MISMATCH",
+      400,
+      `\u0639\u062F\u0645 \u062A\u0637\u0627\u0628\u0642 \u0648\u0627\u062D\u062F \u0633\u0646\u062C\u0634: \u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0628\u0631 \u062D\u0633\u0628 \xAB${args2.targetUnitCode}\xBB \u0627\u0633\u062A \u0627\u0645\u0627 \u0631\u0633\u06CC\u062F \u0628\u0631 \u062D\u0633\u0628 \xAB${args2.sourceUnitCode}\xBB \u0628\u062F\u0648\u0646 \u0648\u0632\u0646 \u0645\u0639\u062A\u0628\u0631 \u06CC\u0627 \u0648\u0632\u0646 \u0648\u0627\u062D\u062F \u0642\u0637\u0639\u0647 \u062B\u0628\u062A \u0634\u062F\u0647 \u0627\u0633\u062A.`
+    );
+  }
+  if (srcCanon === "KG" && dstCanon === "PCS") {
+    const ratio = resolvePieceWeightRatio();
+    if (!ratio || ratio.numKgMicro <= 0n || ratio.denPcsMicro <= 0n) {
+      throw new PurchaseRequisitionError(
+        "PR_UNIT_MISMATCH",
+        400,
+        `\u0639\u062F\u0645 \u062A\u0637\u0627\u0628\u0642 \u0648\u0627\u062D\u062F \u0633\u0646\u062C\u0634: \u062A\u0628\u062F\u06CC\u0644 \u0631\u0633\u06CC\u062F \u06A9\u06CC\u0644\u0648\u06CC\u06CC (${args2.sourceUnitCode}) \u0628\u0647 \u0648\u0627\u062D\u062F \u062A\u0639\u062F\u0627\u062F\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (${args2.targetUnitCode}) \u0628\u062F\u0648\u0646 \u0648\u0632\u0646 \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u0642\u0637\u0639\u0647 (weightNetKg/weightGrossKg) \u06CC\u0627 requestedWeightKg \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A.`
+      );
+    }
+    const kgInputMicro = args2.weightKgMicro && args2.weightKgMicro > 0n ? args2.weightKgMicro : args2.qtyMicro;
+    const pcsMicro = divRoundHalfUp(kgInputMicro * ratio.denPcsMicro, ratio.numKgMicro);
+    if (pcsMicro <= 0n) {
+      throw new PurchaseRequisitionError(
+        "PR_UNIT_MISMATCH",
+        400,
+        "\u0645\u0642\u062F\u0627\u0631 \u0639\u062F\u062F\u06CC \u0645\u0639\u0627\u062F\u0644 \u067E\u0633 \u0627\u0632 \u062A\u0628\u062F\u06CC\u0644 \u0648\u0627\u062D\u062F \u0628\u0647 \u062A\u0639\u062F\u0627\u062F \u06A9\u0645\u062A\u0631 \u06CC\u0627 \u0645\u0633\u0627\u0648\u06CC \u0635\u0641\u0631 \u0627\u0633\u062A."
+      );
+    }
+    return {
+      creditedQtyMicro: pcsMicro,
+      creditedWeightKgMicro: kgInputMicro
+    };
+  }
+  throw new PurchaseRequisitionError(
+    "PR_UNIT_MISMATCH",
+    400,
+    `\u0639\u062F\u0645 \u062A\u0637\u0627\u0628\u0642 \u0648\u0627\u062D\u062F \u0633\u0646\u062C\u0634 \u0628\u06CC\u0646 \u0633\u0646\u062F \u0627\u0646\u0628\u0627\u0631 (${args2.sourceUnitCode || "\u0646\u0627\u0645\u0634\u062E\u0635"}) \u0648 \u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (${args2.targetUnitCode || "\u0646\u0627\u0645\u0634\u062E\u0635"}).`
+  );
+}
+function computePrLineStatusFromReceipts(args2) {
+  if (args2.currentStatus === "CANCELLED") {
+    return "CANCELLED";
+  }
+  const reqMicro = typeof args2.requestedQty === "bigint" ? args2.requestedQty : parseDecimalToMicro(args2.requestedQty);
+  const recMicro = typeof args2.receivedQty === "bigint" ? args2.receivedQty : parseDecimalToMicro(args2.receivedQty);
+  const accMicro = args2.acceptedQty === void 0 ? recMicro : typeof args2.acceptedQty === "bigint" ? args2.acceptedQty : parseDecimalToMicro(args2.acceptedQty);
+  if (recMicro <= 0n) {
+    if (args2.currentStatus === "OPEN") return "OPEN";
+    return args2.hasExternalOrder || args2.currentStatus === "ORDERED" || args2.currentStatus === "PARTIALLY_RECEIVED" || args2.currentStatus === "CLOSED" ? "ORDERED" : "APPROVED";
+  }
+  if (accMicro >= reqMicro) {
+    return "CLOSED";
+  }
+  return "PARTIALLY_RECEIVED";
+}
+function derivePrHeaderStatusFromLines(lineStatuses) {
+  if (lineStatuses.length === 0) return "OPEN";
+  if (lineStatuses.every((s) => s === "CANCELLED")) return "CANCELLED";
+  const active = lineStatuses.filter((s) => s !== "CANCELLED");
+  if (active.every((s) => s === "CLOSED")) return "CLOSED";
+  if (active.some((s) => s === "PARTIALLY_RECEIVED" || s === "CLOSED")) {
+    return "PARTIALLY_RECEIVED";
+  }
+  if (active.every((s) => s === "ORDERED")) return "ORDERED";
+  if (active.some((s) => s === "ORDERED") && !active.some((s) => s === "OPEN")) return "ORDERED";
+  if (active.every((s) => s === "APPROVED")) return "APPROVED";
+  return "OPEN";
+}
+function buildPrTargetBucketKey(target) {
+  if (target.physicalCoilId) return `COIL:${target.physicalCoilId}`;
+  if (target.materialLotId) return `LOT:${target.materialLotId}`;
+  return `UNTRACKED:${target.partId}`;
+}
+function parseLinkTagFromText(text, prefix) {
+  if (typeof text !== "string" || !text) return null;
+  const re = new RegExp(`\\[${prefix}:([^\\]]+)\\]`);
+  const m = text.match(re);
+  return m?.[1]?.trim() || null;
+}
+function createEmptyTrackingContext() {
+  return {
+    scrapWarehouseIds: /* @__PURE__ */ new Set(),
+    stockByBucket: /* @__PURE__ */ new Map(),
+    scrapEvents: [],
+    returnEvents: [],
+    openRejectedEvents: []
+  };
+}
+function addToBucketMap(map, key, item) {
+  const arr = map.get(key);
+  if (arr) {
+    arr.push(item);
+  } else {
+    map.set(key, [item]);
+  }
+}
+async function loadPrTrackingContextInTx(tx, scope) {
+  const ctx = createEmptyTrackingContext();
+  const partIds = [...new Set((scope.partIds || []).filter(Boolean))];
+  const coilIds = [...new Set((scope.physicalCoilIds || []).filter(Boolean))];
+  const lotIds = [...new Set((scope.materialLotIds || []).filter(Boolean))];
+  if (partIds.length === 0 && coilIds.length === 0 && lotIds.length === 0) {
+    return ctx;
+  }
+  if (typeof tx?.warehouse?.findMany === "function") {
+    const warehouses = await tx.warehouse.findMany({
+      select: { id: true, code: true, type: true }
+    });
+    for (const wh of warehouses || []) {
+      if (String(wh.type || "").toUpperCase() === "SCRAP" || String(wh.code || "").toUpperCase() === "WH-SCRAP") {
+        ctx.scrapWarehouseIds.add(wh.id);
+      }
+    }
+  }
+  const orTargets = [];
+  if (partIds.length > 0) orTargets.push({ partId: { in: partIds } });
+  if (coilIds.length > 0) orTargets.push({ physicalCoilId: { in: coilIds } });
+  if (lotIds.length > 0) orTargets.push({ materialLotId: { in: lotIds } });
+  const whereScope = orTargets.length === 1 ? orTargets[0] : { OR: orTargets };
+  if (typeof tx?.stockBalance?.findMany === "function") {
+    const balances = await tx.stockBalance.findMany({
+      where: {
+        ...whereScope,
+        ...ctx.scrapWarehouseIds.size > 0 ? { warehouseId: { notIn: [...ctx.scrapWarehouseIds] } } : {}
+      },
+      include: {
+        warehouse: { select: { id: true, code: true, type: true } }
+      }
+    });
+    for (const sb of balances || []) {
+      const whType = String(sb.warehouse?.type || "").toUpperCase();
+      const whCode = String(sb.warehouse?.code || "").toUpperCase();
+      if (whType === "SCRAP" || whCode === "WH-SCRAP" || ctx.scrapWarehouseIds.has(sb.warehouseId)) {
+        continue;
+      }
+      const qtyMicro = numberToMicroSafe(sb.quantityOnHand ?? 0);
+      const weightKgMicro = numberToMicroSafe(sb.weightKgOnHand ?? 0);
+      if (qtyMicro <= 0n && weightKgMicro <= 0n) continue;
+      const bucketKey = buildPrTargetBucketKey({
+        partId: sb.partId,
+        physicalCoilId: sb.physicalCoilId,
+        materialLotId: sb.materialLotId
+      });
+      addToBucketMap(ctx.stockByBucket, bucketKey, {
+        partId: sb.partId,
+        physicalCoilId: sb.physicalCoilId || null,
+        materialLotId: sb.materialLotId || null,
+        qualityStatus: String(sb.qualityStatus || "AVAILABLE").toUpperCase(),
+        qtyMicro: qtyMicro > 0n ? qtyMicro : 0n,
+        weightKgMicro: weightKgMicro > 0n ? weightKgMicro : 0n
+      });
+    }
+  }
+  if (typeof tx?.inventoryTransaction?.findMany === "function") {
+    const txs = await tx.inventoryTransaction.findMany({
+      where: {
+        ...whereScope,
+        isReversal: false,
+        postingStatus: "POSTED"
+      },
+      include: {
+        unit: { select: { code: true } },
+        warehouse: { select: { id: true, code: true, type: true } },
+        document: {
+          select: {
+            id: true,
+            documentType: true,
+            referenceType: true,
+            referenceNumber: true,
+            postingStatus: true,
+            isReversed: true,
+            notes: true,
+            lines: {
+              select: {
+                id: true,
+                notes: true
+              }
+            }
+          }
+        }
+      }
+    });
+    const reversedOriginalTrxIds = /* @__PURE__ */ new Set();
+    for (const row of txs || []) {
+      if (row.isReversal && row.reversalOfTrxId) {
+        reversedOriginalTrxIds.add(row.reversalOfTrxId);
+      }
+    }
+    for (const row of txs || []) {
+      if (reversedOriginalTrxIds.has(row.id)) continue;
+      const whType = String(row.warehouse?.type || "").toUpperCase();
+      const whCode = String(row.warehouse?.code || "").toUpperCase();
+      if (whType === "SCRAP" || whCode === "WH-SCRAP" || ctx.scrapWarehouseIds.has(row.warehouseId)) {
+        continue;
+      }
+      if (!row.document || row.document.isReversed || row.document.postingStatus === "REVERSED") {
+        continue;
+      }
+      const signedMicro = numberToMicroSafe(row.quantitySigned ?? 0);
+      if (signedMicro >= 0n) continue;
+      const absQtyMicro = -signedMicro;
+      const signedWeightMicro = numberToMicroSafe(row.weightKgSigned ?? 0);
+      const absWeightMicro = signedWeightMicro < 0n ? -signedWeightMicro : numberToMicroSafe(row.weightKg ?? 0);
+      const docType = String(row.document.documentType || "").toUpperCase();
+      const refType = String(row.document.referenceType || "").toUpperCase();
+      const refNum = String(row.document.referenceNumber || "").toUpperCase();
+      const docNotes = String(row.document.notes || "");
+      const matchingDocLine = Array.isArray(row.document.lines) ? row.document.lines.find((dl) => dl.id === row.documentLineId) : null;
+      const combinedNotes = `${matchingDocLine?.notes || ""}
+${docNotes}`;
+      const linkIdHint = parseLinkTagFromText(combinedNotes, "PR_LINK");
+      const docLineIdHint = parseLinkTagFromText(combinedNotes, "DOC_LINE");
+      const bucketKey = buildPrTargetBucketKey({
+        partId: row.partId,
+        physicalCoilId: row.physicalCoilId || null,
+        materialLotId: row.materialLotId || null
+      });
+      const isScrapTx = docType === "SCRAP" || refType === "SCRAP_REPORT" || refNum.includes("SCRAP") || docNotes.includes("QUALITY_SCRAP");
+      const isReturnTx = !isScrapTx && (docType === "RETURN" || refType === "PURCHASE_REQUISITION" || docNotes.includes("SUPPLIER_RETURN") || docNotes.includes("RETURN_TO_SUPPLIER") || docNotes.includes("PR_RETURN") || Boolean(linkIdHint) || Boolean(docLineIdHint));
+      const event = {
+        id: row.id,
+        qtyMicro: absQtyMicro,
+        linkIdHint,
+        docLineIdHint,
+        bucketKey,
+        unitCode: String(row.unit?.code || "KG"),
+        rawQtyMicro: absQtyMicro,
+        rawWeightKgMicro: absWeightMicro > 0n ? absWeightMicro : null
+      };
+      if (isScrapTx) {
+        ctx.scrapEvents.push(event);
+      } else if (isReturnTx) {
+        ctx.returnEvents.push(event);
+      }
+    }
+  }
+  const openNcrInspectionIds = /* @__PURE__ */ new Set();
+  if (typeof tx?.qualityNonconformance?.findMany === "function") {
+    const ncrs = await tx.qualityNonconformance.findMany({
+      where: {
+        ...whereScope,
+        status: { notIn: ["CLOSED", "CANCELLED"] }
+      },
+      select: {
+        id: true,
+        inspectionId: true,
+        partId: true,
+        physicalCoilId: true,
+        materialLotId: true,
+        status: true,
+        disposition: true,
+        resultingQualityStatus: true,
+        affectedQty: true,
+        scrappedQty: true,
+        returnedToSupplierQty: true,
+        returnedToProductionQty: true,
+        reworkedGoodQty: true,
+        unit: true,
+        weightKg: true
+      }
+    });
+    for (const ncr of ncrs || []) {
+      if (ncr.inspectionId) openNcrInspectionIds.add(ncr.inspectionId);
+      const isRejectedOutcome = String(ncr.resultingQualityStatus || "").toUpperCase() === "REJECTED" || String(ncr.disposition || "").toUpperCase() === "REJECT";
+      if (!isRejectedOutcome || !ncr.partId) continue;
+      const affMicro = numberToMicroSafe(ncr.affectedQty ?? 0);
+      const settledMicro = numberToMicroSafe(ncr.scrappedQty ?? 0) + numberToMicroSafe(ncr.returnedToSupplierQty ?? 0) + numberToMicroSafe(ncr.returnedToProductionQty ?? 0) + numberToMicroSafe(ncr.reworkedGoodQty ?? 0);
+      const remainingOpenMicro = affMicro > settledMicro ? affMicro - settledMicro : 0n;
+      if (remainingOpenMicro <= 0n) continue;
+      const totalWeight = numberToMicroSafe(ncr.weightKg ?? 0);
+      const propWeight = affMicro > 0n && totalWeight > 0n ? divRoundHalfUp(remainingOpenMicro * totalWeight, affMicro) : null;
+      ctx.openRejectedEvents.push({
+        bucketKey: buildPrTargetBucketKey({
+          partId: ncr.partId,
+          physicalCoilId: ncr.physicalCoilId || null,
+          materialLotId: ncr.materialLotId || null
+        }),
+        partId: ncr.partId,
+        unitCode: String(ncr.unit || "KG"),
+        qtyMicro: remainingOpenMicro,
+        weightKgMicro: propWeight
+      });
+    }
+  }
+  if (typeof tx?.qualityInspection?.findMany === "function") {
+    const qis = await tx.qualityInspection.findMany({
+      where: {
+        ...whereScope,
+        decision: "REJECTED",
+        status: { not: "CANCELLED" }
+      },
+      select: {
+        id: true,
+        partId: true,
+        physicalCoilId: true,
+        materialLotId: true,
+        rejectedQty: true,
+        inspectedQty: true,
+        unit: true,
+        weightKg: true,
+        linkedNcrId: true
+      }
+    });
+    for (const qi of qis || []) {
+      if (!qi.partId) continue;
+      if (qi.linkedNcrId || openNcrInspectionIds.has(qi.id)) {
+        continue;
+      }
+      const rejMicro = numberToMicroSafe(qi.rejectedQty ?? 0);
+      if (rejMicro <= 0n) continue;
+      const inspMicro = numberToMicroSafe(qi.inspectedQty ?? 0);
+      const totalWeight = numberToMicroSafe(qi.weightKg ?? 0);
+      const propWeight = inspMicro > 0n && totalWeight > 0n ? divRoundHalfUp(rejMicro * totalWeight, inspMicro) : null;
+      ctx.openRejectedEvents.push({
+        bucketKey: buildPrTargetBucketKey({
+          partId: qi.partId,
+          physicalCoilId: qi.physicalCoilId || null,
+          materialLotId: qi.materialLotId || null
+        }),
+        partId: qi.partId,
+        unitCode: String(qi.unit || "KG"),
+        qtyMicro: rejMicro,
+        weightKgMicro: propWeight
+      });
+    }
+  }
+  return ctx;
+}
+function deriveEffectiveStatusFromQuantities(args2) {
+  if (args2.isReversed) return "REVERSED";
+  if (args2.creditedMicro <= 0n) return "NONE";
+  const activeCategories = [
+    args2.acceptedMicro > 0n ? "AVAILABLE" : null,
+    args2.quarantinedMicro > 0n ? args2.hasBlockedBucket ? "QUALITY_BLOCKED" : "QUARANTINE" : null,
+    args2.rejectedMicro > 0n ? "REJECTED" : null,
+    args2.scrapMicro > 0n ? "SCRAP" : null,
+    args2.returnedMicro > 0n ? "RETURNED" : null
+  ].filter((x) => Boolean(x));
+  if (activeCategories.length === 0) return "NONE";
+  if (activeCategories.length === 1) return activeCategories[0];
+  return "MIXED";
+}
+function buildReconciledLinkResult(args2) {
+  const effectiveQualityStatus = deriveEffectiveStatusFromQuantities({
+    isReversed: args2.isReversed,
+    creditedMicro: args2.creditedMicro,
+    acceptedMicro: args2.acceptedMicro,
+    quarantinedMicro: args2.quarantinedMicro,
+    rejectedMicro: args2.rejectedMicro,
+    scrapMicro: args2.scrapMicro,
+    returnedMicro: args2.returnedMicro,
+    hasBlockedBucket: args2.hasBlockedBucket
+  });
+  return {
+    linkId: args2.linkId,
+    isReversed: args2.isReversed,
+    creditedMicro: args2.creditedMicro,
+    creditedWeightMicro: args2.creditedWeightMicro,
+    acceptedMicro: args2.acceptedMicro,
+    quarantinedMicro: args2.quarantinedMicro,
+    rejectedMicro: args2.rejectedMicro,
+    scrapMicro: args2.scrapMicro,
+    returnedMicro: args2.returnedMicro,
+    reversedMicro: args2.reversedMicro,
+    effectiveQualityStatus,
+    breakdown: {
+      creditedQty: formatMicroToDecimalString(args2.creditedMicro),
+      creditedQtyNumber: microToNumber(args2.creditedMicro),
+      acceptedQty: formatMicroToDecimalString(args2.acceptedMicro),
+      acceptedQtyNumber: microToNumber(args2.acceptedMicro),
+      quarantinedQty: formatMicroToDecimalString(args2.quarantinedMicro),
+      quarantinedQtyNumber: microToNumber(args2.quarantinedMicro),
+      rejectedQty: formatMicroToDecimalString(args2.rejectedMicro),
+      rejectedQtyNumber: microToNumber(args2.rejectedMicro),
+      scrapQty: formatMicroToDecimalString(args2.scrapMicro),
+      scrapQtyNumber: microToNumber(args2.scrapMicro),
+      returnedQty: formatMicroToDecimalString(args2.returnedMicro),
+      returnedQtyNumber: microToNumber(args2.returnedMicro),
+      reversedQty: formatMicroToDecimalString(args2.reversedMicro),
+      reversedQtyNumber: microToNumber(args2.reversedMicro),
+      effectiveQualityStatus
+    }
+  };
+}
+function reconcilePrLinesWithTrackingContext(lines, ctx) {
+  const effectiveCtx = ctx || createEmptyTrackingContext();
+  const allLinks = [];
+  const lineWorkMeta = lines.map((line, lineIdx) => {
+    const unitCode = String(line.unit?.code || line.unitCode || line.part?.unit?.code || "KG");
+    const requestedMicro = numberToMicroSafe(line.requestedQty);
+    const links = Array.isArray(line.receiptLinks) ? line.receiptLinks : [];
+    for (let i = 0; i < links.length; i++) {
+      const rl = links[i];
+      const docIsReversed = Boolean(rl.isReversed) || Boolean(rl.inventoryDocument?.isReversed) || Boolean(rl.documentIsReversed) || String(rl.inventoryDocument?.postingStatus || rl.postingStatus || "").toUpperCase() === "REVERSED";
+      const creditedMicro = numberToMicroSafe(rl.creditedQty ?? 0);
+      const creditedWeightMicro = rl.creditedWeightKg !== null && rl.creditedWeightKg !== void 0 ? numberToMicroSafe(rl.creditedWeightKg) : null;
+      const coilId = rl.inventoryDocumentLine?.physicalCoilId ?? rl.physicalCoilId ?? null;
+      const lotId = rl.inventoryDocumentLine?.materialLotId ?? rl.materialLotId ?? null;
+      const partId = rl.inventoryDocumentLine?.partId ?? line.partId;
+      const initialQuality = String(
+        rl.inventoryDocumentLine?.qualityStatus || rl.lineQualityStatus || "AVAILABLE"
+      ).toUpperCase();
+      const createdAtDate = rl.createdAt ? new Date(String(rl.createdAt)) : null;
+      const createdAtMs = createdAtDate && !Number.isNaN(createdAtDate.getTime()) ? createdAtDate.getTime() : i;
+      allLinks.push({
+        lineIdx,
+        lineId: line.id,
+        unitCode,
+        part: line.part,
+        prLineRef: { requestedQty: line.requestedQty, requestedWeightKg: line.requestedWeightKg },
+        linkId: rl.id,
+        docLineId: rl.inventoryDocumentLineId,
+        bucketKey: buildPrTargetBucketKey({ partId, physicalCoilId: coilId, materialLotId: lotId }),
+        initialQuality,
+        isReversed: docIsReversed,
+        creditedMicro,
+        creditedWeightMicro,
+        createdAtMs,
+        returnedMicro: 0n,
+        scrapMicro: 0n,
+        rejectedMicro: 0n,
+        quarantinedMicro: 0n,
+        acceptedMicro: 0n,
+        hasBlockedBucket: false
+      });
+    }
+    return {
+      line,
+      unitCode,
+      requestedMicro
+    };
+  });
+  const activeLinks = allLinks.filter((l) => !l.isReversed && l.creditedMicro > 0n);
+  const linkRemainingCap = (item) => {
+    const used = item.returnedMicro + item.scrapMicro + item.rejectedMicro + item.quarantinedMicro;
+    return item.creditedMicro > used ? item.creditedMicro - used : 0n;
+  };
+  const convertEventToLinkUnit = (event, sampleLink) => {
+    if (event.qtyMicro <= 0n) return 0n;
+    const srcCanon = normalizeCanonicalUnitCode(event.unitCode);
+    const dstCanon = normalizeCanonicalUnitCode(sampleLink.unitCode);
+    if (srcCanon === dstCanon) return event.qtyMicro;
+    try {
+      const converted = convertQuantityBetweenUnits({
+        qtyMicro: event.qtyMicro,
+        weightKgMicro: event.weightKgMicro ?? event.rawWeightKgMicro ?? null,
+        sourceUnitCode: event.unitCode,
+        targetUnitCode: sampleLink.unitCode,
+        part: sampleLink.part,
+        prLine: sampleLink.prLineRef
+      });
+      return converted.creditedQtyMicro;
+    } catch {
+      return event.qtyMicro;
+    }
+  };
+  const allocateDeduction = (candidates, totalNeedMicro, applyFn) => {
+    let rem = totalNeedMicro;
+    for (const item of candidates) {
+      if (rem <= 0n) break;
+      const cap = linkRemainingCap(item);
+      if (cap <= 0n) continue;
+      const take = cap >= rem ? rem : cap;
+      applyFn(item, take);
+      rem -= take;
+    }
+  };
+  const activeLinksByBucket = /* @__PURE__ */ new Map();
+  const linkById = /* @__PURE__ */ new Map();
+  const linkByDocLineId = /* @__PURE__ */ new Map();
+  for (const item of activeLinks) {
+    addToBucketMap(activeLinksByBucket, item.bucketKey, item);
+    linkById.set(item.linkId, item);
+    if (item.docLineId) linkByDocLineId.set(item.docLineId, item);
+  }
+  const bucketUnmatchedReturnMicro = /* @__PURE__ */ new Map();
+  for (const ev of effectiveCtx.returnEvents) {
+    const targeted = (ev.linkIdHint ? linkById.get(ev.linkIdHint) : void 0) || (ev.docLineIdHint ? linkByDocLineId.get(ev.docLineIdHint) : void 0);
+    if (targeted && !targeted.isReversed) {
+      const qtyInUnit2 = convertEventToLinkUnit(
+        { qtyMicro: ev.rawQtyMicro, weightKgMicro: ev.rawWeightKgMicro, unitCode: ev.unitCode },
+        targeted
+      );
+      const cap = linkRemainingCap(targeted);
+      const take = cap >= qtyInUnit2 ? qtyInUnit2 : cap;
+      targeted.returnedMicro += take;
+      const leftover = qtyInUnit2 - take;
+      if (leftover > 0n) {
+        bucketUnmatchedReturnMicro.set(
+          ev.bucketKey,
+          (bucketUnmatchedReturnMicro.get(ev.bucketKey) || 0n) + leftover
+        );
+      }
+      continue;
+    }
+    const bucketLinks = activeLinksByBucket.get(ev.bucketKey);
+    if (!bucketLinks || bucketLinks.length === 0) continue;
+    const qtyInUnit = convertEventToLinkUnit(
+      { qtyMicro: ev.rawQtyMicro, weightKgMicro: ev.rawWeightKgMicro, unitCode: ev.unitCode },
+      bucketLinks[0]
+    );
+    bucketUnmatchedReturnMicro.set(
+      ev.bucketKey,
+      (bucketUnmatchedReturnMicro.get(ev.bucketKey) || 0n) + qtyInUnit
+    );
+  }
+  const bucketUnmatchedScrapMicro = /* @__PURE__ */ new Map();
+  for (const ev of effectiveCtx.scrapEvents) {
+    const targeted = (ev.linkIdHint ? linkById.get(ev.linkIdHint) : void 0) || (ev.docLineIdHint ? linkByDocLineId.get(ev.docLineIdHint) : void 0);
+    if (targeted && !targeted.isReversed) {
+      const qtyInUnit2 = convertEventToLinkUnit(
+        { qtyMicro: ev.rawQtyMicro, weightKgMicro: ev.rawWeightKgMicro, unitCode: ev.unitCode },
+        targeted
+      );
+      const cap = linkRemainingCap(targeted);
+      const take = cap >= qtyInUnit2 ? qtyInUnit2 : cap;
+      targeted.scrapMicro += take;
+      const leftover = qtyInUnit2 - take;
+      if (leftover > 0n) {
+        bucketUnmatchedScrapMicro.set(
+          ev.bucketKey,
+          (bucketUnmatchedScrapMicro.get(ev.bucketKey) || 0n) + leftover
+        );
+      }
+      continue;
+    }
+    const bucketLinks = activeLinksByBucket.get(ev.bucketKey);
+    if (!bucketLinks || bucketLinks.length === 0) continue;
+    const qtyInUnit = convertEventToLinkUnit(
+      { qtyMicro: ev.rawQtyMicro, weightKgMicro: ev.rawWeightKgMicro, unitCode: ev.unitCode },
+      bucketLinks[0]
+    );
+    bucketUnmatchedScrapMicro.set(
+      ev.bucketKey,
+      (bucketUnmatchedScrapMicro.get(ev.bucketKey) || 0n) + qtyInUnit
+    );
+  }
+  for (const [bucketKey, bucketLinks] of activeLinksByBucket.entries()) {
+    const sample = bucketLinks[0];
+    const stockRows = effectiveCtx.stockByBucket.get(bucketKey) || [];
+    const hasStockRows = stockRows.length > 0;
+    let sbQuarantineMicro = 0n;
+    let sbBlockedMicro = 0n;
+    let sbRejectedMicro = 0n;
+    for (const row of stockRows) {
+      const rowCanonicalTarget = normalizeCanonicalUnitCode(sample.unitCode);
+      const partUnitCode = String(sample.part?.unit?.code || sample.unitCode || "KG");
+      const partCanon = normalizeCanonicalUnitCode(partUnitCode);
+      let rowValMicro = row.qtyMicro;
+      if (rowCanonicalTarget !== partCanon) {
+        if (rowCanonicalTarget === "KG" && row.weightKgMicro > 0n) {
+          rowValMicro = row.weightKgMicro;
+        } else {
+          rowValMicro = convertEventToLinkUnit(
+            { qtyMicro: row.qtyMicro, weightKgMicro: row.weightKgMicro, unitCode: partUnitCode },
+            sample
+          );
+        }
+      }
+      if (row.qualityStatus === "QUARANTINE") {
+        sbQuarantineMicro += rowValMicro;
+      } else if (row.qualityStatus === "QUALITY_BLOCKED") {
+        sbBlockedMicro += rowValMicro;
+      } else if (row.qualityStatus === "REJECTED") {
+        sbRejectedMicro += rowValMicro;
+      }
+    }
+    let openRejectedMicro = 0n;
+    for (const rejEv of effectiveCtx.openRejectedEvents) {
+      if (rejEv.bucketKey !== bucketKey) continue;
+      openRejectedMicro += convertEventToLinkUnit(
+        { qtyMicro: rejEv.qtyMicro, weightKgMicro: rejEv.weightKgMicro, unitCode: rejEv.unitCode },
+        sample
+      );
+    }
+    const linksNewestFirst = [...bucketLinks].sort((a, b) => b.createdAtMs - a.createdAtMs);
+    const unmatchedReturn = bucketUnmatchedReturnMicro.get(bucketKey) || 0n;
+    if (unmatchedReturn > 0n) {
+      allocateDeduction(linksNewestFirst, unmatchedReturn, (link, take) => {
+        link.returnedMicro += take;
+      });
+    }
+    const unmatchedScrap = bucketUnmatchedScrapMicro.get(bucketKey) || 0n;
+    if (unmatchedScrap > 0n) {
+      allocateDeduction(linksNewestFirst, unmatchedScrap, (link, take) => {
+        link.scrapMicro += take;
+      });
+    }
+    let bucketRejectedMicro = sbRejectedMicro;
+    const blockedClaimedByReject = openRejectedMicro > 0n ? sbBlockedMicro >= openRejectedMicro ? openRejectedMicro : sbBlockedMicro : 0n;
+    bucketRejectedMicro += blockedClaimedByReject;
+    const remainingBlockedMicro = sbBlockedMicro - blockedClaimedByReject;
+    const bucketQuarantinedMicro = sbQuarantineMicro + remainingBlockedMicro;
+    if (!hasStockRows && unmatchedReturn === 0n && unmatchedScrap === 0n) {
+      const totalTargetedAlready = bucketLinks.reduce(
+        (sum, l) => sum + l.returnedMicro + l.scrapMicro,
+        0n
+      );
+      if (totalTargetedAlready === 0n) {
+        for (const l of bucketLinks) {
+          if (l.initialQuality === "REJECTED") {
+            l.rejectedMicro = linkRemainingCap(l);
+          } else if (l.initialQuality === "QUARANTINE" || l.initialQuality === "QUALITY_BLOCKED") {
+            l.quarantinedMicro = linkRemainingCap(l);
+            l.hasBlockedBucket = l.initialQuality === "QUALITY_BLOCKED";
+          }
+        }
+      }
+    } else {
+      const rejectPriority = [...bucketLinks].sort((a, b) => {
+        const score = (q) => q === "REJECTED" ? 3 : q === "QUALITY_BLOCKED" ? 2 : q === "QUARANTINE" ? 1 : 0;
+        const diff = score(b.initialQuality) - score(a.initialQuality);
+        return diff !== 0 ? diff : b.createdAtMs - a.createdAtMs;
+      });
+      if (bucketRejectedMicro > 0n) {
+        allocateDeduction(rejectPriority, bucketRejectedMicro, (link, take) => {
+          link.rejectedMicro += take;
+        });
+      }
+      const quarantinePriority = [...bucketLinks].sort((a, b) => {
+        const score = (q) => q === "QUARANTINE" ? 3 : q === "QUALITY_BLOCKED" ? 2 : q === "REJECTED" ? 1 : 0;
+        const diff = score(b.initialQuality) - score(a.initialQuality);
+        return diff !== 0 ? diff : b.createdAtMs - a.createdAtMs;
+      });
+      if (bucketQuarantinedMicro > 0n) {
+        allocateDeduction(quarantinePriority, bucketQuarantinedMicro, (link, take) => {
+          link.quarantinedMicro += take;
+          if (remainingBlockedMicro > 0n && sbQuarantineMicro === 0n) {
+            link.hasBlockedBucket = true;
+          }
+        });
+      }
+    }
+  }
+  const resultMap = /* @__PURE__ */ new Map();
+  const linksByLine = /* @__PURE__ */ new Map();
+  for (const item of allLinks) {
+    addToBucketMap(linksByLine, item.lineId, item);
+  }
+  for (const meta of lineWorkMeta) {
+    const lineLinks = linksByLine.get(meta.line.id) || [];
+    const linkResults = /* @__PURE__ */ new Map();
+    let activeReceivedMicro = 0n;
+    let acceptedMicro = 0n;
+    let quarantinedMicro = 0n;
+    let rejectedMicro = 0n;
+    let scrapMicro = 0n;
+    let returnedMicro = 0n;
+    let reversedMicro = 0n;
+    let fulfilledWeightMicro = 0n;
+    let hasAnyWeight = false;
+    let hasBlocked = false;
+    for (const item of lineLinks) {
+      if (item.isReversed) {
+        reversedMicro += item.creditedMicro;
+        linkResults.set(
+          item.linkId,
+          buildReconciledLinkResult({
+            linkId: item.linkId,
+            isReversed: true,
+            creditedMicro: item.creditedMicro,
+            creditedWeightMicro: item.creditedWeightMicro,
+            acceptedMicro: 0n,
+            quarantinedMicro: 0n,
+            rejectedMicro: 0n,
+            scrapMicro: 0n,
+            returnedMicro: 0n,
+            reversedMicro: item.creditedMicro
+          })
+        );
+        continue;
+      }
+      const nonAccepted = item.returnedMicro + item.scrapMicro + item.rejectedMicro + item.quarantinedMicro;
+      item.acceptedMicro = item.creditedMicro > nonAccepted ? item.creditedMicro - nonAccepted : 0n;
+      activeReceivedMicro += item.creditedMicro;
+      acceptedMicro += item.acceptedMicro;
+      quarantinedMicro += item.quarantinedMicro;
+      rejectedMicro += item.rejectedMicro;
+      scrapMicro += item.scrapMicro;
+      returnedMicro += item.returnedMicro;
+      if (item.hasBlockedBucket) hasBlocked = true;
+      const itemFulfilled = item.acceptedMicro + item.quarantinedMicro;
+      if (item.creditedWeightMicro !== null && item.creditedWeightMicro > 0n && item.creditedMicro > 0n && itemFulfilled > 0n) {
+        hasAnyWeight = true;
+        fulfilledWeightMicro += divRoundHalfUp(itemFulfilled * item.creditedWeightMicro, item.creditedMicro);
+      }
+      linkResults.set(
+        item.linkId,
+        buildReconciledLinkResult({
+          linkId: item.linkId,
+          isReversed: false,
+          creditedMicro: item.creditedMicro,
+          creditedWeightMicro: item.creditedWeightMicro,
+          acceptedMicro: item.acceptedMicro,
+          quarantinedMicro: item.quarantinedMicro,
+          rejectedMicro: item.rejectedMicro,
+          scrapMicro: item.scrapMicro,
+          returnedMicro: item.returnedMicro,
+          reversedMicro: 0n,
+          hasBlockedBucket: item.hasBlockedBucket
+        })
+      );
+    }
+    const effectiveFulfilledMicro = acceptedMicro + quarantinedMicro;
+    const reversedOrReturnedMicro = reversedMicro + returnedMicro;
+    const remainingSupplyNeedMicro = meta.requestedMicro > effectiveFulfilledMicro ? meta.requestedMicro - effectiveFulfilledMicro : 0n;
+    const lineEffectiveQuality = deriveEffectiveStatusFromQuantities({
+      isReversed: lineLinks.length > 0 && activeLinks.filter((l) => l.lineId === meta.line.id).length === 0 && reversedMicro > 0n,
+      creditedMicro: activeReceivedMicro > 0n ? activeReceivedMicro : reversedMicro,
+      acceptedMicro,
+      quarantinedMicro,
+      rejectedMicro,
+      scrapMicro,
+      returnedMicro,
+      hasBlockedBucket: hasBlocked
+    });
+    const breakdown = {
+      requestedQty: formatMicroToDecimalString(meta.requestedMicro),
+      requestedQtyNumber: microToNumber(meta.requestedMicro),
+      activeReceivedQty: formatMicroToDecimalString(activeReceivedMicro),
+      activeReceivedQtyNumber: microToNumber(activeReceivedMicro),
+      acceptedQty: formatMicroToDecimalString(acceptedMicro),
+      acceptedQtyNumber: microToNumber(acceptedMicro),
+      quarantinedQty: formatMicroToDecimalString(quarantinedMicro),
+      quarantinedQtyNumber: microToNumber(quarantinedMicro),
+      rejectedQty: formatMicroToDecimalString(rejectedMicro),
+      rejectedQtyNumber: microToNumber(rejectedMicro),
+      scrapQty: formatMicroToDecimalString(scrapMicro),
+      scrapQtyNumber: microToNumber(scrapMicro),
+      reversedOrReturnedQty: formatMicroToDecimalString(reversedOrReturnedMicro),
+      reversedOrReturnedQtyNumber: microToNumber(reversedOrReturnedMicro),
+      effectiveFulfilledQty: formatMicroToDecimalString(effectiveFulfilledMicro),
+      effectiveFulfilledQtyNumber: microToNumber(effectiveFulfilledMicro),
+      remainingSupplyNeedQty: formatMicroToDecimalString(remainingSupplyNeedMicro),
+      remainingSupplyNeedQtyNumber: microToNumber(remainingSupplyNeedMicro),
+      effectiveQualityStatus: lineEffectiveQuality
+    };
+    resultMap.set(meta.line.id, {
+      lineId: meta.line.id,
+      breakdown,
+      links: linkResults,
+      effectiveFulfilledMicro,
+      effectiveFulfilledWeightMicro: hasAnyWeight ? fulfilledWeightMicro : null,
+      acceptedMicro
+    });
+  }
+  return resultMap;
+}
+async function syncPrRequisitionsInTx(tx, requisitionIds, options) {
+  const uniquePrIds = [...new Set(requisitionIds.filter(Boolean))];
+  if (uniquePrIds.length === 0) return;
+  if (typeof tx?.purchaseRequisition?.findMany !== "function") return;
+  const prs = await tx.purchaseRequisition.findMany({
+    where: { id: { in: uniquePrIds } },
+    include: {
+      lines: {
+        orderBy: { lineNumber: "asc" },
+        include: {
+          part: { include: { unit: true } },
+          unit: true,
+          receiptLinks: {
+            orderBy: { createdAt: "asc" },
+            include: {
+              inventoryDocument: {
+                select: { id: true, isReversed: true, postingStatus: true }
+              },
+              inventoryDocumentLine: {
+                select: {
+                  id: true,
+                  partId: true,
+                  physicalCoilId: true,
+                  materialLotId: true,
+                  qualityStatus: true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+  if (!prs || prs.length === 0) return;
+  const allLines = prs.flatMap((pr) => pr.lines || []);
+  const partIds = /* @__PURE__ */ new Set();
+  const coilIds = /* @__PURE__ */ new Set();
+  const lotIds = /* @__PURE__ */ new Set();
+  for (const l of allLines) {
+    if (l.partId) partIds.add(l.partId);
+    for (const rl of l.receiptLinks || []) {
+      if (rl.inventoryDocumentLine?.partId) partIds.add(rl.inventoryDocumentLine.partId);
+      if (rl.inventoryDocumentLine?.physicalCoilId) coilIds.add(rl.inventoryDocumentLine.physicalCoilId);
+      if (rl.inventoryDocumentLine?.materialLotId) lotIds.add(rl.inventoryDocumentLine.materialLotId);
+    }
+  }
+  const ctx = await loadPrTrackingContextInTx(tx, {
+    partIds: [...partIds],
+    physicalCoilIds: [...coilIds],
+    materialLotIds: [...lotIds]
+  });
+  const reconciledMap = reconcilePrLinesWithTrackingContext(allLines, ctx);
+  for (const pr of prs) {
+    const newLineStatuses = [];
+    let anyLineChanged = false;
+    for (const line of pr.lines || []) {
+      const reconciled = reconciledMap.get(line.id);
+      if (!reconciled) {
+        newLineStatuses.push(line.status);
+        continue;
+      }
+      const nextReceivedQtyFixed6 = formatMicroToFixed6(reconciled.effectiveFulfilledMicro);
+      const nextReceivedWeightFixed6 = reconciled.effectiveFulfilledWeightMicro !== null && reconciled.effectiveFulfilledWeightMicro > 0n ? formatMicroToFixed6(reconciled.effectiveFulfilledWeightMicro) : null;
+      const nextLineStatus = computePrLineStatusFromReceipts({
+        currentStatus: line.status,
+        requestedQty: reconciled.breakdown.requestedQty,
+        receivedQty: reconciled.effectiveFulfilledMicro,
+        acceptedQty: reconciled.acceptedMicro,
+        hasExternalOrder: Boolean(pr.externalOrderRef || pr.orderedAt)
+      });
+      newLineStatuses.push(nextLineStatus);
+      const prevReceivedFixed6 = formatMicroToFixed6(numberToMicroSafe(line.receivedQty ?? 0));
+      const prevWeightFixed6 = line.receivedWeightKg !== null && line.receivedWeightKg !== void 0 ? formatMicroToFixed6(numberToMicroSafe(line.receivedWeightKg)) : null;
+      if (prevReceivedFixed6 !== nextReceivedQtyFixed6 || prevWeightFixed6 !== nextReceivedWeightFixed6 || line.status !== nextLineStatus) {
+        anyLineChanged = true;
+        await tx.purchaseRequisitionLine.update({
+          where: { id: line.id },
+          data: {
+            receivedQty: nextReceivedQtyFixed6,
+            receivedWeightKg: nextReceivedWeightFixed6,
+            status: nextLineStatus,
+            version: { increment: 1 }
+          }
+        });
+      }
+    }
+    const nextHeaderStatus = derivePrHeaderStatusFromLines(newLineStatuses);
+    if (anyLineChanged || pr.status !== nextHeaderStatus) {
+      await tx.purchaseRequisition.update({
+        where: { id: pr.id },
+        data: {
+          status: nextHeaderStatus,
+          version: { increment: 1 }
+        }
+      });
+      if (typeof tx?.auditLog?.create === "function") {
+        await tx.auditLog.create({
+          data: {
+            action: options?.auditAction || "PR_RECEIPT_SYNC",
+            entityType: "PurchaseRequisition",
+            entityId: pr.id,
+            userId: options?.actorUserId ?? null,
+            oldValues: { status: pr.status },
+            newValues: {
+              status: nextHeaderStatus,
+              reason: options?.reason || "\u0647\u0645\u06AF\u0627\u0645\u200C\u0633\u0627\u0632\u06CC \u062E\u0648\u062F\u06A9\u0627\u0631 \u0648\u0636\u0639\u06CC\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0628\u0627 \u0631\u0633\u06CC\u062F\u0647\u0627/\u06A9\u06CC\u0641\u06CC\u062A \u0627\u0646\u0628\u0627\u0631"
+            }
+          }
+        });
+      }
+    }
+  }
+}
+async function syncAffectedPrLinesForInventoryTargetsInTx(tx, targets) {
+  if (typeof tx?.purchaseRequisitionReceiptLink?.findMany !== "function") {
+    return;
+  }
+  const prIds = new Set(
+    (targets.requisitionIds || []).filter((id) => typeof id === "string" && Boolean(id.trim()))
+  );
+  const docIds = [...new Set((targets.documentIds || []).filter((x) => Boolean(x)))];
+  const linkIds = [...new Set((targets.receiptLinkIds || []).filter((x) => Boolean(x)))];
+  const coilIds = [...new Set((targets.physicalCoilIds || []).filter((x) => Boolean(x)))];
+  const lotIds = [...new Set((targets.materialLotIds || []).filter((x) => Boolean(x)))];
+  const partIds = [...new Set((targets.partIds || []).filter((x) => Boolean(x)))];
+  const orConditions = [];
+  if (docIds.length > 0) orConditions.push({ inventoryDocumentId: { in: docIds } });
+  if (linkIds.length > 0) orConditions.push({ id: { in: linkIds } });
+  if (coilIds.length > 0) orConditions.push({ inventoryDocumentLine: { physicalCoilId: { in: coilIds } } });
+  if (lotIds.length > 0) orConditions.push({ inventoryDocumentLine: { materialLotId: { in: lotIds } } });
+  if (partIds.length > 0) orConditions.push({ requisitionLine: { partId: { in: partIds } } });
+  if (orConditions.length > 0) {
+    const links = await tx.purchaseRequisitionReceiptLink.findMany({
+      where: orConditions.length === 1 ? orConditions[0] : { OR: orConditions },
+      select: {
+        requisitionLine: {
+          select: { requisitionId: true }
+        }
+      }
+    });
+    for (const l of links || []) {
+      if (l.requisitionLine?.requisitionId) {
+        prIds.add(l.requisitionLine.requisitionId);
+      }
+    }
+  }
+  if (prIds.size > 0) {
+    await syncPrRequisitionsInTx(tx, [...prIds], {
+      actorUserId: targets.actorUserId,
+      reason: targets.reason,
+      auditAction: targets.auditAction
+    });
+  }
+}
+var MICRO_SCALE, MICRO_DECIMALS, MAX_DECIMAL_18_6_MICRO, PurchaseRequisitionError;
+var init_prReceiptReconciliation = __esm({
+  "src/server/services/prReceiptReconciliation.ts"() {
+    MICRO_SCALE = 1000000n;
+    MICRO_DECIMALS = 6;
+    MAX_DECIMAL_18_6_MICRO = 999999999999999999n;
+    PurchaseRequisitionError = class extends Error {
+      constructor(code, statusCode, message, details) {
+        super(message);
+        this.name = "PurchaseRequisitionError";
+        this.code = code;
+        this.statusCode = statusCode;
+        this.details = details;
+      }
+    };
+  }
+});
+
 // src/server/services/inventoryLedgerService.ts
 import crypto from "node:crypto";
 function invertMovementType(type) {
@@ -2860,6 +3967,7 @@ function buildDocumentRequestFingerprint(document2, options) {
     reversalOfDocumentId: document2.reversalOfDocumentId || null,
     reversalOfDocumentNumber: document2.reversalOfDocumentNumber || document2.reversalOfDocNumber || null,
     reversalDisposition: isReversalDocumentRequest(document2) ? String(document2.reversalDisposition || "PHYSICAL_REVERSAL").trim().toUpperCase() : null,
+    allowPrOverReceipt: Boolean(document2.allowPrOverReceipt),
     adjustmentReason: isReversalDocumentRequest(document2) ? String(document2.adjustmentReason || "").trim() || null : null,
     lines: (document2.lines || []).map((l) => ({
       lineNumber: Number(l.lineNumber),
@@ -2880,6 +3988,12 @@ function buildDocumentRequestFingerprint(document2, options) {
       qualityStatus: l.qualityStatus || "AVAILABLE",
       sourceQualityStatus: l.sourceQualityStatus || null,
       targetQualityStatus: l.targetQualityStatus || null,
+      purchaseRequisitionLineId: l.purchaseRequisitionLineId || null,
+      prNumber: l.prNumber || null,
+      prLineNumber: l.prLineNumber || null,
+      allowPrOverReceipt: Boolean(l.allowPrOverReceipt),
+      returnOfReceiptLinkId: l.returnOfReceiptLinkId || null,
+      returnOfDocumentLineId: l.returnOfDocumentLineId || null,
       contractAllocations: (l.contractAllocations || []).map((a) => ({
         contractId: a.contractId,
         contractNumber: a.contractNumber || null,
@@ -2898,7 +4012,7 @@ function isReversalDocumentRequest(document2) {
 }
 function mapToPrismaDocReferenceType(rawReferenceType) {
   const normalized = String(rawReferenceType || "").trim().toUpperCase();
-  if (normalized === "SAPCO_COIL" || normalized === "CUSTOMER_ORDER" || normalized === "MANUFACTURING_ORDER" || normalized === "SCRAP_REPORT" || normalized === "PHYSICAL_COUNT" || normalized === "MANUAL") {
+  if (normalized === "SAPCO_COIL" || normalized === "CUSTOMER_ORDER" || normalized === "MANUFACTURING_ORDER" || normalized === "SCRAP_REPORT" || normalized === "PHYSICAL_COUNT" || normalized === "MANUAL" || normalized === "PURCHASE_REQUISITION") {
     return normalized;
   }
   if (normalized === "PRODUCTION_REPORT") {
@@ -2906,6 +4020,12 @@ function mapToPrismaDocReferenceType(rawReferenceType) {
   }
   if (normalized === "CUSTOMER_RETURN") {
     return "CUSTOMER_ORDER";
+  }
+  if (normalized === "QUALITY_SCRAP") {
+    return "SCRAP_REPORT";
+  }
+  if (normalized === "PR_RETURN") {
+    return "PURCHASE_REQUISITION";
   }
   return void 0;
 }
@@ -3896,6 +5016,29 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
                 }
               }
             }
+            if (typeof tx.purchaseRequisitionReceiptLink?.findMany === "function") {
+              const directLinks = await tx.purchaseRequisitionReceiptLink.findMany({
+                where: { inventoryDocumentId: targetDoc.id, isReversed: false },
+                include: { requisitionLine: { select: { requisitionId: true } } }
+              });
+              const directPrIds = directLinks.map((rl) => rl.requisitionLine?.requisitionId).filter((x) => typeof x === "string" && Boolean(x));
+              if (directLinks.length > 0) {
+                await tx.purchaseRequisitionReceiptLink.updateMany({
+                  where: { inventoryDocumentId: targetDoc.id, isReversed: false },
+                  data: { isReversed: true, reversedAt: now }
+                });
+              }
+              await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+                documentIds: [targetDoc.id],
+                requisitionIds: directPrIds,
+                physicalCoilIds: postedOriginalTrxs.map((t) => t.physicalCoilId),
+                materialLotIds: postedOriginalTrxs.map((t) => t.materialLotId),
+                partIds: postedOriginalTrxs.map((t) => t.partId),
+                actorUserId: dbUser.id,
+                reason: `\u0627\u0628\u0637\u0627\u0644 \u0645\u0639\u06A9\u0648\u0633 \u0633\u0646\u062F \u0627\u0646\u0628\u0627\u0631 ${targetDoc.documentNumber}`,
+                auditAction: "PR_RECEIPT_SYNC"
+              });
+            }
             const normalizedReversalDisposition = String(
               attemptDoc.reversalDisposition || "PHYSICAL_REVERSAL"
             ).trim().toUpperCase();
@@ -3985,6 +5128,152 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
           }
           const isReceiptDoc = document2.documentType === "RECEIPT_RAW_MATERIAL" || document2.documentType === "RECEIPT_FINISHED_GOODS" || document2.documentType === "OPENING_BALANCE";
           const isIssueDoc = attemptDoc.documentType === "ISSUE_RAW_MATERIAL" || attemptDoc.documentType === "ISSUE_FINISHED_GOODS" || attemptDoc.documentType === "DELIVERY_CUSTOMER" || attemptDoc.documentType === "SHIPMENT_CUSTOMER";
+          const isReturnDoc = attemptDoc.documentType === "RETURN";
+          const isScrapDoc = attemptDoc.documentType === "SCRAP";
+          const docRefTypeUpperHeader = String(attemptDoc.referenceType || "").trim().toUpperCase();
+          const touchedPrIds = /* @__PURE__ */ new Set();
+          const pendingPrCreditedMicroByLineId = /* @__PURE__ */ new Map();
+          const touchedPartIds = /* @__PURE__ */ new Set();
+          const touchedCoilIds = /* @__PURE__ */ new Set();
+          const touchedLotIds = /* @__PURE__ */ new Set();
+          const resolveValidatedPrReceiptLinkInTx = async (args2) => {
+            if (!isReceiptDoc || attemptDoc.documentType === "OPENING_BALANCE") return null;
+            const line = args2.line;
+            const hasExplicitPrRef = Boolean(
+              line.purchaseRequisitionLineId || line.prNumber || line.prLineNumber || docRefTypeUpperHeader === "PURCHASE_REQUISITION"
+            );
+            if (!hasExplicitPrRef) return null;
+            if (typeof tx.purchaseRequisitionLine?.findFirst !== "function") {
+              throw new InventoryPostingError(
+                "PR_SUBSYSTEM_UNAVAILABLE",
+                503,
+                "\u0632\u06CC\u0631\u0633\u06CC\u0633\u062A\u0645 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F MRP \u062F\u0631 \u06A9\u0644\u0627\u06CC\u0646\u062A \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u062F\u0631 \u062F\u0633\u062A\u0631\u0633 \u0646\u06CC\u0633\u062A."
+              );
+            }
+            const prLineInclude = {
+              requisition: true,
+              part: { include: { unit: true } },
+              unit: true,
+              receiptLinks: {
+                include: {
+                  inventoryDocument: { select: { id: true, isReversed: true, postingStatus: true } },
+                  inventoryDocumentLine: {
+                    select: { id: true, partId: true, physicalCoilId: true, materialLotId: true, qualityStatus: true }
+                  }
+                }
+              }
+            };
+            let prLine = null;
+            if (line.purchaseRequisitionLineId) {
+              prLine = await tx.purchaseRequisitionLine.findUnique({
+                where: { id: line.purchaseRequisitionLineId },
+                include: prLineInclude
+              });
+            } else {
+              const prNumberKey = String(line.prNumber || attemptDoc.referenceNumber || "").trim();
+              if (!prNumberKey) {
+                throw new InventoryPostingError(
+                  "PR_LINE_REQUIRED",
+                  400,
+                  `\u0628\u0631\u0627\u06CC \u0631\u0633\u06CC\u062F \u0628\u0627 \u0645\u0631\u062C\u0639 PURCHASE_REQUISITION \u062F\u0631 \u0631\u062F\u06CC\u0641 ${line.lineNumber}\u060C \u0634\u0646\u0627\u0633\u0647 \u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (purchaseRequisitionLineId) \u06CC\u0627 \u0634\u0645\u0627\u0631\u0647 PR \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.`
+                );
+              }
+              if (line.prLineNumber !== void 0 && line.prLineNumber !== null) {
+                prLine = await tx.purchaseRequisitionLine.findFirst({
+                  where: {
+                    lineNumber: Number(line.prLineNumber),
+                    requisition: { OR: [{ prNumber: prNumberKey }, { id: prNumberKey }] }
+                  },
+                  include: prLineInclude
+                });
+              } else {
+                const candidates = await tx.purchaseRequisitionLine.findMany({
+                  where: {
+                    partId: args2.part.id,
+                    requisition: { OR: [{ prNumber: prNumberKey }, { id: prNumberKey }] }
+                  },
+                  include: prLineInclude
+                });
+                if (candidates.length === 1) {
+                  prLine = candidates[0];
+                } else if (candidates.length > 1) {
+                  throw new InventoryPostingError(
+                    "PR_LINE_AMBIGUOUS",
+                    400,
+                    `\u062F\u0631 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${prNumberKey}\xBB \u0628\u06CC\u0634 \u0627\u0632 \u06CC\u06A9 \u0631\u062F\u06CC\u0641 \u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 \xAB${args2.part.partNumber}\xBB \u0648\u062C\u0648\u062F \u062F\u0627\u0631\u062F\u061B \u0644\u0637\u0641\u0627\u064B \u0634\u0645\u0627\u0631\u0647 \u0631\u062F\u06CC\u0641 PR \u06CC\u0627 \u0634\u0646\u0627\u0633\u0647 \u0631\u062F\u06CC\u0641 \u0631\u0627 \u062F\u0642\u06CC\u0642 \u0645\u0634\u062E\u0635 \u06A9\u0646\u06CC\u062F.`
+                  );
+                }
+              }
+            }
+            if (!prLine) {
+              throw new InventoryPostingError(
+                "PR_NOT_FOUND",
+                404,
+                `\u0631\u062F\u06CC\u0641 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u0631\u062A\u0628\u0637 \u0628\u0627 \u0631\u062F\u06CC\u0641 ${line.lineNumber} \u0631\u0633\u06CC\u062F \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+              );
+            }
+            const eligibleStatuses = /* @__PURE__ */ new Set(["APPROVED", "ORDERED", "PARTIALLY_RECEIVED"]);
+            if (!eligibleStatuses.has(String(prLine.status)) || !eligibleStatuses.has(String(prLine.requisition?.status))) {
+              throw new InventoryPostingError(
+                "PR_INVALID_STATUS_TRANSITION",
+                409,
+                `\u0627\u0645\u06A9\u0627\u0646 \u062B\u0628\u062A \u0631\u0633\u06CC\u062F \u0628\u0631\u0627\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${prLine.requisition?.prNumber || prLine.requisitionId}\xBB \u0631\u062F\u06CC\u0641 ${prLine.lineNumber} \u062F\u0631 \u0648\u0636\u0639\u06CC\u062A \xAB${prLine.status}\xBB \u0648\u062C\u0648\u062F \u0646\u062F\u0627\u0631\u062F.`
+              );
+            }
+            if (prLine.partId !== args2.part.id) {
+              throw new InventoryPostingError(
+                "PR_PART_MISMATCH",
+                400,
+                `\u0642\u0637\u0639\u0647 \u0631\u0633\u06CC\u062F (\xAB${args2.part.partNumber}\xBB) \u0628\u0627 \u0642\u0637\u0639\u0647 \u0631\u062F\u06CC\u0641 ${prLine.lineNumber} \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (\xAB${prLine.part?.partNumber || prLine.partId}\xBB) \u0645\u0637\u0627\u0628\u0642\u062A \u0646\u062F\u0627\u0631\u062F.`
+              );
+            }
+            if (prLine.materialContractId) {
+              const allocIds = (args2.explicitAllocationContractIds || []).filter(Boolean);
+              const hasConflictingPrimary = args2.lineContractId && args2.lineContractId !== prLine.materialContractId;
+              const hasConflictingAlloc = allocIds.length > 0 && !allocIds.includes(prLine.materialContractId);
+              if (hasConflictingPrimary || hasConflictingAlloc) {
+                throw new InventoryPostingError(
+                  "PR_CONTRACT_MISMATCH",
+                  409,
+                  `\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0633\u0627\u067E\u06A9\u0648 \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 \u062F\u0631 \u0631\u0633\u06CC\u062F \u0628\u0627 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0645\u062A\u0635\u0644 \u0628\u0647 \u0631\u062F\u06CC\u0641 ${prLine.lineNumber} \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${prLine.requisition?.prNumber}\xBB \u0645\u0637\u0627\u0628\u0642\u062A \u0646\u062F\u0627\u0631\u062F.`
+                );
+              }
+            }
+            const converted = convertQuantityBetweenUnits({
+              qtyMicro: numberToMicroSafe(Math.abs(args2.qty)),
+              weightKgMicro: Math.abs(args2.kg) > EPS ? numberToMicroSafe(Math.abs(args2.kg)) : null,
+              sourceUnitCode: args2.unit.code,
+              targetUnitCode: prLine.unit?.code || "KG",
+              part: prLine.part || args2.part,
+              prLine
+            });
+            const ctx = await loadPrTrackingContextInTx(tx, {
+              partIds: [prLine.partId],
+              physicalCoilIds: (prLine.receiptLinks || []).map((rl) => rl.inventoryDocumentLine?.physicalCoilId).filter(Boolean),
+              materialLotIds: (prLine.receiptLinks || []).map((rl) => rl.inventoryDocumentLine?.materialLotId).filter(Boolean)
+            });
+            const reconciled = reconcilePrLinesWithTrackingContext([prLine], ctx).get(prLine.id);
+            const reqMicro = numberToMicroSafe(prLine.requestedQty);
+            const alreadyFulfilledMicro = reconciled ? reconciled.effectiveFulfilledMicro : numberToMicroSafe(prLine.receivedQty ?? 0);
+            const pendingMicro = pendingPrCreditedMicroByLineId.get(prLine.id) || 0n;
+            const totalUsed = alreadyFulfilledMicro + pendingMicro;
+            const remainingMicro = reqMicro > totalUsed ? reqMicro - totalUsed : 0n;
+            const allowOver = Boolean(line.allowPrOverReceipt ?? attemptDoc.allowPrOverReceipt);
+            if (converted.creditedQtyMicro > remainingMicro && !allowOver) {
+              throw new InventoryPostingError(
+                "PR_OVER_RECEIPT_FORBIDDEN",
+                409,
+                `\u0645\u0642\u062F\u0627\u0631 \u0631\u0633\u06CC\u062F (${Math.abs(args2.qty)} ${args2.unit.code}) \u0627\u0632 \u0645\u0627\u0646\u062F\u0647 \u0642\u0627\u0628\u0644 \u062F\u0631\u06CC\u0627\u0641\u062A \u0631\u062F\u06CC\u0641 ${prLine.lineNumber} \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${prLine.requisition?.prNumber}\xBB \u0628\u06CC\u0634\u062A\u0631 \u0627\u0633\u062A. \u0628\u0631\u0627\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A \u0645\u0627\u0632\u0627\u062F \u062A\u0623\u06CC\u06CC\u062F\u0634\u062F\u0647\u060C allowPrOverReceipt \u0631\u0627 \u0641\u0639\u0627\u0644 \u06A9\u0646\u06CC\u062F.`
+              );
+            }
+            pendingPrCreditedMicroByLineId.set(prLine.id, pendingMicro + converted.creditedQtyMicro);
+            touchedPrIds.add(prLine.requisitionId);
+            return {
+              prLine,
+              creditedQtyMicro: converted.creditedQtyMicro,
+              creditedWeightKgMicro: converted.creditedWeightKgMicro
+            };
+          };
           const deferredCoilTransfers = /* @__PURE__ */ new Map();
           let persistedLineSeq = 0;
           for (const line of attemptDoc.lines) {
@@ -3998,6 +5287,7 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
                 `\u06A9\u062F \u06A9\u0627\u0644\u0627 \xAB${line.partCode}\xBB \u062F\u0631 Master Data \u062F\u06CC\u062A\u0627\u0628\u06CC\u0633 \u0648\u062C\u0648\u062F \u0646\u062F\u0627\u0631\u062F \u06CC\u0627 \u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u0627\u0633\u062A.`
               );
             }
+            touchedPartIds.add(part.id);
             const unit = await tx.unitOfMeasure.findUnique({ where: { code: line.unit } });
             if (!unit) {
               throw new InventoryPostingError(
@@ -4015,7 +5305,7 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
                 `\u0645\u0642\u062F\u0627\u0631 \u0631\u062F\u06CC\u0641 ${line.lineNumber} \u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 \xAB${line.partCode}\xBB \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u06CC\u0627 \u0635\u0641\u0631 \u0627\u0633\u062A.`
               );
             }
-            if ((isReceiptDoc || isIssueDoc || document2.documentType === "TRANSFER" || document2.documentType === "STOCK_STATUS_TRANSFER") && (qty <= 0 || kg < 0)) {
+            if ((isReceiptDoc || isIssueDoc || isReturnDoc || isScrapDoc || document2.documentType === "TRANSFER" || document2.documentType === "STOCK_STATUS_TRANSFER") && (qty <= 0 || kg < 0)) {
               throw new InventoryPostingError(
                 "NEGATIVE_QUANTITY_FORBIDDEN",
                 400,
@@ -4244,6 +5534,15 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
                   }
                 });
               }
+              const prLinkResolution = await resolveValidatedPrReceiptLinkInTx({
+                line,
+                part,
+                unit,
+                qty,
+                kg,
+                lineContractId,
+                explicitAllocationContractIds: resolvedAllocations.map((a) => a.contract.id)
+              });
               const segments = resolvedAllocations.map((a) => ({
                 weightKg: a.allocatedWeightKg,
                 ownership: a.ownership,
@@ -4259,6 +5558,8 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
                   contractNumber: resolvedAllocations.length === 0 ? lineContractNumber : null
                 });
               }
+              touchedCoilIds.add(createdCoil.id);
+              touchedLotIds.add(createdLot.id);
               for (let segIdx = 0; segIdx < segments.length; segIdx++) {
                 const seg = segments[segIdx];
                 persistedLineSeq += 1;
@@ -4282,6 +5583,29 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
                     notes: line.notes || `\u0631\u0633\u06CC\u062F \u06A9\u0644\u0627\u0641 ${coilCode} (\u067E\u06A9\u06CC\u0646\u06AF ${coilPackNumber})${seg.contractNumber ? ` \u2014 \u0642\u0631\u0627\u0631\u062F\u0627\u062F ${seg.contractNumber}` : ""}`
                   }
                 });
+                if (prLinkResolution && typeof tx.purchaseRequisitionReceiptLink?.create === "function") {
+                  const segConverted = segments.length === 1 ? {
+                    creditedQtyMicro: prLinkResolution.creditedQtyMicro,
+                    creditedWeightKgMicro: prLinkResolution.creditedWeightKgMicro
+                  } : convertQuantityBetweenUnits({
+                    qtyMicro: numberToMicroSafe(seg.weightKg),
+                    weightKgMicro: numberToMicroSafe(seg.weightKg),
+                    sourceUnitCode: unit.code,
+                    targetUnitCode: prLinkResolution.prLine.unit?.code || "KG",
+                    part: prLinkResolution.prLine.part || part,
+                    prLine: prLinkResolution.prLine
+                  });
+                  await tx.purchaseRequisitionReceiptLink.create({
+                    data: {
+                      requisitionLineId: prLinkResolution.prLine.id,
+                      inventoryDocumentId: dbDocument.id,
+                      inventoryDocumentLineId: dbLine2.id,
+                      creditedQty: formatMicroToFixed6(segConverted.creditedQtyMicro),
+                      creditedWeightKg: segConverted.creditedWeightKgMicro !== null ? formatMicroToFixed6(segConverted.creditedWeightKgMicro) : null,
+                      isReversed: false
+                    }
+                  });
+                }
                 await applyStockMovement({
                   documentId: dbDocument.id,
                   documentNumber: document2.documentNumber,
@@ -4381,8 +5705,28 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
             }
             const lotId = resolvedLot?.id || null;
             const coilId = resolvedCoil?.id || null;
-            if (coilId) line.physicalCoilId = coilId;
-            if (lotId) line.materialLotId = lotId;
+            if (coilId) {
+              line.physicalCoilId = coilId;
+              touchedCoilIds.add(coilId);
+            }
+            if (lotId) {
+              line.materialLotId = lotId;
+              touchedLotIds.add(lotId);
+            }
+            const prLinkResolution6B = isReceiptDoc ? await resolveValidatedPrReceiptLinkInTx({
+              line,
+              part,
+              unit,
+              qty,
+              kg,
+              lineContractId
+            }) : null;
+            let lineNotesForDb = line.notes || null;
+            if (isReturnDoc && line.returnOfReceiptLinkId) {
+              if (!lineNotesForDb || !lineNotesForDb.includes(`[PR_LINK:${line.returnOfReceiptLinkId}]`)) {
+                lineNotesForDb = `${lineNotesForDb ? `${lineNotesForDb} ` : ""}[PR_LINK:${line.returnOfReceiptLinkId}]`;
+              }
+            }
             const targetLocation = document2.documentType === "TRANSFER" && targetWarehouse ? await resolveLocationStrict(line.targetLocationCode, targetWarehouse.id) : null;
             persistedLineSeq += 1;
             const dbLine = await tx.inventoryDocumentLine.create({
@@ -4402,9 +5746,21 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
                 contractNumber: lineContractNumber,
                 qualityStatus: lineQualityStatus,
                 unitCost: line.unitCost,
-                notes: line.notes
+                notes: lineNotesForDb
               }
             });
+            if (prLinkResolution6B && typeof tx.purchaseRequisitionReceiptLink?.create === "function") {
+              await tx.purchaseRequisitionReceiptLink.create({
+                data: {
+                  requisitionLineId: prLinkResolution6B.prLine.id,
+                  inventoryDocumentId: dbDocument.id,
+                  inventoryDocumentLineId: dbLine.id,
+                  creditedQty: formatMicroToFixed6(prLinkResolution6B.creditedQtyMicro),
+                  creditedWeightKg: prLinkResolution6B.creditedWeightKgMicro !== null ? formatMicroToFixed6(prLinkResolution6B.creditedWeightKgMicro) : null,
+                  isReversed: false
+                }
+              });
+            }
             if (document2.documentType === "STOCK_STATUS_TRANSFER") {
               const mt = line.movementType || document2.movementType || resolveSapMovementType("STOCK_STATUS_TRANSFER", {
                 qmTarget: line.qmStatusTarget || document2.qmStatusTarget
@@ -4618,9 +5974,12 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
             if (isReceiptDoc) {
               sign = 1;
               movementType = "INBOUND";
-            } else if (isIssueDoc) {
+            } else if (isIssueDoc || isReturnDoc) {
               sign = -1;
               movementType = "OUTBOUND";
+            } else if (isScrapDoc) {
+              sign = -1;
+              movementType = "ADJUSTMENT_NEG";
             } else {
               movementType = sign > 0 ? "ADJUSTMENT_POS" : "ADJUSTMENT_NEG";
             }
@@ -4668,6 +6027,7 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
                 });
               }
             }
+            const isAuthorizedScrapOrSupplierReturn = signedQuantity < 0 && (isReturnDoc || isScrapDoc || docRefTypeUpper === "SCRAP_REPORT" || docRefTypeUpper === "QUALITY_SCRAP" || docRefTypeUpper === "PR_RETURN" || String(attemptDoc.referenceNumber || "").toUpperCase().includes("SCRAP") || String(attemptDoc.auditNote || "").includes("QUALITY_SCRAP") || String(attemptDoc.auditNote || "").includes("SUPPLIER_RETURN") || String(attemptDoc.auditNote || "").includes("RETURN_TO_SUPPLIER") || String(line.notes || "").includes("QUALITY_SCRAP") || String(line.notes || "").includes("SUPPLIER_RETURN"));
             await applyStockMovement({
               documentId: dbDocument.id,
               documentNumber: document2.documentNumber,
@@ -4688,8 +6048,42 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
               signedWeightKg,
               suffix: "POST",
               movementType,
-              createdByUserId: dbUser.id
+              createdByUserId: dbUser.id,
+              allowNonAvailableDeduction: isAuthorizedScrapOrSupplierReturn
             });
+            if (isReturnDoc && coilId && lineContractId && Math.abs(kg) > EPS && typeof tx.contractCoilAllocation?.findMany === "function") {
+              const allocs = await tx.contractCoilAllocation.findMany({
+                where: { coilId, contractId: lineContractId }
+              });
+              const totalAllocKg = allocs.reduce((acc, a) => round6(acc + Number(a.allocatedWeightKg || 0)), 0);
+              const returnContractKg = round6(Math.min(Math.abs(kg), totalAllocKg));
+              if (returnContractKg > EPS) {
+                const contract = await tx.materialContract.findUnique({ where: { id: lineContractId } });
+                if (contract && round6(Number(contract.receivedWeightKg || 0)) >= returnContractKg - EPS) {
+                  await tx.materialContract.updateMany({
+                    where: {
+                      id: contract.id,
+                      receivedWeightKg: { gte: round6(returnContractKg - EPS) }
+                    },
+                    data: {
+                      receivedWeightKg: { decrement: returnContractKg },
+                      updatedAt: now
+                    }
+                  });
+                  await tx.materialContractTransaction.create({
+                    data: {
+                      contractId: contract.id,
+                      lotId,
+                      transactionType: "RETURN",
+                      weightKg: returnContractKg,
+                      waybillNumber: attemptDoc.documentNumber,
+                      receiptDate: now,
+                      notes: `\u0628\u0631\u06AF\u0634\u062A \u062E\u0631\u06CC\u062F \u0627\u0632 \u0631\u0633\u06CC\u062F \u0628\u0627 \u0633\u0646\u062F ${attemptDoc.documentNumber}`
+                    }
+                  });
+                }
+              }
+            }
             if (linkedMo) {
               await tx.inventoryTransaction.updateMany({
                 where: {
@@ -4784,6 +6178,18 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
               }
             }
           }
+          if (typeof tx.purchaseRequisitionReceiptLink?.findMany === "function") {
+            await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+              documentIds: [dbDocument.id],
+              requisitionIds: [...touchedPrIds],
+              physicalCoilIds: [...touchedCoilIds],
+              materialLotIds: [...touchedLotIds],
+              partIds: [...touchedPartIds],
+              actorUserId: dbUser.id,
+              reason: isReturnDoc ? `\u062B\u0628\u062A \u0633\u0646\u062F \u0628\u0631\u06AF\u0634\u062A \u062E\u0631\u06CC\u062F ${dbDocument.documentNumber}` : isScrapDoc ? `\u062B\u0628\u062A \u0633\u0646\u062F \u0627\u0633\u0642\u0627\u0637 ${dbDocument.documentNumber}` : `\u062B\u0628\u062A \u0633\u0646\u062F \u0627\u0646\u0628\u0627\u0631 ${dbDocument.documentNumber}`,
+              auditAction: isReturnDoc ? "PR_RETURN" : "PR_RECEIPT_SYNC"
+            });
+          }
           const committedSnapshot = JSON.parse(
             JSON.stringify({
               ...attemptDoc,
@@ -4861,6 +6267,15 @@ async function postInventoryDocumentInTransaction(document2, user, options) {
         continue;
       }
       if (err instanceof InventoryPostingError) {
+        return {
+          success: false,
+          statusCode: err.statusCode,
+          errorCode: err.code,
+          error: err.message,
+          attempts: attempt
+        };
+      }
+      if (err instanceof PurchaseRequisitionError) {
         return {
           success: false,
           statusCode: err.statusCode,
@@ -7667,12 +9082,16 @@ async function queryContractsAndSapcoAccountFromDb(prisma) {
       include: {
         supplierCustomer: true,
         material: true,
+        commercialLines: {
+          orderBy: { createdAt: "asc" }
+        },
         contractCoilAllocations: {
           include: {
             coil: {
               include: {
                 warehouse: true,
-                material: true
+                material: true,
+                part: true
               }
             }
           }
@@ -7833,9 +9252,17 @@ async function queryContractsAndSapcoAccountFromDb(prisma) {
       let delta = signedKg;
       if (tx.transactionType === "INBOUND") {
         if (tx.isReversal) {
-          operationType = "ADJUSTMENT";
-          delta = absKg;
-          totalConsumedKg = Math.max(0, round6(totalConsumedKg - absKg));
+          const origTx = tx.reversalOfTrxId ? txById.get(tx.reversalOfTrxId) : void 0;
+          const origDocType = String(origTx?.document?.documentType || "").toUpperCase();
+          if (origDocType === "RETURN") {
+            operationType = "ADJUSTMENT";
+            delta = absKg;
+            totalReceivedKg = round6(totalReceivedKg + absKg);
+          } else {
+            operationType = "ADJUSTMENT";
+            delta = absKg;
+            totalConsumedKg = Math.max(0, round6(totalConsumedKg - absKg));
+          }
         } else if (docType === "INITIAL_BALANCE") {
           operationType = "OPENING";
           delta = absKg;
@@ -7850,7 +9277,7 @@ async function queryContractsAndSapcoAccountFromDb(prisma) {
           totalReceivedKg = round6(totalReceivedKg + absKg);
         }
       } else if (tx.transactionType === "OUTBOUND") {
-        if (tx.isReversal) {
+        if (tx.isReversal || docType === "RETURN") {
           operationType = "RETURN";
           delta = -absKg;
           totalReceivedKg = Math.max(0, round6(totalReceivedKg - absKg));
@@ -7903,24 +9330,79 @@ async function queryContractsAndSapcoAccountFromDb(prisma) {
     const closingBalanceKg = Number(
       (openingBalanceKg + totalReceivedKg - totalConsumedKg + netAdjustmentKg).toFixed(3)
     );
-    const coils = (c.contractCoilAllocations || []).map((alloc) => ({
-      coilId: alloc.coil?.coilId || alloc.coilId,
-      coilPackNumber: alloc.coil?.coilPackNumber || alloc.coil?.coilId || alloc.coilId,
-      allocatedWeightKg: Number(alloc.allocatedWeightKg || 0),
-      remainingWeightKg: Number(alloc.coil?.remainingWeightKg ?? alloc.allocatedWeightKg ?? 0),
-      thicknessMm: Number(alloc.coil?.thicknessMm || c.thicknessMm || 0),
-      widthMm: Number(alloc.coil?.widthMm || 0),
-      materialGrade: alloc.coil?.material?.grade || c.material?.grade || "DC04",
-      warehouseName: alloc.coil?.warehouse?.name || ""
-    }));
+    const parsePositiveNumberOrNull = (val) => {
+      if (val === null || val === void 0 || val === "") return null;
+      const num5 = Number(val);
+      return Number.isFinite(num5) && num5 > 0 ? num5 : null;
+    };
+    const toValidIsoDateString = (val) => {
+      if (val instanceof Date) {
+        return Number.isNaN(val.getTime()) ? "" : val.toISOString();
+      }
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (!trimmed) return "";
+        return Number.isNaN(Date.parse(trimmed)) ? "" : trimmed;
+      }
+      return "";
+    };
+    const commercialLines = Array.isArray(c.commercialLines) ? c.commercialLines.map((line) => {
+      const rawLineType = String(line.lineType || "").trim().toUpperCase();
+      const lineType = rawLineType === "FINISHED_PRODUCT_DELIVERY" ? "FINISHED_PRODUCT_DELIVERY" : rawLineType === "SUPPLIER_PURCHASE" ? "SUPPLIER_PURCHASE" : "CUSTOMER_SUPPLIED_MATERIAL";
+      const partCode = typeof line.partCode === "string" ? line.partCode.trim() : "";
+      if (partCode && lineType !== "FINISHED_PRODUCT_DELIVERY") {
+        associatedPartsSet.add(partCode);
+      }
+      const rawUnit = String(line.unit || "KG").trim().toUpperCase();
+      const unit = rawUnit === "PCS" ? "PCS" : "KG";
+      return {
+        id: String(line.id || ""),
+        contractId: String(line.contractId || c.id),
+        lineType,
+        partId: typeof line.partId === "string" && line.partId.trim() !== "" ? line.partId.trim() : void 0,
+        partCode,
+        partName: typeof line.partName === "string" ? line.partName : partCode,
+        contractQty: Number(line.contractQty || 0),
+        contractWeightKg: Number(line.contractWeightKg || 0),
+        deliveredOrReceivedQty: Number(line.deliveredOrReceivedQty || 0),
+        deliveredOrReceivedKg: Number(line.deliveredOrReceivedKg || 0),
+        remainingQty: Number(line.remainingQty || 0),
+        remainingKg: Number(line.remainingKg || 0),
+        unit,
+        notes: typeof line.notes === "string" && line.notes.trim() !== "" ? line.notes : void 0
+      };
+    }) : void 0;
+    const coils = (c.contractCoilAllocations || []).map((alloc) => {
+      const coil = alloc.coil;
+      const coilThickness = parsePositiveNumberOrNull(coil?.thicknessMm);
+      const coilWidth = parsePositiveNumberOrNull(coil?.widthMm);
+      const rawCoilGrade = typeof coil?.material?.grade === "string" && coil.material.grade.trim() !== "" ? coil.material.grade.trim() : typeof coil?.materialGrade === "string" && coil.materialGrade.trim() !== "" ? coil.materialGrade.trim() : void 0;
+      const coilPartCode = typeof coil?.part?.partNumber === "string" && coil.part.partNumber.trim() !== "" ? coil.part.partNumber.trim() : void 0;
+      if (coilPartCode) {
+        associatedPartsSet.add(coilPartCode);
+      }
+      return {
+        coilId: coil?.coilId || alloc.coilId,
+        coilPackNumber: coil?.coilPackNumber || coil?.coilId || alloc.coilId,
+        allocatedWeightKg: Number(alloc.allocatedWeightKg || 0),
+        remainingWeightKg: Number(coil?.remainingWeightKg ?? alloc.allocatedWeightKg ?? 0),
+        thicknessMm: coilThickness ?? void 0,
+        widthMm: coilWidth ?? void 0,
+        materialGrade: rawCoilGrade,
+        partCode: coilPartCode,
+        warehouseName: coil?.warehouse?.name || ""
+      };
+    });
+    const contractMaterialGrade = typeof c.material?.grade === "string" && c.material.grade.trim() !== "" ? c.material.grade.trim() : "";
+    const createdAtIso = toValidIsoDateString(c.createdAt);
     return {
       id: c.id,
       contractNumber: c.contractNumber,
       title: c.title,
       customerName: c.supplierCustomer?.name || "\u0634\u0631\u06A9\u062A \u0633\u0627\u067E\u06A9\u0648",
-      contractType: "HYBRID",
-      ownership: "SAPCO_SUPPLIER_OWNED",
-      materialGrade: c.material?.grade || "DC04",
+      contractType: c.contractType || "HYBRID",
+      ownership: c.ownership || "SAPCO_SUPPLIER_OWNED",
+      materialGrade: contractMaterialGrade,
       allocatedWeightKg: allocatedKg,
       openingBalanceKg: Number(openingBalanceKg.toFixed(3)),
       totalReceivedKg: Number(totalReceivedKg.toFixed(3)),
@@ -7928,9 +9410,13 @@ async function queryContractsAndSapcoAccountFromDb(prisma) {
       closingBalanceKg,
       associatedPartCodes: Array.from(associatedPartsSet),
       status: c.status || "ACTIVE",
-      startDate: (c.startDate instanceof Date ? c.startDate : /* @__PURE__ */ new Date()).toISOString(),
-      endDate: (c.endDate instanceof Date ? c.endDate : /* @__PURE__ */ new Date()).toISOString(),
+      startDate: toValidIsoDateString(c.startDate),
+      endDate: toValidIsoDateString(c.endDate),
+      createdAt: createdAtIso || void 0,
+      thicknessMm: parsePositiveNumberOrNull(c.thicknessMm),
+      widthMm: parsePositiveNumberOrNull(c.widthMm),
       notes: c.notes || void 0,
+      commercialLines,
       coils
     };
   });
@@ -9916,6 +11402,7 @@ var init_inventoryLedgerService = __esm({
     init_inventory();
     init_prisma();
     init_bomDemandCalculator();
+    init_prReceiptReconciliation();
     EPS = 1e-6;
     round6 = (val) => Math.round(val * 1e6) / 1e6;
     InventoryPostingError = class extends Error {
@@ -9936,6 +11423,8 @@ var init_inventoryLedgerService = __esm({
       SHIPMENT_CUSTOMER: "ISSUE",
       TRANSFER: "WIP_TRANSFER",
       STOCK_STATUS_TRANSFER: "COUNT_ADJUSTMENT",
+      RETURN: "RETURN",
+      SCRAP: "SCRAP",
       ADJUSTMENT: "COUNT_ADJUSTMENT",
       REVERSAL: "COUNT_ADJUSTMENT"
     };
@@ -15308,7 +16797,7 @@ import { createServer as createViteServer } from "vite";
 // src/server/apiRouter.ts
 import fs3 from "node:fs";
 import path3 from "node:path";
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 import { Router } from "express";
 
 // src/server/stockEngine.ts
@@ -15833,6 +17322,15 @@ var ListPurchaseRequisitionsFilterSchema = z.object({
   mrpRunRef: z.string().trim().min(1).max(128).optional(),
   limit: z.number().int().min(1).max(500).optional().default(100),
   offset: z.number().int().min(0).optional().default(0)
+}).strict();
+var ReturnPurchaseRequisitionReceiptSchema = z.object({
+  quantity: PositiveDecimal18_6Schema,
+  quantityKg: NullablePositiveWeightKgSchema.optional(),
+  reason: z.string().trim().min(2, "\u0634\u0631\u062D \u0639\u0644\u062A \u0628\u0631\u06AF\u0634\u062A \u0628\u0647 \u062A\u0623\u0645\u06CC\u0646\u200C\u06A9\u0646\u0646\u062F\u0647 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.").max(2e3, "\u0634\u0631\u062D \u0639\u0644\u062A \u0628\u0631\u06AF\u0634\u062A \u0646\u0628\u0627\u06CC\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06F2\u06F0\u06F0\u06F0 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F."),
+  notes: z.string().trim().max(2e3, "\u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0628\u0631\u06AF\u0634\u062A \u0646\u0628\u0627\u06CC\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06F2\u06F0\u06F0\u06F0 \u06A9\u0627\u0631\u0627\u06A9\u062A\u0631 \u0628\u0627\u0634\u062F.").nullable().optional().transform((v) => v ? v : null),
+  warehouseId: z.string().trim().min(1).max(128).nullable().optional().transform((v) => v ? v : null),
+  idempotencyKey: z.string().trim().min(1, "\u06A9\u0644\u06CC\u062F Idempotency \u062F\u0631 \u0635\u0648\u0631\u062A \u0627\u0631\u0633\u0627\u0644 \u0646\u0628\u0627\u06CC\u062F \u062E\u0627\u0644\u06CC \u0628\u0627\u0634\u062F.").max(128).nullable().optional().transform((v) => v ? v : null),
+  expectedVersion: z.number().int().positive().optional()
 }).strict();
 
 // src/server/validation/index.ts
@@ -24475,20 +25973,20 @@ function evaluateSapcoContractTechnicalMatch(contract, req, materialPart, prLine
   }
   const coils = Array.isArray(contract.coils) ? contract.coils : [];
   const coilGrades = coils.map((c) => normalizeMaterialGrade(c.materialGrade)).filter(Boolean);
-  if (coilGrades.length > 0 && !coilGrades.some((g) => g === targetGradeNorm)) {
+  if (coilGrades.some((g) => g !== contractGradeNorm || g !== targetGradeNorm)) {
     return {
       matched: false,
-      reason: `\u06AF\u0631\u06CC\u062F \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u062A\u062E\u0635\u06CC\u0635\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0627 \u06AF\u0631\u06CC\u062F \xAB${req.grade}\xBB \u0645\u0646\u0637\u0628\u0642 \u0646\u06CC\u0633\u062A.`
+      reason: `\u062A\u0646\u0627\u0642\u0636 \u06AF\u0631\u06CC\u062F \u0628\u06CC\u0646 \u0642\u0631\u0627\u0631\u062F\u0627\u062F (${contract.materialGrade}) \u0648 \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u062A\u062E\u0635\u06CC\u0635\u06CC \u0648\u062C\u0648\u062F \u062F\u0627\u0631\u062F.`
     };
   }
   const allCommercialLines = Array.isArray(contract.commercialLines) ? contract.commercialLines : [];
   const materialCommercialLines = allCommercialLines.filter(
     (l) => l.lineType !== "FINISHED_PRODUCT_DELIVERY"
   );
-  if (contract.contractType === "PRODUCT_DELIVERY" && materialCommercialLines.length === 0) {
+  if (materialCommercialLines.length === 0 && (contract.contractType === "PRODUCT_DELIVERY" || allCommercialLines.length > 0)) {
     return {
       matched: false,
-      reason: "\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0627\u0632 \u0646\u0648\u0639 \u062A\u062D\u0648\u06CC\u0644 \u0645\u062D\u0635\u0648\u0644 \u0646\u0647\u0627\u06CC\u06CC \u0627\u0633\u062A \u0648 \u0631\u062F\u06CC\u0641 \u062A\u0623\u0645\u06CC\u0646 \u0645\u0648\u0627\u062F \u0646\u062F\u0627\u0631\u062F."
+      reason: "\u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0641\u0627\u0642\u062F \u0631\u062F\u06CC\u0641 \u062A\u062C\u0627\u0631\u06CC \u062A\u0623\u0645\u06CC\u0646 \u0645\u0648\u0627\u062F \u0627\u0633\u062A (\u0641\u0642\u0637 \u062A\u062D\u0648\u06CC\u0644 \u0645\u062D\u0635\u0648\u0644 \u062F\u0627\u0631\u062F)."
     };
   }
   const normReqCode = normalizePartCodeForMatch(req.materialCode);
@@ -24531,6 +26029,28 @@ function evaluateSapcoContractTechnicalMatch(contract, req, materialPart, prLine
   const targetThicknessMm = (prLine?.thicknessMm && Number(prLine.thicknessMm) > 0 ? Number(prLine.thicknessMm) : 0) || (req.thicknessMm && Number(req.thicknessMm) > 0 ? Number(req.thicknessMm) : 0) || (materialPart?.thicknessMm && Number(materialPart.thicknessMm) > 0 ? Number(materialPart.thicknessMm) : 0);
   const headerThickness = typeof contract.thicknessMm === "number" && Number.isFinite(contract.thicknessMm) && contract.thicknessMm > 0 ? contract.thicknessMm : null;
   const coilThicknesses = coils.map((c) => Number(c.thicknessMm || 0)).filter((t) => Number.isFinite(t) && t > 0);
+  if (headerThickness !== null && coilThicknesses.some((t) => Math.abs(t - headerThickness) >= 0.05)) {
+    return {
+      matched: false,
+      reason: `\u062A\u0646\u0627\u0642\u0636 \u0636\u062E\u0627\u0645\u062A \u0628\u06CC\u0646 \u0645\u0634\u062E\u0635\u0627\u062A \u0642\u0631\u0627\u0631\u062F\u0627\u062F (${headerThickness}mm) \u0648 \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u062A\u062E\u0635\u06CC\u0635\u06CC \u0648\u062C\u0648\u062F \u062F\u0627\u0631\u062F.`
+    };
+  }
+  const targetWidthMm = (prLine?.widthMm && Number(prLine.widthMm) > 0 ? Number(prLine.widthMm) : 0) || (req.widthMm && Number(req.widthMm) > 0 ? Number(req.widthMm) : 0);
+  const headerWidth = typeof contract.widthMm === "number" && Number.isFinite(contract.widthMm) && contract.widthMm > 0 ? contract.widthMm : null;
+  const coilWidths = coils.map((c) => Number(c.widthMm || 0)).filter((w) => Number.isFinite(w) && w > 0);
+  if (headerWidth !== null && coilWidths.some((w) => Math.abs(w - headerWidth) >= 1)) {
+    return {
+      matched: false,
+      reason: `\u062A\u0646\u0627\u0642\u0636 \u0639\u0631\u0636 \u0628\u06CC\u0646 \u0645\u0634\u062E\u0635\u0627\u062A \u0642\u0631\u0627\u0631\u062F\u0627\u062F (${headerWidth}mm) \u0648 \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u062A\u062E\u0635\u06CC\u0635\u06CC \u0648\u062C\u0648\u062F \u062F\u0627\u0631\u062F.`
+    };
+  }
+  if (headerWidth !== null && targetWidthMm > 0 && Math.abs(headerWidth - targetWidthMm) >= 1) {
+    return {
+      matched: false,
+      reason: `\u0639\u062F\u0645 \u062A\u0637\u0628\u06CC\u0642 \u0639\u0631\u0636: \u0642\u0631\u0627\u0631\u062F\u0627\u062F ${headerWidth}mm \u0648 \u0645\u0627\u062F\u0647 ${targetWidthMm}mm.`
+    };
+  }
+  const requireCoilWidthMatch = targetWidthMm > 0 && headerWidth === null && coilWidths.length > 0;
   if (targetThicknessMm > 0) {
     if (headerThickness !== null) {
       if (Math.abs(headerThickness - targetThicknessMm) >= 0.05) {
@@ -24539,11 +26059,33 @@ function evaluateSapcoContractTechnicalMatch(contract, req, materialPart, prLine
           reason: `\u0639\u062F\u0645 \u062A\u0637\u0628\u06CC\u0642 \u0636\u062E\u0627\u0645\u062A: \u0642\u0631\u0627\u0631\u062F\u0627\u062F ${headerThickness}mm \u0648 \u0645\u0627\u062F\u0647 ${targetThicknessMm}mm.`
         };
       }
+      if (requireCoilWidthMatch) {
+        const hasCoherentWidthCoil = coils.some((c) => {
+          const w = Number(c.widthMm || 0);
+          const t = Number(c.thicknessMm || 0);
+          const thkOk = !(Number.isFinite(t) && t > 0) || Math.abs(t - targetThicknessMm) < 0.05;
+          return thkOk && Number.isFinite(w) && w > 0 && Math.abs(w - targetWidthMm) < 1;
+        });
+        if (!hasCoherentWidthCoil) {
+          return {
+            matched: false,
+            reason: `\u0639\u0631\u0636 \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0627 \u0639\u0631\u0636 ${targetWidthMm}mm \u0647\u0645\u200C\u062E\u0648\u0627\u0646\u06CC \u0646\u062F\u0627\u0631\u062F.`
+          };
+        }
+      }
     } else if (coilThicknesses.length > 0) {
-      if (!coilThicknesses.some((t) => Math.abs(t - targetThicknessMm) < 0.05)) {
+      const hasCoherentCoil = coils.some((c) => {
+        const t = Number(c.thicknessMm || 0);
+        const w = Number(c.widthMm || 0);
+        const thkOk = Number.isFinite(t) && t > 0 && Math.abs(t - targetThicknessMm) < 0.05;
+        if (!thkOk) return false;
+        if (!requireCoilWidthMatch) return true;
+        return Number.isFinite(w) && w > 0 && Math.abs(w - targetWidthMm) < 1;
+      });
+      if (!hasCoherentCoil) {
         return {
           matched: false,
-          reason: `\u0636\u062E\u0627\u0645\u062A \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0627 \u0636\u062E\u0627\u0645\u062A ${targetThicknessMm}mm \u0647\u0645\u200C\u062E\u0648\u0627\u0646\u06CC \u0646\u062F\u0627\u0631\u062F.`
+          reason: requireCoilWidthMatch ? `\u0647\u06CC\u0686\u200C\u06CC\u06A9 \u0627\u0632 \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0647\u0645\u200C\u0632\u0645\u0627\u0646 \u0636\u062E\u0627\u0645\u062A ${targetThicknessMm}mm \u0648 \u0639\u0631\u0636 ${targetWidthMm}mm \u0646\u062F\u0627\u0631\u0646\u062F.` : `\u0636\u062E\u0627\u0645\u062A \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0627 \u0636\u062E\u0627\u0645\u062A ${targetThicknessMm}mm \u0647\u0645\u200C\u062E\u0648\u0627\u0646\u06CC \u0646\u062F\u0627\u0631\u062F.`
         };
       }
     } else if (!lineMatch && !hasAssociatedPartMatch) {
@@ -24551,24 +26093,20 @@ function evaluateSapcoContractTechnicalMatch(contract, req, materialPart, prLine
         matched: false,
         reason: `\u0636\u062E\u0627\u0645\u062A \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0631\u0627\u06CC \u0627\u062B\u0628\u0627\u062A \u062A\u0637\u0628\u06CC\u0642 \u0641\u0646\u06CC \u0628\u0627 \u0645\u0627\u062F\u0647 ${targetThicknessMm}mm \u0645\u0634\u062E\u0635 \u0646\u06CC\u0633\u062A.`
       };
-    }
-  } else if (req.unitCode === "KG" && !lineMatch && !hasAssociatedPartMatch) {
-    return {
-      matched: false,
-      reason: "\u0627\u0637\u0644\u0627\u0639\u0627\u062A \u0636\u062E\u0627\u0645\u062A \u0645\u0627\u062F\u0647 \u06CC\u0627 \u067E\u06CC\u0648\u0646\u062F \u0642\u0637\u0639\u0647 \u0628\u0631\u0627\u06CC \u0627\u062B\u0628\u0627\u062A \u062A\u0637\u0628\u06CC\u0642 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0628\u0627 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A."
-    };
-  }
-  const targetWidthMm = (prLine?.widthMm && Number(prLine.widthMm) > 0 ? Number(prLine.widthMm) : 0) || (req.widthMm && Number(req.widthMm) > 0 ? Number(req.widthMm) : 0);
-  const headerWidth = typeof contract.widthMm === "number" && Number.isFinite(contract.widthMm) && contract.widthMm > 0 ? contract.widthMm : null;
-  const coilWidths = coils.map((c) => Number(c.widthMm || 0)).filter((w) => Number.isFinite(w) && w > 0);
-  if (targetWidthMm > 0) {
-    if (headerWidth !== null && Math.abs(headerWidth - targetWidthMm) >= 1) {
+    } else if (requireCoilWidthMatch && !coilWidths.some((w) => Math.abs(w - targetWidthMm) < 1)) {
       return {
         matched: false,
-        reason: `\u0639\u062F\u0645 \u062A\u0637\u0628\u06CC\u0642 \u0639\u0631\u0636: \u0642\u0631\u0627\u0631\u062F\u0627\u062F ${headerWidth}mm \u0648 \u0645\u0627\u062F\u0647 ${targetWidthMm}mm.`
+        reason: `\u0639\u0631\u0636 \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0627 \u0639\u0631\u0636 ${targetWidthMm}mm \u0647\u0645\u200C\u062E\u0648\u0627\u0646\u06CC \u0646\u062F\u0627\u0631\u062F.`
       };
     }
-    if (headerWidth === null && coilWidths.length > 0 && !coilWidths.some((w) => Math.abs(w - targetWidthMm) < 1)) {
+  } else {
+    if (req.unitCode === "KG" && !lineMatch && !hasAssociatedPartMatch) {
+      return {
+        matched: false,
+        reason: "\u0627\u0637\u0644\u0627\u0639\u0627\u062A \u0636\u062E\u0627\u0645\u062A \u0645\u0627\u062F\u0647 \u06CC\u0627 \u067E\u06CC\u0648\u0646\u062F \u0642\u0637\u0639\u0647 \u0628\u0631\u0627\u06CC \u0627\u062B\u0628\u0627\u062A \u062A\u0637\u0628\u06CC\u0642 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0628\u0627 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A."
+      };
+    }
+    if (requireCoilWidthMatch && !coilWidths.some((w) => Math.abs(w - targetWidthMm) < 1)) {
       return {
         matched: false,
         reason: `\u0639\u0631\u0636 \u06A9\u0644\u0627\u0641\u200C\u0647\u0627\u06CC \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0628\u0627 \u0639\u0631\u0636 ${targetWidthMm}mm \u0647\u0645\u200C\u062E\u0648\u0627\u0646\u06CC \u0646\u062F\u0627\u0631\u062F.`
@@ -25194,13 +26732,17 @@ function runFullMrp(options) {
     let onHandQuarantined = 0;
     const matchingLotNumbers = /* @__PURE__ */ new Set();
     const matchingCoilInfos = [];
+    const countedCoilIds = /* @__PURE__ */ new Set();
+    const blockedCoilIds = /* @__PURE__ */ new Set();
     if (matchPhysicalCoils.length > 0) {
       matchPhysicalCoils.forEach((pc) => {
+        if (pc.id) countedCoilIds.add(pc.id);
         if (pc.coilId) matchingLotNumbers.add(pc.coilId);
         if (pc.coilPackNumber) matchingLotNumbers.add(pc.coilPackNumber);
         const remainingKg = Math.max(0, pc.remainingWeightKg || 0);
-        const isBlocked = pc.qualityStatus === "QUALITY_BLOCKED" || pc.qualityStatus === "QUARANTINE" || pc.physicalStatus === "BLOCKED";
+        const isBlocked = pc.qualityStatus === "QUALITY_BLOCKED" || pc.qualityStatus === "QUARANTINE" || pc.qualityStatus === "REJECTED" || pc.physicalStatus === "BLOCKED";
         if (isBlocked) {
+          if (pc.id) blockedCoilIds.add(pc.id);
           onHandQuarantined += remainingKg;
         } else if (pc.physicalStatus !== "CONSUMED" && remainingKg > 0) {
           if (pc.ownership === "COMPANY_OWNED") {
@@ -25274,7 +26816,19 @@ function runFullMrp(options) {
       });
     } else if (ledgerRaw.length > 0) {
       ledgerRaw.forEach((lr) => {
-        onHandQuarantined += lr.qualityBlockedQty || 0;
+        const blockedVal = (req.unitCode === "KG" ? lr.qualityBlockedKg || lr.qualityBlockedQty : lr.qualityBlockedQty) || 0;
+        if (blockedVal <= 0) return;
+        if (lr.physicalCoilId && blockedCoilIds.has(lr.physicalCoilId)) {
+          return;
+        }
+        if (lr.physicalCoilId && countedCoilIds.has(lr.physicalCoilId)) {
+          if (lr.ownership === "COMPANY_OWNED") {
+            onHandOwned = Math.max(0, onHandOwned - blockedVal);
+          } else {
+            onHandConsignment = Math.max(0, onHandConsignment - blockedVal);
+          }
+        }
+        onHandQuarantined += blockedVal;
       });
     }
     const legacyQcHold = getQcHoldForMaterial(
@@ -25310,6 +26864,9 @@ function runFullMrp(options) {
     let beyondHorizonPrMicro = 0n;
     let undatedPrMicro = 0n;
     let quarantinedPrMicro = 0n;
+    let rejectedPrMicro = 0n;
+    let scrapPrMicro = 0n;
+    let returnedPrMicro = 0n;
     const prInfo = [];
     const sapcoPrAllocCandidates = [];
     for (const prLine of matchingPrLines) {
@@ -25334,35 +26891,81 @@ function runFullMrp(options) {
       );
       const requestedMicro = clampZeroMicro(toMicro6(reqQtyResolved.value));
       const lineReceivedMicro = recQtyResolved.compatible && recQtyResolved.value !== null ? clampZeroMicro(toMicro6(recQtyResolved.value)) : 0n;
-      let releasedLinkedMicro = 0n;
+      const sameCanonicalPrUnit = String(prLine.unitCode || "").trim().toUpperCase() === String(req.unitCode || "").trim().toUpperCase();
+      const rawPrReqMicro = clampZeroMicro(toMicro6(prLine.requestedQty));
+      const convertPrLineMetricToReqUnit = (rawVal) => {
+        const m = clampZeroMicro(toMicro6(rawVal ?? "0"));
+        if (m <= 0n) return 0n;
+        if (sameCanonicalPrUnit || rawPrReqMicro <= 0n) return m;
+        return (m * requestedMicro + rawPrReqMicro / 2n) / rawPrReqMicro;
+      };
+      let activeReceivedMicro = 0n;
+      let acceptedLinkedMicro = 0n;
       let quarantinedLinkedMicro = 0n;
-      for (const rl of prLine.receiptLinks || []) {
-        if (rl.isReversed || rl.documentIsReversed) continue;
-        const docPosting = String(rl.postingStatus || "").trim().toUpperCase();
-        if (docPosting && docPosting !== "POSTED") continue;
-        const docStatus = String(rl.documentStatus || "").trim().toUpperCase();
-        if (docStatus === "CANCELLED") continue;
-        const linkResolved = resolvePrLineUnitValue(
-          rl.creditedQty ?? rl.lineQuantity ?? "0",
-          rl.creditedWeightKg ?? rl.lineWeightKg ?? null,
-          prLine.unitCode,
-          req.unitCode
-        );
-        const linkMicro = linkResolved.compatible && linkResolved.value !== null ? clampZeroMicro(toMicro6(linkResolved.value)) : 0n;
-        if (linkMicro <= 0n) continue;
-        const qStatus = String(rl.lineQualityStatus || "AVAILABLE").trim().toUpperCase();
-        if (PR_RELIABLE_QUALITY_STATUSES.has(qStatus)) {
-          releasedLinkedMicro += linkMicro;
-        } else {
-          quarantinedLinkedMicro += linkMicro;
+      let rejectedLinkedMicro = 0n;
+      let scrapLinkedMicro = 0n;
+      let returnedLinkedMicro = 0n;
+      let effectiveConsumedMicro = 0n;
+      if (prLine.effectiveBreakdown && (prLine.receiptLinks?.length || 0) > 0) {
+        const bd = prLine.effectiveBreakdown;
+        activeReceivedMicro = convertPrLineMetricToReqUnit(bd.activeReceivedQty);
+        acceptedLinkedMicro = convertPrLineMetricToReqUnit(bd.acceptedQty);
+        quarantinedLinkedMicro = convertPrLineMetricToReqUnit(bd.quarantinedQty);
+        rejectedLinkedMicro = convertPrLineMetricToReqUnit(bd.rejectedQty);
+        scrapLinkedMicro = convertPrLineMetricToReqUnit(bd.scrapQty);
+        returnedLinkedMicro = convertPrLineMetricToReqUnit(bd.reversedOrReturnedQty);
+        effectiveConsumedMicro = acceptedLinkedMicro + quarantinedLinkedMicro;
+      } else {
+        for (const rl of prLine.receiptLinks || []) {
+          const linkResolved = resolvePrLineUnitValue(
+            rl.creditedQty ?? rl.lineQuantity ?? "0",
+            rl.creditedWeightKg ?? rl.lineWeightKg ?? null,
+            prLine.unitCode,
+            req.unitCode
+          );
+          const linkMicro = linkResolved.compatible && linkResolved.value !== null ? clampZeroMicro(toMicro6(linkResolved.value)) : 0n;
+          const docPosting = String(rl.postingStatus || "").trim().toUpperCase();
+          if (rl.isReversed || rl.documentIsReversed || docPosting === "REVERSED") {
+            returnedLinkedMicro += linkMicro;
+            continue;
+          }
+          if (docPosting && docPosting !== "POSTED") continue;
+          const docStatus = String(rl.documentStatus || "").trim().toUpperCase();
+          if (docStatus === "CANCELLED") continue;
+          if (linkMicro <= 0n) continue;
+          activeReceivedMicro += linkMicro;
+          if (rl.effectiveAcceptedQty !== void 0 || rl.effectiveQuarantinedQty !== void 0 || rl.effectiveRejectedQty !== void 0 || rl.effectiveScrapQty !== void 0 || rl.effectiveReturnedQty !== void 0) {
+            acceptedLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveAcceptedQty);
+            quarantinedLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveQuarantinedQty);
+            rejectedLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveRejectedQty);
+            scrapLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveScrapQty);
+            returnedLinkedMicro += convertPrLineMetricToReqUnit(rl.effectiveReturnedQty);
+            continue;
+          }
+          const qStatus = String(rl.lineQualityStatus || "AVAILABLE").trim().toUpperCase();
+          if (qStatus === "REJECTED") {
+            rejectedLinkedMicro += linkMicro;
+          } else if (qStatus === "SCRAP") {
+            scrapLinkedMicro += linkMicro;
+          } else if (qStatus === "RETURNED") {
+            returnedLinkedMicro += linkMicro;
+          } else if (PR_RELIABLE_QUALITY_STATUSES.has(qStatus)) {
+            acceptedLinkedMicro += linkMicro;
+          } else {
+            quarantinedLinkedMicro += linkMicro;
+          }
         }
+        const totalActiveFulfilledMicro = acceptedLinkedMicro + quarantinedLinkedMicro;
+        const hasNonFulfilledOutcome = rejectedLinkedMicro > 0n || scrapLinkedMicro > 0n || returnedLinkedMicro > 0n && activeReceivedMicro === 0n && lineReceivedMicro === 0n;
+        effectiveConsumedMicro = hasNonFulfilledOutcome ? totalActiveFulfilledMicro : maxMicro(lineReceivedMicro, totalActiveFulfilledMicro);
       }
       if (quarantinedLinkedMicro > 0n) {
         quarantinedPrMicro += quarantinedLinkedMicro;
         totalQuarantinedPrLinesCount++;
       }
-      const totalActiveLinkedMicro = releasedLinkedMicro + quarantinedLinkedMicro;
-      const effectiveConsumedMicro = maxMicro(lineReceivedMicro, totalActiveLinkedMicro);
+      if (rejectedLinkedMicro > 0n) rejectedPrMicro += rejectedLinkedMicro;
+      if (scrapLinkedMicro > 0n) scrapPrMicro += scrapLinkedMicro;
+      if (returnedLinkedMicro > 0n) returnedPrMicro += returnedLinkedMicro;
       const remainingMicro = clampZeroMicro(requestedMicro - effectiveConsumedMicro);
       const reqStatusUpper = String(prLine.requisitionStatus || "").trim().toUpperCase();
       const lineStatusUpper = String(prLine.lineStatus || "").trim().toUpperCase();
@@ -25416,8 +27019,15 @@ function runFullMrp(options) {
         materialContractNumber: prLine.materialContractNumber ?? null,
         unitCode: prLine.unitCode,
         requestedQty: micro6ToNumber(requestedMicro),
+        activeReceivedQty: micro6ToNumber(activeReceivedMicro),
+        acceptedQty: micro6ToNumber(acceptedLinkedMicro),
         receivedQty: micro6ToNumber(lineReceivedMicro),
         quarantinedQty: micro6ToNumber(quarantinedLinkedMicro),
+        rejectedQty: micro6ToNumber(rejectedLinkedMicro),
+        scrapQty: micro6ToNumber(scrapLinkedMicro),
+        reversedOrReturnedQty: micro6ToNumber(returnedLinkedMicro),
+        remainingSupplyNeedQty: micro6ToNumber(remainingMicro),
+        effectiveQualityStatus: prLine.effectiveBreakdown?.effectiveQualityStatus,
         eligibleQty: micro6ToNumber(eligibleLineMicro),
         requiredDate: prLine.requiredDate,
         horizonBucket,
@@ -25680,6 +27290,9 @@ function runFullMrp(options) {
       beyondHorizonPrQuantity: micro6ToNumber(beyondHorizonPrMicro),
       undatedPrQuantity: micro6ToNumber(undatedPrMicro),
       quarantinedPrQuantity: micro6ToNumber(quarantinedPrMicro),
+      rejectedPrQuantity: micro6ToNumber(rejectedPrMicro),
+      scrapPrQuantity: micro6ToNumber(scrapPrMicro),
+      returnedPrQuantity: micro6ToNumber(returnedPrMicro),
       coveredByPr,
       shortageQuantity,
       coveredByContract,
@@ -32144,6 +33757,7 @@ async function dbLoadAllQualityRecords() {
 }
 
 // src/server/qualityManagementService.ts
+init_prReceiptReconciliation();
 var EPS3 = 1e-3;
 var round32 = (n3) => Math.round(n3 * 1e3) / 1e3;
 var round26 = (n3) => Math.round(n3 * 100) / 100;
@@ -32411,7 +34025,7 @@ function resolveDefectMeta(defectCode, fallbackCategory) {
 }
 function resolveMatchingBalance(bridge, ref) {
   if (ref.balanceId) {
-    const byId = bridge.balances.find((b) => b.id === ref.balanceId);
+    const byId = bridge.balances.find((b) => b.id === ref.balanceId && b.physicalQty > EPS3);
     if (byId) return byId;
   }
   return bridge.balances.find(
@@ -34102,7 +35716,7 @@ async function applyInspectionDecisionInTx(tx, existingRow, input, bridge) {
   const matchedBalance = resolveMatchingBalance(bridge, {
     balanceId: existingRow.balanceId || void 0,
     partId,
-    warehouseId: existingRow.warehouseId || existingRow.warehouseRefId || void 0,
+    warehouseId: existingRow.warehouseRefId || existingRow.warehouseId || void 0,
     lotNumber: existingRow.lotNumber || void 0,
     coilId: existingRow.coilId || void 0
   });
@@ -34338,6 +35952,16 @@ async function applyInspectionDecisionInTx(tx, existingRow, input, bridge) {
       linkedNcrNumber: createdNcrDto?.ncrNumber
     }
   });
+  if (typeof tx?.purchaseRequisitionReceiptLink?.findMany === "function") {
+    await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+      documentIds: qmDocDbId ? [qmDocDbId] : [],
+      physicalCoilIds: updatedInspectionRow.physicalCoilId ? [updatedInspectionRow.physicalCoilId] : [],
+      materialLotIds: updatedInspectionRow.materialLotId ? [updatedInspectionRow.materialLotId] : [],
+      partIds: updatedInspectionRow.partId ? [updatedInspectionRow.partId] : [],
+      reason: `\u0647\u0645\u06AF\u0627\u0645\u200C\u0633\u0627\u0632\u06CC \u062E\u0648\u062F\u06A9\u0627\u0631 \u067E\u0633 \u0627\u0632 \u062A\u0635\u0645\u06CC\u0645 \u0628\u0627\u0632\u0631\u0633\u06CC \u06A9\u06CC\u0641\u06CC ${inspectionDto.inspectionNumber} (${inspectionDto.decision})`,
+      auditAction: "PR_RECEIPT_SYNC"
+    });
+  }
   return { inspection: inspectionDto, ncr: createdNcrDto, qmDocument };
 }
 async function createQualityInspectionInDb(input, bridge, fpPayload) {
@@ -34589,7 +36213,7 @@ async function applyNcrContainmentInTx(tx, existingNcrRow, input, bridge) {
   const matchedBalance = resolveMatchingBalance(bridge, {
     balanceId: existingNcrRow.balanceId || void 0,
     partId,
-    warehouseId: existingNcrRow.warehouseId || existingNcrRow.warehouseRefId || void 0,
+    warehouseId: existingNcrRow.warehouseRefId || existingNcrRow.warehouseId || void 0,
     lotNumber: existingNcrRow.lotNumber || void 0,
     coilId: existingNcrRow.coilId || void 0
   });
@@ -34808,6 +36432,15 @@ async function containNonconformanceInDb(ncrIdOrNumber, input, bridge, fpPayload
       throw new QualityTxAbortError(404, `\u06AF\u0632\u0627\u0631\u0634 \u0639\u062F\u0645 \u0627\u0646\u0637\u0628\u0627\u0642 \xAB${ncrIdOrNumber}\xBB \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`);
     }
     const containOut = await applyNcrContainmentInTx(tx, existingRow, input, bridge);
+    if (typeof tx?.purchaseRequisitionReceiptLink?.findMany === "function") {
+      await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+        physicalCoilIds: existingRow.physicalCoilId ? [existingRow.physicalCoilId] : [],
+        materialLotIds: existingRow.materialLotId ? [existingRow.materialLotId] : [],
+        partIds: existingRow.partId ? [existingRow.partId] : [],
+        reason: `\u0647\u0645\u06AF\u0627\u0645\u200C\u0633\u0627\u0632\u06CC \u062E\u0648\u062F\u06A9\u0627\u0631 \u067E\u0633 \u0627\u0632 \u0645\u0647\u0627\u0631 \u0639\u062F\u0645 \u0627\u0646\u0637\u0628\u0627\u0642 ${existingRow.ncrNumber}`,
+        auditAction: "PR_RECEIPT_SYNC"
+      });
+    }
     const responsePayload = { ncr: containOut.ncr, qmDocument: containOut.qmDocument };
     await saveDbQualityIdempotencyInTx(tx, "CONTAIN_NCR", input.idempotencyKey, fpPayload, 200, responsePayload);
     return { ok: true, statusCode: 200, idempotentReplay: false, ...responsePayload };
@@ -34839,7 +36472,7 @@ async function dispositionNonconformanceInDb(ncrIdOrNumber, input, bridge, fpPay
     const matchedBalance = resolveMatchingBalance(bridge, {
       balanceId: existingNcr.balanceId || void 0,
       partId,
-      warehouseId: existingNcr.warehouseId || existingNcr.warehouseRefId || void 0,
+      warehouseId: existingNcr.warehouseRefId || existingNcr.warehouseId || void 0,
       lotNumber: existingNcr.lotNumber || void 0,
       coilId: existingNcr.coilId || void 0
     });
@@ -35157,6 +36790,16 @@ async function dispositionNonconformanceInDb(ncrIdOrNumber, input, bridge, fpPay
         dispositionDocNumber: ncrDto.dispositionDocNumber
       }
     });
+    if (typeof tx?.purchaseRequisitionReceiptLink?.findMany === "function") {
+      await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+        documentIds: dispositionDocDbId ? [dispositionDocDbId] : [],
+        physicalCoilIds: updatedNcrRow.physicalCoilId ? [updatedNcrRow.physicalCoilId] : [],
+        materialLotIds: updatedNcrRow.materialLotId ? [updatedNcrRow.materialLotId] : [],
+        partIds: updatedNcrRow.partId ? [updatedNcrRow.partId] : [],
+        reason: `\u0647\u0645\u06AF\u0627\u0645\u200C\u0633\u0627\u0632\u06CC \u062E\u0648\u062F\u06A9\u0627\u0631 \u067E\u0633 \u0627\u0632 \u062A\u0639\u06CC\u06CC\u0646 \u062A\u06A9\u0644\u06CC\u0641 \u0639\u062F\u0645 \u0627\u0646\u0637\u0628\u0627\u0642 ${ncrDto.ncrNumber} (${ncrDto.disposition})`,
+        auditAction: input.disposition === "RETURN_TO_SUPPLIER" ? "PR_RETURN" : "PR_RECEIPT_SYNC"
+      });
+    }
     const responsePayload = { ncr: ncrDto, reworkOrder: reworkOrderDto, document: resultDoc };
     await saveDbQualityIdempotencyInTx(tx, "DISPOSITION_NCR", input.idempotencyKey, fpPayload, 200, responsePayload);
     return { ok: true, statusCode: 200, idempotentReplay: false, ...responsePayload };
@@ -35197,7 +36840,7 @@ async function completeReworkOrderInDb(reworkIdOrNumber, input, bridge, fpPayloa
     const matchedBalance = resolveMatchingBalance(bridge, {
       balanceId: existingRw.balanceId || void 0,
       partId,
-      warehouseId: existingRw.warehouseId || existingRw.warehouseRefId || void 0,
+      warehouseId: existingRw.warehouseRefId || existingRw.warehouseId || void 0,
       lotNumber: existingRw.lotNumber || void 0,
       coilId: existingRw.coilId || void 0
     });
@@ -35338,6 +36981,16 @@ async function completeReworkOrderInDb(reworkIdOrNumber, input, bridge, fpPayloa
         ncrStatus: updatedNcrDto?.status
       }
     });
+    if (typeof tx?.purchaseRequisitionReceiptLink?.findMany === "function") {
+      await syncAffectedPrLinesForInventoryTargetsInTx(tx, {
+        documentIds: [returnDocDbId, scrapDocDbId].filter((x) => Boolean(x)),
+        physicalCoilIds: updatedRwRow.physicalCoilId ? [updatedRwRow.physicalCoilId] : [],
+        materialLotIds: updatedRwRow.materialLotId ? [updatedRwRow.materialLotId] : [],
+        partIds: updatedRwRow.partId ? [updatedRwRow.partId] : [],
+        reason: `\u0647\u0645\u06AF\u0627\u0645\u200C\u0633\u0627\u0632\u06CC \u062E\u0648\u062F\u06A9\u0627\u0631 \u067E\u0633 \u0627\u0632 \u062A\u06A9\u0645\u06CC\u0644 \u062F\u0633\u062A\u0648\u0631 \u062F\u0648\u0628\u0627\u0631\u0647\u200C\u06A9\u0627\u0631\u06CC ${rwDto.reworkNumber}`,
+        auditAction: "PR_RECEIPT_SYNC"
+      });
+    }
     const responsePayload = {
       reworkOrder: rwDto,
       ncr: updatedNcrDto,
@@ -35731,9 +37384,1370 @@ function executeGlobalSearch(query, limitPerCategory = 6) {
 }
 
 // src/server/relationalMrpReadModel.ts
+import { Prisma } from "@prisma/client";
+
+// src/server/services/engineeringMasterDataService.ts
+init_prisma();
+import { ProcessType, RouteStatus, PartCategory } from "@prisma/client";
+var EngineeringMasterDataError = class extends Error {
+  constructor(message, statusCode = 400, code = "ENGINEERING_MASTER_DATA_ERROR") {
+    super(message);
+    this.name = "EngineeringMasterDataError";
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+};
+var testPrismaOverride2 = null;
+function isEngineeringPostgresActive() {
+  if (testPrismaOverride2) return true;
+  return isDatabaseUrlConfigured();
+}
+function getActivePrisma() {
+  if (testPrismaOverride2) return testPrismaOverride2;
+  return getPrismaClient();
+}
+var VALID_PROCESS_TYPES = /* @__PURE__ */ new Set([
+  "SHEARING",
+  "BLANKING",
+  "DRAWING",
+  "PUNCH_FORM",
+  "BENDING",
+  "TRIMMING",
+  "SPOT_WELD",
+  "CO2_WELD",
+  "PAINT",
+  "ASSEMBLY"
+]);
+function resolveProcessType(input) {
+  const rawPt = String(input.processType || "").trim().toUpperCase();
+  if (VALID_PROCESS_TYPES.has(rawPt)) {
+    return rawPt;
+  }
+  const combined = `${input.code || ""} ${input.name || ""} ${input.category || ""} ${input.stationType || ""}`.toUpperCase();
+  if (combined.includes("BLANK") || combined.includes("\u0628\u0644\u0646\u06A9")) return ProcessType.BLANKING;
+  if (combined.includes("SHEAR") || combined.includes("\u0628\u0631\u0634") || combined.includes("\u06AF\u06CC\u0648\u062A\u06CC\u0646") || combined.includes("SLIT")) return ProcessType.SHEARING;
+  if (combined.includes("DRAW") || combined.includes("\u06A9\u0634\u0634")) return ProcessType.DRAWING;
+  if (combined.includes("BEND") || combined.includes("\u062E\u0645") || combined.includes("FLANG") || combined.includes("\u0644\u0628\u0647")) return ProcessType.BENDING;
+  if (combined.includes("TRIM") || combined.includes("\u062F\u0648\u0631\u0628\u0631\u06CC") || combined.includes("DEBUR") || combined.includes("\u067E\u0644\u06CC\u0633\u0647")) return ProcessType.TRIMMING;
+  if (combined.includes("PIERC") || combined.includes("PUNCH") || combined.includes("\u067E\u0627\u0646\u0686") || combined.includes("\u0633\u0648\u0631\u0627\u062E")) return ProcessType.PUNCH_FORM;
+  if (combined.includes("CO2") || combined.includes("MAG") || combined.includes("MIG")) return ProcessType.CO2_WELD;
+  if (combined.includes("PROJECTION") || combined.includes("\u067E\u0631\u0633\u200C\u062C\u0648\u0634") || combined.includes("\u0645\u0647\u0631\u0647") || combined.includes("WELD") || combined.includes("\u062C\u0648\u0634")) return ProcessType.SPOT_WELD;
+  if (combined.includes("ED") || combined.includes("\u06A9\u0627\u062A\u0627\u0641\u0648\u0631\u0632") || combined.includes("GALV") || combined.includes("\u06AF\u0627\u0644\u0648\u0627\u0646\u06CC\u0632\u0647") || combined.includes("\u0622\u0628\u06A9\u0627\u0631\u06CC") || combined.includes("PAINT") || combined.includes("COAT") || combined.includes("\u0631\u0646\u06AF") || combined.includes("\u067E\u0648\u0634\u0634") || combined.includes("SURFACE")) return ProcessType.PAINT;
+  if (combined.includes("QC") || combined.includes("\u06A9\u06CC\u0641\u06CC\u062A") || combined.includes("\u0628\u0627\u0632\u0631\u0633\u06CC") || combined.includes("\u06A9\u0646\u062A\u0631\u0644") || combined.includes("ASSEM") || combined.includes("\u0645\u0648\u0646\u062A\u0627\u0698") || combined.includes("PACK") || combined.includes("\u0628\u0633\u062A\u0647")) return ProcessType.ASSEMBLY;
+  const cat = String(input.category || "").trim().toUpperCase();
+  if (cat === "SHEARING") return ProcessType.SHEARING;
+  if (cat === "STAMPING" || cat === "PRESSING") return ProcessType.PUNCH_FORM;
+  if (cat === "BENDING") return ProcessType.BENDING;
+  if (cat === "WELDING") return ProcessType.SPOT_WELD;
+  if (cat === "SURFACE_FINISH" || cat === "COATING") return ProcessType.PAINT;
+  if (cat === "QC_PACK" || cat === "QC") return ProcessType.ASSEMBLY;
+  return ProcessType.PUNCH_FORM;
+}
+function inferCategoryFromProcessType(pt, storedCategory) {
+  const validCategories = /* @__PURE__ */ new Set(["SHEARING", "STAMPING", "BENDING", "WELDING", "SURFACE_FINISH", "QC_PACK"]);
+  if (storedCategory && validCategories.has(storedCategory.toUpperCase())) {
+    return storedCategory.toUpperCase();
+  }
+  switch (pt) {
+    case ProcessType.SHEARING:
+      return "SHEARING";
+    case ProcessType.BENDING:
+      return "BENDING";
+    case ProcessType.SPOT_WELD:
+    case ProcessType.CO2_WELD:
+      return "WELDING";
+    case ProcessType.PAINT:
+      return "SURFACE_FINISH";
+    case ProcessType.ASSEMBLY:
+      return "QC_PACK";
+    default:
+      return "STAMPING";
+  }
+}
+function inferStationTypeFromProcessType(pt, storedStation) {
+  if (storedStation && storedStation.trim()) return storedStation.trim();
+  switch (pt) {
+    case ProcessType.SHEARING:
+      return "\u062E\u0637 \u0628\u0631\u0634 \u0648 \u06AF\u06CC\u0648\u062A\u06CC\u0646";
+    case ProcessType.SPOT_WELD:
+    case ProcessType.CO2_WELD:
+      return "\u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u067E\u0631\u0633\u200C\u062C\u0648\u0634 \u0648 \u062C\u0648\u0634\u06A9\u0627\u0631\u06CC";
+    case ProcessType.PAINT:
+      return "\u062E\u0637 \u067E\u0648\u0634\u0634 \u0648 \u0631\u0646\u06AF \u06A9\u0627\u062A\u0627\u0641\u0648\u0631\u0632";
+    case ProcessType.ASSEMBLY:
+      return "\u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0646\u062A\u0631\u0644 \u06A9\u06CC\u0641\u06CC\u062A \u0648 \u0628\u0633\u062A\u0647\u200C\u0628\u0646\u062F\u06CC";
+    default:
+      return "\u062E\u0637 \u067E\u0631\u0633";
+  }
+}
+function mapDbOperationToDefinition(row) {
+  const pt = row.processType || ProcessType.PUNCH_FORM;
+  return {
+    id: String(row.id),
+    code: String(row.code),
+    name: String(row.name),
+    stationType: inferStationTypeFromProcessType(pt, row.stationType),
+    cycleTimeSec: Number(row.defaultCycleTimeSec ?? 30),
+    setupTimeMin: Number(row.defaultSetupTimeMin ?? 30),
+    category: inferCategoryFromProcessType(pt, row.category),
+    description: row.description ? String(row.description) : void 0,
+    active: row.active !== void 0 ? Boolean(row.active) : true
+  };
+}
+async function listMasterOperationsFromDb(prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const rows = await prisma.operation.findMany({
+    orderBy: [{ code: "asc" }]
+  });
+  return rows.map(mapDbOperationToDefinition);
+}
+async function upsertMasterOperationInDb(payload, existingId, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const code = String(payload.code || "").trim();
+  const name = String(payload.name || "").trim();
+  if (!code) {
+    throw new EngineeringMasterDataError("\u06A9\u062F \u0639\u0645\u0644\u06CC\u0627\u062A (code) \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.", 400, "OPERATION_CODE_REQUIRED");
+  }
+  if (!name) {
+    throw new EngineeringMasterDataError("\u0639\u0646\u0648\u0627\u0646 \u0639\u0645\u0644\u06CC\u0627\u062A (name) \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.", 400, "OPERATION_NAME_REQUIRED");
+  }
+  const cycleTimeSec = payload.cycleTimeSec !== void 0 ? Number(payload.cycleTimeSec) : 30;
+  const setupTimeMin = payload.setupTimeMin !== void 0 ? Number(payload.setupTimeMin) : 30;
+  if (!Number.isFinite(cycleTimeSec) || cycleTimeSec < 0) {
+    throw new EngineeringMasterDataError("\u0632\u0645\u0627\u0646 \u0633\u06CC\u06A9\u0644 \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u0639\u0645\u0644\u06CC\u0627\u062A \u0628\u0627\u06CC\u062F \u0639\u062F\u062F\u06CC \u063A\u06CC\u0631\u0645\u0646\u0641\u06CC \u0628\u0627\u0634\u062F.", 400, "INVALID_CYCLE_TIME");
+  }
+  if (!Number.isFinite(setupTimeMin) || setupTimeMin < 0) {
+    throw new EngineeringMasterDataError("\u0632\u0645\u0627\u0646 \u0633\u062A\u0627\u067E \u0639\u0645\u0644\u06CC\u0627\u062A \u0628\u0627\u06CC\u062F \u0639\u062F\u062F\u06CC \u063A\u06CC\u0631\u0645\u0646\u0641\u06CC \u0628\u0627\u0634\u062F.", 400, "INVALID_SETUP_TIME");
+  }
+  const processType = resolveProcessType({
+    processType: payload.processType,
+    category: payload.category,
+    stationType: payload.stationType,
+    code,
+    name
+  });
+  const category = inferCategoryFromProcessType(processType, payload.category);
+  const stationType = inferStationTypeFromProcessType(processType, payload.stationType);
+  const active = payload.active !== void 0 ? Boolean(payload.active) : payload.isActive !== void 0 ? Boolean(payload.isActive) : true;
+  return prisma.$transaction(async (tx) => {
+    const targetId = existingId || (payload.id ? String(payload.id).trim() : void 0);
+    const existingByCode = await tx.operation.findFirst({
+      where: { code }
+    });
+    if (targetId) {
+      const existingById = await tx.operation.findFirst({
+        where: { id: targetId }
+      });
+      if (existingByCode && existingById && existingByCode.id !== existingById.id) {
+        throw new EngineeringMasterDataError(
+          `\u06A9\u062F \u0639\u0645\u0644\u06CC\u0627\u062A "${code}" \u0642\u0628\u0644\u0627\u064B \u0628\u0631\u0627\u06CC \u0639\u0645\u0644\u06CC\u0627\u062A \u062F\u06CC\u06AF\u0631\u06CC \u062B\u0628\u062A \u0634\u062F\u0647 \u0627\u0633\u062A.`,
+          409,
+          "DUPLICATE_OPERATION_CODE"
+        );
+      }
+      if (existingById) {
+        const updated = await tx.operation.update({
+          where: { id: existingById.id },
+          data: {
+            code,
+            name,
+            processType,
+            stationType,
+            defaultCycleTimeSec: Math.round(cycleTimeSec),
+            defaultSetupTimeMin: Math.round(setupTimeMin),
+            category,
+            description: payload.description ?? existingById.description ?? null,
+            active
+          }
+        });
+        return mapDbOperationToDefinition(updated);
+      }
+    }
+    if (existingByCode) {
+      if (existingId && existingByCode.id !== existingId) {
+        throw new EngineeringMasterDataError(
+          `\u06A9\u062F \u0639\u0645\u0644\u06CC\u0627\u062A "${code}" \u0642\u0628\u0644\u0627\u064B \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u062B\u0628\u062A \u0634\u062F\u0647 \u0627\u0633\u062A.`,
+          409,
+          "DUPLICATE_OPERATION_CODE"
+        );
+      }
+      const updated = await tx.operation.update({
+        where: { id: existingByCode.id },
+        data: {
+          name,
+          processType,
+          stationType,
+          defaultCycleTimeSec: Math.round(cycleTimeSec),
+          defaultSetupTimeMin: Math.round(setupTimeMin),
+          category,
+          description: payload.description ?? existingByCode.description ?? null,
+          active
+        }
+      });
+      return mapDbOperationToDefinition(updated);
+    }
+    const created = await tx.operation.create({
+      data: {
+        id: targetId || `OP-MST-${Date.now()}`,
+        code,
+        name,
+        processType,
+        stationType,
+        defaultCycleTimeSec: Math.round(cycleTimeSec),
+        defaultSetupTimeMin: Math.round(setupTimeMin),
+        category,
+        description: payload.description ?? null,
+        active
+      }
+    });
+    return mapDbOperationToDefinition(created);
+  });
+}
+async function deleteMasterOperationInDb(idOrCode, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const target = String(idOrCode || "").trim();
+  if (!target) {
+    throw new EngineeringMasterDataError("\u0634\u0646\u0627\u0633\u0647 \u0639\u0645\u0644\u06CC\u0627\u062A \u062C\u0647\u062A \u062D\u0630\u0641 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.", 400, "OPERATION_ID_REQUIRED");
+  }
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.operation.findFirst({
+      where: {
+        OR: [{ id: target }, { code: target }]
+      }
+    });
+    if (!existing) {
+      throw new EngineeringMasterDataError("\u0639\u0645\u0644\u06CC\u0627\u062A \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", 404, "OPERATION_NOT_FOUND");
+    }
+    const routeRefCount = await tx.routeOperation.count({
+      where: { operationId: existing.id }
+    });
+    if (routeRefCount > 0) {
+      throw new EngineeringMasterDataError(
+        `\u0639\u0645\u0644\u06CC\u0627\u062A "${existing.name}" (${existing.code}) \u062F\u0631 ${routeRefCount} \u0645\u0631\u062D\u0644\u0647 \u0627\u0632 \u0645\u0633\u06CC\u0631\u0647\u0627\u06CC \u062A\u0648\u0644\u06CC\u062F (Routing) \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u0634\u062F\u0647 \u0648 \u0642\u0627\u0628\u0644 \u062D\u0630\u0641 \u0646\u06CC\u0633\u062A.`,
+        409,
+        "OPERATION_REFERENCED_IN_ROUTING"
+      );
+    }
+    const prodOpRefCount = await tx.productionOperation.count({
+      where: { operationId: existing.id }
+    });
+    if (prodOpRefCount > 0) {
+      throw new EngineeringMasterDataError(
+        `\u0639\u0645\u0644\u06CC\u0627\u062A "${existing.name}" (${existing.code}) \u062F\u0627\u0631\u0627\u06CC \u0633\u0627\u0628\u0642\u0647 \u062F\u0631 \u0639\u0645\u0644\u06CC\u0627\u062A \u062A\u0648\u0644\u06CC\u062F \u06A9\u0627\u0631\u06AF\u0627\u0647 \u0627\u0633\u062A \u0648 \u0642\u0627\u0628\u0644 \u062D\u0630\u0641 \u0646\u06CC\u0633\u062A.`,
+        409,
+        "OPERATION_REFERENCED_IN_PRODUCTION"
+      );
+    }
+    await tx.operation.delete({
+      where: { id: existing.id }
+    });
+    return { deletedId: existing.id, code: existing.code };
+  });
+}
+async function resolveOrSyncPartInTx(tx, identifier, fallbackParts) {
+  const rawId = String(identifier.partId || "").trim();
+  const rawCode = String(identifier.partCode || "").trim();
+  if (!rawId && !rawCode) {
+    throw new EngineeringMasterDataError("\u0634\u0646\u0627\u0633\u0647 \u06CC\u0627 \u06A9\u062F \u0642\u0637\u0639\u0647 (partId / partCode) \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.", 400, "PART_IDENTIFIER_REQUIRED");
+  }
+  const orClauses = [];
+  if (rawId) {
+    orClauses.push({ id: rawId }, { partNumber: rawId });
+  }
+  if (rawCode && rawCode !== rawId) {
+    orClauses.push({ partNumber: rawCode }, { id: rawCode });
+  }
+  let dbPart = await tx.part.findFirst({
+    where: { OR: orClauses }
+  });
+  if (dbPart) {
+    return dbPart;
+  }
+  if (Array.isArray(fallbackParts) && fallbackParts.length > 0) {
+    const matched = fallbackParts.find(
+      (p) => rawId && (p.id === rawId || p.code === rawId) || rawCode && (p.code === rawCode || p.id === rawCode)
+    );
+    if (matched) {
+      const uomCode = String(matched.unit || identifier.unit || "PCS").toUpperCase();
+      let uom = await tx.unitOfMeasure.findFirst({ where: { code: uomCode } });
+      if (!uom) {
+        uom = await tx.unitOfMeasure.create({
+          data: {
+            id: `UOM-${uomCode}`,
+            code: uomCode,
+            name: uomCode === "KG" ? "\u06A9\u06CC\u0644\u0648\u06AF\u0631\u0645" : "\u0639\u062F\u062F",
+            symbol: uomCode.toLowerCase(),
+            isBase: true,
+            active: true
+          }
+        });
+      }
+      const mapCategory = (cat) => {
+        const upper = String(cat || "").toUpperCase();
+        if (upper === "RAW_MATERIAL" || upper.includes("RAW")) return PartCategory.RAW_MATERIAL;
+        if (upper === "WIP" || upper === "WIP_PART" || upper === "SEMI_FINISHED") return PartCategory.WIP_PART;
+        if (upper === "FINISHED_GOOD" || upper === "FINAL_PRODUCT") return PartCategory.FINISHED_GOOD;
+        if (upper === "FASTENER" || upper === "CONSUMABLE") return PartCategory.CONSUMABLE;
+        return PartCategory.FINISHED_GOOD;
+      };
+      dbPart = await tx.part.create({
+        data: {
+          id: matched.id,
+          partNumber: matched.code,
+          name: matched.name,
+          category: mapCategory(matched.category),
+          unitId: uom.id,
+          carModel: matched.carModel || identifier.carModel || null,
+          weightNetKg: Number(matched.weightPerUnitKg ?? 0),
+          weightGrossKg: Number(matched.weightPerUnitKg ?? 0),
+          minSafetyStock: Number(matched.minStock ?? 0),
+          active: true
+        }
+      });
+      return dbPart;
+    }
+  }
+  throw new EngineeringMasterDataError(
+    `\u0642\u0637\u0639\u0647 \u0628\u0627 \u0634\u0646\u0627\u0633\u0647/\u06A9\u062F "${rawCode || rawId}" \u062F\u0631 \u062C\u062F\u0648\u0644 \u0642\u0637\u0639\u0627\u062A (parts) \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`,
+    404,
+    "PART_NOT_FOUND"
+  );
+}
+function mapDbPartRouteToRouting(route) {
+  const rawOps = Array.isArray(route.operations) ? [...route.operations] : [];
+  rawOps.sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber));
+  const operations = rawOps.map((ro, index) => {
+    const op = ro.operation || {};
+    const machine = ro.machine || null;
+    const die = ro.die || null;
+    const stepNum = Number(ro.stepNumber);
+    const prevStep = index > 0 ? Number(rawOps[index - 1].stepNumber) : void 0;
+    const processType = String(op.processType || "PUNCH_FORM");
+    const stepCode = String(ro.stepCode || op.code || `OP${stepNum}`);
+    const stepName = String(ro.stepName || op.name || `\u0645\u0631\u062D\u0644\u0647 ${stepNum}`);
+    const setupTimeMin = Number(ro.setupTimeMin ?? 30);
+    const standardCycleTimeSec = Number(ro.standardCycleTimeSec ?? 45);
+    const scrapNormPercent = Number(ro.scrapNormPercent ?? 1.5);
+    const transferBatchQty = Number(ro.transferBatchQty ?? 100);
+    return {
+      id: String(ro.id),
+      stepNumber: stepNum,
+      stepCode,
+      stepName,
+      operationId: String(ro.operationId),
+      operationCode: stepCode,
+      operationName: stepName,
+      processType,
+      workstation: String(machine?.name || op.stationType || op.name || "\u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u062A\u0648\u0644\u06CC\u062F"),
+      machineId: ro.machineId ? String(ro.machineId) : void 0,
+      machineName: machine?.name ? String(machine.name) : void 0,
+      dieMoldId: ro.dieId ? String(ro.dieId) : void 0,
+      dieMoldName: die?.name ? String(die.name) : void 0,
+      setupTimeMin,
+      standardCycleTimeSec,
+      cycleTimeSec: standardCycleTimeSec,
+      scrapNormPercent,
+      batchTransferQty: transferBatchQty,
+      transferBatchQty,
+      predecessorSteps: prevStep !== void 0 ? [prevStep] : []
+    };
+  });
+  const totalCycleTimeSec = operations.reduce((acc, s) => acc + Number(s.standardCycleTimeSec || 0), 0);
+  const totalSetupTimeMin = operations.reduce((acc, s) => acc + Number(s.setupTimeMin || 0), 0);
+  const statusStr = route.status ? String(route.status) : "ACTIVE";
+  return {
+    id: String(route.id),
+    partId: String(route.partId),
+    partCode: String(route.part?.partNumber || route.partCode || ""),
+    partName: String(route.part?.name || route.partName || ""),
+    carModel: String(route.part?.carModel || route.carModel || "\u0639\u0645\u0648\u0645\u06CC"),
+    version: String(route.version || "V1.0"),
+    isActive: statusStr === "ACTIVE",
+    status: statusStr,
+    operations,
+    notes: route.notes ? String(route.notes) : "",
+    isDemo: false,
+    totalCycleTimeSec,
+    totalSetupTimeMin,
+    createdAt: route.createdAt ? route.createdAt instanceof Date ? route.createdAt.toISOString() : String(route.createdAt) : (/* @__PURE__ */ new Date()).toISOString(),
+    updatedAt: route.updatedAt ? route.updatedAt instanceof Date ? route.updatedAt.toISOString() : String(route.updatedAt) : (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+async function listRoutingsFromDb(filter, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const routes = await prisma.partRoute.findMany({
+    include: {
+      part: true,
+      operations: {
+        include: {
+          operation: true,
+          machine: true,
+          die: true
+        },
+        orderBy: { stepNumber: "asc" }
+      }
+    },
+    orderBy: [{ updatedAt: "desc" }]
+  });
+  let mapped = routes.map(mapDbPartRouteToRouting);
+  if (filter?.partId || filter?.partCode) {
+    const pid = String(filter.partId || "").trim();
+    const pcode = String(filter.partCode || "").trim();
+    mapped = mapped.filter(
+      (r) => pid && (r.partId === pid || r.partCode === pid) || pcode && (r.partCode === pcode || r.partId === pcode)
+    );
+  }
+  if (filter?.onlyActive) {
+    mapped = mapped.filter((r) => r.isActive);
+  }
+  return mapped;
+}
+async function getRoutingByIdFromDb(id, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const route = await prisma.partRoute.findFirst({
+    where: { id },
+    include: {
+      part: true,
+      operations: {
+        include: {
+          operation: true,
+          machine: true,
+          die: true
+        },
+        orderBy: { stepNumber: "asc" }
+      }
+    }
+  });
+  return route ? mapDbPartRouteToRouting(route) : null;
+}
+async function upsertRoutingInDb(payload, existingId, fallbackParts, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const rawSteps = Array.isArray(payload.operations) ? payload.operations : [];
+  if (!payload.partId && !payload.partCode) {
+    throw new EngineeringMasterDataError(
+      "\u0627\u0646\u062A\u062E\u0627\u0628 \u0642\u0637\u0639\u0647 (partId / partCode) \u0628\u0631\u0627\u06CC \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.",
+      400,
+      "ROUTING_PART_REQUIRED"
+    );
+  }
+  if (rawSteps.length === 0) {
+    throw new EngineeringMasterDataError(
+      "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F (Routing) \u0628\u0627\u06CC\u062F \u062D\u062F\u0627\u0642\u0644 \u062F\u0627\u0631\u0627\u06CC \u06CC\u06A9 \u0645\u0631\u062D\u0644\u0647 \u0639\u0645\u0644\u06CC\u0627\u062A \u0628\u0627\u0634\u062F.",
+      400,
+      "ROUTING_OPERATIONS_REQUIRED"
+    );
+  }
+  const seenStepNumbers = /* @__PURE__ */ new Set();
+  for (const step of rawSteps) {
+    const stepNum = Number(step.stepNumber);
+    if (!Number.isFinite(stepNum) || stepNum <= 0) {
+      throw new EngineeringMasterDataError(
+        "\u0634\u0645\u0627\u0631\u0647 \u0645\u0631\u062D\u0644\u0647 \u0639\u0645\u0644\u06CC\u0627\u062A (stepNumber) \u0628\u0627\u06CC\u062F \u0639\u062F\u062F\u06CC \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F.",
+        400,
+        "INVALID_STEP_NUMBER"
+      );
+    }
+    if (seenStepNumbers.has(stepNum)) {
+      throw new EngineeringMasterDataError(
+        `\u0634\u0645\u0627\u0631\u0647 \u0645\u0631\u062D\u0644\u0647 \u062A\u06A9\u0631\u0627\u0631\u06CC (${stepNum}) \u062F\u0631 \u06CC\u06A9 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A.`,
+        400,
+        "DUPLICATE_STEP_NUMBER"
+      );
+    }
+    seenStepNumbers.add(stepNum);
+    const cycleSec = Number(step.standardCycleTimeSec ?? step.cycleTimeSec ?? 30);
+    const setupMin = Number(step.setupTimeMin ?? 30);
+    if (!Number.isFinite(cycleSec) || cycleSec <= 0) {
+      throw new EngineeringMasterDataError(
+        `\u0632\u0645\u0627\u0646 \u0633\u06CC\u06A9\u0644 \u062F\u0631 \u0645\u0631\u062D\u0644\u0647 ${stepNum} \u0628\u0627\u06CC\u062F \u0628\u0632\u0631\u06AF\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.`,
+        400,
+        "INVALID_STEP_CYCLE_TIME"
+      );
+    }
+    if (!Number.isFinite(setupMin) || setupMin < 0) {
+      throw new EngineeringMasterDataError(
+        `\u0632\u0645\u0627\u0646 \u0633\u062A\u0627\u067E \u062F\u0631 \u0645\u0631\u062D\u0644\u0647 ${stepNum} \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0646\u0641\u06CC \u0628\u0627\u0634\u062F.`,
+        400,
+        "INVALID_STEP_SETUP_TIME"
+      );
+    }
+  }
+  return prisma.$transaction(async (tx) => {
+    const part = await resolveOrSyncPartInTx(
+      tx,
+      {
+        partId: payload.partId,
+        partCode: payload.partCode,
+        partName: payload.partName,
+        carModel: payload.carModel
+      },
+      fallbackParts
+    );
+    const version = String(payload.version || "V1.0").trim() || "V1.0";
+    const isActive = payload.isActive !== void 0 ? Boolean(payload.isActive) : true;
+    const status = payload.status === "DRAFT" ? RouteStatus.DRAFT : payload.status === "OBSOLETE" || !isActive ? RouteStatus.OBSOLETE : RouteStatus.ACTIVE;
+    const targetRouteId = existingId || (payload.id ? String(payload.id).trim() : void 0);
+    let existingRoute = targetRouteId ? await tx.partRoute.findFirst({ where: { id: targetRouteId } }) : null;
+    const existingByPartVersion = await tx.partRoute.findFirst({
+      where: {
+        partId: part.id,
+        version
+      }
+    });
+    if (existingRoute && existingByPartVersion && existingRoute.id !== existingByPartVersion.id) {
+      throw new EngineeringMasterDataError(
+        `\u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 "${part.partNumber}" \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062F\u06CC\u06AF\u0631\u06CC \u0628\u0627 \u0646\u0633\u062E\u0647 "${version}" \u0627\u0632 \u0642\u0628\u0644 \u0648\u062C\u0648\u062F \u062F\u0627\u0631\u062F.`,
+        409,
+        "DUPLICATE_PART_ROUTE_VERSION"
+      );
+    }
+    if (!existingRoute && existingByPartVersion) {
+      existingRoute = existingByPartVersion;
+    }
+    const routeRecord = existingRoute ? await tx.partRoute.update({
+      where: { id: existingRoute.id },
+      data: {
+        partId: part.id,
+        version,
+        status,
+        isDefault: isActive,
+        notes: payload.notes ?? existingRoute.notes ?? null
+      }
+    }) : await tx.partRoute.create({
+      data: {
+        id: targetRouteId || `RT-${part.partNumber}-${Date.now()}`,
+        partId: part.id,
+        version,
+        status,
+        isDefault: isActive,
+        notes: payload.notes ?? null
+      }
+    });
+    const sortedSteps = [...rawSteps].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber));
+    const keptStepNumbers = [];
+    for (const step of sortedSteps) {
+      const stepNumber = Math.round(Number(step.stepNumber));
+      keptStepNumbers.push(stepNumber);
+      const rawOpId = String(step.operationId || "").trim();
+      const rawStepCode = String(step.stepCode || step.operationCode || rawOpId || `OP${stepNumber}`).trim();
+      const rawStepName = String(step.stepName || step.operationName || `\u0639\u0645\u0644\u06CC\u0627\u062A \u0645\u0631\u062D\u0644\u0647 ${stepNumber}`).trim();
+      const processType = resolveProcessType({
+        processType: step.processType,
+        code: rawStepCode,
+        name: rawStepName,
+        stationType: step.workstation
+      });
+      let dbOp = await tx.operation.findFirst({
+        where: {
+          OR: [
+            ...rawOpId ? [{ id: rawOpId }, { code: rawOpId }] : [],
+            ...rawStepCode ? [{ code: rawStepCode }] : []
+          ]
+        }
+      });
+      if (!dbOp) {
+        const opCodeToCreate = rawStepCode || `OP-${processType}-${stepNumber}`;
+        dbOp = await tx.operation.create({
+          data: {
+            id: rawOpId && !rawOpId.includes(" ") ? rawOpId : `OP-MST-${part.partNumber}-${stepNumber}`,
+            code: opCodeToCreate,
+            name: rawStepName,
+            processType,
+            stationType: step.workstation || inferStationTypeFromProcessType(processType),
+            defaultCycleTimeSec: Math.round(Number(step.standardCycleTimeSec ?? step.cycleTimeSec ?? 30)),
+            defaultSetupTimeMin: Math.round(Number(step.setupTimeMin ?? 30)),
+            category: inferCategoryFromProcessType(processType),
+            active: true
+          }
+        });
+      }
+      let resolvedMachineId = null;
+      if (step.machineId) {
+        const m = await tx.machine.findFirst({
+          where: {
+            OR: [{ id: String(step.machineId) }, { code: String(step.machineId) }]
+          }
+        });
+        if (m) resolvedMachineId = m.id;
+      }
+      let resolvedDieId = null;
+      const rawDieId = step.dieMoldId || step.dieId;
+      if (rawDieId) {
+        const d = await tx.die.findFirst({
+          where: {
+            OR: [{ id: String(rawDieId) }, { code: String(rawDieId) }]
+          }
+        });
+        if (d) resolvedDieId = d.id;
+      }
+      const existingStep = await tx.routeOperation.findFirst({
+        where: {
+          routeId: routeRecord.id,
+          stepNumber
+        }
+      });
+      const setupTimeMin = Math.round(Number(step.setupTimeMin ?? 30));
+      const standardCycleTimeSec = Math.round(Number(step.standardCycleTimeSec ?? step.cycleTimeSec ?? 45));
+      const scrapNormPercent = Number(step.scrapNormPercent ?? 1.5);
+      const transferBatchQty = Number(step.transferBatchQty ?? step.batchTransferQty ?? 100);
+      if (existingStep) {
+        await tx.routeOperation.update({
+          where: { id: existingStep.id },
+          data: {
+            operationId: dbOp.id,
+            stepCode: rawStepCode || dbOp.code,
+            stepName: rawStepName,
+            machineId: resolvedMachineId,
+            dieId: resolvedDieId,
+            setupTimeMin,
+            standardCycleTimeSec,
+            scrapNormPercent,
+            transferBatchQty
+          }
+        });
+      } else {
+        await tx.routeOperation.create({
+          data: {
+            id: step.id && !String(step.id).startsWith("STEP-TMP") ? String(step.id) : `ROP-${routeRecord.id}-${stepNumber}`,
+            routeId: routeRecord.id,
+            operationId: dbOp.id,
+            stepNumber,
+            stepCode: rawStepCode || dbOp.code,
+            stepName: rawStepName,
+            machineId: resolvedMachineId,
+            dieId: resolvedDieId,
+            setupTimeMin,
+            standardCycleTimeSec,
+            scrapNormPercent,
+            transferBatchQty
+          }
+        });
+      }
+    }
+    const allCurrentRouteSteps = await tx.routeOperation.findMany({
+      where: { routeId: routeRecord.id }
+    });
+    for (const oldStep of allCurrentRouteSteps) {
+      if (!keptStepNumbers.includes(Number(oldStep.stepNumber))) {
+        const prodRef = await tx.productionOperation.count({
+          where: { routeOperationId: oldStep.id }
+        });
+        if (prodRef > 0) {
+          throw new EngineeringMasterDataError(
+            `\u0645\u0631\u062D\u0644\u0647 ${oldStep.stepNumber} (${oldStep.stepName}) \u062F\u0627\u0631\u0627\u06CC \u0633\u0627\u0628\u0642\u0647 \u0639\u0645\u0644\u06CC\u0627\u062A \u062A\u0648\u0644\u06CC\u062F \u062F\u0631 \u06A9\u0627\u0631\u06AF\u0627\u0647 \u0627\u0633\u062A \u0648 \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646 \u0622\u0646 \u0631\u0627 \u0627\u0632 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062D\u0630\u0641 \u06A9\u0631\u062F.`,
+            409,
+            "ROUTE_STEP_REFERENCED_IN_PRODUCTION"
+          );
+        }
+        await tx.routeOperation.delete({
+          where: { id: oldStep.id }
+        });
+      }
+    }
+    const hydrated = await tx.partRoute.findFirst({
+      where: { id: routeRecord.id },
+      include: {
+        part: true,
+        operations: {
+          include: {
+            operation: true,
+            machine: true,
+            die: true
+          },
+          orderBy: { stepNumber: "asc" }
+        }
+      }
+    });
+    return mapDbPartRouteToRouting(hydrated);
+  });
+}
+async function deleteRoutingInDb(id, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const targetId = String(id || "").trim();
+  if (!targetId) {
+    throw new EngineeringMasterDataError("\u0634\u0646\u0627\u0633\u0647 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062C\u0647\u062A \u062D\u0630\u0641 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.", 400, "ROUTING_ID_REQUIRED");
+  }
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.partRoute.findFirst({
+      where: { id: targetId }
+    });
+    if (!existing) {
+      throw new EngineeringMasterDataError("\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", 404, "ROUTING_NOT_FOUND");
+    }
+    const moRefCount = await tx.manufacturingOrder.count({
+      where: { routeId: existing.id }
+    });
+    if (moRefCount > 0) {
+      throw new EngineeringMasterDataError(
+        `\u0627\u06CC\u0646 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062F\u0631 ${moRefCount} \u062F\u0633\u062A\u0648\u0631 \u0633\u0627\u062E\u062A (MO) \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u0634\u062F\u0647 \u0627\u0633\u062A \u0648 \u0642\u0627\u0628\u0644 \u062D\u0630\u0641 \u0646\u06CC\u0633\u062A.`,
+        409,
+        "ROUTING_REFERENCED_BY_MO"
+      );
+    }
+    const routeOps = await tx.routeOperation.findMany({
+      where: { routeId: existing.id },
+      select: { id: true }
+    });
+    if (routeOps.length > 0) {
+      const prodOpCount = await tx.productionOperation.count({
+        where: { routeOperationId: { in: routeOps.map((r) => r.id) } }
+      });
+      if (prodOpCount > 0) {
+        throw new EngineeringMasterDataError(
+          "\u0645\u0631\u0627\u062D\u0644 \u0627\u06CC\u0646 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062F\u0631 \u0639\u0645\u0644\u06CC\u0627\u062A \u06A9\u0627\u0631\u06AF\u0627\u0647\u06CC \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u0634\u062F\u0647\u200C\u0627\u0646\u062F \u0648 \u0642\u0627\u0628\u0644 \u062D\u0630\u0641 \u0646\u06CC\u0633\u062A\u0646\u062F.",
+          409,
+          "ROUTING_STEP_REFERENCED_BY_PRODUCTION"
+        );
+      }
+    }
+    await tx.routeOperation.deleteMany({
+      where: { routeId: existing.id }
+    });
+    await tx.partRoute.delete({
+      where: { id: existing.id }
+    });
+    return {
+      deletedId: existing.id,
+      partId: existing.partId,
+      version: existing.version
+    };
+  });
+}
+function mapDbBomToAdvancedBom(bomRow) {
+  const rawItems = Array.isArray(bomRow.items) ? [...bomRow.items] : [];
+  rawItems.sort((a, b) => Number(a.level || 1) - Number(b.level || 1));
+  const itemMap = /* @__PURE__ */ new Map();
+  const topLevelItems = [];
+  for (const row of rawItems) {
+    const compPart = row.componentPart || {};
+    const compCode = String(compPart.partNumber || row.componentPartCode || row.componentCode || row.componentPartId);
+    const compName = String(compPart.name || row.componentPartName || row.componentName || "");
+    const mappedItem = {
+      id: String(row.id),
+      bomId: String(bomRow.id),
+      parentId: row.parentBomItemId ? String(row.parentBomItemId) : void 0,
+      level: Number(row.level || 1),
+      isSubAssembly: Boolean(row.isSubAssembly),
+      componentPartId: String(row.componentPartId),
+      componentPartCode: compCode,
+      componentPartName: compName,
+      componentType: row.componentType || "WIP_SUB_PART",
+      quantityPerAssembly: Number(row.quantityPerAssembly || 0),
+      unit: String(row.unit || "PCS"),
+      grossWeightKg: Number(row.grossWeightKg ?? 0),
+      netWeightKg: Number(row.netWeightKg ?? 0),
+      scrapAllowancePercent: Number(row.scrapAllowancePercent ?? 0),
+      joiningProcess: row.joiningProcess ? String(row.joiningProcess) : void 0,
+      subMoRequired: Boolean(row.subMoRequired),
+      subRoutingId: row.subRoutingId ? String(row.subRoutingId) : void 0,
+      stageJoinedStepNumber: row.stageJoinedStepNumber !== null && row.stageJoinedStepNumber !== void 0 ? Number(row.stageJoinedStepNumber) : void 0,
+      supplierSource: row.supplierSource ? String(row.supplierSource) : void 0,
+      notes: row.notes ? String(row.notes) : void 0,
+      children: []
+    };
+    itemMap.set(mappedItem.id, mappedItem);
+  }
+  for (const row of rawItems) {
+    const mappedItem = itemMap.get(String(row.id));
+    const parentId = row.parentBomItemId ? String(row.parentBomItemId) : null;
+    if (parentId && itemMap.has(parentId)) {
+      const parent = itemMap.get(parentId);
+      parent.children = parent.children || [];
+      parent.children.push(mappedItem);
+    } else {
+      topLevelItems.push(mappedItem);
+    }
+  }
+  const assemblyPart = bomRow.assemblyPart || {};
+  const totalNet = Number(bomRow.totalNetWeightKg ?? 0);
+  const totalGross = Number(bomRow.totalGrossWeightKg ?? 0);
+  const yieldEff = Number(bomRow.yieldEfficiencyPercent ?? 0) > 0 ? Number(bomRow.yieldEfficiencyPercent) : totalGross > 0 ? Number((totalNet / totalGross * 100).toFixed(1)) : 100;
+  return {
+    id: String(bomRow.id),
+    assemblyPartId: String(bomRow.assemblyPartId),
+    assemblyPartCode: String(assemblyPart.partNumber || bomRow.assemblyPartCode || ""),
+    assemblyPartName: String(assemblyPart.name || bomRow.assemblyPartName || ""),
+    carModel: String(bomRow.carModel || assemblyPart.carModel || "\u0639\u0645\u0648\u0645\u06CC"),
+    version: String(bomRow.version || "V1.0"),
+    isActive: bomRow.isActive !== void 0 ? Boolean(bomRow.isActive) : true,
+    effectiveDate: String(bomRow.effectiveDate || "1404/01/01"),
+    totalNetWeightKg: totalNet,
+    totalGrossWeightKg: totalGross,
+    yieldEfficiencyPercent: yieldEff,
+    components: topLevelItems,
+    notes: bomRow.notes ? String(bomRow.notes) : "",
+    approvedBy: String(bomRow.approvedBy || "\u0648\u0627\u062D\u062F \u0645\u0647\u0646\u062F\u0633\u06CC \u0648 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC \u062A\u0648\u0644\u06CC\u062F"),
+    subMoLinkedCount: topLevelItems.filter((c) => c.subMoRequired).length
+  };
+}
+async function listBomsFromDb(filter, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const rows = await prisma.bom.findMany({
+    include: {
+      assemblyPart: true,
+      items: {
+        include: {
+          componentPart: true
+        },
+        orderBy: [{ level: "asc" }, { createdAt: "asc" }]
+      }
+    },
+    orderBy: [{ updatedAt: "desc" }]
+  });
+  let mapped = rows.map(mapDbBomToAdvancedBom);
+  if (filter?.partId || filter?.partCode) {
+    const pid = String(filter.partId || "").trim();
+    const pcode = String(filter.partCode || "").trim();
+    mapped = mapped.filter(
+      (b) => pid && (b.assemblyPartId === pid || b.assemblyPartCode === pid) || pcode && (b.assemblyPartCode === pcode || b.assemblyPartId === pcode)
+    );
+  }
+  if (filter?.onlyActive) {
+    mapped = mapped.filter((b) => b.isActive);
+  }
+  return mapped;
+}
+async function getBomForPartFromDb(partIdOrCode, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const target = String(partIdOrCode || "").trim();
+  if (!target) return null;
+  const allBoms = await listBomsFromDb(void 0, prisma);
+  const matching = allBoms.filter(
+    (b) => b.id === target || b.assemblyPartId === target || b.assemblyPartCode === target
+  );
+  if (matching.length === 0) return null;
+  return matching.find((b) => b.isActive) || matching[0];
+}
+function validateAndFlattenBomComponents(components) {
+  const flattened = [];
+  const visit = (item, parentTempId, level) => {
+    const label = item.componentPartCode || item.componentCode || item.componentPartName || item.componentName || item.componentPartId || "UNKNOWN";
+    const qty = Number(item.quantityPerAssembly);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw new EngineeringMasterDataError(
+        `\u0636\u0631\u06CC\u0628 \u0645\u0635\u0631\u0641 \u062C\u0632\u0621 \xAB${label}\xBB \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F.`,
+        400,
+        "INVALID_BOM_COMPONENT_QUANTITY"
+      );
+    }
+    const gross = item.grossWeightKg !== void 0 ? Number(item.grossWeightKg) : 0;
+    const net2 = item.netWeightKg !== void 0 ? Number(item.netWeightKg) : 0;
+    if (!Number.isFinite(gross) || gross < 0 || !Number.isFinite(net2) || net2 < 0) {
+      throw new EngineeringMasterDataError(
+        `\u0648\u0632\u0646 \u062E\u0627\u0644\u0635 \u0648 \u0646\u0627\u062E\u0627\u0644\u0635 \u062C\u0632\u0621 \xAB${label}\xBB \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0646\u0641\u06CC \u0628\u0627\u0634\u062F.`,
+        400,
+        "INVALID_BOM_COMPONENT_WEIGHT"
+      );
+    }
+    if (gross > 0 && net2 > 0 && gross + 1e-6 < net2) {
+      throw new EngineeringMasterDataError(
+        `\u062A\u0646\u0627\u0642\u0636 \u0648\u0632\u0646 BOM \u0628\u0631\u0627\u06CC \xAB${label}\xBB: \u0648\u0632\u0646 \u0646\u0627\u062E\u0627\u0644\u0635 (${gross} kg) \u0646\u0628\u0627\u06CC\u062F \u06A9\u0645\u062A\u0631 \u0627\u0632 \u0648\u0632\u0646 \u062E\u0627\u0644\u0635 (${net2} kg) \u0628\u0627\u0634\u062F.`,
+        400,
+        "GROSS_WEIGHT_LESS_THAN_NET"
+      );
+    }
+    const scrap = item.scrapAllowancePercent !== void 0 ? Number(item.scrapAllowancePercent) : 0;
+    if (!Number.isFinite(scrap) || scrap < 0 || scrap > 100) {
+      throw new EngineeringMasterDataError(
+        `\u062F\u0631\u0635\u062F \u0636\u0627\u06CC\u0639\u0627\u062A \u062C\u0632\u0621 \xAB${label}\xBB \u0628\u0627\u06CC\u062F \u0628\u06CC\u0646 \u06F0 \u062A\u0627 \u06F1\u06F0\u06F0 \u0628\u0627\u0634\u062F.`,
+        400,
+        "INVALID_SCRAP_ALLOWANCE"
+      );
+    }
+    const tempId = String(item.id || `BOM-ITM-${Date.now()}-${flattened.length + 1}`);
+    const resolvedParentTempId = parentTempId || (item.parentId ? String(item.parentId) : null);
+    flattened.push({
+      tempId,
+      parentTempId: resolvedParentTempId,
+      rawInput: item,
+      level: Number(item.level || level)
+    });
+    const childList = Array.isArray(item.children) ? item.children : Array.isArray(item.childComponents) ? item.childComponents : [];
+    for (const child of childList) {
+      visit(child, tempId, level + 1);
+    }
+  };
+  for (const top of components) {
+    visit(top, null, 1);
+  }
+  return flattened;
+}
+async function upsertBomInDb(payload, existingId, fallbackParts, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const rawComponents = Array.isArray(payload.components) ? payload.components : [];
+  if (!payload.assemblyPartId && !payload.assemblyPartCode) {
+    throw new EngineeringMasterDataError(
+      "\u0634\u0646\u0627\u0633\u0647 \u06CC\u0627 \u06A9\u062F \u0642\u0637\u0639\u0647 \u0627\u0635\u0644\u06CC (assemblyPartId / assemblyPartCode) \u0628\u0631\u0627\u06CC \u062B\u0628\u062A BOM \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.",
+      400,
+      "BOM_ASSEMBLY_PART_REQUIRED"
+    );
+  }
+  if (rawComponents.length === 0) {
+    throw new EngineeringMasterDataError(
+      "\u0633\u0627\u062E\u062A\u0627\u0631 \u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u0628\u0627\u06CC\u062F \u062D\u062F\u0627\u0642\u0644 \u0634\u0627\u0645\u0644 \u06CC\u06A9 \u062C\u0632\u0621 \u06CC\u0627 \u0632\u06CC\u0631\u0645\u062C\u0645\u0648\u0639\u0647 \u0628\u0627\u0634\u062F.",
+      400,
+      "BOM_COMPONENTS_REQUIRED"
+    );
+  }
+  const flattened = validateAndFlattenBomComponents(rawComponents);
+  return prisma.$transaction(async (tx) => {
+    const assemblyPart = await resolveOrSyncPartInTx(
+      tx,
+      {
+        partId: payload.assemblyPartId,
+        partCode: payload.assemblyPartCode,
+        partName: payload.assemblyPartName,
+        carModel: payload.carModel
+      },
+      fallbackParts
+    );
+    const resolvedComponentParts = /* @__PURE__ */ new Map();
+    for (const flat of flattened) {
+      const c = flat.rawInput;
+      const compPart = await resolveOrSyncPartInTx(
+        tx,
+        {
+          partId: c.componentPartId,
+          partCode: c.componentPartCode || c.componentCode,
+          partName: c.componentPartName || c.componentName,
+          unit: c.unit
+        },
+        fallbackParts
+      );
+      if (compPart.id === assemblyPart.id) {
+        throw new EngineeringMasterDataError(
+          `\u0642\u0637\u0639\u0647 \u0627\u0635\u0644\u06CC (${assemblyPart.partNumber}) \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0628\u0647 \u0639\u0646\u0648\u0627\u0646 \u0632\u06CC\u0631\u0645\u062C\u0645\u0648\u0639\u0647 \u062E\u0648\u062F\u0634 \u062F\u0631 BOM \u062B\u0628\u062A \u0634\u0648\u062F.`,
+          400,
+          "BOM_SELF_REFERENCE_CYCLE"
+        );
+      }
+      resolvedComponentParts.set(flat.tempId, compPart);
+    }
+    const version = String(payload.version || "V1.0").trim() || "V1.0";
+    const isActive = payload.isActive !== void 0 ? Boolean(payload.isActive) : true;
+    const targetBomId = existingId || (payload.id ? String(payload.id).trim() : void 0);
+    let existingBom = targetBomId ? await tx.bom.findFirst({ where: { id: targetBomId } }) : null;
+    const existingByPartVersion = await tx.bom.findFirst({
+      where: {
+        assemblyPartId: assemblyPart.id,
+        version
+      }
+    });
+    if (existingBom && existingByPartVersion && existingBom.id !== existingByPartVersion.id) {
+      throw new EngineeringMasterDataError(
+        `\u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 "${assemblyPart.partNumber}" \u0633\u0627\u062E\u062A\u0627\u0631 BOM \u062F\u06CC\u06AF\u0631\u06CC \u0628\u0627 \u0646\u0633\u062E\u0647 "${version}" \u0627\u0632 \u0642\u0628\u0644 \u062B\u0628\u062A \u0634\u062F\u0647 \u0627\u0633\u062A.`,
+        409,
+        "DUPLICATE_BOM_VERSION"
+      );
+    }
+    if (!existingBom && existingByPartVersion) {
+      existingBom = existingByPartVersion;
+    }
+    const topLevelItems = flattened.filter((f) => f.level === 1);
+    const computedNetWeight = Number(
+      topLevelItems.reduce((sum, f) => sum + Number(f.rawInput.netWeightKg || 0), 0).toFixed(4)
+    );
+    const computedGrossWeight = Number(
+      topLevelItems.reduce((sum, f) => sum + Number(f.rawInput.grossWeightKg || 0), 0).toFixed(4)
+    );
+    const totalNetWeightKg = payload.totalNetWeightKg !== void 0 && Number(payload.totalNetWeightKg) > 0 ? Number(payload.totalNetWeightKg) : computedNetWeight;
+    const totalGrossWeightKg = payload.totalGrossWeightKg !== void 0 && Number(payload.totalGrossWeightKg) > 0 ? Number(payload.totalGrossWeightKg) : computedGrossWeight;
+    const yieldEfficiencyPercent = totalGrossWeightKg > 0 ? Number((totalNetWeightKg / totalGrossWeightKg * 100).toFixed(1)) : Number(payload.yieldEfficiencyPercent || 100);
+    const bomHeader = existingBom ? await tx.bom.update({
+      where: { id: existingBom.id },
+      data: {
+        assemblyPartId: assemblyPart.id,
+        version,
+        isActive,
+        carModel: payload.carModel || assemblyPart.carModel || existingBom.carModel || null,
+        effectiveDate: payload.effectiveDate || existingBom.effectiveDate || "1404/01/01",
+        totalNetWeightKg,
+        totalGrossWeightKg,
+        yieldEfficiencyPercent,
+        notes: payload.notes ?? existingBom.notes ?? null,
+        approvedBy: payload.approvedBy || existingBom.approvedBy || "\u0648\u0627\u062D\u062F \u0645\u0647\u0646\u062F\u0633\u06CC \u0648 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC \u062A\u0648\u0644\u06CC\u062F"
+      }
+    }) : await tx.bom.create({
+      data: {
+        id: targetBomId || `BOM-${assemblyPart.partNumber}-${Date.now()}`,
+        assemblyPartId: assemblyPart.id,
+        version,
+        isActive,
+        carModel: payload.carModel || assemblyPart.carModel || null,
+        effectiveDate: payload.effectiveDate || "1404/01/01",
+        totalNetWeightKg,
+        totalGrossWeightKg,
+        yieldEfficiencyPercent,
+        notes: payload.notes ?? null,
+        approvedBy: payload.approvedBy || "\u0648\u0627\u062D\u062F \u0645\u0647\u0646\u062F\u0633\u06CC \u0648 \u0628\u0631\u0646\u0627\u0645\u0647\u200C\u0631\u06CC\u0632\u06CC \u062A\u0648\u0644\u06CC\u062F"
+      }
+    });
+    await tx.bomItem.deleteMany({
+      where: { bomId: bomHeader.id }
+    });
+    const createdItemIdsByTempId = /* @__PURE__ */ new Map();
+    for (const flat of flattened) {
+      const c = flat.rawInput;
+      const compPart = resolvedComponentParts.get(flat.tempId);
+      const parentBomItemId = flat.parentTempId ? createdItemIdsByTempId.get(flat.parentTempId) || null : null;
+      const rawItemId = c.id ? String(c.id).trim() : "";
+      const itemId = rawItemId && !rawItemId.startsWith("TMP-") ? rawItemId.startsWith(bomHeader.id) ? rawItemId : `${bomHeader.id}-${rawItemId}` : `BITM-${bomHeader.id}-${createdItemIdsByTempId.size + 1}`;
+      const createdItem = await tx.bomItem.create({
+        data: {
+          id: itemId,
+          bomId: bomHeader.id,
+          parentBomItemId,
+          componentPartId: compPart.id,
+          componentType: String(c.componentType || "WIP_SUB_PART"),
+          quantityPerAssembly: Number(c.quantityPerAssembly),
+          unit: String(c.unit || "PCS"),
+          grossWeightKg: Number(c.grossWeightKg ?? 0),
+          netWeightKg: Number(c.netWeightKg ?? 0),
+          scrapAllowancePercent: Number(c.scrapAllowancePercent ?? 0),
+          joiningProcess: c.joiningProcess ? String(c.joiningProcess) : null,
+          subMoRequired: Boolean(c.subMoRequired),
+          subRoutingId: c.subRoutingId ? String(c.subRoutingId) : null,
+          stageJoinedStepNumber: c.stageJoinedStepNumber !== void 0 && c.stageJoinedStepNumber !== null ? Number(c.stageJoinedStepNumber) : null,
+          supplierSource: c.supplierSource ? String(c.supplierSource) : null,
+          level: flat.level,
+          isSubAssembly: Boolean(c.isSubAssembly),
+          notes: c.notes ? String(c.notes) : null
+        }
+      });
+      createdItemIdsByTempId.set(flat.tempId, createdItem.id);
+    }
+    const hydrated = await tx.bom.findFirst({
+      where: { id: bomHeader.id },
+      include: {
+        assemblyPart: true,
+        items: {
+          include: {
+            componentPart: true
+          },
+          orderBy: [{ level: "asc" }, { createdAt: "asc" }]
+        }
+      }
+    });
+    return mapDbBomToAdvancedBom(hydrated);
+  });
+}
+async function deleteBomInDb(id, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const targetId = String(id || "").trim();
+  if (!targetId) {
+    throw new EngineeringMasterDataError("\u0634\u0646\u0627\u0633\u0647 BOM \u062C\u0647\u062A \u062D\u0630\u0641 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.", 400, "BOM_ID_REQUIRED");
+  }
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.bom.findFirst({
+      where: { id: targetId }
+    });
+    if (!existing) {
+      throw new EngineeringMasterDataError("\u0633\u0627\u062E\u062A\u0627\u0631 BOM \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", 404, "BOM_NOT_FOUND");
+    }
+    await tx.bomItem.deleteMany({
+      where: { bomId: existing.id }
+    });
+    await tx.bom.delete({
+      where: { id: existing.id }
+    });
+    return {
+      deletedId: existing.id,
+      assemblyPartId: existing.assemblyPartId,
+      version: existing.version
+    };
+  });
+}
+async function evaluatePreMoPreflightFromDb(input, fallbackParts, prismaClient) {
+  const prisma = prismaClient || getActivePrisma();
+  const rawPartId = String(input.partId || "").trim();
+  const rawPartCode = String(input.partCode || "").trim();
+  if (!rawPartId && !rawPartCode) {
+    throw new EngineeringMasterDataError(
+      "\u0634\u0646\u0627\u0633\u0647 \u06CC\u0627 \u06A9\u062F \u0642\u0637\u0639\u0647 (partId / partCode) \u0628\u0631\u0627\u06CC \u0628\u0631\u0631\u0633\u06CC \u067E\u06CC\u0634\u200C\u0646\u06CC\u0627\u0632 \u062F\u0633\u062A\u0648\u0631 \u0633\u0627\u062E\u062A \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A.",
+      400,
+      "PREFLIGHT_PART_REQUIRED"
+    );
+  }
+  const targetQuantity = Number(input.targetQuantity);
+  if (!Number.isFinite(targetQuantity) || targetQuantity <= 0) {
+    throw new EngineeringMasterDataError(
+      "\u062A\u0639\u062F\u0627\u062F \u0647\u062F\u0641 \u062F\u0633\u062A\u0648\u0631 \u0633\u0627\u062E\u062A (targetQuantity) \u0628\u0627\u06CC\u062F \u0639\u062F\u062F\u06CC \u0645\u0639\u062A\u0628\u0631 \u0648 \u0628\u0632\u0631\u06AF\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.",
+      400,
+      "PREFLIGHT_INVALID_QUANTITY"
+    );
+  }
+  const orClauses = [];
+  if (rawPartId) orClauses.push({ id: rawPartId }, { partNumber: rawPartId });
+  if (rawPartCode && rawPartCode !== rawPartId) orClauses.push({ partNumber: rawPartCode }, { id: rawPartCode });
+  let part = await prisma.part.findFirst({
+    where: { OR: orClauses }
+  });
+  if (!part && Array.isArray(fallbackParts) && fallbackParts.length > 0) {
+    const matched = fallbackParts.find(
+      (p) => rawPartId && (p.id === rawPartId || p.code === rawPartId) || rawPartCode && (p.code === rawPartCode || p.id === rawPartCode)
+    );
+    if (matched) {
+      part = {
+        id: matched.id,
+        partNumber: matched.code,
+        name: matched.name,
+        carModel: matched.carModel || "\u0639\u0645\u0648\u0645\u06CC"
+      };
+    }
+  }
+  if (!part) {
+    throw new EngineeringMasterDataError(
+      `\u0642\u0637\u0639\u0647 \u0645\u0648\u0631\u062F \u0646\u0638\u0631 (${rawPartCode || rawPartId}) \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`,
+      404,
+      "PREFLIGHT_PART_NOT_FOUND"
+    );
+  }
+  const bom = await getBomForPartFromDb(part.id, prisma) || (part.partNumber ? await getBomForPartFromDb(part.partNumber, prisma) : null);
+  const parentRoutings = await listRoutingsFromDb(
+    { partId: part.id, partCode: part.partNumber },
+    prisma
+  );
+  const activeParentRouting = parentRoutings.find((r) => r.isActive) || parentRoutings[0] || null;
+  const warnings = [];
+  if (!bom || !Array.isArray(bom.components) || bom.components.length === 0) {
+    warnings.push(
+      `\u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 \xAB${part.name}\xBB (${part.partNumber}) \u0647\u06CC\u0686 \u0633\u0627\u062E\u062A\u0627\u0631 \u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u062B\u0628\u062A \u0646\u0634\u062F\u0647 \u0627\u0633\u062A. \u0644\u0637\u0641\u0627\u064B \u0627\u0628\u062A\u062F\u0627 BOM \u0642\u0637\u0639\u0647 \u0631\u0627 \u062B\u0628\u062A \u0646\u0645\u0627\u06CC\u06CC\u062F.`
+    );
+    return {
+      partId: String(part.id),
+      partCode: String(part.partNumber),
+      partName: String(part.name),
+      carModel: String(part.carModel || "\u0639\u0645\u0648\u0645\u06CC"),
+      targetQuantity,
+      hasBom: false,
+      bomStatus: "MISSING_BOM",
+      bomId: null,
+      bomVersion: null,
+      hasActiveRouting: Boolean(activeParentRouting),
+      routingId: activeParentRouting?.id || null,
+      routingVersion: activeParentRouting?.version || null,
+      components: [],
+      summary: {
+        totalComponentsCount: 0,
+        subAssemblyComponentsCount: 0,
+        componentsWithShortageCount: 0,
+        subMoRequiredCount: 0,
+        allMaterialsReady: false,
+        totalBlockedOrQuarantinedQty: 0,
+        totalReservedQty: 0
+      },
+      warnings,
+      evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  if (!activeParentRouting) {
+    warnings.push(
+      `\u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 \u0627\u0635\u0644\u06CC \xAB${part.name}\xBB (${part.partNumber}) \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0641\u0639\u0627\u0644\u06CC (Routing) \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u062B\u0628\u062A \u0646\u0634\u062F\u0647 \u0627\u0633\u062A.`
+    );
+  }
+  const evaluatedComponents = [];
+  let totalBlockedOrQuarantinedQty = 0;
+  let totalReservedQty = 0;
+  for (const comp of bom.components) {
+    const requiredPerUnit = Number(comp.quantityPerAssembly || 0);
+    const scrapAllowancePercent = Number(comp.scrapAllowancePercent || 0);
+    const isDiscrete = String(comp.unit || "PCS").toUpperCase() === "PCS";
+    const rawBaseReq = targetQuantity * requiredPerUnit;
+    const baseRequiredQty = isDiscrete ? Math.ceil(rawBaseReq) : Number(rawBaseReq.toFixed(3));
+    const totalRequiredQty = baseRequiredQty;
+    const stockBalances = await prisma.stockBalance.findMany({
+      where: {
+        partId: comp.componentPartId
+      },
+      include: {
+        warehouse: true
+      }
+    });
+    let availableWarehouseQty = 0;
+    let reservedWarehouseQty = 0;
+    let blockedOrQuarantinedQty = 0;
+    let wipWarehouseQty = 0;
+    for (const sb of stockBalances) {
+      const onHand = Math.max(0, Number(sb.quantityOnHand ?? 0));
+      const reserved = Math.max(0, Number(sb.quantityReserved ?? 0));
+      const avail = Math.max(
+        0,
+        sb.quantityAvailable !== void 0 && sb.quantityAvailable !== null ? Number(sb.quantityAvailable) : onHand - reserved
+      );
+      const qStatus = String(sb.qualityStatus || "AVAILABLE").toUpperCase();
+      const whType = String(sb.warehouse?.type || "").toUpperCase();
+      reservedWarehouseQty += reserved;
+      if (qStatus !== "AVAILABLE") {
+        blockedOrQuarantinedQty += onHand;
+      } else if (whType === "WIP") {
+        wipWarehouseQty += avail;
+      } else {
+        availableWarehouseQty += avail;
+      }
+    }
+    const compRoutings = await listRoutingsFromDb(
+      { partId: comp.componentPartId, partCode: comp.componentPartCode },
+      prisma
+    );
+    const activeCompRouting = (comp.subRoutingId ? compRoutings.find((r) => r.id === comp.subRoutingId) : void 0) || compRoutings.find((r) => r.isActive) || compRoutings[0] || null;
+    const activeMos = await prisma.manufacturingOrder.findMany({
+      where: {
+        partId: comp.componentPartId,
+        status: { in: ["RELEASED", "IN_PROGRESS"] }
+      },
+      include: {
+        operations: {
+          include: {
+            routeOperation: true,
+            operation: true
+          },
+          orderBy: { sequence: "asc" }
+        }
+      }
+    });
+    const stageWipByStepNumber = /* @__PURE__ */ new Map();
+    if (activeCompRouting && Array.isArray(activeCompRouting.operations)) {
+      for (const roStep of activeCompRouting.operations) {
+        stageWipByStepNumber.set(Number(roStep.stepNumber), {
+          stepNumber: Number(roStep.stepNumber),
+          operationName: roStep.stepName,
+          workstation: roStep.workstation || roStep.machineName || "\u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u062A\u0648\u0644\u06CC\u062F",
+          availableWipQty: 0,
+          inProcessQty: 0
+        });
+      }
+    }
+    let shopFloorAvailableWipQty = 0;
+    for (const mo of activeMos) {
+      const moOps = Array.isArray(mo.operations) ? [...mo.operations] : [];
+      moOps.sort((a, b) => Number(a.sequence) - Number(b.sequence));
+      for (let i = 0; i < moOps.length; i++) {
+        const pop = moOps[i];
+        const nextPop = i + 1 < moOps.length ? moOps[i + 1] : null;
+        const stepNum = Number(pop.routeOperation?.stepNumber ?? pop.sequence ?? (i + 1) * 10);
+        const opName = String(pop.routeOperation?.stepName || pop.operation?.name || `\u0645\u0631\u062D\u0644\u0647 ${stepNum}`);
+        const completed = Math.max(0, Number(pop.completedQty ?? pop.goodQty ?? 0));
+        const nextInput = nextPop ? Math.max(0, Number(nextPop.completedQty ?? nextPop.goodQty ?? 0) + Number(nextPop.scrappedQty ?? nextPop.scrapQty ?? 0)) : 0;
+        const bufferedAtStep = nextPop ? Math.max(0, completed - nextInput) : completed;
+        const inProc = String(pop.status) === "IN_PROGRESS" ? Math.max(
+          0,
+          Number(pop.inputQty ?? mo.quantityPlanned ?? mo.plannedQty ?? 0) - completed - Number(pop.scrappedQty ?? pop.scrapQty ?? 0)
+        ) : 0;
+        const existingStage = stageWipByStepNumber.get(stepNum) || {
+          stepNumber: stepNum,
+          operationName: opName,
+          workstation: String(pop.operation?.stationType || "\u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u06AF\u0627\u0647\u06CC"),
+          availableWipQty: 0,
+          inProcessQty: 0
+        };
+        existingStage.availableWipQty += bufferedAtStep;
+        existingStage.inProcessQty += inProc;
+        stageWipByStepNumber.set(stepNum, existingStage);
+        if (!nextPop) {
+          shopFloorAvailableWipQty += bufferedAtStep;
+        }
+      }
+    }
+    const availableWipQty = Number((wipWarehouseQty + shopFloorAvailableWipQty).toFixed(3));
+    availableWarehouseQty = Number(availableWarehouseQty.toFixed(3));
+    reservedWarehouseQty = Number(reservedWarehouseQty.toFixed(3));
+    blockedOrQuarantinedQty = Number(blockedOrQuarantinedQty.toFixed(3));
+    totalBlockedOrQuarantinedQty += blockedOrQuarantinedQty;
+    totalReservedQty += reservedWarehouseQty;
+    const stages = Array.from(stageWipByStepNumber.values()).sort((a, b) => a.stepNumber - b.stepNumber).map((st) => ({
+      ...st,
+      status: st.availableWipQty >= totalRequiredQty ? "SUFFICIENT" : st.availableWipQty > 0 || st.inProcessQty > 0 ? "PARTIAL" : "SHORTAGE"
+    }));
+    const totalAvailableQty = Number((availableWarehouseQty + availableWipQty).toFixed(3));
+    const rawShortage = Math.max(0, Number((totalRequiredQty - totalAvailableQty).toFixed(3)));
+    const overrideSubMoRaw = input.subMoOverrides && (input.subMoOverrides[comp.id] !== void 0 ? input.subMoOverrides[comp.id] : input.subMoOverrides[comp.componentPartId] !== void 0 ? input.subMoOverrides[comp.componentPartId] : input.subMoOverrides[comp.componentPartCode]);
+    if (overrideSubMoRaw !== void 0) {
+      const parsedOverride = Number(overrideSubMoRaw);
+      if (!Number.isFinite(parsedOverride) || parsedOverride < 0) {
+        throw new EngineeringMasterDataError(
+          `\u062A\u0639\u062F\u0627\u062F \u062F\u0633\u062A\u0648\u0631 \u0633\u0627\u062E\u062A \u0641\u0631\u0639\u06CC (Sub-MO) \u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 "${comp.componentPartName}" \u0628\u0627\u06CC\u062F \u0639\u062F\u062F\u06CC \u0645\u0639\u062A\u0628\u0631 \u0648 \u063A\u06CC\u0631\u0645\u0646\u0641\u06CC \u0628\u0627\u0634\u062F.`,
+          400,
+          "INVALID_SUB_MO_QUANTITY"
+        );
+      }
+    }
+    const isSubMoCandidate = Boolean(comp.subMoRequired || comp.componentType === "WIP_SUB_PART");
+    const proposedSubMoQty = overrideSubMoRaw !== void 0 ? Number(overrideSubMoRaw) : isSubMoCandidate ? rawShortage : 0;
+    const effectiveCoverageTotal = totalAvailableQty + (overrideSubMoRaw !== void 0 ? Number(overrideSubMoRaw) : 0);
+    const shortageQty = overrideSubMoRaw !== void 0 ? Math.max(0, Number((totalRequiredQty - effectiveCoverageTotal).toFixed(3))) : rawShortage;
+    const coveragePercent = totalRequiredQty > 0 ? Math.min(100, Math.round(totalAvailableQty / totalRequiredQty * 100)) : 100;
+    if (blockedOrQuarantinedQty > 0 && rawShortage > 0) {
+      warnings.push(
+        `\u0642\u0637\u0639\u0647 \xAB${comp.componentPartName}\xBB (${comp.componentPartCode}) \u062F\u0627\u0631\u0627\u06CC ${blockedOrQuarantinedQty} ${comp.unit} \u0645\u0648\u062C\u0648\u062F\u06CC \u062F\u0631 \u0642\u0631\u0646\u0637\u06CC\u0646\u0647/\u0645\u0633\u062F\u0648\u062F \u06A9\u06CC\u0641\u06CC \u0627\u0633\u062A \u06A9\u0647 \u062F\u0631 \u0645\u0648\u062C\u0648\u062F\u06CC \u0642\u0627\u0628\u0644 \u0645\u0635\u0631\u0641 \u0644\u062D\u0627\u0638 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A.`
+      );
+    }
+    if (isSubMoCandidate && !activeCompRouting) {
+      warnings.push(
+        `\u0632\u06CC\u0631\u0645\u062C\u0645\u0648\u0639\u0647 \u062A\u0648\u0644\u06CC\u062F\u06CC \xAB${comp.componentPartName}\xBB (${comp.componentPartCode}) \u0646\u06CC\u0627\u0632\u0645\u0646\u062F \u062F\u0633\u062A\u0648\u0631 \u0633\u0627\u062E\u062A \u0641\u0631\u0639\u06CC (Sub-MO) \u0627\u0633\u062A \u0627\u0645\u0627 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0641\u0639\u0627\u0644\u06CC \u0628\u0631\u0627\u06CC \u0622\u0646 \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+      );
+    }
+    evaluatedComponents.push({
+      componentId: comp.id,
+      componentPartId: comp.componentPartId,
+      componentCode: comp.componentPartCode,
+      componentName: comp.componentPartName,
+      componentType: comp.componentType,
+      joiningProcess: comp.joiningProcess,
+      stageJoinedStepNumber: comp.stageJoinedStepNumber,
+      requiredPerUnit,
+      unit: comp.unit,
+      scrapAllowancePercent,
+      baseRequiredQty,
+      totalRequiredQty,
+      availableWarehouseQty,
+      reservedWarehouseQty,
+      blockedOrQuarantinedQty,
+      availableWipQty,
+      totalAvailableQty,
+      shortageQty,
+      coveragePercent,
+      subMoRequired: isSubMoCandidate,
+      proposedSubMoQty,
+      hasActiveRouting: Boolean(activeCompRouting),
+      activeRoutingId: activeCompRouting?.id,
+      stages
+    });
+  }
+  const componentsWithShortageCount = evaluatedComponents.filter((c) => c.shortageQty > 0).length;
+  const subMoRequiredCount = evaluatedComponents.filter((c) => c.subMoRequired && c.shortageQty > 0).length;
+  const subAssemblyComponentsCount = evaluatedComponents.filter((c) => c.subMoRequired).length;
+  return {
+    partId: String(part.id),
+    partCode: String(part.partNumber),
+    partName: String(part.name),
+    carModel: String(part.carModel || bom.carModel || "\u0639\u0645\u0648\u0645\u06CC"),
+    targetQuantity,
+    hasBom: true,
+    bomStatus: "ACTIVE_BOM",
+    bomId: bom.id,
+    bomVersion: bom.version,
+    hasActiveRouting: Boolean(activeParentRouting),
+    routingId: activeParentRouting?.id || null,
+    routingVersion: activeParentRouting?.version || null,
+    components: evaluatedComponents,
+    summary: {
+      totalComponentsCount: evaluatedComponents.length,
+      subAssemblyComponentsCount,
+      componentsWithShortageCount,
+      subMoRequiredCount,
+      allMaterialsReady: componentsWithShortageCount === 0,
+      totalBlockedOrQuarantinedQty: Number(totalBlockedOrQuarantinedQty.toFixed(3)),
+      totalReservedQty: Number(totalReservedQty.toFixed(3))
+    },
+    warnings,
+    evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+
+// src/server/relationalMrpReadModel.ts
 init_inventoryLedgerService();
 init_productionWipService();
-import { Prisma } from "@prisma/client";
+init_prReceiptReconciliation();
 function mapDbPartToErpPart(dbPart, fallbackByCode) {
   const code = String(dbPart.partNumber || dbPart.code || dbPart.id);
   const existing = fallbackByCode.get(code.trim().toUpperCase());
@@ -35924,22 +38938,33 @@ function decimalToNullableExactString(val) {
   const s = String(val).trim();
   return s || null;
 }
-function mapDbPrLineToSnapshot(row) {
-  const receiptLinks = Array.isArray(row.receiptLinks) ? row.receiptLinks.map((rl) => ({
-    id: String(rl.id),
-    inventoryDocumentId: String(rl.inventoryDocumentId),
-    inventoryDocumentNumber: rl.inventoryDocument?.documentNumber || void 0,
-    documentStatus: rl.inventoryDocument?.documentStatus || void 0,
-    postingStatus: rl.inventoryDocument?.postingStatus || void 0,
-    documentIsReversed: typeof rl.inventoryDocument?.isReversed === "boolean" ? rl.inventoryDocument.isReversed : void 0,
-    inventoryDocumentLineId: String(rl.inventoryDocumentLineId),
-    lineQuantity: rl.inventoryDocumentLine?.quantity !== void 0 && rl.inventoryDocumentLine?.quantity !== null ? decimalToExactString(rl.inventoryDocumentLine.quantity) : void 0,
-    lineWeightKg: rl.inventoryDocumentLine?.weightKg !== void 0 ? decimalToNullableExactString(rl.inventoryDocumentLine.weightKg) : null,
-    lineQualityStatus: rl.inventoryDocumentLine?.qualityStatus || void 0,
-    creditedQty: decimalToExactString(rl.creditedQty, "0"),
-    creditedWeightKg: decimalToNullableExactString(rl.creditedWeightKg),
-    isReversed: Boolean(rl.isReversed)
-  })) : [];
+function mapDbPrLineToSnapshot(row, reconciled) {
+  const receiptLinks = Array.isArray(row.receiptLinks) ? row.receiptLinks.map((rl) => {
+    const recLink = reconciled?.links.get(String(rl.id));
+    return {
+      id: String(rl.id),
+      inventoryDocumentId: String(rl.inventoryDocumentId),
+      inventoryDocumentNumber: rl.inventoryDocument?.documentNumber || void 0,
+      documentStatus: rl.inventoryDocument?.documentStatus || void 0,
+      postingStatus: rl.inventoryDocument?.postingStatus || void 0,
+      documentIsReversed: typeof rl.inventoryDocument?.isReversed === "boolean" ? rl.inventoryDocument.isReversed : void 0,
+      inventoryDocumentLineId: String(rl.inventoryDocumentLineId),
+      lineQuantity: rl.inventoryDocumentLine?.quantity !== void 0 && rl.inventoryDocumentLine?.quantity !== null ? decimalToExactString(rl.inventoryDocumentLine.quantity) : void 0,
+      lineWeightKg: rl.inventoryDocumentLine?.weightKg !== void 0 ? decimalToNullableExactString(rl.inventoryDocumentLine.weightKg) : null,
+      lineQualityStatus: rl.inventoryDocumentLine?.qualityStatus || void 0,
+      physicalCoilId: rl.inventoryDocumentLine?.physicalCoilId ?? null,
+      materialLotId: rl.inventoryDocumentLine?.materialLotId ?? null,
+      creditedQty: decimalToExactString(rl.creditedQty, "0"),
+      creditedWeightKg: decimalToNullableExactString(rl.creditedWeightKg),
+      isReversed: Boolean(rl.isReversed),
+      effectiveAcceptedQty: recLink?.breakdown.acceptedQty,
+      effectiveQuarantinedQty: recLink?.breakdown.quarantinedQty,
+      effectiveRejectedQty: recLink?.breakdown.rejectedQty,
+      effectiveScrapQty: recLink?.breakdown.scrapQty,
+      effectiveReturnedQty: recLink?.breakdown.returnedQty,
+      effectiveQualityStatus: recLink?.effectiveQualityStatus
+    };
+  }) : [];
   let requiredDate = null;
   if (row.requiredDate instanceof Date && !Number.isNaN(row.requiredDate.getTime())) {
     requiredDate = row.requiredDate.toISOString();
@@ -35959,12 +38984,14 @@ function mapDbPrLineToSnapshot(row) {
     partCode: String(row.part?.partNumber || row.partCode || row.partId),
     partName: String(row.part?.name || row.part?.partNumber || row.partId),
     materialGrade: row.part?.material?.grade || null,
+    thicknessMm: row.part?.thicknessMm !== null && row.part?.thicknessMm !== void 0 ? Number(row.part.thicknessMm) : null,
     unitId: String(row.unitId),
     unitCode: String(row.unit?.code || row.part?.unit?.code || "PCS"),
     requestedQty: decimalToExactString(row.requestedQty, "0"),
     requestedWeightKg: decimalToNullableExactString(row.requestedWeightKg),
     receivedQty: decimalToExactString(row.receivedQty, "0"),
     receivedWeightKg: decimalToNullableExactString(row.receivedWeightKg),
+    effectiveBreakdown: reconciled?.breakdown,
     requiredDate,
     supplySource: String(row.supplySource || "MARKET_PURCHASE"),
     materialContractId: row.materialContractId ? String(row.materialContractId) : null,
@@ -36106,6 +39133,9 @@ async function loadSnapshotUsingClient(tx, context) {
             inventoryDocumentLine: {
               select: {
                 id: true,
+                partId: true,
+                physicalCoilId: true,
+                materialLotId: true,
                 quantity: true,
                 weightKg: true,
                 qualityStatus: true
@@ -36223,10 +39253,81 @@ async function loadSnapshotUsingClient(tx, context) {
     });
   }
   const stockBalances = Array.isArray(balanceResult?.balances) ? balanceResult.balances : [];
-  const purchaseRequisitionLines = dbPurchaseRequisitionLines.map(mapDbPrLineToSnapshot);
+  let reconciledPrMap = /* @__PURE__ */ new Map();
+  if (dbPurchaseRequisitionLines.length > 0) {
+    const hasAnyPrLinks = dbPurchaseRequisitionLines.some(
+      (line) => Array.isArray(line.receiptLinks) && line.receiptLinks.length > 0
+    );
+    if (hasAnyPrLinks) {
+      const prPartIds = /* @__PURE__ */ new Set();
+      const prCoilIds = /* @__PURE__ */ new Set();
+      const prLotIds = /* @__PURE__ */ new Set();
+      for (const line of dbPurchaseRequisitionLines) {
+        if (line.partId) prPartIds.add(String(line.partId));
+        for (const rl of line.receiptLinks || []) {
+          if (rl.inventoryDocumentLine?.partId) prPartIds.add(String(rl.inventoryDocumentLine.partId));
+          if (rl.inventoryDocumentLine?.physicalCoilId) prCoilIds.add(String(rl.inventoryDocumentLine.physicalCoilId));
+          if (rl.inventoryDocumentLine?.materialLotId) prLotIds.add(String(rl.inventoryDocumentLine.materialLotId));
+        }
+      }
+      const prTrackingCtx = await loadPrTrackingContextInTx(tx, {
+        partIds: [...prPartIds],
+        physicalCoilIds: [...prCoilIds],
+        materialLotIds: [...prLotIds]
+      });
+      reconciledPrMap = reconcilePrLinesWithTrackingContext(dbPurchaseRequisitionLines, prTrackingCtx);
+    } else {
+      reconciledPrMap = reconcilePrLinesWithTrackingContext(dbPurchaseRequisitionLines, null);
+    }
+  }
+  const purchaseRequisitionLines = dbPurchaseRequisitionLines.map(
+    (row) => mapDbPrLineToSnapshot(row, reconciledPrMap.get(String(row.id)))
+  );
+  let routings = context.fallbackRoutings || [];
+  if (typeof tx.partRoute?.findMany === "function") {
+    try {
+      const dbRoutes = await tx.partRoute.findMany({
+        include: {
+          part: true,
+          operations: {
+            include: {
+              operation: true,
+              machine: true,
+              die: true
+            },
+            orderBy: { stepNumber: "asc" }
+          }
+        }
+      });
+      if (Array.isArray(dbRoutes) && dbRoutes.length > 0) {
+        routings = dbRoutes.map(mapDbPartRouteToRouting);
+      }
+    } catch {
+    }
+  }
+  let boms = context.fallbackBoms;
+  if (typeof tx.bom?.findMany === "function") {
+    try {
+      const dbBoms = await tx.bom.findMany({
+        include: {
+          assemblyPart: true,
+          items: {
+            include: {
+              componentPart: true
+            },
+            orderBy: [{ level: "asc" }, { createdAt: "asc" }]
+          }
+        }
+      });
+      if (Array.isArray(dbBoms) && dbBoms.length > 0) {
+        boms = dbBoms.map(mapDbBomToAdvancedBom);
+      }
+    } catch {
+    }
+  }
   return {
     parts,
-    routings: context.fallbackRoutings || [],
+    routings,
     coils: context.fallbackCoils || [],
     physicalCoils,
     contracts,
@@ -36237,7 +39338,7 @@ async function loadSnapshotUsingClient(tx, context) {
     customerOrders,
     manufacturingOrders,
     wipTransfers,
-    boms: context.fallbackBoms,
+    boms,
     // In PostgreSQL mode, StockBalance rows already carry authoritative qualityStatus per warehouse/lot/coil.
     qcHolds: {},
     productionFgReceipts,
@@ -36255,6 +39356,1529 @@ async function loadMrpRuntimeSnapshotFromDb(prisma, context) {
     );
   }
   return loadSnapshotUsingClient(prisma, context);
+}
+
+// src/server/services/purchaseRequisitionService.ts
+import crypto4 from "node:crypto";
+init_prisma();
+init_prReceiptReconciliation();
+init_inventoryLedgerService();
+function extractErrorCode(err) {
+  const candidates = [
+    err?.code,
+    err?.meta?.code,
+    err?.cause?.code,
+    err?.originalError?.code
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim().toUpperCase();
+  }
+  const msg = String(err?.message || "");
+  const sqlStateMatch = msg.match(/\b(40001|40P01|23505|23503|23514)\b/i);
+  if (sqlStateMatch) return sqlStateMatch[1].toUpperCase();
+  return null;
+}
+function extractUniqueTargets(err) {
+  const target = err?.meta?.target;
+  if (Array.isArray(target)) return target.map((t) => String(t).toLowerCase());
+  if (typeof target === "string") return [target.toLowerCase()];
+  const msg = String(err?.message || "").toLowerCase();
+  const inferred = [];
+  if (msg.includes("idempotencykey") || msg.includes("idempotency_key")) inferred.push("idempotencykey");
+  if (msg.includes("prnumber") || msg.includes("pr_number")) inferred.push("prnumber");
+  return inferred;
+}
+function isRetryableConcurrencyError(err) {
+  const code = extractErrorCode(err);
+  return code === "P2034" || code === "40001" || code === "40P01";
+}
+function isUniqueConstraintError(err) {
+  const code = extractErrorCode(err);
+  return code === "P2002" || code === "23505";
+}
+function sanitizeDatabaseError(err) {
+  if (err instanceof PurchaseRequisitionError) {
+    return err;
+  }
+  const code = extractErrorCode(err);
+  if (code === "P2002" || code === "23505") {
+    return new PurchaseRequisitionError(
+      "PR_CONCURRENCY_CONFLICT",
+      409,
+      "\u062A\u062F\u0627\u062E\u0644 \u06CC\u06A9\u062A\u0627\u06CC\u06CC \u062F\u0631 \u062B\u0628\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0631\u062E \u062F\u0627\u062F. \u0644\u0637\u0641\u0627\u064B \u0648\u0636\u0639\u06CC\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u0631\u0627 \u0628\u0631\u0631\u0633\u06CC \u0648 \u0645\u062C\u062F\u062F\u0627\u064B \u062A\u0644\u0627\u0634 \u06A9\u0646\u06CC\u062F."
+    );
+  }
+  if (code === "P2003" || code === "23503") {
+    return new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      "\u0627\u0631\u062C\u0627\u0639 \u0631\u0627\u0628\u0637\u0647\u200C\u0627\u06CC \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u062F\u0631 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0634\u0646\u0627\u0633\u0627\u06CC\u06CC \u0634\u062F (\u0642\u0637\u0639\u0647\u060C \u0648\u0627\u062D\u062F\u060C \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u06CC\u0627 \u06A9\u0627\u0631\u0628\u0631 \u0645\u0639\u062A\u0628\u0631 \u0646\u06CC\u0633\u062A)."
+    );
+  }
+  if (code === "P2025") {
+    return new PurchaseRequisitionError(
+      "PR_NOT_FOUND",
+      404,
+      "\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F \u06CC\u0627 \u0647\u0645\u0632\u0645\u0627\u0646 \u062A\u063A\u06CC\u06CC\u0631 \u06CC\u0627\u0641\u062A\u0647 \u0627\u0633\u062A."
+    );
+  }
+  if (code === "P2034" || code === "40001" || code === "40P01") {
+    return new PurchaseRequisitionError(
+      "PR_CONCURRENCY_CONFLICT",
+      409,
+      "\u0628\u0647 \u062F\u0644\u06CC\u0644 \u062A\u0631\u0627\u06A9\u0646\u0634 \u0647\u0645\u0632\u0645\u0627\u0646 \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647\u060C \u0639\u0645\u0644\u06CC\u0627\u062A \u0628\u0627 \u062A\u062F\u0627\u062E\u0644 \u0645\u0648\u0627\u062C\u0647 \u0634\u062F. \u0644\u0637\u0641\u0627\u064B \u0645\u062C\u062F\u062F\u0627\u064B \u062A\u0644\u0627\u0634 \u06A9\u0646\u06CC\u062F."
+    );
+  }
+  if (code === "23514") {
+    return new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      "\u0645\u0642\u0627\u062F\u06CC\u0631 \u0627\u0631\u0633\u0627\u0644\u06CC \u0628\u0627 \u0642\u06CC\u062F\u0647\u0627\u06CC \u06CC\u06A9\u067E\u0627\u0631\u0686\u06AF\u06CC \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u0633\u0627\u0632\u06AF\u0627\u0631 \u0646\u06CC\u0633\u062A."
+    );
+  }
+  return new PurchaseRequisitionError(
+    "PR_DATABASE_UNAVAILABLE",
+    503,
+    "\u062E\u0637\u0627\u06CC \u0645\u0648\u0642\u062A \u062F\u0631 \u062F\u0633\u062A\u0631\u0633\u06CC \u0628\u0647 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u0647\u0646\u06AF\u0627\u0645 \u067E\u0631\u062F\u0627\u0632\u0634 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0631\u062E \u062F\u0627\u062F."
+  );
+}
+var VALID_PR_ROLES = /* @__PURE__ */ new Set([
+  "ADMIN",
+  "PRODUCTION_MANAGER",
+  "WAREHOUSE_KEEPER",
+  "QC_INSPECTOR",
+  "LINE_SUPERVISOR"
+]);
+var PR_ROLE_PERMISSIONS = {
+  CREATE: ["ADMIN", "PRODUCTION_MANAGER", "WAREHOUSE_KEEPER"],
+  UPDATE: ["ADMIN", "PRODUCTION_MANAGER"],
+  APPROVE: ["ADMIN", "PRODUCTION_MANAGER"],
+  MARK_ORDERED: ["ADMIN", "PRODUCTION_MANAGER", "WAREHOUSE_KEEPER"],
+  CANCEL_OPEN_OR_APPROVED: ["ADMIN", "PRODUCTION_MANAGER"],
+  CANCEL_ORDERED: ["ADMIN"],
+  RETURN_RECEIPT: ["ADMIN", "PRODUCTION_MANAGER", "WAREHOUSE_KEEPER"],
+  READ: [
+    "ADMIN",
+    "PRODUCTION_MANAGER",
+    "WAREHOUSE_KEEPER",
+    "QC_INSPECTOR",
+    "LINE_SUPERVISOR"
+  ]
+};
+function assertPrRoleAuthorized(actor, allowedRoles, actionLabelFa) {
+  const rawRole = typeof actor?.role === "string" ? actor.role.trim().toUpperCase() : "";
+  if (!rawRole || !VALID_PR_ROLES.has(rawRole)) {
+    throw new PurchaseRequisitionError(
+      "PR_FORBIDDEN",
+      403,
+      `\u062F\u0633\u062A\u0631\u0633\u06CC \u0631\u062F \u0634\u062F (403 Forbidden): \u0646\u0642\u0634 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0645\u0639\u062A\u0628\u0631 \u0628\u0631\u0627\u06CC \u0639\u0645\u0644\u06CC\u0627\u062A \xAB${actionLabelFa}\xBB \u0627\u0631\u0627\u0626\u0647 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A.`
+    );
+  }
+  const role = rawRole;
+  if (!allowedRoles.includes(role)) {
+    throw new PurchaseRequisitionError(
+      "PR_FORBIDDEN",
+      403,
+      `\u062F\u0633\u062A\u0631\u0633\u06CC \u0631\u062F \u0634\u062F (403 Forbidden): \u0646\u0642\u0634 \xAB${role}\xBB \u0645\u062C\u0627\u0632 \u0628\u0647 \u0627\u062C\u0631\u0627\u06CC \u0639\u0645\u0644\u06CC\u0627\u062A \xAB${actionLabelFa}\xBB \u0646\u06CC\u0633\u062A.`
+    );
+  }
+  return role;
+}
+function isPrStatusEligibleForMrpSupply(status) {
+  return status === "APPROVED" || status === "ORDERED" || status === "PARTIALLY_RECEIVED";
+}
+var ALLOWED_HEADER_TRANSITIONS = {
+  OPEN: ["APPROVED", "CANCELLED"],
+  APPROVED: ["ORDERED", "CANCELLED"],
+  ORDERED: ["PARTIALLY_RECEIVED", "CLOSED", "CANCELLED"],
+  PARTIALLY_RECEIVED: ["ORDERED", "PARTIALLY_RECEIVED", "CLOSED"],
+  CLOSED: [],
+  CANCELLED: []
+};
+function canTransitionPrStatus(from, to) {
+  return ALLOWED_HEADER_TRANSITIONS[from]?.includes(to) ?? false;
+}
+var BUSINESS_TIMEZONE = "Asia/Tehran";
+function getTehranJalaliYear(referenceDate = /* @__PURE__ */ new Date()) {
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: BUSINESS_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  });
+  const parts = formatter.formatToParts(referenceDate);
+  const gy = Number(parts.find((p) => p.type === "year")?.value);
+  const gm = Number(parts.find((p) => p.type === "month")?.value);
+  const gd = Number(parts.find((p) => p.type === "day")?.value);
+  const { jy } = gregorianToJalali(gy, gm, gd);
+  return String(jy);
+}
+function buildPrSequenceKey(jalaliYear) {
+  return {
+    code: `MRP_PR_${jalaliYear}`,
+    prefix: `PR-${jalaliYear}-`,
+    padding: 4,
+    year: jalaliYear
+  };
+}
+async function allocateNextPrNumberInTx(tx, referenceDate = /* @__PURE__ */ new Date()) {
+  const jalaliYear = getTehranJalaliYear(referenceDate);
+  const { code, prefix, padding, year } = buildPrSequenceKey(jalaliYear);
+  if (typeof tx?.$queryRaw === "function") {
+    const seqId = crypto4.randomUUID();
+    const rows = await tx.$queryRaw`
+      INSERT INTO "document_sequences" ("id", "code", "prefix", "currentValue", "step", "padding", "year", "updatedAt")
+      VALUES (${seqId}, ${code}, ${prefix}, 1, 1, ${padding}, ${year}, NOW())
+      ON CONFLICT ("code")
+      DO UPDATE SET
+        "currentValue" = "document_sequences"."currentValue" + "document_sequences"."step",
+        "updatedAt" = NOW()
+      RETURNING "prefix", "currentValue", "padding"
+    `;
+    const row = Array.isArray(rows) ? rows[0] : null;
+    if (!row) {
+      throw new PurchaseRequisitionError(
+        "PR_DATABASE_UNAVAILABLE",
+        503,
+        "\u062A\u0648\u0644\u06CC\u062F \u0634\u0645\u0627\u0631\u0647 \u0627\u062A\u0645\u06CC\u06A9 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0627\u0632 \u062C\u062F\u0648\u0644 \u062A\u0648\u0627\u0644\u06CC \u0627\u0633\u0646\u0627\u062F \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F."
+      );
+    }
+    const seqNum = Number(row.currentValue);
+    const pad = Number(row.padding) || padding;
+    const effectivePrefix = row.prefix || prefix;
+    return `${effectivePrefix}${String(seqNum).padStart(pad, "0")}`;
+  }
+  if (typeof tx?.documentSequence?.upsert === "function") {
+    const seq = await tx.documentSequence.upsert({
+      where: { code },
+      create: {
+        id: crypto4.randomUUID(),
+        code,
+        prefix,
+        currentValue: 1,
+        step: 1,
+        padding,
+        year
+      },
+      update: {
+        currentValue: { increment: 1 }
+      }
+    });
+    const seqNum = Number(seq.currentValue);
+    const pad = Number(seq.padding) || padding;
+    const effectivePrefix = seq.prefix || prefix;
+    return `${effectivePrefix}${String(seqNum).padStart(pad, "0")}`;
+  }
+  throw new PurchaseRequisitionError(
+    "PR_DATABASE_UNAVAILABLE",
+    503,
+    "\u0645\u06A9\u0627\u0646\u06CC\u0632\u0645 \u0634\u0645\u0627\u0631\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0627\u062A\u0645\u06CC\u06A9 (DocumentSequence) \u062F\u0631 \u06A9\u0644\u0627\u06CC\u0646\u062A \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u062F\u0631 \u062F\u0633\u062A\u0631\u0633 \u0646\u06CC\u0633\u062A."
+  );
+}
+function buildCreatePrRequestFingerprint(payload) {
+  const canonical = {
+    mrpRunRef: payload.mrpRunRef ?? null,
+    mrpHorizonDays: payload.mrpHorizonDays ?? null,
+    mrpReferenceDate: payload.mrpReferenceDate ? payload.mrpReferenceDate.toISOString() : null,
+    notes: payload.notes ?? null,
+    lines: payload.lines.map((line, idx) => ({
+      lineNumber: idx + 1,
+      partId: line.partId,
+      unitId: line.unitId,
+      requestedQty: formatMicroToDecimalString(parseDecimalToMicro(line.requestedQty)),
+      requestedWeightKg: line.requestedWeightKg !== null ? formatMicroToDecimalString(parseDecimalToMicro(line.requestedWeightKg)) : null,
+      mrpShortageAtCreation: line.mrpShortageAtCreation !== null ? formatMicroToDecimalString(parseDecimalToMicro(line.mrpShortageAtCreation)) : null,
+      requiredDate: line.requiredDate.toISOString(),
+      supplySource: line.supplySource,
+      materialContractId: line.materialContractId ?? null,
+      notes: line.notes ?? null
+    }))
+  };
+  return crypto4.createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+var PR_FULL_INCLUDE = {
+  lines: {
+    orderBy: { lineNumber: "asc" },
+    include: {
+      part: {
+        include: {
+          material: true,
+          unit: true
+        }
+      },
+      unit: true,
+      materialContract: true,
+      receiptLinks: {
+        orderBy: { createdAt: "asc" },
+        include: {
+          inventoryDocument: {
+            select: {
+              id: true,
+              documentNumber: true,
+              warehouseId: true,
+              documentStatus: true,
+              postingStatus: true,
+              isReversed: true
+            }
+          },
+          inventoryDocumentLine: {
+            select: {
+              id: true,
+              partId: true,
+              locationId: true,
+              location: { select: { id: true, code: true } },
+              physicalCoilId: true,
+              materialLotId: true,
+              qualityStatus: true,
+              ownership: true,
+              contractId: true,
+              contractNumber: true,
+              unitId: true
+            }
+          }
+        }
+      }
+    }
+  }
+};
+function resolvePrismaClient(options) {
+  if (options?.prismaClient) {
+    return options.prismaClient;
+  }
+  if (!isDatabaseUrlConfigured()) {
+    throw new PurchaseRequisitionError(
+      "PR_DATABASE_UNAVAILABLE",
+      503,
+      "\u0627\u062A\u0635\u0627\u0644 \u0641\u0639\u0627\u0644 \u0628\u0647 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u0628\u0631\u0627\u06CC \u0639\u0645\u0644\u06CC\u0627\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0628\u0631\u0642\u0631\u0627\u0631 \u0646\u06CC\u0633\u062A."
+    );
+  }
+  return getPrismaClient();
+}
+async function runInSerializableRetryableTx(prisma, fn, options) {
+  const maxRetries = Math.max(1, options?.maxRetries ?? 3);
+  const baseDelay = Math.max(0, options?.retryBaseDelayMs ?? 15);
+  let lastErr;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await prisma.$transaction(
+        async (tx) => fn(tx),
+        { isolationLevel: "ReadCommitted" }
+      );
+    } catch (err) {
+      if (err instanceof PurchaseRequisitionError) {
+        throw err;
+      }
+      lastErr = err;
+      if (isRetryableConcurrencyError(err) && attempt < maxRetries) {
+        const delayMs = baseDelay * attempt + Math.floor(Math.random() * 10);
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw sanitizeDatabaseError(lastErr);
+}
+async function resolveActorIdentityInTx(tx, actor, role) {
+  const rawUserId = typeof actor.userId === "string" ? actor.userId.trim() : "";
+  const rawUserName = typeof actor.userName === "string" ? actor.userName.trim() : "";
+  const ipAddress = typeof actor.ipAddress === "string" && actor.ipAddress.trim() ? actor.ipAddress.trim().slice(0, 128) : null;
+  const userAgent = typeof actor.userAgent === "string" && actor.userAgent.trim() ? actor.userAgent.trim().slice(0, 512) : null;
+  if (!rawUserId) {
+    return {
+      role,
+      userId: null,
+      userName: rawUserName || null,
+      ipAddress,
+      userAgent
+    };
+  }
+  if (typeof tx?.user?.findUnique === "function") {
+    const userRecord = await tx.user.findUnique({ where: { id: rawUserId } });
+    if (!userRecord) {
+      throw new PurchaseRequisitionError(
+        "PR_INVALID_ACTOR_USER",
+        400,
+        "\u0634\u0646\u0627\u0633\u0647 \u06A9\u0627\u0631\u0628\u0631 \u0627\u0631\u0633\u0627\u0644\u06CC \u062F\u0631 \u062C\u062F\u0648\u0644 \u06A9\u0627\u0631\u0628\u0631\u0627\u0646 \u0633\u06CC\u0633\u062A\u0645 \u0645\u0639\u062A\u0628\u0631 \u0646\u06CC\u0633\u062A."
+      );
+    }
+    return {
+      role,
+      userId: userRecord.id,
+      userName: rawUserName || userRecord.fullName || null,
+      ipAddress,
+      userAgent
+    };
+  }
+  return {
+    role,
+    userId: rawUserId,
+    userName: rawUserName || null,
+    ipAddress,
+    userAgent
+  };
+}
+async function writePrAuditLogInTx(tx, params) {
+  await tx.auditLog.create({
+    data: {
+      userId: params.actor.userId,
+      // Strictly null if unknown; never fabricated
+      action: params.action,
+      entityName: "PurchaseRequisition",
+      entityId: params.entityId,
+      oldValues: params.oldValues,
+      newValues: {
+        ...params.newValues,
+        _auditMeta: {
+          actorRole: params.actor.role,
+          actorUserId: params.actor.userId,
+          actorDisplayName: params.actor.userName,
+          actorIdentityKnown: Boolean(params.actor.userId)
+        }
+      },
+      ipAddress: params.actor.ipAddress,
+      userAgent: params.actor.userAgent
+    }
+  });
+}
+async function validatePrLinesInTx(tx, lines) {
+  const uniquePartIds = [...new Set(lines.map((l) => l.partId))];
+  const uniqueUnitIds = [...new Set(lines.map((l) => l.unitId))];
+  const uniqueContractIds = [
+    ...new Set(lines.map((l) => l.materialContractId).filter((id) => Boolean(id)))
+  ];
+  const [parts, units, contracts] = await Promise.all([
+    tx.part.findMany({
+      where: { id: { in: uniquePartIds } },
+      include: { unit: true }
+    }),
+    tx.unitOfMeasure.findMany({
+      where: { id: { in: uniqueUnitIds } }
+    }),
+    uniqueContractIds.length > 0 && typeof tx.materialContract?.findMany === "function" ? tx.materialContract.findMany({
+      where: { id: { in: uniqueContractIds } }
+    }) : Promise.resolve([])
+  ]);
+  const partMap = new Map((parts || []).map((p) => [p.id, p]));
+  const unitMap = new Map((units || []).map((u) => [u.id, u]));
+  const contractMap = new Map((contracts || []).map((c) => [c.id, c]));
+  const validated = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    const lineNum = idx + 1;
+    const part = partMap.get(line.partId);
+    if (!part) {
+      throw new PurchaseRequisitionError(
+        "PR_PART_NOT_FOUND",
+        400,
+        `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0642\u0637\u0639\u0647 \u06CC\u0627 \u0645\u0627\u062F\u0647 \u0627\u0648\u0644\u06CC\u0647 \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 \u062F\u0631 \u06A9\u0627\u062A\u0627\u0644\u0648\u06AF \u0642\u0637\u0639\u0627\u062A \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`,
+        { lineNumber: lineNum, partId: line.partId }
+      );
+    }
+    if (part.active === false) {
+      throw new PurchaseRequisitionError(
+        "PR_PART_INACTIVE",
+        400,
+        `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0642\u0637\u0639\u0647 \xAB${part.partNumber || part.name || line.partId}\xBB \u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u0627\u0633\u062A \u0648 \u0635\u062F\u0648\u0631 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0628\u0631\u0627\u06CC \u0622\u0646 \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A.`,
+        { lineNumber: lineNum, partId: line.partId }
+      );
+    }
+    const unit = unitMap.get(line.unitId);
+    if (!unit) {
+      throw new PurchaseRequisitionError(
+        "PR_UNIT_NOT_FOUND",
+        400,
+        `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0648\u0627\u062D\u062F \u0633\u0646\u062C\u0634 \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 \u0645\u0639\u062A\u0628\u0631 \u0646\u06CC\u0633\u062A.`,
+        { lineNumber: lineNum, unitId: line.unitId }
+      );
+    }
+    if (unit.active === false) {
+      throw new PurchaseRequisitionError(
+        "PR_UNIT_INACTIVE",
+        400,
+        `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0648\u0627\u062D\u062F \u0633\u0646\u062C\u0634 \xAB${unit.code || unit.name}\xBB \u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u0627\u0633\u062A.`,
+        { lineNumber: lineNum, unitId: line.unitId }
+      );
+    }
+    if (part.unitId !== unit.id) {
+      throw new PurchaseRequisitionError(
+        "PR_UNIT_MISMATCH",
+        400,
+        `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0648\u0627\u062D\u062F \u0633\u0646\u062C\u0634 \u0631\u062F\u06CC\u0641 (${unit.code}) \u0628\u0627 \u0648\u0627\u062D\u062F \u067E\u0627\u06CC\u0647 \u0642\u0637\u0639\u0647 \xAB${part.partNumber || part.name}\xBB (${part.unit?.code || part.unitId}) \u0645\u0637\u0627\u0628\u0642\u062A \u0646\u062F\u0627\u0631\u062F.`,
+        {
+          lineNumber: lineNum,
+          partId: line.partId,
+          expectedUnitId: part.unitId,
+          providedUnitId: unit.id
+        }
+      );
+    }
+    const qtyMicro = parseDecimalToMicro(line.requestedQty);
+    if (qtyMicro <= 0n) {
+      throw new PurchaseRequisitionError(
+        "PR_VALIDATION_ERROR",
+        400,
+        `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0645\u0642\u062F\u0627\u0631 \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u06CC \u0628\u0627\u06CC\u062F \u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.`
+      );
+    }
+    let resolvedWeightFixed6 = null;
+    if (line.requestedWeightKg !== null && line.requestedWeightKg !== void 0) {
+      const weightMicro = parseDecimalToMicro(line.requestedWeightKg);
+      if (weightMicro <= 0n) {
+        throw new PurchaseRequisitionError(
+          "PR_VALIDATION_ERROR",
+          400,
+          `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0648\u0632\u0646 \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u06CC \u062F\u0631 \u0635\u0648\u0631\u062A \u062A\u0639\u06CC\u06CC\u0646 \u0628\u0627\u06CC\u062F \u0645\u062B\u0628\u062A \u0628\u0627\u0634\u062F\u061B \u0648\u0632\u0646 \u0646\u0627\u0645\u0639\u0644\u0648\u0645 \u0628\u0627\u06CC\u062F \u0628\u0647 \u0635\u0648\u0631\u062A null \u062B\u0628\u062A \u0634\u0648\u062F \u0646\u0647 \u0635\u0641\u0631.`
+        );
+      }
+      resolvedWeightFixed6 = formatMicroToFixed6(weightMicro);
+    }
+    let shortageFixed6 = null;
+    if (line.mrpShortageAtCreation !== null && line.mrpShortageAtCreation !== void 0) {
+      const shortageMicro = parseDecimalToMicro(line.mrpShortageAtCreation);
+      if (shortageMicro < 0n) {
+        throw new PurchaseRequisitionError(
+          "PR_VALIDATION_ERROR",
+          400,
+          `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0645\u0642\u062F\u0627\u0631 \u06A9\u0633\u0631\u06CC MRP \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0646\u0641\u06CC \u0628\u0627\u0634\u062F.`
+        );
+      }
+      shortageFixed6 = formatMicroToFixed6(shortageMicro);
+    }
+    if (line.materialContractId) {
+      if (line.supplySource !== "SAPCO_CONTRACT") {
+        throw new PurchaseRequisitionError(
+          "PR_VALIDATION_ERROR",
+          400,
+          `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0627\u062A\u0635\u0627\u0644 \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u0641\u0642\u0637 \u0628\u0631\u0627\u06CC \u0645\u0646\u0628\u0639 \u062A\u0623\u0645\u06CC\u0646 SAPCO_CONTRACT \u0645\u062C\u0627\u0632 \u0627\u0633\u062A.`
+        );
+      }
+      const contract = contractMap.get(line.materialContractId);
+      if (!contract) {
+        throw new PurchaseRequisitionError(
+          "PR_CONTRACT_NOT_FOUND",
+          400,
+          `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0642\u0631\u0627\u0631\u062F\u0627\u062F \u062A\u0623\u0645\u06CC\u0646 \u0645\u0648\u0627\u062F \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+        );
+      }
+      if (contract.status === "TERMINATED" || contract.status === "EXPIRED") {
+        throw new PurchaseRequisitionError(
+          "PR_CONTRACT_INACTIVE",
+          400,
+          `\u0631\u062F\u06CC\u0641 ${lineNum}: \u0642\u0631\u0627\u0631\u062F\u0627\u062F \xAB${contract.contractNumber}\xBB \u062F\u0631 \u0648\u0636\u0639\u06CC\u062A ${contract.status} \u0627\u0633\u062A \u0648 \u0642\u0627\u0628\u0644 \u0627\u062A\u0635\u0627\u0644 \u0646\u06CC\u0633\u062A.`
+        );
+      }
+    }
+    validated.push({
+      lineNumber: lineNum,
+      partId: part.id,
+      unitId: unit.id,
+      requestedQty: formatMicroToFixed6(qtyMicro),
+      requestedWeightKg: resolvedWeightFixed6,
+      mrpShortageAtCreation: shortageFixed6,
+      requiredDate: line.requiredDate,
+      supplySource: line.supplySource,
+      materialContractId: line.materialContractId ?? null,
+      demandTraceSnapshot: line.demandTraceSnapshot,
+      notes: line.notes ?? null
+    });
+  }
+  return validated;
+}
+function toIsoOrNull(val) {
+  if (!val) return null;
+  const d = val instanceof Date ? val : new Date(String(val));
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+function mapPurchaseRequisitionRecordToDto(record, reconciledByLineId) {
+  const createdDate = record.createdAt instanceof Date ? record.createdAt : new Date(record.createdAt);
+  const updatedDate = record.updatedAt instanceof Date ? record.updatedAt : new Date(record.updatedAt);
+  const mappedLines = (record.lines || []).map((line) => {
+    const reqMicro = parseDecimalToMicro(line.requestedQty);
+    const recMicro = parseDecimalToMicro(line.receivedQty ?? 0);
+    const reconciled = reconciledByLineId?.get(line.id);
+    const effectiveFulfilledMicro = reconciled ? reconciled.effectiveFulfilledMicro : recMicro;
+    const remMicro = reqMicro > effectiveFulfilledMicro ? reqMicro - effectiveFulfilledMicro : 0n;
+    const reqQtyStr = formatMicroToDecimalString(reqMicro);
+    const recQtyStr = formatMicroToDecimalString(effectiveFulfilledMicro);
+    const remQtyStr = formatMicroToDecimalString(remMicro);
+    const reqWeightStr = normalizeDecimalNullable(line.requestedWeightKg);
+    const recWeightStr = normalizeDecimalNullable(line.receivedWeightKg);
+    const shortageStr = normalizeDecimalNullable(line.mrpShortageAtCreation);
+    const reqDate = line.requiredDate instanceof Date ? line.requiredDate : new Date(line.requiredDate);
+    const lineStatus = line.status;
+    const receiptLinks = Array.isArray(line.receiptLinks) ? line.receiptLinks.map((rl) => {
+      const recLink = reconciled?.links.get(rl.id);
+      const credQtyStr = formatMicroToDecimalString(parseDecimalToMicro(rl.creditedQty));
+      const credWeightStr = normalizeDecimalNullable(rl.creditedWeightKg);
+      return {
+        id: rl.id,
+        requisitionLineId: rl.requisitionLineId,
+        inventoryDocumentId: rl.inventoryDocumentId,
+        inventoryDocumentNumber: rl.inventoryDocument?.documentNumber ?? void 0,
+        inventoryDocumentLineId: rl.inventoryDocumentLineId,
+        creditedQty: credQtyStr,
+        creditedQtyNumber: Number(credQtyStr),
+        creditedWeightKg: credWeightStr,
+        creditedWeightKgNumber: credWeightStr !== null ? Number(credWeightStr) : null,
+        physicalCoilId: rl.inventoryDocumentLine?.physicalCoilId ?? null,
+        materialLotId: rl.inventoryDocumentLine?.materialLotId ?? null,
+        initialQualityStatus: rl.inventoryDocumentLine?.qualityStatus ?? null,
+        effectiveQualityStatus: recLink?.effectiveQualityStatus,
+        acceptedQty: recLink?.breakdown.acceptedQty,
+        acceptedQtyNumber: recLink?.breakdown.acceptedQtyNumber,
+        quarantinedQty: recLink?.breakdown.quarantinedQty,
+        quarantinedQtyNumber: recLink?.breakdown.quarantinedQtyNumber,
+        rejectedQty: recLink?.breakdown.rejectedQty,
+        rejectedQtyNumber: recLink?.breakdown.rejectedQtyNumber,
+        scrapQty: recLink?.breakdown.scrapQty,
+        scrapQtyNumber: recLink?.breakdown.scrapQtyNumber,
+        returnedQty: recLink?.breakdown.returnedQty,
+        returnedQtyNumber: recLink?.breakdown.returnedQtyNumber,
+        isReversed: Boolean(rl.isReversed || rl.inventoryDocument?.isReversed),
+        reversedAt: toIsoOrNull(rl.reversedAt),
+        createdAt: toIsoOrNull(rl.createdAt) || (/* @__PURE__ */ new Date()).toISOString()
+      };
+    }) : void 0;
+    const breakdown = reconciled?.breakdown;
+    return {
+      id: line.id,
+      requisitionId: line.requisitionId,
+      lineNumber: Number(line.lineNumber),
+      partId: line.partId,
+      partCode: line.part?.partNumber || "",
+      partName: line.part?.name || "",
+      materialGrade: line.part?.material?.grade ?? null,
+      unitId: line.unitId,
+      unitCode: line.unit?.code || "",
+      unitName: line.unit?.name || "",
+      requestedQty: reqQtyStr,
+      requestedQtyNumber: Number(reqQtyStr),
+      requestedWeightKg: reqWeightStr,
+      // Explicitly null when unknown (NEVER 0)
+      requestedWeightKgNumber: reqWeightStr !== null ? Number(reqWeightStr) : null,
+      receivedQty: recQtyStr,
+      receivedQtyNumber: Number(recQtyStr),
+      receivedWeightKg: recWeightStr,
+      // Explicitly null when unknown (NEVER 0)
+      receivedWeightKgNumber: recWeightStr !== null ? Number(recWeightStr) : null,
+      remainingQty: remQtyStr,
+      remainingQtyNumber: Number(remQtyStr),
+      activeReceivedQty: breakdown?.activeReceivedQty ?? recQtyStr,
+      activeReceivedQtyNumber: breakdown?.activeReceivedQtyNumber ?? Number(recQtyStr),
+      acceptedQty: breakdown?.acceptedQty ?? recQtyStr,
+      acceptedQtyNumber: breakdown?.acceptedQtyNumber ?? Number(recQtyStr),
+      quarantinedQty: breakdown?.quarantinedQty ?? "0",
+      quarantinedQtyNumber: breakdown?.quarantinedQtyNumber ?? 0,
+      rejectedQty: breakdown?.rejectedQty ?? "0",
+      rejectedQtyNumber: breakdown?.rejectedQtyNumber ?? 0,
+      scrapQty: breakdown?.scrapQty ?? "0",
+      scrapQtyNumber: breakdown?.scrapQtyNumber ?? 0,
+      reversedOrReturnedQty: breakdown?.reversedOrReturnedQty ?? "0",
+      reversedOrReturnedQtyNumber: breakdown?.reversedOrReturnedQtyNumber ?? 0,
+      remainingSupplyNeedQty: breakdown?.remainingSupplyNeedQty ?? remQtyStr,
+      remainingSupplyNeedQtyNumber: breakdown?.remainingSupplyNeedQtyNumber ?? Number(remQtyStr),
+      effectiveQualityStatus: breakdown?.effectiveQualityStatus ?? (effectiveFulfilledMicro > 0n ? "AVAILABLE" : "NONE"),
+      mrpShortageAtCreation: shortageStr,
+      requiredDate: reqDate.toISOString(),
+      requiredDateFa: formatToJalali(reqDate),
+      supplySource: line.supplySource,
+      materialContractId: line.materialContractId ?? null,
+      materialContractNumber: line.materialContract?.contractNumber ?? null,
+      status: lineStatus,
+      isEligibleForMrpSupply: isPrStatusEligibleForMrpSupply(lineStatus),
+      demandTraceSnapshot: line.demandTraceSnapshot ?? void 0,
+      notes: line.notes ?? null,
+      version: Number(line.version ?? 1),
+      receiptLinks,
+      createdAt: toIsoOrNull(line.createdAt) || createdDate.toISOString(),
+      updatedAt: toIsoOrNull(line.updatedAt) || updatedDate.toISOString()
+    };
+  });
+  const primaryLine = mappedLines[0];
+  return {
+    id: record.id,
+    prNumber: record.prNumber,
+    status: record.status,
+    mrpRunRef: record.mrpRunRef ?? null,
+    mrpHorizonDays: record.mrpHorizonDays ?? null,
+    mrpReferenceDate: toIsoOrNull(record.mrpReferenceDate),
+    mrpInputSnapshot: record.mrpInputSnapshot ?? void 0,
+    requestedByUserId: record.requestedByUserId ?? null,
+    requestedByName: record.requestedByName ?? null,
+    approvedByUserId: record.approvedByUserId ?? null,
+    approvedByName: record.approvedByName ?? null,
+    approvedAt: toIsoOrNull(record.approvedAt),
+    orderedByUserId: record.orderedByUserId ?? null,
+    orderedByName: record.orderedByName ?? null,
+    orderedAt: toIsoOrNull(record.orderedAt),
+    externalOrderRef: record.externalOrderRef ?? null,
+    cancelledByUserId: record.cancelledByUserId ?? null,
+    cancelledByName: record.cancelledByName ?? null,
+    cancelledAt: toIsoOrNull(record.cancelledAt),
+    cancellationReason: record.cancellationReason ?? null,
+    notes: record.notes ?? null,
+    idempotencyKey: record.idempotencyKey ?? null,
+    version: Number(record.version ?? 1),
+    createdAt: createdDate.toISOString(),
+    createdAtFa: formatToJalali(createdDate, { includeTime: true }),
+    updatedAt: updatedDate.toISOString(),
+    lines: mappedLines,
+    // Backward-compatible flat summary projections derived from primary line
+    materialCode: primaryLine?.partCode,
+    materialName: primaryLine?.partName,
+    materialGrade: primaryLine?.materialGrade ?? void 0,
+    quantity: primaryLine?.requestedQtyNumber,
+    unit: primaryLine?.unitCode,
+    requestedBy: record.requestedByName ?? null
+  };
+}
+function buildAuditSnapshot(dto) {
+  return {
+    id: dto.id,
+    prNumber: dto.prNumber,
+    status: dto.status,
+    version: dto.version,
+    mrpRunRef: dto.mrpRunRef,
+    externalOrderRef: dto.externalOrderRef,
+    cancellationReason: dto.cancellationReason,
+    notes: dto.notes,
+    lines: dto.lines.map((l) => ({
+      lineNumber: l.lineNumber,
+      partId: l.partId,
+      partCode: l.partCode,
+      unitId: l.unitId,
+      unitCode: l.unitCode,
+      requestedQty: l.requestedQty,
+      requestedWeightKg: l.requestedWeightKg,
+      receivedQty: l.receivedQty,
+      receivedWeightKg: l.receivedWeightKg,
+      requiredDate: l.requiredDate,
+      supplySource: l.supplySource,
+      materialContractId: l.materialContractId,
+      status: l.status
+    }))
+  };
+}
+function formatZodIssues(issues) {
+  return issues.map((issue) => {
+    const pathStr = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+    return `${pathStr}${issue.message}`;
+  }).join(" | ");
+}
+function assertExpectedVersion(currentVersion, expectedVersion) {
+  if (expectedVersion !== void 0 && Number(currentVersion) !== Number(expectedVersion)) {
+    throw new PurchaseRequisitionError(
+      "PR_VERSION_CONFLICT",
+      409,
+      "\u0646\u0633\u062E\u0647 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0628\u0627 \u0622\u062E\u0631\u06CC\u0646 \u0648\u0636\u0639\u06CC\u062A \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647 \u0645\u0637\u0627\u0628\u0642\u062A \u0646\u062F\u0627\u0631\u062F (\u0648\u06CC\u0631\u0627\u06CC\u0634 \u0647\u0645\u0632\u0645\u0627\u0646). \u0644\u0637\u0641\u0627\u064B \u0627\u0637\u0644\u0627\u0639\u0627\u062A \u0631\u0627 \u0628\u0627\u0632\u062E\u0648\u0627\u0646\u06CC \u06A9\u0646\u06CC\u062F.",
+      { currentVersion, expectedVersion }
+    );
+  }
+}
+async function loadRequisitionByIdOrNumberInTx(tx, idOrPrNumber) {
+  const key = String(idOrPrNumber || "").trim();
+  if (!key) return null;
+  return tx.purchaseRequisition.findFirst({
+    where: {
+      OR: [{ id: key }, { prNumber: key }]
+    },
+    include: PR_FULL_INCLUDE
+  });
+}
+function hasRecordedReceipts(record) {
+  for (const line of record.lines || []) {
+    const recMicro = parseDecimalToMicro(line.receivedQty ?? 0);
+    if (recMicro > 0n) return true;
+    if (Array.isArray(line.receiptLinks)) {
+      if (line.receiptLinks.some((rl) => !rl.isReversed && parseDecimalToMicro(rl.creditedQty ?? 0) > 0n)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+async function createPurchaseRequisition(rawInput, actor, options) {
+  const role = assertPrRoleAuthorized(actor, PR_ROLE_PERMISSIONS.CREATE, "\u062B\u0628\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F MRP");
+  const { sequenceReferenceDate, ...clientPayload } = rawInput;
+  const parsed = CreatePurchaseRequisitionSchema.safeParse(clientPayload);
+  if (!parsed.success) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      `\u062E\u0637\u0627\u06CC \u0627\u0639\u062A\u0628\u0627\u0631\u0633\u0646\u062C\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F: ${formatZodIssues(parsed.error.issues)}`
+    );
+  }
+  const data = parsed.data;
+  const normalizedLines = data.lines.map((l) => ({
+    partId: l.partId,
+    unitId: l.unitId,
+    requestedQty: l.requestedQty,
+    requestedWeightKg: l.requestedWeightKg ?? null,
+    mrpShortageAtCreation: l.mrpShortageAtCreation ?? null,
+    requiredDate: l.requiredDate,
+    supplySource: l.supplySource,
+    materialContractId: l.materialContractId ?? null,
+    demandTraceSnapshot: l.demandTraceSnapshot,
+    notes: l.notes ?? null
+  }));
+  const fingerprint = buildCreatePrRequestFingerprint({
+    mrpRunRef: data.mrpRunRef ?? null,
+    mrpHorizonDays: data.mrpHorizonDays ?? null,
+    mrpReferenceDate: data.mrpReferenceDate ?? null,
+    notes: data.notes ?? null,
+    lines: normalizedLines
+  });
+  const idempotencyKey = data.idempotencyKey ?? null;
+  const prisma = resolvePrismaClient(options);
+  try {
+    return await runInSerializableRetryableTx(
+      prisma,
+      async (tx) => {
+        if (idempotencyKey) {
+          const existing = await tx.purchaseRequisition.findUnique({
+            where: { idempotencyKey },
+            include: PR_FULL_INCLUDE
+          });
+          if (existing) {
+            if (existing.requestFingerprint === fingerprint) {
+              return {
+                requisition: mapPurchaseRequisitionRecordToDto(existing),
+                idempotentReplay: true
+              };
+            }
+            throw new PurchaseRequisitionError(
+              "IDEMPOTENCY_PAYLOAD_MISMATCH",
+              409,
+              "\u06A9\u0644\u06CC\u062F Idempotency \u0642\u0628\u0644\u0627\u064B \u0628\u0627 \u0645\u062D\u062A\u0648\u0627\u06CC \u0645\u062A\u0641\u0627\u0648\u062A\u06CC \u062B\u0628\u062A \u0634\u062F\u0647 \u0627\u0633\u062A (IDEMPOTENCY_PAYLOAD_MISMATCH)."
+            );
+          }
+        }
+        const resolvedActor = await resolveActorIdentityInTx(tx, actor, role);
+        const validatedLines = await validatePrLinesInTx(tx, normalizedLines);
+        const prNumber = await allocateNextPrNumberInTx(tx, sequenceReferenceDate || /* @__PURE__ */ new Date());
+        const created = await tx.purchaseRequisition.create({
+          data: {
+            prNumber,
+            status: "OPEN",
+            mrpRunRef: data.mrpRunRef ?? null,
+            mrpHorizonDays: data.mrpHorizonDays ?? null,
+            mrpReferenceDate: data.mrpReferenceDate ?? null,
+            mrpInputSnapshot: data.mrpInputSnapshot ?? void 0,
+            requestedByUserId: resolvedActor.userId,
+            requestedByName: resolvedActor.userName,
+            notes: data.notes ?? null,
+            idempotencyKey,
+            requestFingerprint: idempotencyKey ? fingerprint : null,
+            version: 1,
+            lines: {
+              create: validatedLines.map((l) => ({
+                lineNumber: l.lineNumber,
+                partId: l.partId,
+                unitId: l.unitId,
+                requestedQty: l.requestedQty,
+                requestedWeightKg: l.requestedWeightKg,
+                receivedQty: "0.000000",
+                receivedWeightKg: null,
+                mrpShortageAtCreation: l.mrpShortageAtCreation,
+                requiredDate: l.requiredDate,
+                supplySource: l.supplySource,
+                materialContractId: l.materialContractId,
+                status: "OPEN",
+                demandTraceSnapshot: l.demandTraceSnapshot ?? void 0,
+                notes: l.notes,
+                version: 1
+              }))
+            }
+          },
+          include: PR_FULL_INCLUDE
+        });
+        const dto = mapPurchaseRequisitionRecordToDto(created);
+        await writePrAuditLogInTx(tx, {
+          actor: resolvedActor,
+          action: "PR_CREATE",
+          entityId: created.id,
+          oldValues: null,
+          newValues: buildAuditSnapshot(dto)
+        });
+        return {
+          requisition: dto,
+          idempotentReplay: false
+        };
+      },
+      options
+    );
+  } catch (err) {
+    if (idempotencyKey && isUniqueConstraintError(err)) {
+      const targets = extractUniqueTargets(err);
+      if (targets.length === 0 || targets.some((t) => t.includes("idempotency"))) {
+        try {
+          const existing = await prisma.purchaseRequisition.findUnique({
+            where: { idempotencyKey },
+            include: PR_FULL_INCLUDE
+          });
+          if (existing) {
+            if (existing.requestFingerprint === fingerprint) {
+              return {
+                requisition: mapPurchaseRequisitionRecordToDto(existing),
+                idempotentReplay: true
+              };
+            }
+            throw new PurchaseRequisitionError(
+              "IDEMPOTENCY_PAYLOAD_MISMATCH",
+              409,
+              "\u06A9\u0644\u06CC\u062F Idempotency \u0642\u0628\u0644\u0627\u064B \u0628\u0627 \u0645\u062D\u062A\u0648\u0627\u06CC \u0645\u062A\u0641\u0627\u0648\u062A\u06CC \u062B\u0628\u062A \u0634\u062F\u0647 \u0627\u0633\u062A (IDEMPOTENCY_PAYLOAD_MISMATCH)."
+            );
+          }
+        } catch (lookupErr) {
+          if (lookupErr instanceof PurchaseRequisitionError) throw lookupErr;
+        }
+      }
+    }
+    throw sanitizeDatabaseError(err);
+  }
+}
+async function updatePurchaseRequisition(idOrPrNumber, rawInput, actor, options) {
+  const role = assertPrRoleAuthorized(actor, PR_ROLE_PERMISSIONS.UPDATE, "\u0648\u06CC\u0631\u0627\u06CC\u0634 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F MRP");
+  const parsed = UpdatePurchaseRequisitionSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      `\u062E\u0637\u0627\u06CC \u0627\u0639\u062A\u0628\u0627\u0631\u0633\u0646\u062C\u06CC \u0648\u06CC\u0631\u0627\u06CC\u0634 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F: ${formatZodIssues(parsed.error.issues)}`
+    );
+  }
+  const data = parsed.data;
+  const prisma = resolvePrismaClient(options);
+  try {
+    return await runInSerializableRetryableTx(
+      prisma,
+      async (tx) => {
+        const existing = await loadRequisitionByIdOrNumberInTx(tx, idOrPrNumber);
+        if (!existing) {
+          throw new PurchaseRequisitionError("PR_NOT_FOUND", 404, "\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.");
+        }
+        if (existing.status !== "OPEN") {
+          throw new PurchaseRequisitionError(
+            "PR_LOCKED_FOR_MODIFICATION",
+            409,
+            `\u0648\u06CC\u0631\u0627\u06CC\u0634 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062F\u0631 \u0648\u0636\u0639\u06CC\u062A \xAB${existing.status}\xBB \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A. \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062A\u0623\u06CC\u06CC\u062F\u0634\u062F\u0647 \u06CC\u0627 \u062E\u0627\u0631\u062C \u0627\u0632 \u0648\u0636\u0639\u06CC\u062A OPEN \u0642\u0627\u0628\u0644 \u0628\u0627\u0632\u0646\u0648\u06CC\u0633\u06CC \u0646\u06CC\u0633\u062A.`
+          );
+        }
+        assertExpectedVersion(existing.version, data.expectedVersion);
+        const resolvedActor = await resolveActorIdentityInTx(tx, actor, role);
+        const beforeDto = mapPurchaseRequisitionRecordToDto(existing);
+        let validatedLines = null;
+        if (data.lines) {
+          const normalizedLines = data.lines.map((l) => ({
+            partId: l.partId,
+            unitId: l.unitId,
+            requestedQty: l.requestedQty,
+            requestedWeightKg: l.requestedWeightKg ?? null,
+            mrpShortageAtCreation: l.mrpShortageAtCreation ?? null,
+            requiredDate: l.requiredDate,
+            supplySource: l.supplySource,
+            materialContractId: l.materialContractId ?? null,
+            demandTraceSnapshot: l.demandTraceSnapshot,
+            notes: l.notes ?? null
+          }));
+          validatedLines = await validatePrLinesInTx(tx, normalizedLines);
+        }
+        if (validatedLines) {
+          await tx.purchaseRequisitionLine.deleteMany({
+            where: { requisitionId: existing.id }
+          });
+        }
+        const updated = await tx.purchaseRequisition.update({
+          where: { id: existing.id },
+          data: {
+            notes: data.notes !== void 0 ? data.notes : existing.notes,
+            version: existing.version + 1,
+            ...validatedLines ? {
+              lines: {
+                create: validatedLines.map((l) => ({
+                  lineNumber: l.lineNumber,
+                  partId: l.partId,
+                  unitId: l.unitId,
+                  requestedQty: l.requestedQty,
+                  requestedWeightKg: l.requestedWeightKg,
+                  receivedQty: "0.000000",
+                  receivedWeightKg: null,
+                  mrpShortageAtCreation: l.mrpShortageAtCreation,
+                  requiredDate: l.requiredDate,
+                  supplySource: l.supplySource,
+                  materialContractId: l.materialContractId,
+                  status: "OPEN",
+                  demandTraceSnapshot: l.demandTraceSnapshot ?? void 0,
+                  notes: l.notes,
+                  version: 1
+                }))
+              }
+            } : {}
+          },
+          include: PR_FULL_INCLUDE
+        });
+        const afterDto = mapPurchaseRequisitionRecordToDto(updated);
+        await writePrAuditLogInTx(tx, {
+          actor: resolvedActor,
+          action: "PR_UPDATE",
+          entityId: updated.id,
+          oldValues: buildAuditSnapshot(beforeDto),
+          newValues: buildAuditSnapshot(afterDto)
+        });
+        return afterDto;
+      },
+      options
+    );
+  } catch (err) {
+    throw sanitizeDatabaseError(err);
+  }
+}
+async function approvePurchaseRequisition(idOrPrNumber, rawInput = {}, actor, options) {
+  const role = assertPrRoleAuthorized(actor, PR_ROLE_PERMISSIONS.APPROVE, "\u062A\u0623\u06CC\u06CC\u062F \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F MRP");
+  const parsed = ApprovePurchaseRequisitionSchema.safeParse(rawInput ?? {});
+  if (!parsed.success) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      `\u062E\u0637\u0627\u06CC \u0627\u0639\u062A\u0628\u0627\u0631\u0633\u0646\u062C\u06CC \u062A\u0623\u06CC\u06CC\u062F \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F: ${formatZodIssues(parsed.error.issues)}`
+    );
+  }
+  const data = parsed.data;
+  const prisma = resolvePrismaClient(options);
+  try {
+    return await runInSerializableRetryableTx(
+      prisma,
+      async (tx) => {
+        const existing = await loadRequisitionByIdOrNumberInTx(tx, idOrPrNumber);
+        if (!existing) {
+          throw new PurchaseRequisitionError("PR_NOT_FOUND", 404, "\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.");
+        }
+        if (!canTransitionPrStatus(existing.status, "APPROVED")) {
+          throw new PurchaseRequisitionError(
+            "PR_INVALID_STATUS_TRANSITION",
+            409,
+            `\u062A\u063A\u06CC\u06CC\u0631 \u0648\u0636\u0639\u06CC\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0627\u0632 \xAB${existing.status}\xBB \u0628\u0647 \xABAPPROVED\xBB \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A.`
+          );
+        }
+        assertExpectedVersion(existing.version, data.expectedVersion);
+        const resolvedActor = await resolveActorIdentityInTx(tx, actor, role);
+        const beforeDto = mapPurchaseRequisitionRecordToDto(existing);
+        const now = /* @__PURE__ */ new Date();
+        await tx.purchaseRequisitionLine.updateMany({
+          where: { requisitionId: existing.id, status: "OPEN" },
+          data: { status: "APPROVED", version: { increment: 1 } }
+        });
+        const updated = await tx.purchaseRequisition.update({
+          where: { id: existing.id },
+          data: {
+            status: "APPROVED",
+            approvedByUserId: resolvedActor.userId,
+            approvedByName: resolvedActor.userName,
+            approvedAt: now,
+            notes: data.notes !== void 0 ? data.notes : existing.notes,
+            version: existing.version + 1
+          },
+          include: PR_FULL_INCLUDE
+        });
+        const afterDto = mapPurchaseRequisitionRecordToDto(updated);
+        await writePrAuditLogInTx(tx, {
+          actor: resolvedActor,
+          action: "PR_APPROVE",
+          entityId: updated.id,
+          oldValues: buildAuditSnapshot(beforeDto),
+          newValues: buildAuditSnapshot(afterDto)
+        });
+        return afterDto;
+      },
+      options
+    );
+  } catch (err) {
+    throw sanitizeDatabaseError(err);
+  }
+}
+async function markPurchaseRequisitionOrdered(idOrPrNumber, rawInput = {}, actor, options) {
+  const role = assertPrRoleAuthorized(
+    actor,
+    PR_ROLE_PERMISSIONS.MARK_ORDERED,
+    "\u062B\u0628\u062A \u0633\u0641\u0627\u0631\u0634\u200C\u06AF\u0630\u0627\u0631\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F MRP"
+  );
+  const parsed = MarkOrderedPurchaseRequisitionSchema.safeParse(rawInput ?? {});
+  if (!parsed.success) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      `\u062E\u0637\u0627\u06CC \u0627\u0639\u062A\u0628\u0627\u0631\u0633\u0646\u062C\u06CC \u062B\u0628\u062A \u0633\u0641\u0627\u0631\u0634\u200C\u06AF\u0630\u0627\u0631\u06CC: ${formatZodIssues(parsed.error.issues)}`
+    );
+  }
+  const data = parsed.data;
+  const prisma = resolvePrismaClient(options);
+  try {
+    return await runInSerializableRetryableTx(
+      prisma,
+      async (tx) => {
+        const existing = await loadRequisitionByIdOrNumberInTx(tx, idOrPrNumber);
+        if (!existing) {
+          throw new PurchaseRequisitionError("PR_NOT_FOUND", 404, "\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.");
+        }
+        if (!canTransitionPrStatus(existing.status, "ORDERED")) {
+          throw new PurchaseRequisitionError(
+            "PR_INVALID_STATUS_TRANSITION",
+            409,
+            `\u062A\u063A\u06CC\u06CC\u0631 \u0648\u0636\u0639\u06CC\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0627\u0632 \xAB${existing.status}\xBB \u0628\u0647 \xABORDERED\xBB \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A (\u0627\u0628\u062A\u062F\u0627 \u0628\u0627\u06CC\u062F \u062A\u0623\u06CC\u06CC\u062F \u0634\u0648\u062F).`
+          );
+        }
+        assertExpectedVersion(existing.version, data.expectedVersion);
+        const resolvedActor = await resolveActorIdentityInTx(tx, actor, role);
+        const beforeDto = mapPurchaseRequisitionRecordToDto(existing);
+        const now = /* @__PURE__ */ new Date();
+        await tx.purchaseRequisitionLine.updateMany({
+          where: { requisitionId: existing.id, status: "APPROVED" },
+          data: { status: "ORDERED", version: { increment: 1 } }
+        });
+        const updated = await tx.purchaseRequisition.update({
+          where: { id: existing.id },
+          data: {
+            status: "ORDERED",
+            orderedByUserId: resolvedActor.userId,
+            orderedByName: resolvedActor.userName,
+            orderedAt: now,
+            externalOrderRef: data.externalOrderRef ?? existing.externalOrderRef,
+            notes: data.notes !== void 0 ? data.notes : existing.notes,
+            version: existing.version + 1
+          },
+          include: PR_FULL_INCLUDE
+        });
+        const afterDto = mapPurchaseRequisitionRecordToDto(updated);
+        await writePrAuditLogInTx(tx, {
+          actor: resolvedActor,
+          action: "PR_MARK_ORDERED",
+          entityId: updated.id,
+          oldValues: buildAuditSnapshot(beforeDto),
+          newValues: buildAuditSnapshot(afterDto)
+        });
+        return afterDto;
+      },
+      options
+    );
+  } catch (err) {
+    throw sanitizeDatabaseError(err);
+  }
+}
+async function cancelPurchaseRequisition(idOrPrNumber, rawInput = {}, actor, options) {
+  const role = assertPrRoleAuthorized(
+    actor,
+    PR_ROLE_PERMISSIONS.CANCEL_OPEN_OR_APPROVED,
+    "\u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F MRP"
+  );
+  const parsed = CancelPurchaseRequisitionSchema.safeParse(rawInput ?? {});
+  if (!parsed.success) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      `\u062E\u0637\u0627\u06CC \u0627\u0639\u062A\u0628\u0627\u0631\u0633\u0646\u062C\u06CC \u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F: ${formatZodIssues(parsed.error.issues)}`
+    );
+  }
+  const data = parsed.data;
+  const prisma = resolvePrismaClient(options);
+  try {
+    return await runInSerializableRetryableTx(
+      prisma,
+      async (tx) => {
+        const existing = await loadRequisitionByIdOrNumberInTx(tx, idOrPrNumber);
+        if (!existing) {
+          throw new PurchaseRequisitionError("PR_NOT_FOUND", 404, "\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.");
+        }
+        if (hasRecordedReceipts(existing)) {
+          throw new PurchaseRequisitionError(
+            "PR_CANCEL_HAS_RECEIPTS",
+            409,
+            "\u0627\u0628\u0637\u0627\u0644 \u06A9\u0627\u0645\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062F\u0627\u0631\u0627\u06CC \u0631\u0633\u06CC\u062F \u062B\u0628\u062A\u200C\u0634\u062F\u0647 \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A. \u0627\u0628\u062A\u062F\u0627 \u0628\u0627\u06CC\u062F \u0627\u0633\u0646\u0627\u062F \u0631\u0633\u06CC\u062F \u0645\u0631\u062A\u0628\u0637 \u0628\u0631\u06AF\u0634\u062A (Reversal) \u0634\u0648\u0646\u062F."
+          );
+        }
+        if (!canTransitionPrStatus(existing.status, "CANCELLED")) {
+          throw new PurchaseRequisitionError(
+            "PR_INVALID_STATUS_TRANSITION",
+            409,
+            `\u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062F\u0631 \u0648\u0636\u0639\u06CC\u062A \xAB${existing.status}\xBB \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A.`
+          );
+        }
+        if (existing.status === "ORDERED") {
+          assertPrRoleAuthorized(
+            actor,
+            PR_ROLE_PERMISSIONS.CANCEL_ORDERED,
+            "\u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0633\u0641\u0627\u0631\u0634\u200C\u06AF\u0630\u0627\u0631\u06CC\u200C\u0634\u062F\u0647 (ORDERED)"
+          );
+          if (!data.forceCancelOrdered) {
+            throw new PurchaseRequisitionError(
+              "PR_VALIDATION_ERROR",
+              400,
+              "\u0628\u0631\u0627\u06CC \u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062F\u0631 \u0648\u0636\u0639\u06CC\u062A ORDERED\u060C \u062A\u0623\u06CC\u06CC\u062F \u0635\u0631\u06CC\u062D (forceCancelOrdered: true) \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A."
+            );
+          }
+          if (!data.reason || !data.reason.trim()) {
+            throw new PurchaseRequisitionError(
+              "PR_VALIDATION_ERROR",
+              400,
+              "\u0628\u0631\u0627\u06CC \u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u062F\u0631 \u0648\u0636\u0639\u06CC\u062A ORDERED\u060C \u062B\u0628\u062A \u0639\u0644\u062A \u0627\u0628\u0637\u0627\u0644 (reason) \u0627\u062C\u0628\u0627\u0631\u06CC \u0627\u0633\u062A."
+            );
+          }
+        }
+        assertExpectedVersion(existing.version, data.expectedVersion);
+        const resolvedActor = await resolveActorIdentityInTx(tx, actor, role);
+        const beforeDto = mapPurchaseRequisitionRecordToDto(existing);
+        const now = /* @__PURE__ */ new Date();
+        await tx.purchaseRequisitionLine.updateMany({
+          where: { requisitionId: existing.id, status: { not: "CANCELLED" } },
+          data: { status: "CANCELLED", version: { increment: 1 } }
+        });
+        const updated = await tx.purchaseRequisition.update({
+          where: { id: existing.id },
+          data: {
+            status: "CANCELLED",
+            cancelledByUserId: resolvedActor.userId,
+            cancelledByName: resolvedActor.userName,
+            cancelledAt: now,
+            cancellationReason: data.reason ?? null,
+            version: existing.version + 1
+          },
+          include: PR_FULL_INCLUDE
+        });
+        const afterDto = mapPurchaseRequisitionRecordToDto(updated);
+        await writePrAuditLogInTx(tx, {
+          actor: resolvedActor,
+          action: "PR_CANCEL",
+          entityId: updated.id,
+          oldValues: buildAuditSnapshot(beforeDto),
+          newValues: buildAuditSnapshot(afterDto)
+        });
+        return afterDto;
+      },
+      options
+    );
+  } catch (err) {
+    throw sanitizeDatabaseError(err);
+  }
+}
+async function hydrateRequisitionRecordsWithBreakdowns(prisma, records) {
+  if (!records || records.length === 0) return [];
+  const allLines = records.flatMap((r) => r.lines || []);
+  const hasAnyLinks = allLines.some(
+    (l) => Array.isArray(l.receiptLinks) && l.receiptLinks.length > 0
+  );
+  if (!hasAnyLinks) {
+    return records.map((r) => mapPurchaseRequisitionRecordToDto(r));
+  }
+  const partIds = /* @__PURE__ */ new Set();
+  const coilIds = /* @__PURE__ */ new Set();
+  const lotIds = /* @__PURE__ */ new Set();
+  for (const l of allLines) {
+    if (l.partId) partIds.add(l.partId);
+    for (const rl of l.receiptLinks || []) {
+      if (rl.inventoryDocumentLine?.partId) partIds.add(rl.inventoryDocumentLine.partId);
+      if (rl.inventoryDocumentLine?.physicalCoilId) coilIds.add(rl.inventoryDocumentLine.physicalCoilId);
+      if (rl.inventoryDocumentLine?.materialLotId) lotIds.add(rl.inventoryDocumentLine.materialLotId);
+    }
+  }
+  const trackingCtx = await loadPrTrackingContextInTx(prisma, {
+    partIds: [...partIds],
+    physicalCoilIds: [...coilIds],
+    materialLotIds: [...lotIds]
+  });
+  const reconciledMap = reconcilePrLinesWithTrackingContext(allLines, trackingCtx);
+  return records.map((r) => mapPurchaseRequisitionRecordToDto(r, reconciledMap));
+}
+async function returnPurchaseRequisitionReceipt(idOrPrNumber, receiptLinkId, rawInput, actor, options) {
+  const role = assertPrRoleAuthorized(
+    actor,
+    PR_ROLE_PERMISSIONS.RETURN_RECEIPT,
+    "\u062B\u0628\u062A \u0628\u0631\u06AF\u0634\u062A \u0627\u0632 \u0631\u0633\u06CC\u062F \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0628\u0647 \u062A\u0623\u0645\u06CC\u0646\u200C\u06A9\u0646\u0646\u062F\u0647"
+  );
+  const parsed = ReturnPurchaseRequisitionReceiptSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      `\u062E\u0637\u0627\u06CC \u0627\u0639\u062A\u0628\u0627\u0631\u0633\u0646\u062C\u06CC \u0628\u0631\u06AF\u0634\u062A \u062E\u0631\u06CC\u062F: ${formatZodIssues(parsed.error.issues)}`
+    );
+  }
+  const data = parsed.data;
+  const prisma = resolvePrismaClient(options);
+  const normalizedKey = data.idempotencyKey ? `pr-return:${data.idempotencyKey}` : void 0;
+  const returnQtyMicro = parseDecimalToMicro(data.quantity);
+  const returnWeightMicro = data.quantityKg ? parseDecimalToMicro(data.quantityKg) : null;
+  try {
+    const record = await loadRequisitionByIdOrNumberInTx(prisma, idOrPrNumber);
+    if (!record) {
+      throw new PurchaseRequisitionError(
+        "PR_NOT_FOUND",
+        404,
+        `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${idOrPrNumber}\xBB \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+      );
+    }
+    assertExpectedVersion(record.version, data.expectedVersion);
+    let targetLine = null;
+    let targetLink = null;
+    for (const line of record.lines || []) {
+      const found = (line.receiptLinks || []).find((rl) => rl.id === receiptLinkId);
+      if (found) {
+        targetLine = line;
+        targetLink = found;
+        break;
+      }
+    }
+    if (!targetLine || !targetLink) {
+      throw new PurchaseRequisitionError(
+        "PR_RECEIPT_LINK_NOT_FOUND",
+        404,
+        `\u0631\u062F\u06CC\u0641 \u0631\u0633\u06CC\u062F \u0645\u062A\u0635\u0644 \u0628\u0627 \u0634\u0646\u0627\u0633\u0647 \xAB${receiptLinkId}\xBB \u0631\u0648\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${record.prNumber}\xBB \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+      );
+    }
+    if (targetLink.isReversed || targetLink.inventoryDocument?.isReversed) {
+      throw new PurchaseRequisitionError(
+        "PR_RETURN_EXCEEDS_RECEIPT",
+        409,
+        "\u0627\u06CC\u0646 \u0631\u0633\u06CC\u062F \u0642\u0628\u0644\u0627\u064B \u0627\u0628\u0637\u0627\u0644 \u0645\u0639\u06A9\u0648\u0633 (Reversal) \u0634\u062F\u0647 \u0627\u0633\u062A \u0648 \u0627\u0645\u06A9\u0627\u0646 \u0628\u0631\u06AF\u0634\u062A \u0645\u062C\u062F\u062F \u0622\u0646 \u0648\u062C\u0648\u062F \u0646\u062F\u0627\u0631\u062F."
+      );
+    }
+    const trackingCtx = await loadPrTrackingContextInTx(prisma, {
+      partIds: [targetLine.partId],
+      physicalCoilIds: targetLink.inventoryDocumentLine?.physicalCoilId ? [targetLink.inventoryDocumentLine.physicalCoilId] : [],
+      materialLotIds: targetLink.inventoryDocumentLine?.materialLotId ? [targetLink.inventoryDocumentLine.materialLotId] : []
+    });
+    const reconciledMap = reconcilePrLinesWithTrackingContext([targetLine], trackingCtx);
+    const linkBreakdown = reconciledMap.get(targetLine.id)?.links.get(targetLink.id);
+    const returnableCapMicro = linkBreakdown ? linkBreakdown.acceptedMicro + linkBreakdown.quarantinedMicro + linkBreakdown.rejectedMicro : parseDecimalToMicro(targetLink.creditedQty);
+    if (returnQtyMicro > returnableCapMicro) {
+      throw new PurchaseRequisitionError(
+        "PR_RETURN_EXCEEDS_RECEIPT",
+        409,
+        `\u0645\u0642\u062F\u0627\u0631 \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u06CC \u0628\u0631\u06AF\u0634\u062A (${formatMicroToDecimalString(returnQtyMicro)}) \u0627\u0632 \u0645\u0627\u0646\u062F\u0647 \u0642\u0627\u0628\u0644 \u0628\u0631\u06AF\u0634\u062A \u0627\u06CC\u0646 \u0631\u0633\u06CC\u062F (${formatMicroToDecimalString(returnableCapMicro)}) \u0628\u06CC\u0634\u062A\u0631 \u0627\u0633\u062A.`
+      );
+    }
+    const docLine = targetLink.inventoryDocumentLine;
+    const origDoc = targetLink.inventoryDocument;
+    const warehouseId = data.warehouseId || origDoc?.warehouseId;
+    if (!warehouseId) {
+      throw new PurchaseRequisitionError(
+        "PR_VALIDATION_ERROR",
+        400,
+        "\u0627\u0646\u0628\u0627\u0631 \u0645\u0628\u062F\u0627 \u0628\u0631\u0627\u06CC \u062B\u0628\u062A \u0633\u0646\u062F \u0628\u0631\u06AF\u0634\u062A \u062E\u0631\u06CC\u062F \u0645\u0634\u062E\u0635 \u0646\u06CC\u0633\u062A."
+      );
+    }
+    const part = targetLine.part;
+    const unitCode = String(targetLine.unit?.code || "KG").toUpperCase();
+    const ownership = docLine?.ownership || "COMPANY_OWNED";
+    const coilId = docLine?.physicalCoilId ?? null;
+    const lotId = docLine?.materialLotId ?? null;
+    let returnQtyKgMicro = returnWeightMicro;
+    if (returnQtyKgMicro === null) {
+      if (normalizeCanonicalUnitCode(unitCode) === "KG") {
+        returnQtyKgMicro = returnQtyMicro;
+      } else {
+        const convertedKg = convertQuantityBetweenUnits({
+          qtyMicro: returnQtyMicro,
+          weightKgMicro: null,
+          sourceUnitCode: unitCode,
+          targetUnitCode: "KG",
+          part,
+          prLine: targetLine
+        });
+        returnQtyKgMicro = convertedKg.creditedQtyMicro;
+      }
+    }
+    const stockRows = typeof prisma?.stockBalance?.findMany === "function" ? await prisma.stockBalance.findMany({
+      where: {
+        partId: targetLine.partId,
+        warehouseId,
+        ...docLine?.locationId ? { locationId: docLine.locationId } : {},
+        ...coilId ? { physicalCoilId: coilId } : {},
+        ...lotId ? { materialLotId: lotId } : {}
+      },
+      include: {
+        location: { select: { id: true, code: true } }
+      }
+    }) : [];
+    const fallbackLocationCode = docLine?.location?.code || docLine?.locationId || void 0;
+    const qualityOrder = ["REJECTED", "QUALITY_BLOCKED", "QUARANTINE", "AVAILABLE"];
+    const returnLineSpecs = [];
+    let remainingToAssign = returnQtyMicro;
+    for (const qs of qualityOrder) {
+      if (remainingToAssign <= 0n) break;
+      const bucketRows = (stockRows || []).filter(
+        (sb) => String(sb.qualityStatus || "AVAILABLE").toUpperCase() === qs && numberToMicroSafe(sb.quantityOnHand ?? 0) > 0n
+      );
+      const bucketSumMicro = bucketRows.reduce(
+        (acc, sb) => acc + numberToMicroSafe(sb.quantityOnHand ?? 0),
+        0n
+      );
+      if (bucketSumMicro <= 0n) continue;
+      for (const sb of bucketRows) {
+        if (remainingToAssign <= 0n) break;
+        const rowQtyMicro = numberToMicroSafe(sb.quantityOnHand ?? 0);
+        if (rowQtyMicro <= 0n) continue;
+        const takeMicro = rowQtyMicro >= remainingToAssign ? remainingToAssign : rowQtyMicro;
+        const propWeightMicro = returnQtyMicro > 0n && returnQtyKgMicro > 0n ? (takeMicro * returnQtyKgMicro + returnQtyMicro / 2n) / returnQtyMicro : takeMicro;
+        returnLineSpecs.push({
+          qualityStatus: qs,
+          locationCode: sb.location?.code || sb.locationId || fallbackLocationCode,
+          qtyMicro: takeMicro,
+          weightMicro: propWeightMicro > 0n ? propWeightMicro : takeMicro
+        });
+        remainingToAssign -= takeMicro;
+      }
+    }
+    if (returnLineSpecs.length === 0) {
+      returnLineSpecs.push({
+        qualityStatus: docLine?.qualityStatus || "AVAILABLE",
+        locationCode: fallbackLocationCode,
+        qtyMicro: returnQtyMicro,
+        weightMicro: returnQtyKgMicro
+      });
+    } else if (remainingToAssign > 0n) {
+      returnLineSpecs[returnLineSpecs.length - 1].qtyMicro += remainingToAssign;
+      returnLineSpecs[returnLineSpecs.length - 1].weightMicro = returnQtyKgMicro > returnLineSpecs[returnLineSpecs.length - 1].weightMicro ? returnQtyKgMicro : returnLineSpecs[returnLineSpecs.length - 1].weightMicro;
+    }
+    const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+    const docNumSuffix = crypto4.randomBytes(3).toString("hex").toUpperCase();
+    const docNumber = `DOC-PR-RET-${getTehranJalaliYear()}-${docNumSuffix}`;
+    const tagNote = `SUPPLIER_RETURN [PR_LINK:${targetLink.id}] [DOC_LINE:${targetLink.inventoryDocumentLineId}] ${data.reason}${data.notes ? ` \u2014 ${data.notes}` : ""}`;
+    const docLines = returnLineSpecs.map((spec, idx) => ({
+      id: `ret-line-${idx + 1}`,
+      documentId: `ret-doc-${docNumSuffix}`,
+      lineNumber: idx + 1,
+      partId: targetLine.partId,
+      partCode: part?.partNumber || "",
+      partName: part?.name || "",
+      locationCode: spec.locationCode,
+      physicalCoilId: coilId || void 0,
+      materialLotId: lotId || void 0,
+      ownership,
+      contractId: docLine?.contractId || targetLine.materialContractId || void 0,
+      contractNumber: docLine?.contractNumber || targetLine.materialContract?.contractNumber || void 0,
+      quantity: microToNumber(spec.qtyMicro),
+      unit: unitCode,
+      quantityKg: microToNumber(spec.weightMicro),
+      qualityStatus: spec.qualityStatus,
+      movementType: "102",
+      purchaseRequisitionLineId: targetLine.id,
+      prNumber: record.prNumber,
+      prLineNumber: Number(targetLine.lineNumber),
+      returnOfReceiptLinkId: targetLink.id,
+      returnOfDocumentLineId: targetLink.inventoryDocumentLineId,
+      notes: tagNote
+    }));
+    const totalWeightKg = docLines.reduce((sum, l) => sum + Number(l.quantityKg || 0), 0);
+    const returnDocument = {
+      id: `ret-doc-${docNumSuffix}`,
+      documentNumber: docNumber,
+      documentType: "RETURN",
+      movementType: "102",
+      documentDate: nowIso2,
+      documentStatus: "CONFIRMED",
+      postingStatus: "POSTED",
+      warehouseId,
+      warehouseName: warehouseId,
+      ownership,
+      contractId: docLine?.contractId || targetLine.materialContractId || void 0,
+      contractNumber: docLine?.contractNumber || targetLine.materialContract?.contractNumber || void 0,
+      referenceType: "PURCHASE_REQUISITION",
+      referenceNumber: record.prNumber,
+      idempotencyKey: normalizedKey,
+      adjustmentReason: data.reason,
+      auditNote: tagNote,
+      lines: docLines,
+      totalQuantity: microToNumber(returnQtyMicro),
+      totalWeightKg,
+      createdByUid: actor.userId || role.toLowerCase(),
+      createdByName: actor.userName || role,
+      postedByUid: actor.userId || role.toLowerCase(),
+      postedByName: actor.userName || role,
+      postedAt: nowIso2,
+      createdAt: nowIso2,
+      updatedAt: nowIso2
+    };
+    const postResult = await postInventoryDocumentInTransaction(
+      returnDocument,
+      {
+        uid: actor.userId || role.toLowerCase(),
+        displayName: actor.userName || role
+      },
+      { prismaClient: prisma }
+    );
+    if (!postResult.success) {
+      const statusCode = postResult.statusCode || 409;
+      if (postResult.errorCode === "IDEMPOTENCY_CONFLICT" || postResult.errorCode === "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD") {
+        throw new PurchaseRequisitionError("IDEMPOTENCY_PAYLOAD_MISMATCH", 409, postResult.error || "\u062A\u0639\u0627\u0631\u0636 \u06A9\u0644\u06CC\u062F Idempotency \u062F\u0631 \u062B\u0628\u062A \u0628\u0631\u06AF\u0634\u062A \u062E\u0631\u06CC\u062F.");
+      }
+      if (statusCode === 409) {
+        throw new PurchaseRequisitionError("PR_RETURN_EXCEEDS_RECEIPT", 409, postResult.error || "\u0645\u0648\u062C\u0648\u062F\u06CC \u06CC\u0627 \u0645\u0627\u0646\u062F\u0647 \u0642\u0627\u0628\u0644 \u0628\u0631\u06AF\u0634\u062A \u0631\u0633\u06CC\u062F \u06A9\u0627\u0641\u06CC \u0646\u06CC\u0633\u062A.");
+      }
+      throw new PurchaseRequisitionError("PR_VALIDATION_ERROR", statusCode >= 400 ? statusCode : 400, postResult.error || "\u062E\u0637\u0627 \u062F\u0631 \u062B\u0628\u062A \u0633\u0646\u062F \u0628\u0631\u06AF\u0634\u062A \u062E\u0631\u06CC\u062F.");
+    }
+    const refreshed = await loadRequisitionByIdOrNumberInTx(prisma, record.id);
+    const hydrated = refreshed ? await hydrateRequisitionRecordsWithBreakdowns(prisma, [refreshed]) : [];
+    return {
+      requisition: hydrated[0],
+      idempotentReplay: Boolean(postResult.idempotentReplay),
+      returnDocumentId: postResult.dbDocumentId ?? null,
+      returnDocumentNumber: postResult.dbDocumentNumber ?? null
+    };
+  } catch (err) {
+    throw sanitizeDatabaseError(err);
+  }
+}
+function deletePurchaseRequisition(_idOrPrNumber) {
+  throw new PurchaseRequisitionError(
+    "PR_PHYSICAL_DELETE_FORBIDDEN",
+    405,
+    "\u062D\u0630\u0641 \u0641\u06CC\u0632\u06CC\u06A9\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (DELETE) \u0628\u0647 \u062F\u0644\u06CC\u0644 \u0627\u0644\u0632\u0627\u0645\u0627\u062A \u0645\u0645\u06CC\u0632\u06CC \u0648 \u0631\u062F\u06CC\u0627\u0628\u06CC \u0645\u0645\u0646\u0648\u0639 \u0627\u0633\u062A. \u0627\u0632 \u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0628\u0637\u0627\u0644 \u063A\u06CC\u0631\u062A\u062E\u0631\u06CC\u0628\u06CC (CANCEL) \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646\u06CC\u062F."
+  );
+}
+async function getPurchaseRequisitionByIdOrNumber(idOrPrNumber, actor, options) {
+  assertPrRoleAuthorized(actor, PR_ROLE_PERMISSIONS.READ, "\u0645\u0634\u0627\u0647\u062F\u0647 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F MRP");
+  const prisma = resolvePrismaClient(options);
+  try {
+    const record = await loadRequisitionByIdOrNumberInTx(prisma, idOrPrNumber);
+    if (!record) return null;
+    const hydrated = await hydrateRequisitionRecordsWithBreakdowns(prisma, [record]);
+    return hydrated[0] ?? null;
+  } catch (err) {
+    throw sanitizeDatabaseError(err);
+  }
+}
+async function listPurchaseRequisitions(filters = {}, actor, options) {
+  assertPrRoleAuthorized(actor, PR_ROLE_PERMISSIONS.READ, "\u0641\u0647\u0631\u0633\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u200C\u0647\u0627\u06CC \u062E\u0631\u06CC\u062F MRP");
+  const parsed = ListPurchaseRequisitionsFilterSchema.safeParse(filters);
+  if (!parsed.success) {
+    throw new PurchaseRequisitionError(
+      "PR_VALIDATION_ERROR",
+      400,
+      `\u062E\u0637\u0627\u06CC \u0627\u0639\u062A\u0628\u0627\u0631\u0633\u0646\u062C\u06CC \u0641\u06CC\u0644\u062A\u0631\u0647\u0627\u06CC \u062C\u0633\u062A\u062C\u0648: ${formatZodIssues(parsed.error.issues)}`
+    );
+  }
+  const f = parsed.data;
+  const prisma = resolvePrismaClient(options);
+  try {
+    const where = {};
+    if (f.status) where.status = f.status;
+    if (f.mrpRunRef) where.mrpRunRef = f.mrpRunRef;
+    if (f.partId) {
+      where.lines = { some: { partId: f.partId } };
+    }
+    const rows = await prisma.purchaseRequisition.findMany({
+      where,
+      include: PR_FULL_INCLUDE,
+      orderBy: { createdAt: "desc" },
+      take: f.limit,
+      skip: f.offset
+    });
+    return await hydrateRequisitionRecordsWithBreakdowns(prisma, rows || []);
+  } catch (err) {
+    throw sanitizeDatabaseError(err);
+  }
 }
 
 // src/server/oeeAndConsumablesEngine.ts
@@ -41426,7 +46050,7 @@ function computeLocalSyncSnapshotInfo() {
     boms: getAllBoms().length,
     routings: routingsStore.length
   };
-  const hash = crypto4.createHash("sha256").update(JSON.stringify({ inventory: inventoryPayload, wip: wipPayload })).digest("hex").slice(0, 24);
+  const hash = crypto5.createHash("sha256").update(JSON.stringify({ inventory: inventoryPayload, wip: wipPayload })).digest("hex").slice(0, 24);
   return { inventoryPayload, wipPayload, counts, hash };
 }
 async function persistInventoryAppState() {
@@ -42923,38 +47547,107 @@ apiRouter.post("/machines", async (req, res) => {
     return res.status(201).json({ success: true, message: "\u0645\u0627\u0634\u06CC\u0646 \u062C\u062F\u06CC\u062F \u062B\u0628\u062A \u06AF\u0631\u062F\u06CC\u062F.", data: newMachine });
   }
 });
-apiRouter.get("/routings", (req, res) => {
-  const { partId } = req.query;
+apiRouter.get("/routings", async (req, res) => {
+  const partId = typeof req.query.partId === "string" ? req.query.partId.trim() : void 0;
+  const partCode = typeof req.query.partCode === "string" ? req.query.partCode.trim() : void 0;
+  if (isEngineeringPostgresActive()) {
+    try {
+      const dbRoutings = await listRoutingsFromDb({ partId, partCode });
+      if (!partId && !partCode) {
+        routingsStore = [...dbRoutings];
+      }
+      return res.json({ success: true, count: dbRoutings.length, data: dbRoutings });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062E\u0648\u0627\u0646\u062F\u0646 \u0645\u0633\u06CC\u0631\u0647\u0627\u06CC \u062A\u0648\u0644\u06CC\u062F \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
   let result = [...routingsStore];
-  if (partId && typeof partId === "string") {
-    result = result.filter((r) => r.partId === partId);
+  if (partId) {
+    result = result.filter((r) => r.partId === partId || r.partCode === partId);
+  }
+  if (partCode) {
+    result = result.filter((r) => r.partCode === partCode || r.partId === partCode);
   }
   res.json({ success: true, count: result.length, data: result });
 });
-apiRouter.post("/routings", async (req, res) => {
-  const payload = req.body;
-  if (!payload.partId || !payload.operations || payload.operations.length === 0) {
+apiRouter.get("/routings/:id", async (req, res) => {
+  const { id } = req.params;
+  if (isEngineeringPostgresActive()) {
+    try {
+      const found2 = await getRoutingByIdFromDb(id) || (await listRoutingsFromDb({ partId: id, partCode: id }))[0] || null;
+      if (!found2) {
+        return res.status(404).json({ success: false, error: "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
+      }
+      return res.json({ success: true, data: found2 });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({ success: false, error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062E\u0648\u0627\u0646\u062F\u0646 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F" });
+    }
+  }
+  const found = routingsStore.find((r) => r.id === id || r.partId === id || r.partCode === id);
+  if (!found) {
+    return res.status(404).json({ success: false, error: "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
+  }
+  return res.json({ success: true, data: found });
+});
+var handleUpsertRouting = async (req, res, explicitId) => {
+  const payload = req.body || {};
+  if (!payload.partId && !payload.partCode || !Array.isArray(payload.operations) || payload.operations.length === 0) {
     return res.status(400).json({ success: false, error: "\u0627\u0646\u062A\u062E\u0627\u0628 \u0642\u0637\u0639\u0647 \u0648 \u062D\u062F\u0627\u0642\u0644 \u06CC\u06A9 \u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A." });
   }
-  const part = partsStore.find((p) => p.id === payload.partId);
+  if (isEngineeringPostgresActive()) {
+    try {
+      const targetId2 = explicitId || (payload.id ? String(payload.id).trim() : void 0);
+      const existedBefore = targetId2 ? Boolean(await getRoutingByIdFromDb(targetId2)) : false;
+      const persisted = await upsertRoutingInDb(payload, explicitId, partsStore);
+      const idx = routingsStore.findIndex((r) => r.id === persisted.id || r.partId === persisted.partId && r.version === persisted.version);
+      if (idx >= 0) {
+        routingsStore[idx] = persisted;
+      } else {
+        routingsStore.unshift(persisted);
+      }
+      return res.status(existedBefore ? 200 : 201).json({
+        success: true,
+        message: existedBefore ? "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u0634\u062F." : "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062C\u062F\u06CC\u062F \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u062B\u0628\u062A \u06AF\u0631\u062F\u06CC\u062F.",
+        data: persisted
+      });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : void 0,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u0630\u062E\u06CC\u0631\u0647\u200C\u0633\u0627\u0632\u06CC \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
+  const part = partsStore.find((p) => p.id === payload.partId || payload.partCode && p.code === payload.partCode);
   const now = (/* @__PURE__ */ new Date()).toISOString();
-  const existingIndex = routingsStore.findIndex((r) => r.id === payload.id || r.partId === payload.partId);
+  const targetId = explicitId || payload.id;
+  const existingIndex = routingsStore.findIndex(
+    (r) => targetId && r.id === targetId || payload.partId && r.partId === payload.partId && (!payload.version || r.version === payload.version)
+  );
   if (existingIndex >= 0) {
     routingsStore[existingIndex] = {
       ...routingsStore[existingIndex],
       ...payload,
-      partCode: part ? part.code : routingsStore[existingIndex].partCode,
-      partName: part ? part.name : routingsStore[existingIndex].partName,
+      id: routingsStore[existingIndex].id,
+      partId: part ? part.id : payload.partId || routingsStore[existingIndex].partId,
+      partCode: part ? part.code : payload.partCode || routingsStore[existingIndex].partCode,
+      partName: part ? part.name : payload.partName || routingsStore[existingIndex].partName,
       updatedAt: now
     };
     await persistInventoryAppState();
     return res.json({ success: true, message: "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u0634\u062F.", data: routingsStore[existingIndex] });
   } else {
     const newRouting = {
-      id: payload.id || `RTG-${Date.now()}`,
-      partId: payload.partId,
-      partCode: part ? part.code : "UNKNOWN",
-      partName: part ? part.name : "UNKNOWN",
+      id: targetId || `RTG-${Date.now()}`,
+      partId: part ? part.id : payload.partId || "",
+      partCode: part ? part.code : payload.partCode || "UNKNOWN",
+      partName: part ? part.name : payload.partName || "UNKNOWN",
       version: payload.version || "V1.0",
       operations: payload.operations,
       notes: payload.notes || "",
@@ -42966,52 +47659,459 @@ apiRouter.post("/routings", async (req, res) => {
     await persistInventoryAppState();
     return res.status(201).json({ success: true, message: "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062C\u062F\u06CC\u062F \u062A\u0639\u0631\u06CC\u0641 \u06AF\u0631\u062F\u06CC\u062F.", data: newRouting });
   }
+};
+apiRouter.post("/routings", async (req, res) => {
+  return handleUpsertRouting(req, res);
 });
-apiRouter.delete("/routings/:id", async (req, res) => {
+apiRouter.put("/routings/:id", async (req, res) => {
+  return handleUpsertRouting(req, res, req.params.id);
+});
+apiRouter.put("/routings", async (req, res) => {
+  const id = String(req.body?.id || req.query.id || "").trim() || void 0;
+  return handleUpsertRouting(req, res, id);
+});
+var handleDeleteRouting = async (req, res, rawId) => {
   if (!assertAuthorizedRole(req, res, ["ADMIN", "PRODUCTION_MANAGER"], "\u062D\u0630\u0641 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F")) return;
-  const { id } = req.params;
+  const id = String(rawId || req.params.id || req.query.id || req.body?.id || "").trim();
+  if (!id) {
+    return res.status(400).json({ success: false, error: "\u0634\u0646\u0627\u0633\u0647 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062C\u0647\u062A \u062D\u0630\u0641 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A." });
+  }
+  if (isEngineeringPostgresActive()) {
+    try {
+      const deleted = await deleteRoutingInDb(id);
+      routingsStore = routingsStore.filter((r) => r.id !== deleted.deletedId);
+      return res.json({
+        success: true,
+        message: "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u062D\u0630\u0641 \u06AF\u0631\u062F\u06CC\u062F.",
+        data: deleted
+      });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : void 0,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062D\u0630\u0641 \u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
   const initialLength = routingsStore.length;
   routingsStore = routingsStore.filter((r) => r.id !== id);
   if (routingsStore.length < initialLength) {
     await persistInventoryAppState();
-    res.json({ success: true, message: "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062D\u0630\u0641 \u06AF\u0631\u062F\u06CC\u062F." });
+    return res.json({ success: true, message: "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u062D\u0630\u0641 \u06AF\u0631\u062F\u06CC\u062F." });
   } else {
-    res.status(404).json({ success: false, error: "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
+    return res.status(404).json({ success: false, error: "\u0645\u0633\u06CC\u0631 \u062A\u0648\u0644\u06CC\u062F \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
   }
+};
+apiRouter.delete("/routings/:id", async (req, res) => {
+  return handleDeleteRouting(req, res, req.params.id);
 });
-apiRouter.get("/production/boms", (_req, res) => {
-  const boms = getAllBoms();
+apiRouter.delete("/routings", async (req, res) => {
+  return handleDeleteRouting(req, res);
+});
+apiRouter.get("/production/boms", async (req, res) => {
+  const partId = typeof req.query.partId === "string" ? req.query.partId.trim() : void 0;
+  const partCode = typeof req.query.partCode === "string" ? req.query.partCode.trim() : void 0;
+  if (isEngineeringPostgresActive()) {
+    try {
+      const dbBoms = await listBomsFromDb({ partId, partCode });
+      if (!partId && !partCode) {
+        setAllBoms(dbBoms);
+      }
+      return res.json({ success: true, count: dbBoms.length, data: dbBoms });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062E\u0648\u0627\u0646\u062F\u0646 \u0633\u0627\u062E\u062A\u0627\u0631\u0647\u0627\u06CC BOM \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
+  let boms = getAllBoms();
+  if (partId) {
+    boms = boms.filter((b) => b.assemblyPartId === partId || b.assemblyPartCode === partId);
+  }
+  if (partCode) {
+    boms = boms.filter((b) => b.assemblyPartCode === partCode || b.assemblyPartId === partCode);
+  }
   res.json({ success: true, count: boms.length, data: boms });
 });
-apiRouter.get("/production/boms/:partId", (req, res) => {
+apiRouter.get("/production/boms/:partId", async (req, res) => {
   const { partId } = req.params;
-  const bom = getBomByPartId(partId);
+  if (isEngineeringPostgresActive()) {
+    try {
+      const bom2 = await getBomForPartFromDb(partId);
+      if (!bom2) {
+        return res.status(404).json({ success: false, error: "BOM \u0628\u0631\u0627\u06CC \u0627\u06CC\u0646 \u0642\u0637\u0639\u0647 \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
+      }
+      return res.json({ success: true, data: bom2 });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062E\u0648\u0627\u0646\u062F\u0646 BOM \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
+  const bom = getBomByPartId(partId) || getAllBoms().find((b) => b.id === partId);
   if (!bom) {
     return res.status(404).json({ success: false, error: "BOM \u0628\u0631\u0627\u06CC \u0627\u06CC\u0646 \u0642\u0637\u0639\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
   }
   res.json({ success: true, data: bom });
 });
-apiRouter.post("/production/boms", async (req, res) => {
+var handleUpsertBom = async (req, res, explicitId) => {
+  if (isEngineeringPostgresActive()) {
+    try {
+      const targetId = explicitId || (req.body?.id ? String(req.body.id).trim() : void 0);
+      const existedBefore = targetId ? Boolean(await getBomForPartFromDb(targetId)) : false;
+      const saved = await upsertBomInDb(req.body || {}, explicitId, partsStore);
+      const allDbBoms = await listBomsFromDb();
+      setAllBoms(allDbBoms);
+      return res.status(existedBefore ? 200 : 201).json({
+        success: true,
+        message: "\u0633\u0627\u062E\u062A\u0627\u0631 \u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u0630\u062E\u06CC\u0631\u0647 \u0634\u062F.",
+        data: saved
+      });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : err instanceof MrpValidationError || err?.statusCode === 400 ? 400 : 500;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : void 0,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062B\u0628\u062A BOM \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
   try {
-    const saved = saveAdvancedBom(req.body);
+    const payload = explicitId ? { ...req.body || {}, id: explicitId } : req.body;
+    const saved = saveAdvancedBom(payload);
     await persistInventoryAppState();
-    res.json({ success: true, message: "\u0633\u0627\u062E\u062A\u0627\u0631 \u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0630\u062E\u06CC\u0631\u0647 \u0634\u062F.", data: saved });
+    return res.json({ success: true, message: "\u0633\u0627\u062E\u062A\u0627\u0631 \u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0630\u062E\u06CC\u0631\u0647 \u0634\u062F.", data: saved });
   } catch (err) {
     const status = err instanceof MrpValidationError || err?.statusCode === 400 ? 400 : 500;
-    res.status(status).json({ success: false, error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062B\u0628\u062A BOM" });
+    return res.status(status).json({ success: false, error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062B\u0628\u062A BOM" });
   }
+};
+apiRouter.post("/production/boms", async (req, res) => {
+  return handleUpsertBom(req, res);
 });
-apiRouter.delete("/production/boms/:id", async (req, res) => {
+apiRouter.put("/production/boms/:id", async (req, res) => {
+  return handleUpsertBom(req, res, req.params.id);
+});
+apiRouter.put("/production/boms", async (req, res) => {
+  const id = String(req.body?.id || req.query.id || "").trim() || void 0;
+  return handleUpsertBom(req, res, id);
+});
+var handleDeleteBom = async (req, res, rawId) => {
   if (!assertAuthorizedRole(req, res, ["ADMIN", "PRODUCTION_MANAGER"], "\u062D\u0630\u0641 \u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM)")) return;
-  const { id } = req.params;
+  const id = String(rawId || req.params.id || req.query.id || req.body?.id || "").trim();
+  if (!id) {
+    return res.status(400).json({ success: false, error: "\u0634\u0646\u0627\u0633\u0647 BOM \u062C\u0647\u062A \u062D\u0630\u0641 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A." });
+  }
+  if (isEngineeringPostgresActive()) {
+    try {
+      const deleted2 = await deleteBomInDb(id);
+      const allDbBoms = await listBomsFromDb();
+      setAllBoms(allDbBoms);
+      return res.json({
+        success: true,
+        message: "\u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u062D\u0630\u0641 \u06AF\u0631\u062F\u06CC\u062F.",
+        data: deleted2
+      });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : void 0,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062D\u0630\u0641 BOM \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
   const deleted = deleteAdvancedBom(id);
   if (deleted) {
     await persistInventoryAppState();
-    res.json({ success: true, message: "\u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062D\u0630\u0641 \u06AF\u0631\u062F\u06CC\u062F." });
+    return res.json({ success: true, message: "\u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062D\u0630\u0641 \u06AF\u0631\u062F\u06CC\u062F." });
   } else {
-    res.status(404).json({ success: false, error: "BOM \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
+    return res.status(404).json({ success: false, error: "BOM \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
   }
+};
+apiRouter.delete("/production/boms/:id", async (req, res) => {
+  return handleDeleteBom(req, res, req.params.id);
 });
+apiRouter.delete("/production/boms", async (req, res) => {
+  return handleDeleteBom(req, res);
+});
+var handleMoPreflight = async (req, res) => {
+  try {
+    const rawPartId = String(req.query.partId ?? req.body?.partId ?? "").trim();
+    const rawPartCode = String(req.query.partCode ?? req.body?.partCode ?? "").trim();
+    const rawQty = req.query.targetQuantity ?? req.query.targetQty ?? req.query.quantity ?? req.query.qty ?? req.body?.targetQuantity ?? req.body?.targetQty ?? req.body?.quantity ?? req.body?.qty;
+    if (!rawPartId && !rawPartCode) {
+      return res.status(400).json({
+        success: false,
+        code: "PREFLIGHT_PART_REQUIRED",
+        error: "\u0634\u0646\u0627\u0633\u0647 \u06CC\u0627 \u06A9\u062F \u0642\u0637\u0639\u0647 (partId / partCode) \u0628\u0631\u0627\u06CC \u0628\u0631\u0631\u0633\u06CC \u067E\u06CC\u0634\u200C\u0646\u06CC\u0627\u0632 \u062F\u0633\u062A\u0648\u0631 \u0633\u0627\u062E\u062A \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A."
+      });
+    }
+    const targetQuantity = Number(rawQty);
+    if (rawQty === void 0 || rawQty === null || String(rawQty).trim() === "" || !Number.isFinite(targetQuantity) || targetQuantity <= 0) {
+      return res.status(400).json({
+        success: false,
+        code: "PREFLIGHT_INVALID_QUANTITY",
+        error: "\u062A\u0639\u062F\u0627\u062F \u0647\u062F\u0641 \u062F\u0633\u062A\u0648\u0631 \u0633\u0627\u062E\u062A (targetQuantity) \u0628\u0627\u06CC\u062F \u0639\u062F\u062F\u06CC \u0645\u0639\u062A\u0628\u0631 \u0648 \u0628\u0632\u0631\u06AF\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F."
+      });
+    }
+    let subMoOverrides;
+    const rawOverrides = req.body?.subMoOverrides ?? req.query.subMoOverrides;
+    if (rawOverrides) {
+      if (typeof rawOverrides === "string") {
+        try {
+          subMoOverrides = JSON.parse(rawOverrides);
+        } catch {
+          return res.status(400).json({
+            success: false,
+            code: "INVALID_SUB_MO_OVERRIDES_JSON",
+            error: "\u0641\u0631\u0645\u062A subMoOverrides \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A."
+          });
+        }
+      } else if (typeof rawOverrides === "object") {
+        subMoOverrides = rawOverrides;
+      }
+    }
+    if (isEngineeringPostgresActive()) {
+      const result = await evaluatePreMoPreflightFromDb(
+        {
+          partId: rawPartId || void 0,
+          partCode: rawPartCode || void 0,
+          targetQuantity,
+          subMoOverrides
+        },
+        partsStore
+      );
+      return res.json({ success: true, data: result });
+    }
+    const matchedPart = partsStore.find(
+      (p) => rawPartId && (p.id === rawPartId || p.code === rawPartId) || rawPartCode && (p.code === rawPartCode || p.id === rawPartCode)
+    );
+    if (!matchedPart) {
+      return res.status(404).json({
+        success: false,
+        code: "PREFLIGHT_PART_NOT_FOUND",
+        error: `\u0642\u0637\u0639\u0647 \u0645\u0648\u0631\u062F \u0646\u0638\u0631 (${rawPartCode || rawPartId}) \u062F\u0631 \u06A9\u0627\u062A\u0627\u0644\u0648\u06AF \u0642\u0637\u0639\u0627\u062A \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+      });
+    }
+    const bom = getAllBoms().find(
+      (b) => b.isActive && (b.assemblyPartId === matchedPart.id || b.assemblyPartCode === matchedPart.code || rawPartId && (b.assemblyPartId === rawPartId || b.assemblyPartCode === rawPartId) || rawPartCode && (b.assemblyPartCode === rawPartCode || b.assemblyPartId === rawPartCode))
+    ) || getAllBoms().find(
+      (b) => b.assemblyPartId === matchedPart.id || b.assemblyPartCode === matchedPart.code
+    ) || null;
+    const activeParentRouting = routingsStore.find((r) => r.partId === matchedPart.id || r.partCode === matchedPart.code) || null;
+    const warnings = [];
+    if (!bom || !Array.isArray(bom.components) || bom.components.length === 0) {
+      warnings.push(
+        `\u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 \xAB${matchedPart.name}\xBB (${matchedPart.code}) \u0647\u06CC\u0686 \u0633\u0627\u062E\u062A\u0627\u0631 \u062F\u0631\u062E\u062A \u0645\u062D\u0635\u0648\u0644 (BOM) \u062B\u0628\u062A \u0646\u0634\u062F\u0647 \u0627\u0633\u062A. \u0644\u0637\u0641\u0627\u064B \u0627\u0628\u062A\u062F\u0627 BOM \u0642\u0637\u0639\u0647 \u0631\u0627 \u062B\u0628\u062A \u0646\u0645\u0627\u06CC\u06CC\u062F.`
+      );
+      const emptyResponse = {
+        partId: matchedPart.id,
+        partCode: matchedPart.code,
+        partName: matchedPart.name,
+        carModel: matchedPart.carModel || "\u0639\u0645\u0648\u0645\u06CC",
+        targetQuantity,
+        hasBom: false,
+        bomStatus: "MISSING_BOM",
+        bomId: null,
+        bomVersion: null,
+        hasActiveRouting: Boolean(activeParentRouting),
+        routingId: activeParentRouting?.id || null,
+        routingVersion: activeParentRouting?.version || null,
+        components: [],
+        summary: {
+          totalComponentsCount: 0,
+          subAssemblyComponentsCount: 0,
+          componentsWithShortageCount: 0,
+          subMoRequiredCount: 0,
+          allMaterialsReady: false,
+          totalBlockedOrQuarantinedQty: 0,
+          totalReservedQty: 0
+        },
+        warnings,
+        evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      return res.json({ success: true, data: emptyResponse });
+    }
+    const { balances: detailedBalances } = calculateDetailedStockBalances(
+      inventoryDocsStore,
+      reservationsStore,
+      partsStore,
+      serverQcHoldStore
+    );
+    const evaluatedComponents = [];
+    let totalBlockedOrQuarantinedQty = 0;
+    let totalReservedQty = 0;
+    for (const comp of bom.components) {
+      const requiredPerUnit = Number(comp.quantityPerAssembly || 0);
+      const scrapAllowancePercent = Number(comp.scrapAllowancePercent || 0);
+      const isDiscrete = String(comp.unit || "PCS").toUpperCase() === "PCS";
+      const rawBaseReq = targetQuantity * requiredPerUnit;
+      const baseRequiredQty = isDiscrete ? Math.ceil(rawBaseReq) : Number(rawBaseReq.toFixed(3));
+      const totalRequiredQty = baseRequiredQty;
+      const compBalances = detailedBalances.filter(
+        (b) => b.partId === comp.componentPartId || b.partCode === comp.componentPartCode
+      );
+      let availableWarehouseQty = 0;
+      let reservedWarehouseQty = 0;
+      let blockedOrQuarantinedQty = 0;
+      let wipWarehouseQty = 0;
+      for (const sb of compBalances) {
+        const onHand = Math.max(0, Number(sb.onHandQty ?? sb.physicalQty ?? 0));
+        const reserved = Math.max(0, Number(sb.reservedQty ?? 0));
+        const avail = Math.max(0, Number(sb.availableQty ?? onHand - reserved));
+        const qStatus = String(sb.qualityStatus || "AVAILABLE").toUpperCase();
+        const isWipWh = String(sb.warehouseId || "").toUpperCase().includes("WIP");
+        reservedWarehouseQty += reserved;
+        if (qStatus !== "AVAILABLE") {
+          blockedOrQuarantinedQty += onHand;
+        } else if (isWipWh) {
+          wipWarehouseQty += avail;
+        } else {
+          availableWarehouseQty += avail;
+        }
+      }
+      const compRouting = (comp.subRoutingId ? routingsStore.find((r) => r.id === comp.subRoutingId) : void 0) || routingsStore.find((r) => r.partId === comp.componentPartId || r.partCode === comp.componentPartCode) || null;
+      const activeCompMos = manufacturingOrdersStore.filter(
+        (m) => (m.partId === comp.componentPartId || m.partCode === comp.componentPartCode) && ["RELEASED", "IN_PROGRESS"].includes(String(m.status))
+      );
+      const stageMap = /* @__PURE__ */ new Map();
+      if (compRouting && Array.isArray(compRouting.operations)) {
+        for (const op of compRouting.operations) {
+          stageMap.set(Number(op.stepNumber), {
+            stepNumber: Number(op.stepNumber),
+            operationName: op.stepName,
+            workstation: op.machineName || "\u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u062A\u0648\u0644\u06CC\u062F",
+            availableWipQty: 0,
+            inProcessQty: 0,
+            status: "SHORTAGE"
+          });
+        }
+      }
+      let shopFloorAvailableWipQty = 0;
+      for (const mo of activeCompMos) {
+        const ops = Array.isArray(mo.operations) ? mo.operations : [];
+        for (let i = 0; i < ops.length; i++) {
+          const op = ops[i];
+          const stepNum = Number(op.stepNumber);
+          const buffered = Math.max(
+            0,
+            Number(op.availableNextInputQty ?? op.completedQuantity ?? op.completedQty ?? 0)
+          );
+          const inProc = Math.max(0, Number(op.inProcessQuantity ?? op.inProcessQty ?? 0));
+          const existing = stageMap.get(stepNum) || {
+            stepNumber: stepNum,
+            operationName: op.stepName,
+            workstation: op.machineName || "\u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u06AF\u0627\u0647\u06CC",
+            availableWipQty: 0,
+            inProcessQty: 0,
+            status: "SHORTAGE"
+          };
+          existing.availableWipQty += buffered;
+          existing.inProcessQty += inProc;
+          stageMap.set(stepNum, existing);
+          if (i === ops.length - 1) {
+            shopFloorAvailableWipQty += buffered;
+          }
+        }
+      }
+      const availableWipQty = Number((wipWarehouseQty + shopFloorAvailableWipQty).toFixed(3));
+      const totalAvailableQty = Number((availableWarehouseQty + availableWipQty).toFixed(3));
+      const rawShortage = Math.max(0, Number((totalRequiredQty - totalAvailableQty).toFixed(3)));
+      const overrideSubMoRaw = subMoOverrides && (subMoOverrides[comp.id] !== void 0 ? subMoOverrides[comp.id] : subMoOverrides[comp.componentPartId] !== void 0 ? subMoOverrides[comp.componentPartId] : subMoOverrides[comp.componentPartCode]);
+      if (overrideSubMoRaw !== void 0) {
+        const parsedOverride = Number(overrideSubMoRaw);
+        if (!Number.isFinite(parsedOverride) || parsedOverride < 0) {
+          return res.status(400).json({
+            success: false,
+            code: "INVALID_SUB_MO_QUANTITY",
+            error: `\u062A\u0639\u062F\u0627\u062F \u062F\u0633\u062A\u0648\u0631 \u0633\u0627\u062E\u062A \u0641\u0631\u0639\u06CC (Sub-MO) \u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 "${comp.componentPartName}" \u0628\u0627\u06CC\u062F \u0639\u062F\u062F\u06CC \u0645\u0639\u062A\u0628\u0631 \u0648 \u063A\u06CC\u0631\u0645\u0646\u0641\u06CC \u0628\u0627\u0634\u062F.`
+          });
+        }
+      }
+      const isSubMoCandidate = Boolean(comp.subMoRequired || comp.componentType === "WIP_SUB_PART");
+      const proposedSubMoQty = overrideSubMoRaw !== void 0 ? Number(overrideSubMoRaw) : isSubMoCandidate ? rawShortage : 0;
+      const effectiveCoverage = totalAvailableQty + (overrideSubMoRaw !== void 0 ? Number(overrideSubMoRaw) : 0);
+      const shortageQty = overrideSubMoRaw !== void 0 ? Math.max(0, Number((totalRequiredQty - effectiveCoverage).toFixed(3))) : rawShortage;
+      const stages = Array.from(stageMap.values()).sort((a, b) => a.stepNumber - b.stepNumber).map((st) => ({
+        ...st,
+        status: st.availableWipQty >= totalRequiredQty ? "SUFFICIENT" : st.availableWipQty > 0 || st.inProcessQty > 0 ? "PARTIAL" : "SHORTAGE"
+      }));
+      totalBlockedOrQuarantinedQty += blockedOrQuarantinedQty;
+      totalReservedQty += reservedWarehouseQty;
+      evaluatedComponents.push({
+        componentId: comp.id,
+        componentPartId: comp.componentPartId,
+        componentCode: comp.componentPartCode,
+        componentName: comp.componentPartName,
+        componentType: comp.componentType,
+        joiningProcess: comp.joiningProcess,
+        stageJoinedStepNumber: comp.stageJoinedStepNumber,
+        requiredPerUnit,
+        unit: comp.unit,
+        scrapAllowancePercent,
+        baseRequiredQty,
+        totalRequiredQty,
+        availableWarehouseQty: Number(availableWarehouseQty.toFixed(3)),
+        reservedWarehouseQty: Number(reservedWarehouseQty.toFixed(3)),
+        blockedOrQuarantinedQty: Number(blockedOrQuarantinedQty.toFixed(3)),
+        availableWipQty,
+        totalAvailableQty,
+        shortageQty,
+        coveragePercent: totalRequiredQty > 0 ? Math.min(100, Math.round(totalAvailableQty / totalRequiredQty * 100)) : 100,
+        subMoRequired: isSubMoCandidate,
+        proposedSubMoQty,
+        hasActiveRouting: Boolean(compRouting),
+        activeRoutingId: compRouting?.id,
+        stages
+      });
+    }
+    const componentsWithShortageCount = evaluatedComponents.filter((c) => c.shortageQty > 0).length;
+    const subMoRequiredCount = evaluatedComponents.filter((c) => c.subMoRequired && c.shortageQty > 0).length;
+    const subAssemblyComponentsCount = evaluatedComponents.filter((c) => c.subMoRequired).length;
+    const responseData = {
+      partId: matchedPart.id,
+      partCode: matchedPart.code,
+      partName: matchedPart.name,
+      carModel: matchedPart.carModel || bom.carModel || "\u0639\u0645\u0648\u0645\u06CC",
+      targetQuantity,
+      hasBom: true,
+      bomStatus: "ACTIVE_BOM",
+      bomId: bom.id,
+      bomVersion: bom.version,
+      hasActiveRouting: Boolean(activeParentRouting),
+      routingId: activeParentRouting?.id || null,
+      routingVersion: activeParentRouting?.version || null,
+      components: evaluatedComponents,
+      summary: {
+        totalComponentsCount: evaluatedComponents.length,
+        subAssemblyComponentsCount,
+        componentsWithShortageCount,
+        subMoRequiredCount,
+        allMaterialsReady: componentsWithShortageCount === 0,
+        totalBlockedOrQuarantinedQty: Number(totalBlockedOrQuarantinedQty.toFixed(3)),
+        totalReservedQty: Number(totalReservedQty.toFixed(3))
+      },
+      warnings,
+      evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    return res.json({ success: true, data: responseData });
+  } catch (err) {
+    const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      code: err instanceof EngineeringMasterDataError ? err.code : void 0,
+      error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u0628\u0631\u0631\u0633\u06CC \u067E\u06CC\u0634\u200C\u0646\u06CC\u0627\u0632 \u0648 \u0645\u0648\u062C\u0648\u062F\u06CC \u062F\u0633\u062A\u0648\u0631 \u0633\u0627\u062E\u062A (Pre-MO Preflight)"
+    });
+  }
+};
+apiRouter.get("/wip/mo-preflight", handleMoPreflight);
+apiRouter.post("/wip/mo-preflight", handleMoPreflight);
 apiRouter.get("/production/product-structures", (_req, res) => {
   reconcileAllPartReferencesFromCatalog();
   res.json({ success: true, count: productStructuresStore.length, data: productStructuresStore });
@@ -43777,27 +48877,72 @@ apiRouter.delete("/car-models/:id", async (req, res) => {
     res.status(404).json({ success: false, error: "\u0645\u062F\u0644 \u062E\u0648\u062F\u0631\u0648 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
   }
 });
-apiRouter.get("/operations", (_req, res) => {
-  res.json({ success: true, count: operationsStore.length, data: operationsStore });
-});
-apiRouter.post("/operations", async (req, res) => {
-  const payload = req.body;
+var handleListMasterOperations = async (_req, res) => {
+  if (isEngineeringPostgresActive()) {
+    try {
+      const dbOps = await listMasterOperationsFromDb();
+      operationsStore = [...dbOps];
+      return res.json({ success: true, count: dbOps.length, data: dbOps });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
+      return res.status(status).json({
+        success: false,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062F\u0631\u06CC\u0627\u0641\u062A \u0644\u06CC\u0633\u062A \u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
+  return res.json({ success: true, count: operationsStore.length, data: operationsStore });
+};
+var handleUpsertMasterOperation = async (req, res, explicitId) => {
+  const payload = req.body || {};
   if (!payload.name) {
     return res.status(400).json({ success: false, error: "\u0639\u0646\u0648\u0627\u0646 \u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A." });
   }
-  const existingIndex = operationsStore.findIndex((o) => o.id === payload.id || payload.code && o.code === payload.code);
+  if (isEngineeringPostgresActive()) {
+    try {
+      const targetId2 = explicitId || (payload.id ? String(payload.id).trim() : void 0);
+      const existingOps = await listMasterOperationsFromDb();
+      const existedBefore = existingOps.some(
+        (o) => targetId2 && o.id === targetId2 || payload.code && o.code === String(payload.code).trim()
+      );
+      const saved = await upsertMasterOperationInDb(payload, explicitId);
+      const updatedOps = await listMasterOperationsFromDb();
+      operationsStore = [...updatedOps];
+      return res.status(existedBefore ? 200 : 201).json({
+        success: true,
+        message: existedBefore ? "\u0645\u0634\u062E\u0635\u0627\u062A \u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u0634\u062F." : "\u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u062C\u062F\u06CC\u062F \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u062B\u0628\u062A \u0634\u062F.",
+        data: saved
+      });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : void 0,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062B\u0628\u062A \u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
+  const targetId = explicitId || payload.id;
+  const existingIndex = operationsStore.findIndex(
+    (o) => targetId && o.id === targetId || payload.code && o.code === payload.code
+  );
   if (existingIndex >= 0) {
     operationsStore[existingIndex] = {
       ...operationsStore[existingIndex],
       ...payload,
-      cycleTimeSec: Number(payload.cycleTimeSec) || operationsStore[existingIndex].cycleTimeSec,
-      setupTimeMin: Number(payload.setupTimeMin) || operationsStore[existingIndex].setupTimeMin
+      id: operationsStore[existingIndex].id,
+      cycleTimeSec: payload.cycleTimeSec !== void 0 ? Number(payload.cycleTimeSec) : operationsStore[existingIndex].cycleTimeSec,
+      setupTimeMin: payload.setupTimeMin !== void 0 ? Number(payload.setupTimeMin) : operationsStore[existingIndex].setupTimeMin
     };
     await persistInventoryAppState();
-    return res.json({ success: true, message: "\u0645\u0634\u062E\u0635\u0627\u062A \u0639\u0645\u0644\u06CC\u0627\u062A \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u0634\u062F.", data: operationsStore[existingIndex] });
+    return res.json({
+      success: true,
+      message: "\u0645\u0634\u062E\u0635\u0627\u062A \u0639\u0645\u0644\u06CC\u0627\u062A \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u0634\u062F.",
+      data: operationsStore[existingIndex]
+    });
   } else {
     const newOperation = {
-      id: payload.id || `OP-${Date.now().toString().slice(-4)}`,
+      id: targetId || `OP-${Date.now().toString().slice(-4)}`,
       code: payload.code || `OP-${Date.now().toString().slice(-3)}`,
       name: payload.name,
       stationType: payload.stationType || "\u067E\u0631\u0633 \u06CC\u0627 \u0627\u06CC\u0633\u062A\u06AF\u0627\u0647 \u0645\u0648\u0646\u062A\u0627\u0698",
@@ -43809,21 +48954,70 @@ apiRouter.post("/operations", async (req, res) => {
     };
     operationsStore.push(newOperation);
     await persistInventoryAppState();
-    return res.status(201).json({ success: true, message: "\u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u062C\u062F\u06CC\u062F \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062B\u0628\u062A \u0634\u062F.", data: newOperation });
+    return res.status(201).json({
+      success: true,
+      message: "\u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u062C\u062F\u06CC\u062F \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062B\u0628\u062A \u0634\u062F.",
+      data: newOperation
+    });
   }
-});
-apiRouter.delete("/operations/:id", async (req, res) => {
+};
+var handleDeleteMasterOperation = async (req, res, rawId) => {
   if (!assertAuthorizedRole(req, res, ["ADMIN", "PRODUCTION_MANAGER"], "\u062D\u0630\u0641 \u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F")) return;
-  const { id } = req.params;
+  const id = String(rawId || req.params.id || req.query.id || req.body?.id || req.body?.code || "").trim();
+  if (!id) {
+    return res.status(400).json({ success: false, error: "\u0634\u0646\u0627\u0633\u0647 \u06CC\u0627 \u06A9\u062F \u0639\u0645\u0644\u06CC\u0627\u062A \u062C\u0647\u062A \u062D\u0630\u0641 \u0627\u0644\u0632\u0627\u0645\u06CC \u0627\u0633\u062A." });
+  }
+  if (isEngineeringPostgresActive()) {
+    try {
+      const deleted = await deleteMasterOperationInDb(id);
+      operationsStore = operationsStore.filter((o) => o.id !== deleted.deletedId && o.code !== deleted.code);
+      return res.json({
+        success: true,
+        message: "\u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u062D\u0630\u0641 \u06AF\u0631\u062F\u06CC\u062F.",
+        data: deleted
+      });
+    } catch (err) {
+      const status = err instanceof EngineeringMasterDataError ? err.statusCode : 400;
+      return res.status(status).json({
+        success: false,
+        code: err instanceof EngineeringMasterDataError ? err.code : void 0,
+        error: err?.message || "\u062E\u0637\u0627 \u062F\u0631 \u062D\u0630\u0641 \u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u0627\u0632 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL"
+      });
+    }
+  }
   const initialCount = operationsStore.length;
   operationsStore = operationsStore.filter((o) => o.id !== id && o.code !== id);
   if (operationsStore.length < initialCount) {
     await persistInventoryAppState();
-    res.json({ success: true, message: "\u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062D\u0630\u0641 \u06AF\u0631\u062F\u06CC\u062F." });
+    return res.json({ success: true, message: "\u0639\u0645\u0644\u06CC\u0627\u062A \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062D\u0630\u0641 \u06AF\u0631\u062F\u06CC\u062F." });
   } else {
-    res.status(404).json({ success: false, error: "\u0639\u0645\u0644\u06CC\u0627\u062A \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
+    return res.status(404).json({ success: false, error: "\u0639\u0645\u0644\u06CC\u0627\u062A \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
   }
-});
+};
+apiRouter.get("/operations", handleListMasterOperations);
+apiRouter.post("/operations", (req, res) => handleUpsertMasterOperation(req, res));
+apiRouter.put("/operations/:id", (req, res) => handleUpsertMasterOperation(req, res, req.params.id));
+apiRouter.put(
+  "/operations",
+  (req, res) => handleUpsertMasterOperation(req, res, String(req.body?.id || req.query.id || "").trim() || void 0)
+);
+apiRouter.delete("/operations/:id", (req, res) => handleDeleteMasterOperation(req, res, req.params.id));
+apiRouter.delete("/operations", (req, res) => handleDeleteMasterOperation(req, res));
+apiRouter.get("/master-data/operations", handleListMasterOperations);
+apiRouter.post("/master-data/operations", (req, res) => handleUpsertMasterOperation(req, res));
+apiRouter.put(
+  "/master-data/operations/:id",
+  (req, res) => handleUpsertMasterOperation(req, res, req.params.id)
+);
+apiRouter.put(
+  "/master-data/operations",
+  (req, res) => handleUpsertMasterOperation(req, res, String(req.body?.id || req.query.id || "").trim() || void 0)
+);
+apiRouter.delete(
+  "/master-data/operations/:id",
+  (req, res) => handleDeleteMasterOperation(req, res, req.params.id)
+);
+apiRouter.delete("/master-data/operations", (req, res) => handleDeleteMasterOperation(req, res));
 apiRouter.post("/demo-data/seed", async (req, res) => {
   if (!assertAuthorizedRole(req, res, ["ADMIN"], "\u0628\u0627\u0632\u0646\u0634\u0627\u0646\u06CC \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0646\u0645\u0648\u0646\u0647 \u06A9\u0627\u0631\u062E\u0627\u0646\u0647")) return;
   const realParts = partsStore.filter((p) => !p.isDemo);
@@ -44272,7 +49466,7 @@ async function writeFullSnapshotBundleToPgUrl(targetUrl, inventoryPayload, wipPa
             let targetUomId = uomByCode.get(code);
             if (!targetUomId) {
               const candidate = u?.id && String(u.id).startsWith("UNIT-") ? String(u.id) : `UNIT-${code}`;
-              targetUomId = !claimedUomIds.has(candidate) ? candidate : `UNIT-${code}-${crypto4.randomUUID().slice(0, 6)}`;
+              targetUomId = !claimedUomIds.has(candidate) ? candidate : `UNIT-${code}-${crypto5.randomUUID().slice(0, 6)}`;
               claimedUomIds.add(targetUomId);
               uomByCode.set(code, targetUomId);
             }
@@ -44284,7 +49478,7 @@ async function writeFullSnapshotBundleToPgUrl(targetUrl, inventoryPayload, wipPa
           for (const reqCode of ["PCS", "KG"]) {
             if (!seenUomCodes.has(reqCode)) {
               seenUomCodes.add(reqCode);
-              const targetUomId = uomByCode.get(reqCode) || (!claimedUomIds.has(`UNIT-${reqCode}`) ? `UNIT-${reqCode}` : `UNIT-${reqCode}-${crypto4.randomUUID().slice(0, 6)}`);
+              const targetUomId = uomByCode.get(reqCode) || (!claimedUomIds.has(`UNIT-${reqCode}`) ? `UNIT-${reqCode}` : `UNIT-${reqCode}-${crypto5.randomUUID().slice(0, 6)}`);
               uomByCode.set(reqCode, targetUomId);
               claimedUomIds.add(targetUomId);
               uIds.push(targetUomId);
@@ -44326,7 +49520,7 @@ async function writeFullSnapshotBundleToPgUrl(targetUrl, inventoryPayload, wipPa
               const cleaned = gradeStr.replace(/[^A-Z0-9_-]/g, "");
               const matCode = cleaned ? `MAT-${cleaned}` : `MAT-${Buffer.from(gradeStr).toString("hex").slice(0, 12).toUpperCase()}`;
               if (!matMap.has(matCode) && !missingMats.has(matCode)) {
-                const candidateId = !claimedMatIds.has(matCode) ? matCode : `MAT-${crypto4.randomUUID().slice(0, 12)}`;
+                const candidateId = !claimedMatIds.has(matCode) ? matCode : `MAT-${crypto5.randomUUID().slice(0, 12)}`;
                 claimedMatIds.add(candidateId);
                 missingMats.set(matCode, {
                   id: candidateId,
@@ -44391,7 +49585,7 @@ async function writeFullSnapshotBundleToPgUrl(targetUrl, inventoryPayload, wipPa
                   targetId = p.id;
                   claimedPartIds.add(targetId);
                 } else {
-                  targetId = crypto4.randomUUID();
+                  targetId = crypto5.randomUUID();
                   claimedPartIds.add(targetId);
                 }
                 canonicalTargetIds.add(targetId);
@@ -45418,7 +50612,9 @@ apiRouter.post("/inventory/documents", async (req, res) => {
       TRANSFER: "TRF",
       STOCK_STATUS_TRANSFER: "QM-TRF",
       ADJUSTMENT: "ADJ",
-      REVERSAL: "REV"
+      REVERSAL: "REV",
+      RETURN: "RET",
+      SCRAP: "SCRP"
     };
     if (!Object.prototype.hasOwnProperty.call(prefixMap, String(payload.documentType))) {
       return res.status(400).json({
@@ -45485,6 +50681,12 @@ apiRouter.post("/inventory/documents", async (req, res) => {
         qualityStatus: l.qualityStatus || "AVAILABLE",
         sourceQualityStatus: l.sourceQualityStatus,
         targetQualityStatus: l.targetQualityStatus,
+        purchaseRequisitionLineId: l.purchaseRequisitionLineId ? String(l.purchaseRequisitionLineId).trim() : void 0,
+        prNumber: l.prNumber ? String(l.prNumber).trim() : void 0,
+        prLineNumber: l.prLineNumber !== void 0 && l.prLineNumber !== null && l.prLineNumber !== "" ? Number(l.prLineNumber) : void 0,
+        allowPrOverReceipt: l.allowPrOverReceipt === true,
+        returnOfDocumentLineId: l.returnOfDocumentLineId ? String(l.returnOfDocumentLineId).trim() : void 0,
+        returnOfReceiptLinkId: l.returnOfReceiptLinkId ? String(l.returnOfReceiptLinkId).trim() : void 0,
         unitCost: l.unitCost ? Number(l.unitCost) : void 0,
         notes: l.notes
       };
@@ -45498,7 +50700,9 @@ apiRouter.post("/inventory/documents", async (req, res) => {
       "DELIVERY_CUSTOMER",
       "SHIPMENT_CUSTOMER",
       "TRANSFER",
-      "STOCK_STATUS_TRANSFER"
+      "STOCK_STATUS_TRANSFER",
+      "RETURN",
+      "SCRAP"
     ].includes(payload.documentType)) {
       const invalidLine = lines.find((l) => !Number.isFinite(l.quantity) || l.quantity <= 0);
       if (invalidLine) {
@@ -45547,6 +50751,7 @@ apiRouter.post("/inventory/documents", async (req, res) => {
       contractNumber: payload.contractNumber,
       referenceType: payload.referenceType,
       referenceNumber: payload.referenceNumber,
+      allowPrOverReceipt: payload.allowPrOverReceipt === true,
       adjustmentReason: payload.adjustmentReason,
       auditNote: payload.auditNote,
       lines,
@@ -55677,15 +60882,221 @@ apiRouter.post("/mrp/mos/:id/reserve", async (req, res) => {
     res.status(500).json({ success: false, error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0631\u0632\u0631\u0648 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0645\u0648\u0627\u062F" });
   }
 });
-apiRouter.get("/mrp/purchase-requisitions", (_req, res) => {
-  res.json({
-    success: true,
-    count: mrpPurchaseRequisitionsStore.length,
-    data: mrpPurchaseRequisitionsStore
+function extractPrActorContext(req) {
+  const roleHeader = req.header("x-kpims-role") || req.body?.userRole || req.body?.user?.role || null;
+  const userIdHeader = req.header("x-kpims-user-id") || req.body?.user?.uid || req.body?.requestedByUserId || null;
+  const userNameHeader = req.header("x-kpims-user-name") || req.body?.user?.displayName || req.body?.requestedByName || req.body?.requestedBy || null;
+  return {
+    role: roleHeader ? String(roleHeader).trim().toUpperCase() : null,
+    userId: userIdHeader ? String(userIdHeader).trim() : null,
+    userName: userNameHeader ? String(userNameHeader).trim() : null,
+    ipAddress: req.ip || null,
+    userAgent: req.header("user-agent") || null
+  };
+}
+function sendPrServiceError(res, error, fallbackMessage) {
+  if (error instanceof PurchaseRequisitionError) {
+    return res.status(error.statusCode).json({
+      ok: false,
+      success: false,
+      errorCode: error.code,
+      error: error.message,
+      ...error.details ? { details: error.details } : {}
+    });
+  }
+  return res.status(500).json({
+    ok: false,
+    success: false,
+    errorCode: "PR_INTERNAL_ERROR",
+    error: error instanceof Error ? error.message : fallbackMessage
   });
+}
+apiRouter.get("/mrp/purchase-requisitions", async (req, res) => {
+  try {
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const statusRaw = typeof req.query.status === "string" ? req.query.status.trim().toUpperCase() : void 0;
+      const partIdRaw = typeof req.query.partId === "string" ? req.query.partId.trim() : void 0;
+      const mrpRunRefRaw = typeof req.query.mrpRunRef === "string" ? req.query.mrpRunRef.trim() : void 0;
+      const limitRaw = typeof req.query.limit === "string" && req.query.limit.trim() ? Number(req.query.limit) : void 0;
+      const offsetRaw = typeof req.query.offset === "string" && req.query.offset.trim() ? Number(req.query.offset) : void 0;
+      const rows = await listPurchaseRequisitions(
+        {
+          status: statusRaw,
+          partId: partIdRaw,
+          mrpRunRef: mrpRunRefRaw,
+          limit: limitRaw,
+          offset: offsetRaw
+        },
+        actor
+      );
+      return res.json({
+        ok: true,
+        success: true,
+        count: rows.length,
+        data: rows
+      });
+    }
+    return res.json({
+      ok: true,
+      success: true,
+      count: mrpPurchaseRequisitionsStore.length,
+      data: mrpPurchaseRequisitionsStore
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u062F\u0631\u06CC\u0627\u0641\u062A \u0641\u0647\u0631\u0633\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u200C\u0647\u0627\u06CC \u062E\u0631\u06CC\u062F (PR)");
+  }
+});
+apiRouter.get("/mrp/purchase-requisitions/:id", async (req, res) => {
+  try {
+    const key = decodeURIComponent(req.params.id);
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const pr = await getPurchaseRequisitionByIdOrNumber(key, actor);
+      if (!pr) {
+        return res.status(404).json({
+          ok: false,
+          success: false,
+          errorCode: "PR_NOT_FOUND",
+          error: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${key}\xBB \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+        });
+      }
+      return res.json({
+        ok: true,
+        success: true,
+        data: pr
+      });
+    }
+    const found = mrpPurchaseRequisitionsStore.find((p) => p.id === key || p.prNumber === key);
+    if (!found) {
+      return res.status(404).json({
+        ok: false,
+        success: false,
+        errorCode: "PR_NOT_FOUND",
+        error: "\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u06CC\u0627\u0641\u062A \u0646\u0634\u062F."
+      });
+    }
+    return res.json({ ok: true, success: true, data: found });
+  } catch (error) {
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u0645\u0634\u0627\u0647\u062F\u0647 \u062C\u0632\u0626\u06CC\u0627\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (PR)");
+  }
+});
+apiRouter.get("/mrp/purchase-requisitions/:id/receipts", async (req, res) => {
+  try {
+    const key = decodeURIComponent(req.params.id);
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const pr = await getPurchaseRequisitionByIdOrNumber(key, actor);
+      if (!pr) {
+        return res.status(404).json({
+          ok: false,
+          success: false,
+          errorCode: "PR_NOT_FOUND",
+          error: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${key}\xBB \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+        });
+      }
+      return res.json({
+        ok: true,
+        success: true,
+        data: {
+          requisitionId: pr.id,
+          prNumber: pr.prNumber,
+          status: pr.status,
+          version: pr.version,
+          lines: pr.lines.map((l) => ({
+            lineId: l.id,
+            lineNumber: l.lineNumber,
+            partId: l.partId,
+            partCode: l.partCode,
+            partName: l.partName,
+            unitCode: l.unitCode,
+            requestedQty: l.requestedQty,
+            receivedQty: l.receivedQty,
+            activeReceivedQty: l.activeReceivedQty,
+            acceptedQty: l.acceptedQty,
+            quarantinedQty: l.quarantinedQty,
+            rejectedQty: l.rejectedQty,
+            scrapQty: l.scrapQty,
+            reversedOrReturnedQty: l.reversedOrReturnedQty,
+            remainingSupplyNeedQty: l.remainingSupplyNeedQty,
+            effectiveQualityStatus: l.effectiveQualityStatus,
+            receiptLinks: l.receiptLinks || []
+          }))
+        }
+      });
+    }
+    const found = mrpPurchaseRequisitionsStore.find((p) => p.id === key || p.prNumber === key);
+    if (!found) {
+      return res.status(404).json({ ok: false, success: false, errorCode: "PR_NOT_FOUND", error: "\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u06CC\u0627\u0641\u062A \u0646\u0634\u062F." });
+    }
+    return res.json({ ok: true, success: true, data: { requisitionId: found.id, prNumber: found.prNumber, status: found.status, lines: [] } });
+  } catch (error) {
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u062F\u0631\u06CC\u0627\u0641\u062A \u0648\u0636\u0639\u06CC\u062A \u0631\u0633\u06CC\u062F\u0647\u0627\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F");
+  }
 });
 apiRouter.post("/mrp/purchase-requisitions", async (req, res) => {
   try {
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const idempotencyKey = String(req.header("idempotency-key") || req.body?.idempotencyKey || "").trim() || void 0;
+      const body = { ...req.body || {} };
+      if (idempotencyKey && !body.idempotencyKey) {
+        body.idempotencyKey = idempotencyKey;
+      }
+      if (!Array.isArray(body.lines) && body.materialCode && body.quantity !== void 0) {
+        const prisma = getPrismaClient();
+        const code = String(body.materialCode).trim();
+        const part = await prisma.part.findFirst({
+          where: { OR: [{ partNumber: code }, { id: code }], active: true },
+          include: { unit: true }
+        });
+        if (!part) {
+          return res.status(404).json({
+            ok: false,
+            success: false,
+            errorCode: "PR_PART_NOT_FOUND",
+            error: `\u0642\u0637\u0639\u0647 \u06CC\u0627 \u0645\u0627\u062F\u0647 \u0627\u0648\u0644\u06CC\u0647 \xAB${code}\xBB \u062F\u0631 \u0627\u0637\u0644\u0627\u0639\u0627\u062A \u067E\u0627\u06CC\u0647 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+          });
+        }
+        const unitCodeInput = body.unit ? String(body.unit).trim() : part.unit?.code;
+        const unitRow = unitCodeInput ? await prisma.unitOfMeasure.findFirst({
+          where: { OR: [{ code: unitCodeInput }, { id: unitCodeInput }], active: true }
+        }) : part.unit;
+        if (!unitRow) {
+          return res.status(400).json({
+            ok: false,
+            success: false,
+            errorCode: "PR_UNIT_NOT_FOUND",
+            error: `\u0648\u0627\u062D\u062F \u0633\u0646\u062C\u0634 \u0645\u0639\u062A\u0628\u0631 \u0628\u0631\u0627\u06CC \u0642\u0637\u0639\u0647 \xAB${code}\xBB \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.`
+          });
+        }
+        body.lines = [
+          {
+            partId: part.id,
+            unitId: unitRow.id,
+            requestedQty: String(body.quantity),
+            requiredDate: body.requiredDate || (/* @__PURE__ */ new Date()).toISOString(),
+            supplySource: body.supplySource || "MARKET_PURCHASE",
+            materialContractId: body.materialContractId || null,
+            notes: body.notes || null
+          }
+        ];
+        delete body.materialCode;
+        delete body.materialName;
+        delete body.materialGrade;
+        delete body.quantity;
+        delete body.unit;
+        delete body.requestedBy;
+      }
+      const result = await createPurchaseRequisition(body, actor);
+      return res.status(result.idempotentReplay ? 200 : 201).json({
+        ok: true,
+        success: true,
+        idempotentReplay: result.idempotentReplay,
+        message: result.idempotentReplay ? `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062A\u06A9\u0631\u0627\u0631\u06CC \u0628\u0631\u0627\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${result.requisition.prNumber}\xBB \u0628\u0647 \u0635\u0648\u0631\u062A \u0627\u06CC\u0645\u0646 \u0628\u0627\u0632\u067E\u062E\u0634 \u0634\u062F.` : `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${result.requisition.prNumber}\xBB \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062F\u0631 PostgreSQL \u062B\u0628\u062A \u0634\u062F.`,
+        data: result.requisition
+      });
+    }
     const { prNumber, materialCode, materialName, materialGrade, quantity, unit, notes, requestedBy } = req.body || {};
     const numQty = Number(quantity) || 0;
     if (!materialCode || !materialName || numQty <= 0) {
@@ -55734,24 +61145,133 @@ apiRouter.post("/mrp/purchase-requisitions", async (req, res) => {
       timestamp: nowIso2
     });
     await persistInventoryAppState();
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F ${record.prNumber} \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062B\u0628\u062A \u0648 \u0630\u062E\u06CC\u0631\u0647 \u0634\u062F.`,
       data: record
     });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0635\u062F\u0648\u0631 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (PR)"
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u0635\u062F\u0648\u0631 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (PR)");
+  }
+});
+apiRouter.patch("/mrp/purchase-requisitions/:id", async (req, res) => {
+  try {
+    if (!isDatabaseUrlConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        errorCode: "PR_DATABASE_UNAVAILABLE",
+        error: "\u0648\u06CC\u0631\u0627\u06CC\u0634 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0641\u0642\u0637 \u062F\u0631 \u062D\u0627\u0644\u062A \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0645\u06CC\u200C\u0634\u0648\u062F."
+      });
+    }
+    const actor = extractPrActorContext(req);
+    const key = decodeURIComponent(req.params.id);
+    const updatedPr = await updatePurchaseRequisition(key, req.body || {}, actor);
+    return res.json({
+      ok: true,
+      success: true,
+      message: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${updatedPr.prNumber}\xBB \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u0634\u062F.`,
+      data: updatedPr
     });
+  } catch (error) {
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u0648\u06CC\u0631\u0627\u06CC\u0634 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (PR)");
+  }
+});
+apiRouter.post("/mrp/purchase-requisitions/:id/approve", async (req, res) => {
+  try {
+    if (!isDatabaseUrlConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        errorCode: "PR_DATABASE_UNAVAILABLE",
+        error: "\u062A\u0623\u06CC\u06CC\u062F \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0641\u0642\u0637 \u062F\u0631 \u062D\u0627\u0644\u062A \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0645\u06CC\u200C\u0634\u0648\u062F."
+      });
+    }
+    const actor = extractPrActorContext(req);
+    const key = decodeURIComponent(req.params.id);
+    const updatedPr = await approvePurchaseRequisition(key, req.body || {}, actor);
+    return res.json({
+      ok: true,
+      success: true,
+      message: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${updatedPr.prNumber}\xBB \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062A\u0623\u06CC\u06CC\u062F \u0634\u062F.`,
+      data: updatedPr
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u062A\u0623\u06CC\u06CC\u062F \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (PR)");
+  }
+});
+apiRouter.post("/mrp/purchase-requisitions/:id/order", async (req, res) => {
+  try {
+    if (!isDatabaseUrlConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        errorCode: "PR_DATABASE_UNAVAILABLE",
+        error: "\u0633\u0641\u0627\u0631\u0634\u200C\u06AF\u0630\u0627\u0631\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0641\u0642\u0637 \u062F\u0631 \u062D\u0627\u0644\u062A \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0645\u06CC\u200C\u0634\u0648\u062F."
+      });
+    }
+    const actor = extractPrActorContext(req);
+    const key = decodeURIComponent(req.params.id);
+    const updatedPr = await markPurchaseRequisitionOrdered(key, req.body || {}, actor);
+    return res.json({
+      ok: true,
+      success: true,
+      message: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${updatedPr.prNumber}\xBB \u0628\u0647 \u0648\u0636\u0639\u06CC\u062A \u0633\u0641\u0627\u0631\u0634\u200C\u06AF\u0630\u0627\u0631\u06CC\u200C\u0634\u062F\u0647 \u062A\u063A\u06CC\u06CC\u0631 \u06CC\u0627\u0641\u062A.`,
+      data: updatedPr
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u062B\u0628\u062A \u0633\u0641\u0627\u0631\u0634 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (PR)");
+  }
+});
+apiRouter.post("/mrp/purchase-requisitions/:id/cancel", async (req, res) => {
+  try {
+    const key = decodeURIComponent(req.params.id);
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const updatedPr = await cancelPurchaseRequisition(key, req.body || {}, actor);
+      return res.json({
+        ok: true,
+        success: true,
+        message: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${updatedPr.prNumber}\xBB \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0627\u0628\u0637\u0627\u0644 \u0634\u062F.`,
+        data: updatedPr
+      });
+    }
+    return res.status(503).json({
+      ok: false,
+      success: false,
+      errorCode: "PR_DATABASE_UNAVAILABLE",
+      error: "\u0644\u0637\u0641\u0627\u064B \u062F\u0631 \u062D\u0627\u0644\u062A \u0622\u0641\u0644\u0627\u06CC\u0646 \u0627\u0632 \u0645\u0633\u06CC\u0631 /reverse \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646\u06CC\u062F."
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F (PR)");
   }
 });
 apiRouter.post("/mrp/purchase-requisitions/:prNumber/reverse", async (req, res) => {
   try {
+    const key = decodeURIComponent(req.params.prNumber);
+    if (isDatabaseUrlConfigured()) {
+      const actor = extractPrActorContext(req);
+      const updatedPr = await cancelPurchaseRequisition(
+        key,
+        {
+          reason: String(
+            req.body?.cancellationReason || req.body?.reason || "\u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0627\u0632 \u0637\u0631\u06CC\u0642 \u06A9\u0627\u0631\u062A\u0627\u0628\u0644 MRP"
+          ).trim(),
+          expectedVersion: req.body?.expectedVersion,
+          ...req.body?.forceCancelOrdered !== void 0 ? { forceCancelOrdered: Boolean(req.body.forceCancelOrdered) } : {}
+        },
+        actor
+      );
+      return res.json({
+        ok: true,
+        success: true,
+        message: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${updatedPr.prNumber}\xBB \u0628\u0627 \u062B\u0628\u062A \u062A\u0627\u0631\u06CC\u062E\u0686\u0647 \u0645\u0645\u06CC\u0632\u06CC \u0627\u0628\u0637\u0627\u0644 \u0634\u062F.`,
+        data: updatedPr
+      });
+    }
     if (!assertAuthorizedRole(req, res, ["ADMIN", "PRODUCTION_MANAGER"], "\u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F MRP")) {
       return;
     }
-    const key = decodeURIComponent(req.params.prNumber);
     const reason = String(req.body?.reason || "\u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0627\u0632 \u0637\u0631\u06CC\u0642 \u06A9\u0627\u0631\u062A\u0627\u0628\u0644 MRP").trim();
     const record = mrpPurchaseRequisitionsStore.find(
       (p) => p.prNumber === key || p.id === key || p.materialCode === key
@@ -55774,19 +61294,57 @@ apiRouter.post("/mrp/purchase-requisitions/:prNumber/reverse", async (req, res) 
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
     });
     await persistInventoryAppState();
-    res.json({ success: true, message: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F ${record.prNumber} \u0628\u0627 \u062B\u0628\u062A \u062A\u0627\u0631\u06CC\u062E\u0686\u0647 \u0645\u0645\u06CC\u0632\u06CC \u0627\u0628\u0637\u0627\u0644 \u0634\u062F.`, data: record });
+    return res.json({ success: true, message: `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F ${record.prNumber} \u0628\u0627 \u062B\u0628\u062A \u062A\u0627\u0631\u06CC\u062E\u0686\u0647 \u0645\u0645\u06CC\u0632\u06CC \u0627\u0628\u0637\u0627\u0644 \u0634\u062F.`, data: record });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error instanceof Error ? error.message : "\u062E\u0637\u0627 \u062F\u0631 \u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F"
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u0627\u0628\u0637\u0627\u0644 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F");
+  }
+});
+apiRouter.post("/mrp/purchase-requisitions/:id/receipts/:linkId/return", async (req, res) => {
+  try {
+    if (!isDatabaseUrlConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        errorCode: "PR_DATABASE_UNAVAILABLE",
+        error: "\u062B\u0628\u062A \u0628\u0631\u06AF\u0634\u062A \u0627\u0632 \u0631\u0633\u06CC\u062F \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0641\u0642\u0637 \u062F\u0631 \u062D\u0627\u0644\u062A \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 PostgreSQL \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0645\u06CC\u200C\u0634\u0648\u062F."
+      });
+    }
+    const actor = extractPrActorContext(req);
+    const idOrPrNumber = decodeURIComponent(req.params.id);
+    const receiptLinkId = decodeURIComponent(req.params.linkId);
+    const idempotencyKey = String(req.header("idempotency-key") || req.body?.idempotencyKey || "").trim() || void 0;
+    const body = { ...req.body || {} };
+    if (idempotencyKey && !body.idempotencyKey) {
+      body.idempotencyKey = idempotencyKey;
+    }
+    const result = await returnPurchaseRequisitionReceipt(idOrPrNumber, receiptLinkId, body, actor);
+    return res.status(result.idempotentReplay ? 200 : 201).json({
+      ok: true,
+      success: true,
+      idempotentReplay: result.idempotentReplay,
+      returnDocumentId: result.returnDocumentId ?? null,
+      returnDocumentNumber: result.returnDocumentNumber ?? null,
+      message: result.idempotentReplay ? `\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062A\u06A9\u0631\u0627\u0631\u06CC \u0628\u0631\u06AF\u0634\u062A \u0627\u0632 \u0631\u0633\u06CC\u062F \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${result.requisition.prNumber}\xBB \u0628\u0647 \u0635\u0648\u0631\u062A \u0627\u06CC\u0645\u0646 \u0628\u0627\u0632\u067E\u062E\u0634 \u0634\u062F.` : `\u0633\u0646\u062F \u0628\u0631\u06AF\u0634\u062A \u062E\u0631\u06CC\u062F \xAB${result.returnDocumentNumber || ""}\xBB \u0628\u0631\u0627\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \xAB${result.requisition.prNumber}\xBB \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062B\u0628\u062A \u0634\u062F.`,
+      data: result.requisition
     });
+  } catch (error) {
+    return sendPrServiceError(res, error, "\u062E\u0637\u0627 \u062F\u0631 \u062B\u0628\u062A \u0628\u0631\u06AF\u0634\u062A \u0627\u0632 \u0631\u0633\u06CC\u062F \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F");
   }
 });
 apiRouter.delete("/mrp/purchase-requisitions/:prNumber", async (_req, res) => {
-  return res.status(405).json({
-    success: false,
-    error: "\u062D\u0630\u0641 \u0645\u0633\u062A\u0642\u06CC\u0645 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A\u061B \u0627\u0632 \u0627\u0628\u0637\u0627\u0644 \u063A\u06CC\u0631\u062A\u062E\u0631\u06CC\u0628\u06CC (Reversal) \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646\u06CC\u062F."
-  });
+  try {
+    if (isDatabaseUrlConfigured()) {
+      deletePurchaseRequisition(decodeURIComponent(_req.params.prNumber));
+    }
+    return res.status(405).json({
+      ok: false,
+      success: false,
+      errorCode: "PR_PHYSICAL_DELETE_FORBIDDEN",
+      error: "\u062D\u0630\u0641 \u0645\u0633\u062A\u0642\u06CC\u0645 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A\u061B \u0627\u0632 \u0627\u0628\u0637\u0627\u0644 \u063A\u06CC\u0631\u062A\u062E\u0631\u06CC\u0628\u06CC (CANCEL/Reversal) \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646\u06CC\u062F."
+    });
+  } catch (error) {
+    return sendPrServiceError(res, error, "\u062D\u0630\u0641 \u0645\u0633\u062A\u0642\u06CC\u0645 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062E\u0631\u06CC\u062F \u0645\u062C\u0627\u0632 \u0646\u06CC\u0633\u062A.");
+  }
 });
 async function loadUnifiedOeeAnalytics(filters) {
   if (isDatabaseUrlConfigured()) {
