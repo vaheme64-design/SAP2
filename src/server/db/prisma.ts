@@ -1570,6 +1570,10 @@ function getOrCreateRealPrismaClient(): PrismaClient {
           url: dbUrl,
         },
       },
+      transactionOptions: {
+        maxWait: 15000,
+        timeout: 45000,
+      },
       log: [
         { emit: 'event', level: 'error' },
         { emit: 'event', level: 'warn' },

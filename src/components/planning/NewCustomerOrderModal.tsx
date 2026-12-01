@@ -49,6 +49,10 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
     }
   }, [isOpen]);
 
+  const buildDefaultOrderNumber = () =>
+    `SO-1405-${String(Date.now()).slice(-5)}`;
+
+  const [orderNumber, setOrderNumber] = useState(buildDefaultOrderNumber);
   const [customerName, setCustomerName] = useState('شرکت ساپکو');
   const [contractNumber, setContractNumber] = useState('CNT-SAPCO-1403-Q4');
   const [selectedPartId, setSelectedPartId] = useState('');
@@ -64,6 +68,7 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
   // Sync state when orderToEdit is passed
   useEffect(() => {
     if (orderToEdit) {
+      setOrderNumber(orderToEdit.orderNumber || buildDefaultOrderNumber());
       setCustomerName(orderToEdit.customerName || 'شرکت ساپکو');
       setContractNumber(orderToEdit.contractNumber || 'CNT-SAPCO-1403-Q4');
       setPriority((orderToEdit.priority as 1 | 2 | 3) || 2);
@@ -76,6 +81,7 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
         setQuantity(String(firstLine.orderedQuantity || 1000));
       }
     } else {
+      setOrderNumber(buildDefaultOrderNumber());
       setCustomerName('شرکت ساپکو');
       setContractNumber('CNT-SAPCO-1403-Q4');
       setSelectedPartId('');
@@ -85,6 +91,22 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
       setNotes('');
     }
   }, [orderToEdit, isOpen]);
+
+  // Ensure customerName aligns with loaded customers/contracts when opening a new order
+  useEffect(() => {
+    if (!isOpen || orderToEdit || localCustomers.length === 0) return;
+    const exactMatch = localCustomers.some(c => c.name === customerName);
+    if (!exactMatch) {
+      const sapcoMatch =
+        customerName.includes('ساپکو') &&
+        localCustomers.find(c => c.code === 'CUST-SAPCO' || c.name.includes('ساپکو'));
+      const defaultCust =
+        sapcoMatch || localCustomers.find(c => c.isDefault) || localCustomers[0];
+      if (defaultCust?.name) {
+        setCustomerName(defaultCust.name);
+      }
+    }
+  }, [isOpen, orderToEdit, localCustomers]);
 
   if (!isOpen) return null;
 
@@ -107,8 +129,23 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
     setIsSubmitting(true);
     setErrorMsg(null);
 
+    const effectiveOrderNumber = (
+      orderNumber ||
+      orderToEdit?.orderNumber ||
+      buildDefaultOrderNumber()
+    ).trim();
+    const trimmedCustomerName = customerName.trim() || 'شرکت ساپکو';
+    const matchedCustomer = localCustomers.find(
+      c =>
+        c.name === trimmedCustomerName ||
+        (trimmedCustomerName.includes('ساپکو') &&
+          (c.code === 'CUST-SAPCO' || c.name.includes('ساپکو')))
+    );
+
     const payload = {
-      customerName: customerName.trim(),
+      orderNumber: effectiveOrderNumber,
+      customerName: trimmedCustomerName,
+      ...(matchedCustomer?.code ? { customerCode: matchedCustomer.code } : {}),
       contractNumber: contractNumber.trim(),
       dueDate,
       priority,
@@ -145,6 +182,21 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
       setIsSubmitting(false);
     }
   };
+
+  const customerOptions =
+    localCustomers.length > 0
+      ? [
+          ...localCustomers.map(c => ({
+            value: c.name,
+            label: c.name,
+            sublabel: c.code,
+            badge: 'خودروساز',
+          })),
+          ...(customerName && !localCustomers.some(c => c.name === customerName)
+            ? [{ value: customerName, label: customerName, badge: 'خودروساز' }]
+            : []),
+        ]
+      : [{ value: customerName, label: customerName }];
 
   return (
     <>
@@ -190,7 +242,21 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
         )}
 
         <form id="new-customer-order-form" onSubmit={handleSubmit} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-[var(--fiori-text-primary)]">
+                شماره سفارش مشتری <span className="text-[var(--fiori-negative)]">*</span>
+              </label>
+              <input
+                type="text"
+                dir="ltr"
+                value={orderNumber}
+                onChange={e => setOrderNumber(e.target.value)}
+                placeholder="SO-1405-..."
+                className="fiori-input w-full px-3 py-1.5 text-xs font-mono tabular-nums text-left"
+              />
+            </div>
+
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-semibold text-[var(--fiori-text-primary)]">مشتری خودروساز</label>
@@ -208,16 +274,7 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
                 onChange={val => setCustomerName(val)}
                 placeholder="انتخاب یا جستجوی مشتری..."
                 searchPlaceholder="جستجوی نام یا کد مشتری..."
-                options={
-                  localCustomers.length > 0
-                    ? localCustomers.map(c => ({
-                        value: c.name,
-                        label: c.name,
-                        sublabel: c.code,
-                        badge: 'خودروساز',
-                      }))
-                    : [{ value: customerName, label: customerName }]
-                }
+                options={customerOptions}
                 onAddNew={() => setActiveQuickModal('CUSTOMER')}
                 addNewText="+ ثبت مشتری جدید"
               />
@@ -237,7 +294,20 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
               </div>
               <SearchableSelect
                 value={contractNumber}
-                onChange={val => setContractNumber(val)}
+                onChange={val => {
+                  setContractNumber(val);
+                  const matchedCnt = localContracts.find(cnt => cnt.contractNumber === val);
+                  const cntCustomerName = matchedCnt?.customerName;
+                  if (cntCustomerName) {
+                    const matchedCust = localCustomers.find(
+                      c =>
+                        c.name === cntCustomerName ||
+                        (cntCustomerName.includes('ساپکو') &&
+                          (c.code === 'CUST-SAPCO' || c.name.includes('ساپکو')))
+                    );
+                    setCustomerName(matchedCust?.name || cntCustomerName);
+                  }
+                }}
                 placeholder="انتخاب یا جستجوی قرارداد..."
                 searchPlaceholder="جستجوی شماره قرارداد یا نام مشتری..."
                 options={

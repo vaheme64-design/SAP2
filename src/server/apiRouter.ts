@@ -168,6 +168,11 @@ import {
   autoReserveMoMaterialsInDbTransaction,
   issuePhysicalCoilInDbTransaction,
 } from './services/inventoryLedgerService';
+import { PrismaClient } from '@prisma/client';
+import {
+  syncSnapshotBundleToRelationalPostgres,
+  type RelationalSyncSummary,
+} from './services/relationalSyncService';
 import {
   INITIAL_INVENTORY_DOCUMENTS,
   INITIAL_SAPCO_CONTRACTS,
@@ -3329,7 +3334,8 @@ apiRouter.get('/routings', async (req: Request, res: Response) => {
   if (isEngineeringPostgresActive()) {
     try {
       const dbRoutings = await listRoutingsFromDb({ partId, partCode });
-      if (!partId && !partCode) {
+      // Never wipe non-empty snapshot cache when relational table has not been backfilled yet
+      if (!partId && !partCode && (dbRoutings.length > 0 || routingsStore.length === 0)) {
         routingsStore = [...dbRoutings];
       }
       return res.json({ success: true, count: dbRoutings.length, data: dbRoutings });
@@ -3519,7 +3525,8 @@ apiRouter.get('/production/boms', async (req: Request, res: Response) => {
   if (isEngineeringPostgresActive()) {
     try {
       const dbBoms = await listBomsFromDb({ partId, partCode });
-      if (!partId && !partCode) {
+      // Never wipe non-empty snapshot cache when relational table has not been backfilled yet
+      if (!partId && !partCode && (dbBoms.length > 0 || getAllBoms().length === 0)) {
         setAllBoms(dbBoms);
       }
       return res.json({ success: true, count: dbBoms.length, data: dbBoms });
@@ -4937,7 +4944,10 @@ const handleListMasterOperations = async (_req: Request, res: Response) => {
   if (isEngineeringPostgresActive()) {
     try {
       const dbOps = await listMasterOperationsFromDb();
-      operationsStore = [...dbOps];
+      // Never wipe non-empty snapshot cache when relational table has not been backfilled yet
+      if (dbOps.length > 0 || operationsStore.length === 0) {
+        operationsStore = [...dbOps];
+      }
       return res.json({ success: true, count: dbOps.length, data: dbOps });
     } catch (err: any) {
       const status = err instanceof EngineeringMasterDataError ? err.statusCode : 500;
@@ -5458,8 +5468,9 @@ async function evaluateCloudSyncStatus(force = false): Promise<CloudSyncCheckRes
       state = 'DIVERGED';
       messageFa = `هم در این سیستم و هم در دیتابیس آنلاین (توسط «${cloudManifest.deviceLabel}») تغییرات جدیدی وجود دارد. دریافت آنلاین (Pull) یا ارسال محلی (Push) را انتخاب کنید.`;
     } else {
-      state = 'REMOTE_AHEAD';
-      messageFa = `تفاوت بین دیتابیس محلی و نسخه آنلاین (Rev #${cloudManifest.revision}) شناسایی شد.`;
+      // Neither cloud nor local changed since the last completed Pull/Push sync
+      state = 'IN_SYNC';
+      messageFa = `پایگاه داده این سیستم با نسخه آنلاین (Rev #${cloudManifest.revision}) کاملاً همگام است.`;
     }
   }
 
@@ -6012,12 +6023,50 @@ apiRouter.post('/db/sync/push', async (req: Request, res: Response) => {
       true,
     );
 
+    // Also synchronize full relational tables (operations, machines, dies, routings, BOMs, contracts, etc.) to Cloud DB
+    let cloudRelationalSync: RelationalSyncSummary | null = null;
+    let cloudRelationalSyncWarning: string | undefined;
+    try {
+      const activeDbStatus = await checkDatabaseConnection(false);
+      if (activeDbStatus.dualLinks?.resolvedTarget === 'CLOUD' && isDatabaseUrlConfigured()) {
+        cloudRelationalSync = await syncSnapshotBundleToRelationalPostgres(
+          getPrismaClient(),
+          localInfo.inventoryPayload,
+          localInfo.wipPayload,
+        );
+      } else {
+        const tempCloudPrisma = new PrismaClient({
+          datasources: { db: { url: cfg.cloudDbUrl } },
+        });
+        try {
+          cloudRelationalSync = await syncSnapshotBundleToRelationalPostgres(
+            tempCloudPrisma,
+            localInfo.inventoryPayload,
+            localInfo.wipPayload,
+          );
+        } finally {
+          await tempCloudPrisma.$disconnect().catch(() => {});
+        }
+      }
+      if (cloudRelationalSync?.warnings?.length) {
+        cloudRelationalSyncWarning = cloudRelationalSync.warnings.slice(0, 3).join(' | ');
+      }
+    } catch (relPushErr) {
+      cloudRelationalSyncWarning =
+        relPushErr instanceof Error ? relPushErr.message : String(relPushErr);
+      console.warn('[KPIMS Cloud Push] Relational entity sync warning:', cloudRelationalSyncWarning);
+    }
+
     const deactivatedNote =
       writeRes.deactivatedPartsCount > 0 ? `، ${writeRes.deactivatedPartsCount} قطعه حذف‌شده غیرفعال شد` : '';
-    const warningNote = writeRes.relationalSyncWarning
-      ? ` [هشدار جدول رابطه‌ای: ${writeRes.relationalSyncWarning}]`
+    const relDetailsNote = cloudRelationalSync
+      ? ` + جداول رابطه‌ای (${cloudRelationalSync.contractsSynced} قرارداد، ${cloudRelationalSync.bomsSynced} BOM، ${cloudRelationalSync.routingsSynced} مسیر، ${cloudRelationalSync.operationsSynced} عملیات)`
       : '';
-    const summary = `آپلود کامل (Push #${writeRes.manifest.revision}) از «${customDeviceLabel}» به دیتابیس آنلاین انجام شد (${localInfo.counts.parts} قطعه، ${localInfo.counts.manufacturingOrders} دستور تولید، ${localInfo.counts.inventoryDocs} سند انبار${deactivatedNote}).${warningNote}`;
+    const combinedWarning = [writeRes.relationalSyncWarning, cloudRelationalSyncWarning]
+      .filter(Boolean)
+      .join(' | ');
+    const warningNote = combinedWarning ? ` [هشدار جدول رابطه‌ای: ${combinedWarning}]` : '';
+    const summary = `آپلود کامل (Push #${writeRes.manifest.revision}) از «${customDeviceLabel}» به دیتابیس آنلاین انجام شد (${localInfo.counts.parts} قطعه، ${localInfo.counts.manufacturingOrders} دستور تولید، ${localInfo.counts.inventoryDocs} سند انبار${deactivatedNote}${relDetailsNote}).${warningNote}`;
     recordCloudSyncCompleted(writeRes.manifest, localInfo.hash, summary);
     setCloudManifestCache(cfg.cloudDbUrl, writeRes.manifest, writeRes.latencyMs);
 
@@ -6028,7 +6077,8 @@ apiRouter.post('/db/sync/push', async (req: Request, res: Response) => {
       manifest: writeRes.manifest,
       relationalPartsSynced: writeRes.relationalPartsSynced,
       deactivatedPartsCount: writeRes.deactivatedPartsCount,
-      relationalSyncWarning: writeRes.relationalSyncWarning,
+      relationalSync: cloudRelationalSync,
+      relationalSyncWarning: combinedWarning || undefined,
       checkResult,
       status: await checkDatabaseConnection(false),
     });
@@ -6040,7 +6090,7 @@ apiRouter.post('/db/sync/push', async (req: Request, res: Response) => {
   }
 });
 
-// Explicit Pull: Cloud (Online) DB -> Current Machine (Memory + Disk + Local PostgreSQL if configured)
+// Explicit Pull: Cloud (Online) DB -> Current Machine (Memory + Disk + Active Relational PostgreSQL)
 apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
   try {
     const cfg = readDualDbStoredConfig();
@@ -6117,11 +6167,20 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
     }
     const healedOnPull = reconcileAllPartReferencesFromCatalog();
     lastLocalPartMutationMs = Date.now();
-    if (pulled.invPayload || healedOnPull.totalUpdated > 0) {
-      await persistInventoryAppState();
-    }
-    if (healedOnPull.totalUpdated > 0 || pulled.wipPayload) {
-      await persistProductionWipState();
+
+    const activeStatusBeforeSync = await checkDatabaseConnection(false);
+    const activeIsCloud = activeStatusBeforeSync.dualLinks?.resolvedTarget === 'CLOUD';
+
+    if (activeIsCloud) {
+      // Active DB IS the Cloud DB we just pulled from — persist to local disk without re-uploading snapshot back to Cloud
+      writeInventoryDiskSnapshot(buildInventoryAppStatePayload());
+    } else {
+      if (pulled.invPayload || healedOnPull.totalUpdated > 0) {
+        await persistInventoryAppState();
+      }
+      if (healedOnPull.totalUpdated > 0 || pulled.wipPayload) {
+        await persistProductionWipState();
+      }
     }
 
     const postPullInfo = computeLocalSyncSnapshotInfo();
@@ -6134,7 +6193,28 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
       counts: postPullInfo.counts,
     };
 
-    // If a Local PostgreSQL URL is configured and reachable on this PC, push the pulled state into it too!
+    // Synchronize pulled snapshot entities (contracts, BOMs, routings, operations, machines, dies, etc.)
+    // into the active PostgreSQL relational tables so all PostgreSQL-backed endpoints immediately serve the pulled data!
+    let activeRelationalSync: RelationalSyncSummary | null = null;
+    let activeRelationalWarning: string | undefined;
+    if (isDatabaseUrlConfigured()) {
+      try {
+        await syncPartsToPostgres(partsStore);
+        activeRelationalSync = await syncSnapshotBundleToRelationalPostgres(
+          getPrismaClient(),
+          pulled.invPayload || postPullInfo.inventoryPayload,
+          pulled.wipPayload || postPullInfo.wipPayload,
+        );
+        if (activeRelationalSync.warnings.length > 0) {
+          activeRelationalWarning = activeRelationalSync.warnings.slice(0, 3).join(' | ');
+        }
+      } catch (relErr) {
+        activeRelationalWarning = relErr instanceof Error ? relErr.message : String(relErr);
+        console.warn('[KPIMS Cloud Pull] Active PostgreSQL relational sync warning:', activeRelationalWarning);
+      }
+    }
+
+    // If a Local PostgreSQL URL is configured and reachable on this PC, push the pulled state & relational rows into it too!
     let localPgUpdated = false;
     let localPgWarning: string | undefined;
     let localRelationalSynced = 0;
@@ -6154,16 +6234,33 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
         if (localWriteRes.relationalSyncWarning) {
           localPgWarning = localWriteRes.relationalSyncWarning;
         }
+        if (activeIsCloud) {
+          const tempLocalPrisma = new PrismaClient({
+            datasources: { db: { url: cfg.localDbUrl } },
+          });
+          try {
+            await syncSnapshotBundleToRelationalPostgres(
+              tempLocalPrisma,
+              pulled.invPayload || postPullInfo.inventoryPayload,
+              pulled.wipPayload || postPullInfo.wipPayload,
+            );
+          } finally {
+            await tempLocalPrisma.$disconnect().catch(() => {});
+          }
+        }
       } catch (localErr) {
         localPgWarning = localErr instanceof Error ? localErr.message : String(localErr);
       }
     }
 
     // Protect freshly-pulled snapshot from being overwritten by un-updated local or legacy cloud relational "parts" rows
-    skipDbPartsMergeAfterPull = !localPgUpdated || Boolean(localPgWarning);
+    skipDbPartsMergeAfterPull = !activeRelationalSync && (!localPgUpdated || Boolean(localPgWarning));
 
     const deactivatedNote = localDeactivatedCount > 0 ? `، ${localDeactivatedCount} قطعه حذف‌شده پاکسازی شد` : '';
-    const summary = `به‌روزرسانی محلی (Pull #${resolvedManifest.revision}) از «${resolvedManifest.deviceLabel}» با موفقیت انجام شد (${postPullInfo.counts.parts} قطعه، ${postPullInfo.counts.manufacturingOrders} دستور تولید${localPgUpdated ? ` + ذخیره در PostgreSQL محلی${deactivatedNote}` : ''}).`;
+    const relSyncNote = activeRelationalSync
+      ? ` + به‌روزرسانی جداول رابطه‌ای (${activeRelationalSync.contractsSynced} قرارداد، ${activeRelationalSync.bomsSynced} BOM، ${activeRelationalSync.routingsSynced} مسیر، ${activeRelationalSync.operationsSynced} عملیات)`
+      : '';
+    const summary = `به‌روزرسانی محلی (Pull #${resolvedManifest.revision}) از «${resolvedManifest.deviceLabel}» با موفقیت انجام شد (${postPullInfo.counts.parts} قطعه، ${postPullInfo.counts.manufacturingOrders} دستور تولید${relSyncNote}${localPgUpdated ? ` + ذخیره در PostgreSQL محلی${deactivatedNote}` : ''}).`;
     recordCloudSyncCompleted(resolvedManifest, postPullInfo.hash, summary);
     setCloudManifestCache(cfg.cloudDbUrl, resolvedManifest, pullLatencyMs);
 
@@ -6175,7 +6272,8 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
       localPgUpdated,
       localRelationalSynced,
       localDeactivatedCount,
-      localPgWarning,
+      localPgWarning: [activeRelationalWarning, localPgWarning].filter(Boolean).join(' | ') || undefined,
+      relationalSync: activeRelationalSync,
       counts: postPullInfo.counts,
       checkResult,
       status: await checkDatabaseConnection(false),
@@ -6223,6 +6321,20 @@ apiRouter.post('/db/sync', async (_req: Request, res: Response) => {
     const pRes = await syncPartsToPostgres(partsStore, undefined, { deactivateMissing: true });
     const cRes = await syncContractsToPostgres(contractsStore);
     const coilRes = await syncCoilsToPostgres(physicalCoilsStore);
+
+    // Also sync full relational tables (operations, machines, dies, routings, BOMs, contracts, etc.)
+    const currentLocalInfo = computeLocalSyncSnapshotInfo();
+    let relationalSync: RelationalSyncSummary | null = null;
+    try {
+      relationalSync = await syncSnapshotBundleToRelationalPostgres(
+        getPrismaClient(),
+        currentLocalInfo.inventoryPayload,
+        currentLocalInfo.wipPayload,
+      );
+    } catch (relErr) {
+      console.warn('[KPIMS Sync] Relational bundle sync warning:', relErr);
+    }
+
     await persistInventoryAppState();
     await persistProductionWipState();
 
@@ -6250,7 +6362,10 @@ apiRouter.post('/db/sync', async (_req: Request, res: Response) => {
       }
     }
 
-    const summary = `همگام‌سازی کامل با PostgreSQL (${status.dualLinks?.resolvedTarget || 'PG'}): ${pRes.syncedCount} قطعه، ${cRes.syncedCount} قرارداد، ${coilRes.syncedCount} کلاف و Snapshot تولید/انبار ثبت شد.`;
+    const relSummaryNote = relationalSync
+      ? `، ${relationalSync.bomsSynced} BOM، ${relationalSync.routingsSynced} مسیر تولید و ${relationalSync.operationsSynced} عملیات`
+      : '';
+    const summary = `همگام‌سازی کامل با PostgreSQL (${status.dualLinks?.resolvedTarget || 'PG'}): ${pRes.syncedCount} قطعه، ${Math.max(cRes.syncedCount, relationalSync?.contractsSynced || 0)} قرارداد، ${coilRes.syncedCount} کلاف${relSummaryNote} و Snapshot تولید/انبار ثبت شد.`;
     recordDualDbSyncResult(summary);
 
     res.json({
@@ -6258,13 +6373,17 @@ apiRouter.post('/db/sync', async (_req: Request, res: Response) => {
       target: status.dualLinks?.resolvedTarget || 'POSTGRESQL',
       postgresSynced: true,
       message: summary,
+      relationalSync,
       counts: {
         units: uRes.syncedCount,
         warehouses: wRes.syncedCount,
         customers: cuRes.syncedCount,
         parts: pRes.syncedCount,
-        contracts: cRes.syncedCount,
+        contracts: Math.max(cRes.syncedCount, relationalSync?.contractsSynced || 0),
         coils: coilRes.syncedCount,
+        boms: relationalSync?.bomsSynced || 0,
+        routings: relationalSync?.routingsSynced || 0,
+        operations: relationalSync?.operationsSynced || 0,
         orders: customerOrdersStore.length,
         manufacturingOrders: manufacturingOrdersStore.length,
       },
@@ -16088,8 +16207,10 @@ apiRouter.get('/planning/customer-orders', async (_req: Request, res: Response) 
 apiRouter.post('/planning/customer-orders', async (req: Request, res: Response) => {
   try {
     const payload = req.body || {};
-    const orderNumber = String(payload.orderNumber || '').trim();
-    if (!orderNumber) return res.status(400).json({ success: false, error: 'شماره سفارش مشتری الزامی است.' });
+    const rawOrderNumber = String(payload.orderNumber || '').trim();
+    const orderNumber =
+      rawOrderNumber ||
+      `SO-1405-${Date.now().toString().slice(-6)}-${Math.floor(10 + Math.random() * 90)}`;
     const priority = Number(payload.priority ?? 2) as 1 | 2 | 3;
     if (![1, 2, 3].includes(priority)) return res.status(400).json({ success: false, error: 'اولویت سفارش باید ۱، ۲ یا ۳ باشد.' });
 
@@ -16097,10 +16218,60 @@ apiRouter.post('/planning/customer-orders', async (req: Request, res: Response) 
       try {
         const prisma = getPrismaClient();
         const created = await prisma.$transaction(async (tx: any) => {
-          const customerIdentifier = String(payload.customerCode || payload.customerName || 'CUST-SAPCO').trim();
-          const customer = await tx.customer.findFirst({
-            where: { OR: [{ id: customerIdentifier }, { code: customerIdentifier }, { name: customerIdentifier }], active: true },
+          const rawCode = String(payload.customerCode || '').trim();
+          const rawName = String(payload.customerName || '').trim();
+          const customerIdentifier = rawCode || rawName || 'CUST-SAPCO';
+          let customer = await tx.customer.findFirst({
+            where: {
+              OR: [
+                { id: customerIdentifier },
+                { code: customerIdentifier },
+                { name: customerIdentifier },
+                ...(rawName ? [{ name: rawName }] : []),
+              ],
+              active: true,
+            },
           });
+          if (!customer && !rawCode) {
+            if (rawName.includes('ساپکو') || customerIdentifier.includes('SAPCO')) {
+              customer = await tx.customer.findFirst({
+                where: {
+                  OR: [{ code: 'CUST-SAPCO' }, { name: { contains: 'ساپکو' } }],
+                  active: true,
+                },
+              });
+            }
+            if (!customer && payload.contractNumber) {
+              const contractRow = await tx.materialContract.findUnique({
+                where: { contractNumber: String(payload.contractNumber).trim() },
+                include: { supplierCustomer: true },
+              });
+              if (contractRow?.supplierCustomer?.active) {
+                customer = contractRow.supplierCustomer;
+              }
+            }
+            if (!customer && rawName) {
+              customer = await tx.customer.findFirst({
+                where: { name: { contains: rawName }, active: true },
+              });
+            }
+            if (!customer && rawName) {
+              const storeMatch = customersStore.find(
+                c => c.name === rawName || c.code === rawName || c.id === rawName
+              );
+              const fallbackCode = storeMatch?.code || `CUST-${Date.now().toString().slice(-6)}`;
+              customer = await tx.customer.upsert({
+                where: { code: fallbackCode },
+                create: {
+                  id: storeMatch?.id || fallbackCode,
+                  code: fallbackCode,
+                  name: storeMatch?.name || rawName,
+                  active: true,
+                },
+                update: {},
+              });
+            }
+          }
           if (!customer) throw new Error(`مشتری «${customerIdentifier}» در اطلاعات پایه فعال یافت نشد.`);
           const orderLines = await resolveRelationalOrderLines(tx, payload.lines, undefined);
           return tx.customerOrder.create({
@@ -18563,6 +18734,25 @@ async function resolveMrpRuntimeSnapshot() {
   });
 }
 
+function formatSafeMrpErrorMessage(error: unknown, fallbackMessage: string): string {
+  if (error instanceof MrpValidationError) {
+    return error.message;
+  }
+  const rawMessage = error instanceof Error ? error.message : String(error || '');
+  if (
+    isMissingRelationError(error) ||
+    /does not exist in the current database/i.test(rawMessage)
+  ) {
+    console.error('[KPIMS MRP Schema Error]', error);
+    return 'ساختار برخی جداول پایگاه داده MRP هنوز به‌روزرسانی نشده است. لطفاً وضعیت پایگاه داده را بررسی کنید.';
+  }
+  if (/Invalid\s+`?prisma\.|\/app\/|\n/i.test(rawMessage)) {
+    console.error('[KPIMS MRP Internal Error]', error);
+    return fallbackMessage;
+  }
+  return rawMessage || fallbackMessage;
+}
+
 apiRouter.get('/mrp/run', async (req: Request, res: Response) => {
   try {
     const horizonDays = parseStrictHorizonDays(req.query.horizonDays);
@@ -18593,7 +18783,7 @@ apiRouter.get('/mrp/run', async (req: Request, res: Response) => {
     res.json({ success: true, data: result });
   } catch (error) {
     const status = error instanceof MrpValidationError ? error.statusCode : 500;
-    const msg = error instanceof Error ? error.message : 'خطا در اجرای محاسبات MRP';
+    const msg = formatSafeMrpErrorMessage(error, 'خطا در اجرای محاسبات MRP');
     res.status(status).json({ success: false, error: msg });
   }
 });
@@ -18619,7 +18809,7 @@ apiRouter.post('/mrp/run', async (req: Request, res: Response) => {
     res.json({ success: true, data: result });
   } catch (error) {
     const status = error instanceof MrpValidationError ? error.statusCode : 500;
-    const msg = error instanceof Error ? error.message : 'خطا در محاسبه MRP';
+    const msg = formatSafeMrpErrorMessage(error, 'خطا در محاسبه MRP');
     res.status(status).json({ success: false, error: msg });
   }
 });
@@ -18645,7 +18835,7 @@ apiRouter.post('/mrp/simulate', async (req: Request, res: Response) => {
     res.json({ success: true, data: result });
   } catch (error) {
     const status = error instanceof MrpValidationError ? error.statusCode : 500;
-    const msg = error instanceof Error ? error.message : 'خطا در شبیه‌سازی سناریوی تقاضا';
+    const msg = formatSafeMrpErrorMessage(error, 'خطا در شبیه‌سازی سناریوی تقاضا');
     res.status(status).json({ success: false, error: msg });
   }
 });
@@ -18667,7 +18857,10 @@ apiRouter.get('/mrp/mos', async (_req: Request, res: Response) => {
     }));
     res.json({ success: true, count: mos.length, data: mos });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در دریافت لیست دستور کارها' });
+    res.status(500).json({
+      success: false,
+      error: formatSafeMrpErrorMessage(error, 'خطا در دریافت لیست دستور کارها'),
+    });
   }
 });
 
@@ -18682,7 +18875,10 @@ apiRouter.get('/mrp/mos/:id/check', async (req: Request, res: Response) => {
     res.json({ success: true, data: check });
   } catch (error) {
     const status = error instanceof MrpValidationError ? error.statusCode : 500;
-    res.status(status).json({ success: false, error: error instanceof Error ? error.message : 'خطا در بررسی مواد دستور کار' });
+    res.status(status).json({
+      success: false,
+      error: formatSafeMrpErrorMessage(error, 'خطا در بررسی مواد دستور کار'),
+    });
   }
 });
 
@@ -18716,7 +18912,10 @@ apiRouter.post('/mrp/mos/:id/reserve', async (req: Request, res: Response) => {
     await persistInventoryAppState();
     res.json({ success: true, message: 'رزرو خودکار مواد با موفقیت انجام شد.', data: result });
   } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در رزرو خودکار مواد' });
+    res.status(500).json({
+      success: false,
+      error: formatSafeMrpErrorMessage(error, 'خطا در رزرو خودکار مواد'),
+    });
   }
 });
 
@@ -18752,8 +18951,8 @@ function sendPrServiceError(res: Response, error: unknown, fallbackMessage: stri
   return res.status(500).json({
     ok: false,
     success: false,
-    errorCode: 'PR_INTERNAL_ERROR',
-    error: error instanceof Error ? error.message : fallbackMessage,
+    errorCode: isMissingRelationError(error) ? 'PR_SCHEMA_PENDING' : 'PR_INTERNAL_ERROR',
+    error: formatSafeMrpErrorMessage(error, fallbackMessage),
   });
 }
 

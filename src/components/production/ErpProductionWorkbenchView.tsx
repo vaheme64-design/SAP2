@@ -41,8 +41,10 @@ import {
   Info,
   BookOpen,
   Hammer,
+  Trash2,
 } from 'lucide-react';
 import { Part, Routing, DetailedStockBalance, Machine, OperationDefinition } from '../../types/inventory';
+import { ManufacturingOrder } from '../../types/productionWip';
 import { AdvancedBomDefinition } from '../../types/bomAndParallelFlow';
 import { formatNumber, toPersianDigits, exportToCsv } from '../../utils/formatters';
 import { SearchableSelect } from '../common/SearchableSelect';
@@ -122,6 +124,8 @@ export interface MultiPartScheduleItem {
   warehouseReceivedQty: number;
   status?: 'ACTIVE' | 'CANCELLED';
   cancelReason?: string;
+  sourceType?: 'REAL_MO' | 'LOCAL_DRAFT';
+  moId?: string;
   ops: ScheduledOpStep[];
 }
 
@@ -150,6 +154,105 @@ interface ErpProductionWorkbenchViewProps {
 }
 
 const STORAGE_KEY_MULTI_OP_APS = 'kpims_aps_ecu_schedule_v4';
+const STORAGE_KEY_MO_SCHEDULE_OVERRIDES = 'kpims_mo_schedule_overrides_v1';
+
+interface MoOpScheduleOverride {
+  scheduledDayIndex?: number;
+  shiftName?: 'شیفت صبح' | 'شیفت عصر' | 'شیفت شب';
+}
+
+function isLegacyPhantomScheduleItem(item: MultiPartScheduleItem): boolean {
+  if (!item) return true;
+  const id = String(item.id || '');
+  const orderCode = String(item.orderCode || '');
+  const partCode = String(item.partCode || '');
+  if (
+    id.startsWith('MPS-ECU-') ||
+    orderCode.startsWith('MO-WIP-ECU-') ||
+    orderCode.startsWith('MO-SAPCO-ASY-ECU-')
+  ) {
+    return true;
+  }
+  // Auto-fabricated routing mirror items previously injected by the old useEffect
+  if (/^MPS-ITEM-\d{1,4}$/.test(id) && partCode && orderCode === `MO-${partCode}`) {
+    return true;
+  }
+  return false;
+}
+
+function mapRealMoToScheduleItem(
+  mo: ManufacturingOrder,
+  parts: Part[],
+  machines: Machine[],
+  overrides: Record<string, MoOpScheduleOverride>,
+  todayIdx: number
+): MultiPartScheduleItem {
+  const matchedPart = parts.find(
+    p => p.id === mo.partId || String(p.code || '').trim().toUpperCase() === String(mo.partCode || '').trim().toUpperCase()
+  );
+  const unitWeightKg = matchedPart?.weightPerUnitKg || 0;
+  const sortedOps = [...(mo.operations || [])].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber));
+
+  const ops: ScheduledOpStep[] = sortedOps.map((op, idx) => {
+    const isFinal = idx === sortedOps.length - 1;
+    const machineObj = machines.find(m => m.id === op.machineId || m.code === op.machineId);
+    const overrideKey = `${mo.id}::${op.stepNumber}`;
+    const ov = overrides[overrideKey];
+    const rawOpStatus = String(op.status || '').toUpperCase();
+    const mappedStatus: ScheduledOpStep['status'] =
+      rawOpStatus === 'COMPLETED'
+        ? 'COMPLETED'
+        : rawOpStatus === 'IN_PROGRESS'
+          ? 'IN_PROGRESS'
+          : rawOpStatus === 'ON_HOLD' || rawOpStatus === 'PAUSED'
+            ? 'ON_HOLD'
+            : 'PLANNED';
+    const baseTarget = Number(mo.targetQuantity || 0);
+    return {
+      opId: op.id || `MO-OP-${mo.id}-${op.stepNumber}`,
+      opNo: Number(op.stepNumber || (idx + 1) * 10),
+      opCode: op.stepCode || `OP${op.stepNumber || (idx + 1) * 10}`,
+      opTitle: op.stepName || `مرحله ${op.stepNumber}`,
+      stationHall: machineObj?.location || op.warehouseLocation || 'سالن تولید',
+      machineCode: machineObj?.code || op.machineId || '—',
+      machineName: op.machineName || machineObj?.name || 'ایستگاه کاری',
+      dieCode: op.dieMoldId || '—',
+      standardRatePerHour: 0,
+      scheduledDayIndex: ov?.scheduledDayIndex ?? todayIdx,
+      shiftName: ov?.shiftName ?? 'شیفت صبح',
+      basePlannedQty: baseTarget,
+      carriedOverQty: 0,
+      effectiveTargetQty: baseTarget,
+      completedGoodQty: Number(op.goodOutputQty || 0),
+      scrapQty: Number(op.scrapQty || 0),
+      wipBufferBeforeOp: Number(op.waitingInputQty || 0),
+      wipBufferAfterOp: Number(op.readyForTransferQty || 0),
+      isFinalOp: isFinal,
+      status: mappedStatus,
+    };
+  });
+
+  return {
+    id: `REAL-MO-${mo.id}`,
+    moId: mo.id,
+    sourceType: 'REAL_MO',
+    orderCode: mo.moNumber,
+    partId: mo.partId,
+    partCode: mo.partCode,
+    partName: mo.partName,
+    carModel: matchedPart?.carModel || 'عمومی',
+    partType: matchedPart?.category === 'FINISHED_GOOD' ? 'FINISHED_PRODUCT' : 'SUB_ASSEMBLY',
+    parentProductCode: mo.parentMoNumber,
+    rawMaterialCode: '—',
+    rawMaterialName: 'بر اساس BOM و حواله انبار',
+    unitWeightKg,
+    weeklyTargetQty: Number(mo.targetQuantity || 0),
+    rawMaterialIssuedKg: unitWeightKg > 0 ? Math.round(Number(mo.targetQuantity || 0) * unitWeightKg) : 0,
+    warehouseReceivedQty: Number(mo.completedQuantity || 0),
+    status: mo.status === 'CANCELLED' ? 'CANCELLED' : 'ACTIVE',
+    ops,
+  };
+}
 
 export const WORK_DAYS = getDynamicWorkDays();
 
@@ -440,179 +543,101 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     if (onModuleTabChange) onModuleTabChange(tab);
   };
 
-  // Master Schedule State (Anti-Theft ECU Bracket family & any dynamically added parts/routings)
-  const [scheduleItems, setScheduleItems] = useState<MultiPartScheduleItem[]>(() => {
+  // Real Manufacturing Orders loaded from /api/wip/manufacturing-orders (Single Source of Truth)
+  const [realMoOrders, setRealMoOrders] = useState<ManufacturingOrder[]>([]);
+  const [moScheduleOverrides, setMoScheduleOverrides] = useState<Record<string, MoOpScheduleOverride>>(() => {
     try {
-      const saved = window.localStorage.getItem(STORAGE_KEY_MULTI_OP_APS);
+      const saved = window.localStorage.getItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (parsed && typeof parsed === 'object') return parsed;
       }
     } catch {
       // ignore
     }
-    return buildInitial20PartsSchedule();
+    return {};
   });
 
-  // Synchronize scheduleItems with live Master Data (parts & routings) whenever parts or routings are updated
+  const fetchRealManufacturingOrders = React.useCallback(async () => {
+    try {
+      const res = await fetch('/api/wip/manufacturing-orders');
+      const json = await res.json();
+      if (res.ok && json?.success && Array.isArray(json.data)) {
+        setRealMoOrders(json.data);
+      }
+    } catch {
+      // keep existing realMoOrders on transient error
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchRealManufacturingOrders();
+    const handleSync = () => {
+      fetchRealManufacturingOrders();
+    };
+    window.addEventListener('kpims-master-data-updated', handleSync);
+    window.addEventListener('kpims-wip-updated', handleSync);
+    return () => {
+      window.removeEventListener('kpims-master-data-updated', handleSync);
+      window.removeEventListener('kpims-wip-updated', handleSync);
+    };
+  }, [fetchRealManufacturingOrders]);
+
+  // User-created local draft schedules only — NEVER seed fake ECU demo schedules or auto-fabricate from routings
+  const [localDraftItems, setLocalDraftItems] = useState<MultiPartScheduleItem[]>(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY_MULTI_OP_APS);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          const cleaned = parsed
+            .filter((item: MultiPartScheduleItem) => !isLegacyPhantomScheduleItem(item))
+            .map((item: MultiPartScheduleItem) => ({
+              ...item,
+              sourceType: 'LOCAL_DRAFT' as const,
+            }));
+          if (cleaned.length !== parsed.length) {
+            window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify(cleaned));
+          }
+          return cleaned;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+
+  // Update metadata of existing local draft schedules if part info changes in Master Data (without inventing new items)
   useEffect(() => {
     if (!parts || parts.length === 0) return;
-    setScheduleItems(prev => {
-      const todayIdx = getTodayWorkDayIndex();
+    setLocalDraftItems(prev => {
+      if (prev.length === 0) return prev;
       let changed = false;
-
-      // 1. Update names, codes, weights, parent references, and routing OPs of existing scheduled items if edited in Master Data
       const partsById = new Map(parts.map(p => [p.id, p]));
       const partsByCode = new Map(parts.map(p => [String(p.code || '').trim().toUpperCase(), p]));
-      const ecuRootLive = partsById.get('PRT-FGD-ECU-BRK');
-      const ecuRawLive = partsById.get('PRT-RAW-ECU-COIL');
 
       const updated = prev.map(item => {
-        const matchedPart = partsById.get(item.partId) || partsByCode.get(String(item.partCode || '').trim().toUpperCase());
-        const matchedRouting = routings.find(
-          r => r.partId === item.partId || (matchedPart && r.partId === matchedPart.id)
-        );
-
-        const nextItem = { ...item };
-        if (matchedPart) {
-          if (
-            nextItem.partName !== matchedPart.name ||
-            nextItem.partCode !== matchedPart.code ||
-            (matchedPart.carModel && nextItem.carModel !== matchedPart.carModel) ||
-            (matchedPart.weightPerUnitKg && nextItem.unitWeightKg !== matchedPart.weightPerUnitKg)
-          ) {
-            nextItem.partId = matchedPart.id;
-            nextItem.partName = matchedPart.name;
-            nextItem.partCode = matchedPart.code;
-            if (matchedPart.carModel) nextItem.carModel = matchedPart.carModel;
-            if (matchedPart.weightPerUnitKg) nextItem.unitWeightKg = matchedPart.weightPerUnitKg;
-            changed = true;
-          }
-        }
-
-        if (nextItem.parentProductCode && ecuRootLive) {
-          const parentMatched = partsByCode.get(nextItem.parentProductCode.trim().toUpperCase()) || ecuRootLive;
-          if (parentMatched && nextItem.parentProductCode !== parentMatched.code) {
-            nextItem.parentProductCode = parentMatched.code;
-            changed = true;
-          }
-        }
-
-        if (nextItem.rawMaterialCode) {
-          const rawMatched =
-            partsByCode.get(nextItem.rawMaterialCode.trim().toUpperCase()) ||
-            (nextItem.partId === 'PRT-WIP-ECU-MAIN' || nextItem.partId === 'PRT-WIP-ECU-COMP' ? ecuRawLive : undefined);
-          if (rawMatched && (nextItem.rawMaterialCode !== rawMatched.code || nextItem.rawMaterialName !== rawMatched.name)) {
-            nextItem.rawMaterialCode = rawMatched.code;
-            nextItem.rawMaterialName = rawMatched.name;
-            changed = true;
-          }
-        }
-
-        if (matchedRouting && matchedRouting.operations && matchedRouting.operations.length > 0) {
-          // Sync operation titles, machines, dies, and newly added OPs from Master Data Routing
-          const syncedOps: ScheduledOpStep[] = matchedRouting.operations.map((step, sIdx) => {
-            const existingOp = nextItem.ops.find(o => o.opNo === step.stepNumber);
-            const machineObj = machines.find(m => m.id === step.machineId);
-            const isFinal = sIdx === matchedRouting.operations.length - 1;
-            const rateFromCycle = step.standardCycleTimeSec > 0 ? Math.round(3600 / step.standardCycleTimeSec) : 300;
-            if (existingOp) {
-              return {
-                ...existingOp,
-                opTitle: step.stepName || existingOp.opTitle,
-                machineCode: machineObj?.code || existingOp.machineCode,
-                machineName: step.machineName || machineObj?.name || existingOp.machineName,
-                dieCode: step.dieMoldId || existingOp.dieCode,
-                standardRatePerHour: rateFromCycle || existingOp.standardRatePerHour,
-                isFinalOp: isFinal,
-              };
-            }
-            changed = true;
-            return {
-              opId: `OP-SYNC-${matchedRouting.id}-${step.stepNumber}`,
-              opNo: step.stepNumber,
-              opCode: step.stepCode || `OP${step.stepNumber}`,
-              opTitle: step.stepName,
-              stationHall: machineObj?.location || 'سالن پرس',
-              machineCode: machineObj?.code || step.machineId || 'PRS-250-01',
-              machineName: step.machineName || machineObj?.name || 'ایستگاه کاری',
-              dieCode: step.dieMoldId || 'DIE-STD',
-              standardRatePerHour: rateFromCycle,
-              scheduledDayIndex: todayIdx,
-              shiftName: 'شیفت صبح',
-              basePlannedQty: nextItem.weeklyTargetQty,
-              carriedOverQty: 0,
-              effectiveTargetQty: nextItem.weeklyTargetQty,
-              completedGoodQty: 0,
-              scrapQty: 0,
-              wipBufferBeforeOp: 0,
-              wipBufferAfterOp: 0,
-              isFinalOp: isFinal,
-              status: 'PLANNED',
-            };
-          });
-
-          if (syncedOps.length !== nextItem.ops.length) {
-            changed = true;
-          }
-          nextItem.ops = syncedOps;
-        }
-
-        return nextItem;
-      });
-
-      // 2. If user created a new WIP or FINISHED_GOOD part with a routing in Master Data, add it to schedule automatically
-      routings.forEach(rtg => {
-        const part = parts.find(p => p.id === rtg.partId);
-        if (!part) return;
-        const alreadyExists = updated.some(i => i.partId === part.id || i.partCode === part.code);
-        if (!alreadyExists && rtg.operations && rtg.operations.length > 0) {
+        const matchedPart =
+          partsById.get(item.partId) || partsByCode.get(String(item.partCode || '').trim().toUpperCase());
+        if (!matchedPart) return item;
+        if (
+          item.partName !== matchedPart.name ||
+          item.partCode !== matchedPart.code ||
+          (matchedPart.carModel && item.carModel !== matchedPart.carModel) ||
+          (matchedPart.weightPerUnitKg && item.unitWeightKg !== matchedPart.weightPerUnitKg)
+        ) {
           changed = true;
-          const targetQty = 1000;
-          const newOps: ScheduledOpStep[] = rtg.operations.map((step, sIdx) => {
-            const machineObj = machines.find(m => m.id === step.machineId);
-            const rateFromCycle = step.standardCycleTimeSec > 0 ? Math.round(3600 / step.standardCycleTimeSec) : 300;
-            return {
-              opId: `OP-NEW-${rtg.id}-${step.stepNumber}`,
-              opNo: step.stepNumber,
-              opCode: step.stepCode || `OP${step.stepNumber}`,
-              opTitle: step.stepName,
-              stationHall: machineObj?.location || 'سالن پرس',
-              machineCode: machineObj?.code || step.machineId || 'PRS-250-01',
-              machineName: step.machineName || machineObj?.name || 'ایستگاه کاری',
-              dieCode: step.dieMoldId || 'DIE-STD',
-              standardRatePerHour: rateFromCycle,
-              scheduledDayIndex: todayIdx,
-              shiftName: 'شیفت صبح',
-              basePlannedQty: targetQty,
-              carriedOverQty: 0,
-              effectiveTargetQty: targetQty,
-              completedGoodQty: 0,
-              scrapQty: 0,
-              wipBufferBeforeOp: sIdx === 0 ? targetQty : 0,
-              wipBufferAfterOp: 0,
-              isFinalOp: sIdx === rtg.operations.length - 1,
-              status: 'PLANNED',
-            };
-          });
-
-          updated.push({
-            id: `MPS-ITEM-${updated.length + 1}`,
-            orderCode: `MO-${part.code}`,
-            partId: part.id,
-            partCode: part.code,
-            partName: part.name,
-            carModel: part.carModel || 'پژو ۲۰۶ / ۲۰۷',
-            partType: part.category === 'FINISHED_GOOD' ? 'FINISHED_PRODUCT' : 'SUB_ASSEMBLY',
-            rawMaterialCode: 'RM-COIL-DC01A-2.0-1140',
-            rawMaterialName: 'رول ورق DC01A',
-            unitWeightKg: part.weightPerUnitKg || 1.0,
-            weeklyTargetQty: targetQty,
-            rawMaterialIssuedKg: Math.round(targetQty * (part.weightPerUnitKg || 1.0)),
-            warehouseReceivedQty: 0,
-            ops: newOps,
-          });
+          return {
+            ...item,
+            partId: matchedPart.id,
+            partName: matchedPart.name,
+            partCode: matchedPart.code,
+            carModel: matchedPart.carModel || item.carModel,
+            unitWeightKg: matchedPart.weightPerUnitKg || item.unitWeightKg,
+          };
         }
+        return item;
       });
 
       if (changed) {
@@ -622,10 +647,22 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           // ignore
         }
       }
-
       return changed ? updated : prev;
     });
-  }, [parts, routings, machines]);
+  }, [parts]);
+
+  // Unified Schedule Items: Real PostgreSQL/WIP Manufacturing Orders FIRST, followed by any user-created local drafts
+  const scheduleItems = useMemo<MultiPartScheduleItem[]>(() => {
+    const todayIdx = getTodayWorkDayIndex();
+    const mappedRealMos = realMoOrders.map(mo =>
+      mapRealMoToScheduleItem(mo, parts, machines, moScheduleOverrides, todayIdx)
+    );
+    const realMoCodes = new Set(mappedRealMos.map(m => String(m.orderCode || '').trim().toUpperCase()));
+    const dedupedDrafts = localDraftItems.filter(
+      d => !realMoCodes.has(String(d.orderCode || '').trim().toUpperCase())
+    );
+    return [...mappedRealMos, ...dedupedDrafts];
+  }, [realMoOrders, parts, machines, moScheduleOverrides, localDraftItems]);
 
   // Filters & Search for Scalability (when data is large)
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -1056,6 +1093,40 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [editPartTargetQty, setEditPartTargetQty] = useState<number>(1000);
   const [editPartOrderCode, setEditPartOrderCode] = useState<string>('');
 
+  // Permanent Delete Handler for Local Draft Schedule Items (حذف کامل پیش‌نویس زمان‌بندی محلی)
+  const handleDeleteScheduleItem = (item: MultiPartScheduleItem) => {
+    if (item.sourceType === 'REAL_MO') {
+      handleSelectModuleTab('MANUFACTURING_ORDERS_LIST');
+      setToastNotice({
+        type: 'info',
+        title: `دستور ساخت واقعی ${item.orderCode} از بخش «مدیریت دستورات ساخت (MO)» حذف یا ابطال می‌شود`,
+        detail: 'برای حفظ یکپارچگی انبار و WIP، حذف دستورات ساخت رسمی با بازگشت خودکار مواد از تب «مدیریت دستورات ساخت (MO)» انجام می‌گیرد.',
+      });
+      return;
+    }
+
+    requestConfirm({
+      title: 'حذف دائمی پیش‌نویس زمان‌بندی',
+      message: `آیا از حذف کامل ردیف زمان‌بندی محلی «${item.partName}» (${item.orderCode}) از این ماتریس اطمینان دارید؟ این ردیف دستور ساخت واقعی (MO) نیست و به‌طور کامل پاک خواهد شد.`,
+      confirmLabel: 'حذف کامل از ماتریس',
+      variant: 'danger',
+      onConfirm: async () => {
+        const nextDrafts = localDraftItems.filter(d => d.id !== item.id);
+        setLocalDraftItems(nextDrafts);
+        try {
+          window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify(nextDrafts));
+        } catch {
+          // ignore
+        }
+        setToastNotice({
+          type: 'success',
+          title: `پیش‌نویس زمان‌بندی «${item.partName}» (${item.orderCode}) با موفقیت حذف شد`,
+          detail: 'این ردیف به‌طور کامل از ماتریس و حافظه محلی پاک گردید.',
+        });
+      },
+    });
+  };
+
   // Reverse / Cancel Scheduled MO Handler (ابطال دستور کار با حفظ کامل سابقه و ممیزی)
   const handleReverseScheduleItem = (itemId: string, partName: string) => {
     const targetItem = scheduleItems.find(item => item.id === itemId);
@@ -1145,9 +1216,44 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   } | null>(null);
 
   const saveSchedule = (next: MultiPartScheduleItem[]) => {
-    setScheduleItems(next);
+    const nextOverrides: Record<string, MoOpScheduleOverride> = { ...moScheduleOverrides };
+    let overridesChanged = false;
+
+    const nextDrafts: MultiPartScheduleItem[] = [];
+    for (const item of next) {
+      if (item.sourceType === 'REAL_MO' && item.moId) {
+        for (const op of item.ops) {
+          const key = `${item.moId}::${op.opNo}`;
+          const prev = nextOverrides[key];
+          if (
+            !prev ||
+            prev.scheduledDayIndex !== op.scheduledDayIndex ||
+            prev.shiftName !== op.shiftName
+          ) {
+            nextOverrides[key] = {
+              scheduledDayIndex: op.scheduledDayIndex,
+              shiftName: op.shiftName,
+            };
+            overridesChanged = true;
+          }
+        }
+      } else {
+        nextDrafts.push({ ...item, sourceType: 'LOCAL_DRAFT' });
+      }
+    }
+
+    if (overridesChanged) {
+      setMoScheduleOverrides(nextOverrides);
+      try {
+        window.localStorage.setItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES, JSON.stringify(nextOverrides));
+      } catch {
+        // ignore
+      }
+    }
+
+    setLocalDraftItems(nextDrafts);
     try {
-      window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify(next));
+      window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify(nextDrafts));
     } catch {
       // ignore
     }
@@ -1980,25 +2086,31 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               type="button"
               onClick={() => {
                 requestConfirm({
-                  title: 'تایید بازنشانی ماتریس زمان‌بندی',
-                  message: 'آیا مطمئن هستید که می‌خواهید برنامه زمان‌بندی فعلی را به چیدمان استاندارد کارخانه بازنشانی کنید؟ تغییرات دستی ذخیره‌نشده بازنویسی خواهند شد.',
-                  confirmLabel: 'تایید بازنشانی',
+                  title: 'پاکسازی پیش‌نویس‌های محلی و همگام‌سازی با MO',
+                  message: 'آیا مطمئن هستید؟ تمامی پیش‌نویس‌های محلی بدون دستور ساخت (MO) از ماتریس پاک می‌شوند و برنامه صرفاً با دستورات ساخت واقعی (MO) همگام‌سازی می‌گردد.',
+                  confirmLabel: 'پاکسازی و همگام‌سازی با MO',
                   variant: 'warning',
                   onConfirm: async () => {
-                    const fresh = buildInitial20PartsSchedule();
-                    saveSchedule(fresh);
+                    setLocalDraftItems([]);
+                    try {
+                      window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify([]));
+                    } catch {
+                      // ignore
+                    }
+                    await fetchRealManufacturingOrders();
                     setToastNotice({
-                      type: 'info',
-                      title: 'برنامه تولید بازنشانی شد',
-                      detail: 'فهرست استاندارد قطعات بارگذاری گردید.',
+                      type: 'success',
+                      title: 'ماتریس با دستورات ساخت واقعی (MO) همگام‌سازی شد',
+                      detail: 'تمامی پیش‌نویس‌های محلی پاکسازی شدند و صرفاً دستورات ساخت واقعی نمایش داده می‌شوند.',
                     });
                   },
                 });
               }}
               className="sap-btn-standard flex items-center gap-1.5 px-2.5 py-1.5 text-xs cursor-pointer whitespace-nowrap"
+              title="حذف پیش‌نویس‌های محلی و بارگذاری مجدد دستورات ساخت واقعی از سرور"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>بازنشانی</span>
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>همگام‌سازی با MO</span>
             </button>
             <button
               type="button"
@@ -2131,15 +2243,28 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-8 text-center">
               <EmptyState
                 variant={searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL' ? 'FILTER_NO_MATCH' : 'NO_DATA'}
-                title={searchQuery ? `قطعه‌ای با عبارت «${searchQuery}» یافت نشد` : 'هیچ برنامه‌ای در ماتریس زمان‌بندی وجود ندارد'}
-                actionLabel={searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL' ? 'پاک‌کردن فیلترها' : 'افزودن قطعه جدید به ماتریس'}
+                title={
+                  searchQuery
+                    ? `قطعه‌ای با عبارت «${searchQuery}» یافت نشد`
+                    : 'هیچ دستور ساخت فعال (MO) یا برنامه‌ای در ماتریس زمان‌بندی ثبت نشده است'
+                }
+                description={
+                  searchQuery
+                    ? undefined
+                    : 'این بخش به‌صورت مستقیم از «مدیریت دستورات ساخت (MO)» تغذیه می‌شود. برای شروع تولید واقعی، ابتدا یک دستور ساخت رسمی صادر کنید.'
+                }
+                actionLabel={
+                  searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL'
+                    ? 'پاک‌کردن فیلترها'
+                    : 'رفتن به مدیریت دستورات ساخت (MO)'
+                }
                 onAction={() => {
                   if (searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL') {
                     setSearchQuery('');
                     setSelectedCarFilter('ALL');
                     setSelectedHallFilter('ALL');
                   } else {
-                    setIsAddPartModalOpen(true);
+                    handleSelectModuleTab('MANUFACTURING_ORDERS_LIST');
                   }
                 }}
                 compact
@@ -2218,6 +2343,15 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                           <Clock className="w-3.5 h-3.5" />
                           <span>{item.orderCode}</span>
                         </button>
+                        {item.sourceType === 'REAL_MO' ? (
+                          <span className="px-1.5 py-0.5 rounded bg-[#ebf7ef] text-[#107e3e] border border-[#a9dfbf] text-[10px] font-semibold whitespace-nowrap">
+                            MO واقعی
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-[#fff4e5] text-[#b45309] border border-[#f5cba7] text-[10px] font-semibold whitespace-nowrap">
+                            پیش‌نویس محلی (بدون MO)
+                          </span>
+                        )}
                         <span className="font-semibold text-[#333333] text-sm">{item.partName}</span>
                         <button
                           type="button"
@@ -2310,27 +2444,48 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                           >
                             تایم‌لاین
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEditScheduleItem(item)}
-                            className="p-1.5 bg-[#ffffff] hover:bg-[#e5f3fa] text-[#007cc0] border border-[#bfbfbf] rounded transition cursor-pointer"
-                            title="ویرایش دستور کار"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          {item.status === 'CANCELLED' ? (
-                            <span className="px-2 py-0.5 rounded bg-[#ffecec] text-[#bb0000] border border-[#f5b7b1] text-[11px] font-semibold">
-                              ابطال شده ({item.cancelReason || 'Reversed'})
-                            </span>
-                          ) : (
+                          {item.sourceType === 'REAL_MO' ? (
                             <button
                               type="button"
-                              onClick={() => handleReverseScheduleItem(item.id, item.partName)}
-                              className="p-1.5 bg-[#ffffff] hover:bg-[#ffecec] text-[#666666] hover:text-[#bb0000] border border-[#bfbfbf] rounded transition cursor-pointer"
-                              title="ابطال دستور ساخت (Reversal)"
+                              onClick={() => handleSelectModuleTab('MANUFACTURING_ORDERS_LIST')}
+                              className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
+                              title="مدیریت، ویرایش یا حذف این دستور ساخت در تب مدیریت دستورات ساخت (MO)"
                             >
-                              <RotateCcw className="w-3.5 h-3.5" />
+                              مدیریت در MO
                             </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditScheduleItem(item)}
+                                className="p-1.5 bg-[#ffffff] hover:bg-[#e5f3fa] text-[#007cc0] border border-[#bfbfbf] rounded transition cursor-pointer"
+                                title="ویرایش پیش‌نویس زمان‌بندی"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              {item.status === 'CANCELLED' ? (
+                                <span className="px-2 py-0.5 rounded bg-[#ffecec] text-[#bb0000] border border-[#f5b7b1] text-[11px] font-semibold">
+                                  ابطال شده ({item.cancelReason || 'Reversed'})
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleReverseScheduleItem(item.id, item.partName)}
+                                  className="p-1.5 bg-[#ffffff] hover:bg-[#fff4e5] text-[#666666] hover:text-[#b45309] border border-[#bfbfbf] rounded transition cursor-pointer"
+                                  title="ابطال موقت (Reversal)"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteScheduleItem(item)}
+                                className="p-1.5 bg-[#ffffff] hover:bg-[#ffecec] text-[#666666] hover:text-[#bb0000] border border-[#bfbfbf] rounded transition cursor-pointer"
+                                title="حذف کامل پیش‌نویس زمان‌بندی از ماتریس"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
                           )}
                         </div>
                       </div>

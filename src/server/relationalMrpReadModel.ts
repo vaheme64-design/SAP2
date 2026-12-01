@@ -424,9 +424,69 @@ function mapDbPrLineToSnapshot(
   };
 }
 
+interface OptionalMrpTablesAvailability {
+  hasPurchaseRequisitionLines: boolean;
+  hasPartRoutes: boolean;
+  hasBoms: boolean;
+}
+
+const DEFAULT_OPTIONAL_MRP_TABLES: OptionalMrpTablesAvailability = {
+  hasPurchaseRequisitionLines: true,
+  hasPartRoutes: true,
+  hasBoms: true,
+};
+
+/**
+ * Checks whether optional/newly-migrated MRP tables exist in PostgreSQL BEFORE
+ * entering a `RepeatableRead` interactive transaction.
+ *
+ * Why this is critical: in PostgreSQL, querying any missing relation (`42P01` /
+ * Prisma `P2021`) inside an interactive transaction immediately aborts the
+ * entire transaction (`25P02`), causing concurrent `Promise.all` queries such as
+ * `inventoryDocument.findMany` to fail with a misleading table-not-found error.
+ */
+async function detectOptionalMrpTables(prisma: any): Promise<OptionalMrpTablesAvailability> {
+  if (typeof prisma?.$queryRawUnsafe !== 'function') {
+    return DEFAULT_OPTIONAL_MRP_TABLES;
+  }
+  try {
+    const rows: any = await prisma.$queryRawUnsafe(
+      `SELECT
+        to_regclass('public.purchase_requisition_lines')::text AS pr_lines,
+        to_regclass('public.purchase_requisition_receipt_links')::text AS pr_links,
+        to_regclass('public.part_routes')::text AS part_routes,
+        to_regclass('public.boms')::text AS boms`
+    );
+    const row = Array.isArray(rows) ? rows[0] : rows;
+    if (!row || typeof row !== 'object') {
+      return DEFAULT_OPTIONAL_MRP_TABLES;
+    }
+    const availability: OptionalMrpTablesAvailability = {
+      hasPurchaseRequisitionLines: Boolean(row.pr_lines && row.pr_links),
+      hasPartRoutes: Boolean(row.part_routes),
+      hasBoms: Boolean(row.boms),
+    };
+    if (!availability.hasPurchaseRequisitionLines) {
+      console.warn(
+        '[KPIMS MRP] Table public.purchase_requisition_lines (or receipt links) is not present in the active PostgreSQL database; continuing MRP snapshot without PR lines until migration is applied.'
+      );
+    }
+    if (!availability.hasPartRoutes || !availability.hasBoms) {
+      console.warn(
+        `[KPIMS MRP] Engineering tables partially unavailable (part_routes=${availability.hasPartRoutes}, boms=${availability.hasBoms}); falling back to snapshot engineering context where needed.`
+      );
+    }
+    return availability;
+  } catch {
+    // Non-PostgreSQL or unit-test mock client without to_regclass support
+    return DEFAULT_OPTIONAL_MRP_TABLES;
+  }
+}
+
 async function loadSnapshotUsingClient(
   tx: any,
-  context: LoadMrpSnapshotContext
+  context: LoadMrpSnapshotContext,
+  tableCaps: OptionalMrpTablesAvailability = DEFAULT_OPTIONAL_MRP_TABLES
 ): Promise<MrpRuntimeStoresSnapshot> {
   const [
     balanceResult,
@@ -515,64 +575,66 @@ async function loadSnapshotUsingClient(
         manufacturingOrder: { select: { id: true, moNumber: true } },
       },
     }),
-    safeFindMany(tx.purchaseRequisitionLine, {
-      include: {
-        requisition: {
-          select: {
-            id: true,
-            prNumber: true,
-            status: true,
-            createdAt: true,
-          },
-        },
-        part: {
+    tableCaps.hasPurchaseRequisitionLines
+      ? safeFindMany(tx.purchaseRequisitionLine, {
           include: {
-            unit: true,
-            material: true,
-          },
-        },
-        unit: {
-          select: {
-            id: true,
-            code: true,
-            name: true,
-          },
-        },
-        materialContract: {
-          select: {
-            id: true,
-            contractNumber: true,
-            status: true,
-            materialId: true,
-          },
-        },
-        receiptLinks: {
-          include: {
-            inventoryDocument: {
+            requisition: {
               select: {
                 id: true,
-                documentNumber: true,
-                documentStatus: true,
-                postingStatus: true,
-                isReversed: true,
+                prNumber: true,
+                status: true,
+                createdAt: true,
               },
             },
-            inventoryDocumentLine: {
+            part: {
+              include: {
+                unit: true,
+                material: true,
+              },
+            },
+            unit: {
               select: {
                 id: true,
-                partId: true,
-                physicalCoilId: true,
-                materialLotId: true,
-                quantity: true,
-                weightKg: true,
-                qualityStatus: true,
+                code: true,
+                name: true,
+              },
+            },
+            materialContract: {
+              select: {
+                id: true,
+                contractNumber: true,
+                status: true,
+                materialId: true,
+              },
+            },
+            receiptLinks: {
+              include: {
+                inventoryDocument: {
+                  select: {
+                    id: true,
+                    documentNumber: true,
+                    documentStatus: true,
+                    postingStatus: true,
+                    isReversed: true,
+                  },
+                },
+                inventoryDocumentLine: {
+                  select: {
+                    id: true,
+                    partId: true,
+                    physicalCoilId: true,
+                    materialLotId: true,
+                    quantity: true,
+                    weightKg: true,
+                    qualityStatus: true,
+                  },
+                },
               },
             },
           },
-        },
-      },
-      orderBy: [{ createdAt: 'asc' }, { lineNumber: 'asc' }],
-    }),
+          orderBy: [{ createdAt: 'asc' }, { lineNumber: 'asc' }],
+        })
+      : Promise.resolve([]),
   ]);
 
   const fallbackParts = context.fallbackParts || [];
@@ -734,49 +796,44 @@ async function loadSnapshotUsingClient(
     );
 
   let routings: Routing[] = context.fallbackRoutings || [];
-  if (typeof tx.partRoute?.findMany === 'function') {
-    try {
-      const dbRoutes = await tx.partRoute.findMany({
-        include: {
-          part: true,
-          operations: {
-            include: {
-              operation: true,
-              machine: true,
-              die: true,
-            },
-            orderBy: { stepNumber: 'asc' },
-          },
-        },
-      });
-      if (Array.isArray(dbRoutes) && dbRoutes.length > 0) {
-        routings = dbRoutes.map(mapDbPartRouteToRouting);
-      }
-    } catch {
-      // Fallback to context.fallbackRoutings if mock tx lacks partRoute relations
-    }
-  }
-
   let boms: AdvancedBomDefinition[] | undefined = context.fallbackBoms;
-  if (typeof tx.bom?.findMany === 'function') {
-    try {
-      const dbBoms = await tx.bom.findMany({
-        include: {
-          assemblyPart: true,
-          items: {
-            include: {
-              componentPart: true,
+
+  const [dbRoutes, dbBoms] = await Promise.all([
+    tableCaps.hasPartRoutes && typeof tx.partRoute?.findMany === 'function'
+      ? tx.partRoute.findMany({
+          include: {
+            part: true,
+            operations: {
+              include: {
+                operation: true,
+                machine: true,
+                die: true,
+              },
+              orderBy: { stepNumber: 'asc' },
             },
-            orderBy: [{ level: 'asc' }, { createdAt: 'asc' }],
           },
-        },
-      });
-      if (Array.isArray(dbBoms) && dbBoms.length > 0) {
-        boms = dbBoms.map(mapDbBomToAdvancedBom);
-      }
-    } catch {
-      // Fallback to context.fallbackBoms if mock tx lacks bom relations
-    }
+        })
+      : Promise.resolve(null),
+    tableCaps.hasBoms && typeof tx.bom?.findMany === 'function'
+      ? tx.bom.findMany({
+          include: {
+            assemblyPart: true,
+            items: {
+              include: {
+                componentPart: true,
+              },
+              orderBy: [{ level: 'asc' }, { createdAt: 'asc' }],
+            },
+          },
+        })
+      : Promise.resolve(null),
+  ]);
+
+  if (Array.isArray(dbRoutes) && dbRoutes.length > 0) {
+    routings = dbRoutes.map(mapDbPartRouteToRouting);
+  }
+  if (Array.isArray(dbBoms) && dbBoms.length > 0) {
+    boms = dbBoms.map(mapDbBomToAdvancedBom);
   }
 
   return {
@@ -813,13 +870,16 @@ export async function loadMrpRuntimeSnapshotFromDb(
   prisma: any,
   context: LoadMrpSnapshotContext
 ): Promise<MrpRuntimeStoresSnapshot> {
+  const tableCaps = await detectOptionalMrpTables(prisma);
   if (typeof prisma?.$transaction === 'function') {
     return prisma.$transaction(
-      async (tx: any) => loadSnapshotUsingClient(tx, context),
+      async (tx: any) => loadSnapshotUsingClient(tx, context, tableCaps),
       {
         isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+        maxWait: 15000,
+        timeout: 45000,
       }
     );
   }
-  return loadSnapshotUsingClient(prisma, context);
+  return loadSnapshotUsingClient(prisma, context, tableCaps);
 }

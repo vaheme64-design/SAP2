@@ -29,7 +29,6 @@ import { formatToJalali } from '../../utils/jalali';
 import { useErpRouter } from '../../context/RouterContext';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import {
-  buildInitial20PartsSchedule,
   MultiPartScheduleItem,
   ScheduledOpStep,
 } from '../production/ErpProductionWorkbenchView';
@@ -82,19 +81,16 @@ export const MachineRecommendationView: React.FC<MachineRecommendationViewProps>
       const saved = window.localStorage.getItem(SCHEDULE_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
+        if (Array.isArray(parsed)) {
           setShopFloorSchedule(parsed);
           return parsed;
         }
       }
-      const initial = buildInitial20PartsSchedule();
-      window.localStorage.setItem(SCHEDULE_STORAGE_KEY, JSON.stringify(initial));
-      setShopFloorSchedule(initial);
-      return initial;
+      setShopFloorSchedule([]);
+      return [];
     } catch {
-      const fallback = buildInitial20PartsSchedule();
-      setShopFloorSchedule(fallback);
-      return fallback;
+      setShopFloorSchedule([]);
+      return [];
     }
   }, []);
 
