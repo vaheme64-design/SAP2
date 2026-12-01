@@ -570,6 +570,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       setStartTarget(null);
       setBanner({ type: 'success', message: json.message || 'عملیات آغاز شد.' });
       await fetchBoard();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       onGlobalRefresh?.();
     } catch (err) {
       setBanner({ type: 'error', message: err instanceof Error ? err.message : 'خطا در شروع عملیات' });
@@ -600,6 +601,8 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       setPauseTarget(null);
       setBanner({ type: 'success', message: json.message || 'عملیات متوقف شد.' });
       await fetchBoard();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+      onGlobalRefresh?.();
     } catch (err) {
       setBanner({ type: 'error', message: err instanceof Error ? err.message : 'خطا در توقف عملیات' });
     } finally {
@@ -631,6 +634,8 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       setResumeTarget(null);
       setBanner({ type: 'success', message: json.message || 'عملیات از سر گرفته شد.' });
       await fetchBoard();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+      onGlobalRefresh?.();
     } catch (err) {
       setBanner({ type: 'error', message: err instanceof Error ? err.message : 'خطا در ازسرگیری عملیات' });
     } finally {
@@ -659,6 +664,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       setCompleteTarget(null);
       setBanner({ type: 'success', message: json.message || 'عملیات تکمیل شد.' });
       await fetchBoard();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       onGlobalRefresh?.();
     } catch (err) {
       setBanner({ type: 'error', message: err instanceof Error ? err.message : 'خطا در تکمیل عملیات' });
@@ -708,6 +714,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       setReportTarget(null);
       setBanner({ type: 'success', message: json.message || 'گزارش تولید با موفقیت ثبت شد.' });
       await fetchBoard();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       onGlobalRefresh?.();
     } catch (err) {
       setBanner({ type: 'error', message: err instanceof Error ? err.message : 'خطا در ثبت گزارش تولید' });
@@ -743,6 +750,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       setDowntimeModalOpen(false);
       setBanner({ type: 'success', message: json.message || 'توقف ماشین ثبت شد.' });
       await fetchBoard();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       onGlobalRefresh?.();
     } catch (err) {
       setBanner({ type: 'error', message: err instanceof Error ? err.message : 'خطا در ثبت توقف ماشین' });
@@ -817,6 +825,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       setLoadMatTarget(null);
       setBanner({ type: 'success', message: json.message || 'مواد اولیه با موفقیت در صف ایستگاه بارگذاری شد.' });
       await fetchBoard();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       onGlobalRefresh?.();
     } catch (err) {
       setBanner({ type: 'error', message: err instanceof Error ? err.message : 'خطا در بارگذاری مواد' });

@@ -1299,5 +1299,314 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  // 13. Fault-isolated sync of Physical Coils, CoilIssueReturnRecords (کلاف تحویلی به دستور ساخت),
+  // and ProductionActivityLogs so cross-device Push/Pull ALWAYS preserves issued coil weights & shop-floor logs
+  // even if Step 12 transactional backfill was skipped or had no new documents.
+  try {
+    const rawCoils: any[] = Array.isArray(inventoryPayload.physicalCoils)
+      ? inventoryPayload.physicalCoils
+      : [];
+    const existingCoils = prisma.physicalCoil?.findMany
+      ? await prisma.physicalCoil.findMany({
+          select: { id: true, coilId: true, coilPackNumber: true },
+        })
+      : [];
+    const coilByDbId = new Map(existingCoils.map(c => [c.id, c]));
+    const coilByCodeUpper = new Map(existingCoils.map(c => [c.coilId.trim().toUpperCase(), c]));
+    const coilByPackUpper = new Map(
+      existingCoils
+        .filter(c => Boolean(c.coilPackNumber))
+        .map(c => [c.coilPackNumber.trim().toUpperCase(), c])
+    );
+
+    const existingWhs = prisma.warehouse?.findMany
+      ? await prisma.warehouse.findMany({ select: { id: true, code: true, type: true } })
+      : [];
+    const existingLocs = prisma.warehouseLocation?.findMany
+      ? await prisma.warehouseLocation.findMany({ select: { id: true, code: true, warehouseId: true } })
+      : [];
+    const whByCode = new Map(existingWhs.map(w => [w.code.trim().toUpperCase(), w]));
+    const whById = new Map(existingWhs.map(w => [w.id, w]));
+    const locByCode = new Map(existingLocs.map(l => [l.code.trim().toUpperCase(), l]));
+    const rawWh = existingWhs.find(w => w.type === 'RAW_MATERIALS') || existingWhs[0];
+
+    if (rawWh && rawCoils.length > 0 && prisma.physicalCoil?.create) {
+      for (const c of rawCoils) {
+        const coilCode = String(c.coilId || c.coilPackNumber || c.id || '').trim();
+        if (!coilCode) continue;
+        const part = resolveExistingDbPart(c.partId, c.partCode);
+        const gradeKey = String(c.materialGrade || '').trim().toUpperCase();
+        const mat = (gradeKey ? materialByGradeUpper.get(gradeKey) : undefined) || [...materialByGradeUpper.values()][0];
+        const loc = c.warehouseLocationCode
+          ? locByCode.get(String(c.warehouseLocationCode).trim().toUpperCase())
+          : undefined;
+        const wh =
+          (c.warehouseId ? whByCode.get(String(c.warehouseId).trim().toUpperCase()) || whById.get(String(c.warehouseId)) : undefined) ||
+          (loc ? whById.get(loc.warehouseId) : undefined) ||
+          rawWh;
+
+        const existingCoil =
+          (c.id ? coilByDbId.get(String(c.id)) : undefined) ||
+          coilByCodeUpper.get(coilCode.toUpperCase());
+
+        try {
+          if (!existingCoil) {
+            const createdCoil = await prisma.physicalCoil.create({
+              data: {
+                id: c.id ? String(c.id) : undefined,
+                coilId: coilCode,
+                coilPackNumber: String(c.coilPackNumber || coilCode),
+                partId: part?.id || null,
+                materialId: mat?.id || null,
+                heatNumber: c.heatNumber ? String(c.heatNumber) : null,
+                thicknessMm: toDec(c.thicknessMm ?? part?.thicknessMm ?? 1),
+                widthMm: toDec(c.widthMm ?? 1000),
+                originalWeightKg: toDec(c.originalWeightKg ?? c.remainingWeightKg ?? 0),
+                remainingWeightKg: toDec(c.remainingWeightKg ?? c.originalWeightKg ?? 0),
+                warehouseId: wh.id,
+                warehouseLocationId: loc?.id || null,
+                ownership: String(c.ownership || 'COMPANY_OWNED'),
+                qualityStatus: String(c.qualityStatus || 'AVAILABLE'),
+                physicalStatus: String(c.physicalStatus || 'AVAILABLE'),
+                supplierName: c.supplierName ? String(c.supplierName) : null,
+                receiptDate: parseDateSafe(c.receiptDate),
+              },
+              select: { id: true, coilId: true, coilPackNumber: true },
+            });
+            coilByDbId.set(createdCoil.id, createdCoil);
+            coilByCodeUpper.set(createdCoil.coilId.trim().toUpperCase(), createdCoil);
+            if (createdCoil.coilPackNumber) {
+              coilByPackUpper.set(createdCoil.coilPackNumber.trim().toUpperCase(), createdCoil);
+            }
+          } else {
+            await prisma.physicalCoil.update({
+              where: { id: existingCoil.id },
+              data: {
+                partId: part?.id ?? undefined,
+                remainingWeightKg: toDec(c.remainingWeightKg ?? c.originalWeightKg ?? 0),
+                physicalStatus: c.physicalStatus ? String(c.physicalStatus) : undefined,
+                qualityStatus: c.qualityStatus ? String(c.qualityStatus) : undefined,
+              },
+            });
+          }
+        } catch (err) {
+          summary.warnings.push(`PhysicalCoil ${coilCode}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    // Collect CoilIssueReturnRecords from both inventoryPayload.coilIssueRecords and rawMos[*].coilIssueRecords
+    const combinedCirRecords: any[] = [];
+    const seenCirKeys = new Set<string>();
+    const pushCirCandidate = (rec: any, fallbackMo?: any) => {
+      if (!rec || typeof rec !== 'object') return;
+      const docNum = String(rec.documentNumber || rec.recordNumber || rec.id || '').trim();
+      const key = `${rec.id || ''}::${docNum}`;
+      if (seenCirKeys.has(key)) return;
+      seenCirKeys.add(key);
+      combinedCirRecords.push({
+        ...rec,
+        documentNumber: docNum,
+        moNumber: rec.moNumber || fallbackMo?.moNumber || rec.manufacturingOrderId,
+        rawManufacturingOrderId: rec.rawManufacturingOrderId || fallbackMo?.id || rec.manufacturingOrderId,
+      });
+    };
+
+    if (Array.isArray(inventoryPayload.coilIssueRecords)) {
+      for (const r of inventoryPayload.coilIssueRecords) pushCirCandidate(r);
+    }
+    for (const mo of rawMos) {
+      if (Array.isArray(mo?.coilIssueRecords)) {
+        for (const r of mo.coilIssueRecords) pushCirCandidate(r, mo);
+      }
+    }
+
+    if (combinedCirRecords.length > 0 && prisma.coilIssueReturnRecord?.findMany) {
+      const [existingCirs, existingProdOpsAll, existingDocsAll] = await Promise.all([
+        prisma.coilIssueReturnRecord.findMany({
+          select: { id: true, documentNumber: true, coilId: true, manufacturingOrderId: true },
+        }),
+        prisma.productionOperation?.findMany
+          ? prisma.productionOperation.findMany({
+              select: { id: true, manufacturingOrderId: true, stepNumber: true },
+            })
+          : Promise.resolve([]),
+        prisma.inventoryDocument?.findMany
+          ? prisma.inventoryDocument.findMany({
+              select: { id: true, documentNumber: true },
+            })
+          : Promise.resolve([]),
+      ]);
+      const cirById = new Map(existingCirs.map(r => [r.id, r]));
+      const cirByDocNum = new Map(existingCirs.map(r => [r.documentNumber.trim().toUpperCase(), r]));
+      const prodOpById = new Map(existingProdOpsAll.map(o => [o.id, o]));
+      const prodOpByMoStep = new Map(
+        existingProdOpsAll.map(o => [`${o.manufacturingOrderId}::${o.stepNumber}`, o])
+      );
+      const docById = new Map(existingDocsAll.map(d => [d.id, d]));
+
+      for (const rec of combinedCirRecords) {
+        const docNum = String(rec.documentNumber || rec.recordNumber || rec.id || '').trim();
+        if (!docNum) continue;
+
+        const resolvedCoil =
+          (rec.coilId ? coilByDbId.get(String(rec.coilId)) || coilByCodeUpper.get(String(rec.coilId).trim().toUpperCase()) : undefined) ||
+          (rec.coilCode ? coilByCodeUpper.get(String(rec.coilCode).trim().toUpperCase()) : undefined) ||
+          (rec.coilPackNumber ? coilByPackUpper.get(String(rec.coilPackNumber).trim().toUpperCase()) : undefined);
+        if (!resolvedCoil) continue;
+
+        const moCandidates = [
+          rec.moNumber,
+          rec.manufacturingOrderId,
+          rec.rawManufacturingOrderId,
+        ]
+          .map(v => String(v || '').trim())
+          .filter(Boolean);
+        let resolvedMo: { id: string; moNumber: string; partId: string } | undefined;
+        for (const cand of moCandidates) {
+          resolvedMo = syncedMoByNumber.get(cand.toUpperCase()) || syncedMoBySnapshotId.get(cand);
+          if (resolvedMo) break;
+        }
+
+        const resolvedPart =
+          resolveExistingDbPart(rec.partId, rec.partCode) ||
+          (resolvedMo ? dbPartById.get(resolvedMo.partId) : undefined);
+
+        let resolvedOpId: string | null = null;
+        if (rec.productionOperationId) {
+          const mappedOpId = syncedOpBySnapshotId.get(String(rec.productionOperationId)) || String(rec.productionOperationId);
+          if (prodOpById.has(mappedOpId)) resolvedOpId = mappedOpId;
+        }
+        if (!resolvedOpId && resolvedMo) {
+          const stepNum = Number.isFinite(Number(rec.operationStep)) ? Math.round(Number(rec.operationStep)) : 10;
+          resolvedOpId = prodOpByMoStep.get(`${resolvedMo.id}::${stepNum}`)?.id || null;
+        }
+
+        const resolvedContract =
+          (rec.contractId ? contractById.get(String(rec.contractId)) : undefined) ||
+          (rec.contractNumber ? contractByNumber.get(String(rec.contractNumber).trim()) : undefined);
+
+        const resolvedInvDocId =
+          rec.inventoryDocumentId && docById.has(String(rec.inventoryDocumentId))
+            ? String(rec.inventoryDocumentId)
+            : null;
+
+        const cirPayload = {
+          coilId: resolvedCoil.id,
+          inventoryDocumentId: resolvedInvDocId,
+          contractId: resolvedContract?.id || null,
+          partId: resolvedPart?.id || null,
+          productionOperationId: resolvedOpId,
+          manufacturingOrderId: resolvedMo?.id || null,
+          documentNumber: docNum,
+          issuedWeightKg: toDec(rec.issuedWeightKg ?? 0),
+          consumedWeightKg: toDec(rec.consumedWeightKg ?? 0),
+          returnedWeightKg: toDec(rec.returnedWeightKg ?? 0),
+          outstandingWeightKg: toDec(rec.outstandingWeightKg ?? 0),
+          varianceWeightKg: toDec(rec.varianceWeightKg ?? rec.scrappedKg ?? 0),
+          status: String(rec.status || 'ISSUED'),
+          issuedAt: parseDateSafe(rec.issuedAt),
+          returnedAt: rec.returnedAt ? parseDateSafe(rec.returnedAt) : null,
+          notes: rec.notes ? String(rec.notes) : null,
+        };
+
+        try {
+          const existingCir =
+            (rec.id ? cirById.get(String(rec.id)) : undefined) ||
+            cirByDocNum.get(docNum.toUpperCase());
+          if (!existingCir) {
+            const createdCir = await prisma.coilIssueReturnRecord.create({
+              data: {
+                id: rec.id ? String(rec.id) : undefined,
+                ...cirPayload,
+              },
+              select: { id: true, documentNumber: true, coilId: true, manufacturingOrderId: true },
+            });
+            cirById.set(createdCir.id, createdCir);
+            cirByDocNum.set(createdCir.documentNumber.trim().toUpperCase(), createdCir);
+          } else {
+            await prisma.coilIssueReturnRecord.update({
+              where: { id: existingCir.id },
+              data: cirPayload,
+            });
+          }
+        } catch (err) {
+          summary.warnings.push(`CoilIssueReturnRecord ${docNum}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    // Sync ProductionActivityLogs from wipPayload.productionLogs
+    const rawLogs: any[] = Array.isArray(wipPayload?.productionLogs)
+      ? wipPayload.productionLogs
+      : [];
+    if (rawLogs.length > 0 && prisma.productionActivityLog?.findMany) {
+      const [existingLogs, existingProdOpsAll] = await Promise.all([
+        prisma.productionActivityLog.findMany({ select: { id: true } }),
+        prisma.productionOperation?.findMany
+          ? prisma.productionOperation.findMany({
+              select: { id: true, manufacturingOrderId: true, stepNumber: true },
+            })
+          : Promise.resolve([]),
+      ]);
+      const existingLogIds = new Set(existingLogs.map(l => l.id));
+      const prodOpById = new Map(existingProdOpsAll.map(o => [o.id, o]));
+      const prodOpByMoStep = new Map(
+        existingProdOpsAll.map(o => [`${o.manufacturingOrderId}::${o.stepNumber}`, o])
+      );
+
+      for (const log of rawLogs) {
+        if (!log?.id || existingLogIds.has(String(log.id))) continue;
+        const dbMo =
+          (log.moNumber ? syncedMoByNumber.get(String(log.moNumber).trim().toUpperCase()) : undefined) ||
+          (log.moId ? syncedMoBySnapshotId.get(String(log.moId)) : undefined);
+        if (!dbMo) continue;
+
+        const stepNumber = Number.isFinite(Number(log.stepNumber)) ? Math.round(Number(log.stepNumber)) : 10;
+        let resolvedOpId: string | null = null;
+        if (log.operationId) {
+          const mapped = syncedOpBySnapshotId.get(String(log.operationId)) || String(log.operationId);
+          if (prodOpById.has(mapped)) resolvedOpId = mapped;
+        }
+        if (!resolvedOpId) {
+          resolvedOpId = prodOpByMoStep.get(`${dbMo.id}::${stepNumber}`)?.id || null;
+        }
+        const resolvedPart = resolveExistingDbPart(log.partId, log.partCode);
+
+        try {
+          await prisma.productionActivityLog.create({
+            data: {
+              id: String(log.id),
+              manufacturingOrderId: dbMo.id,
+              moNumber: dbMo.moNumber,
+              partId: resolvedPart?.id || dbMo.partId,
+              productionOperationId: resolvedOpId,
+              stepNumber,
+              stepName: String(log.stepName || `OP-${stepNumber}`),
+              activityType: String(log.activityType || 'PRODUCTION_RUN'),
+              quantity: toDec(log.quantity ?? 0),
+              goodQty: log.goodQty != null ? toDec(log.goodQty) : null,
+              scrapQty: log.scrapQty != null ? toDec(log.scrapQty) : null,
+              reworkQty: log.reworkQty != null ? toDec(log.reworkQty) : null,
+              rejectedQty: log.rejectedQty != null ? toDec(log.rejectedQty) : null,
+              operatorName: String(log.operatorName || 'اپراتور تولید'),
+              machineId: log.machineId && machineById.has(String(log.machineId)) ? String(log.machineId) : null,
+              scrapReason: log.scrapReason ? String(log.scrapReason) : null,
+              notes: log.notes ? String(log.notes) : null,
+              timestamp: parseDateSafe(log.timestamp),
+            },
+          });
+          existingLogIds.add(String(log.id));
+        } catch {
+          // ignore individual duplicate log error
+        }
+      }
+    }
+  } catch (err) {
+    summary.warnings.push(
+      `CoilIssueReturnRecord/ActivityLog sync warning: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
   return summary;
 }

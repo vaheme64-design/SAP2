@@ -733,6 +733,7 @@ async function executeBackfillCore(
   const docByNumber = new Map(existingDocs.map((d) => [d.documentNumber, d]));
   const docById = new Map(existingDocs.map((d) => [d.id, d]));
   const docLineKeys = new Set(existingDocLines.map((l) => `${l.documentId}::${l.lineNumber}`));
+  const docLineByKey = new Map(existingDocLines.map((l) => [`${l.documentId}::${l.lineNumber}`, l]));
   const docLineById = new Map(existingDocLines.map((l) => [l.id, l]));
   const txByNumber = new Map(existingTransactions.map((t) => [t.transactionNumber, t]));
   const reservationByNumber = new Map(existingReservations.map((r) => [r.reservationNumber, r]));
@@ -3281,6 +3282,7 @@ async function executeBackfillCore(
         }
       } else {
         docLineSkips += 1;
+        dbLineId = docLineByKey.get(lineKey)?.id || dbLineId;
       }
 
       if (!shouldEmitLedgerMovements) continue;
@@ -3302,7 +3304,12 @@ async function executeBackfillCore(
         plannedTxTotal += 1;
         const trxNumber = `${docNumber}-L${String(lineNumber).padStart(3, '0')}-${m.suffix}`;
         const movementSig = `${dbLineId}::${m.warehouseId}::${m.qualityStatus}::${m.transactionType}`;
-        if (txByNumber.has(trxNumber) || existingTxMovementKeys.has(movementSig)) {
+        if (
+          txByNumber.has(trxNumber) ||
+          txByNumber.has(`${docNumber}-OUT`) ||
+          txByNumber.has(`${docNumber}-IN`) ||
+          existingTxMovementKeys.has(movementSig)
+        ) {
           txSkips += 1;
           return;
         }

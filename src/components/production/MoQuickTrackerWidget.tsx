@@ -87,7 +87,11 @@ export const MoQuickTrackerWidget: React.FC<MoQuickTrackerWidgetProps> = ({
     fetchOrders();
     const onUpdated = () => fetchOrders();
     window.addEventListener('kpims-master-data-updated', onUpdated);
-    return () => window.removeEventListener('kpims-master-data-updated', onUpdated);
+    window.addEventListener('kpims-wip-updated', onUpdated);
+    return () => {
+      window.removeEventListener('kpims-master-data-updated', onUpdated);
+      window.removeEventListener('kpims-wip-updated', onUpdated);
+    };
   }, [fetchOrders]);
 
   const filteredOrders = useMemo(() => {
@@ -125,6 +129,7 @@ export const MoQuickTrackerWidget: React.FC<MoQuickTrackerWidgetProps> = ({
       await fetchOrders();
       onRefreshData?.();
       window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.message || 'خطا در ارتباط با سرور' };
@@ -149,6 +154,7 @@ export const MoQuickTrackerWidget: React.FC<MoQuickTrackerWidgetProps> = ({
       await fetchOrders();
       onRefreshData?.();
       window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.message || 'خطای شبکه' };
@@ -199,6 +205,7 @@ export const MoQuickTrackerWidget: React.FC<MoQuickTrackerWidgetProps> = ({
         await fetchOrders();
         onRefreshData?.();
         window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+        window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       }
     } catch (err: any) {
       setFeedback({ ok: false, text: err.message || 'خطای شبکه در حذف دستور ساخت' });

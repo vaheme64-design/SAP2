@@ -5470,6 +5470,65 @@ async function refreshInMemoryStoresFromActivePostgres(): Promise<void> {
     })(),
     (async () => {
       try {
+        const dbCoilIssueRecords = await prisma.coilIssueReturnRecord.findMany({
+          include: {
+            coil: { select: { id: true, coilId: true, coilPackNumber: true } },
+            contract: { select: { id: true, contractNumber: true } },
+            part: { select: { id: true, partNumber: true, name: true } },
+            manufacturingOrder: { select: { id: true, moNumber: true } },
+            productionOperation: {
+              include: {
+                operation: { select: { name: true } },
+                plannedMachine: { select: { code: true, name: true } },
+              },
+            },
+          },
+          orderBy: [{ issuedAt: 'asc' }, { id: 'asc' }],
+        });
+        if (dbCoilIssueRecords.length > 0) {
+          coilIssueRecordsStore.splice(
+            0,
+            coilIssueRecordsStore.length,
+            ...dbCoilIssueRecords.map((row: any) => ({
+              id: row.id,
+              coilId: row.coilId,
+              coilCode: row.coil?.coilId || row.coil?.coilPackNumber || undefined,
+              coilPackNumber: row.coil?.coilPackNumber || row.coil?.coilId || undefined,
+              manufacturingOrderId: row.manufacturingOrder?.moNumber || row.manufacturingOrderId || '',
+              rawManufacturingOrderId: row.manufacturingOrderId || undefined,
+              moNumber: row.manufacturingOrder?.moNumber || undefined,
+              productionOperationId: row.productionOperationId || undefined,
+              inventoryDocumentId: row.inventoryDocumentId || undefined,
+              documentNumber: row.documentNumber,
+              issuedWeightKg: Number(row.issuedWeightKg),
+              consumedWeightKg: Number(row.consumedWeightKg),
+              returnedWeightKg: Number(row.returnedWeightKg),
+              outstandingWeightKg: Number(row.outstandingWeightKg),
+              varianceWeightKg: Number(row.varianceWeightKg),
+              scrappedKg: Number(row.varianceWeightKg),
+              status: row.status,
+              issuedAt: row.issuedAt instanceof Date ? row.issuedAt.toISOString() : String(row.issuedAt),
+              returnedAt: row.returnedAt instanceof Date ? row.returnedAt.toISOString() : row.returnedAt ? String(row.returnedAt) : undefined,
+              notes: row.notes || undefined,
+              contractId: row.contractId || undefined,
+              contractNumber: row.contract?.contractNumber || undefined,
+              partId: row.partId || undefined,
+              partCode: row.part?.partNumber || undefined,
+              partName: row.part?.name || undefined,
+              operationStep: row.productionOperation?.stepNumber,
+              operationName: row.productionOperation?.operation?.name || row.productionOperation?.stepName,
+              plannedMachine: row.productionOperation?.plannedMachine
+                ? `${row.productionOperation.plannedMachine.code} - ${row.productionOperation.plannedMachine.name}`
+                : undefined,
+            } as CoilIssueReturnRecord)),
+          );
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
         const docs = await queryInventoryDocumentsFromDb(prisma, mapDbDocumentToInventoryDocument);
         if (docs.length > 0) {
           inventoryDocsStore.splice(0, inventoryDocsStore.length, ...docs);

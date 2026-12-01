@@ -180,6 +180,38 @@ function isLegacyPhantomScheduleItem(item: MultiPartScheduleItem): boolean {
   return false;
 }
 
+function inferCanonicalStationHall(
+  machineLocation?: string,
+  processType?: string,
+  stepCode?: string,
+  stepName?: string,
+  warehouseLocation?: string,
+): string {
+  const loc = String(machineLocation || '').trim();
+  if (loc.includes('برش')) return 'سالن برش';
+  if (loc.includes('جوش') || loc.includes('مونتاژ')) return 'سالن جوشکاری';
+  if (loc.includes('رنگ') || loc.includes('آبکاری')) return 'سالن رنگ';
+  if (loc.includes('پرس')) return 'سالن پرس';
+
+  const proc = String(processType || '').toUpperCase();
+  const combined = `${stepCode || ''} ${stepName || ''} ${warehouseLocation || ''}`.toUpperCase();
+  if (proc === 'SHEARING' || /برش|گیوتین|کلاف|SHEAR|SLIT|LOC-RAW/.test(combined)) {
+    return 'سالن برش';
+  }
+  if (
+    proc === 'SPOT_WELD' ||
+    proc === 'CO2_WELD' ||
+    proc === 'ASSEMBLY' ||
+    /جوش|مونتاژ|WELD|ASSY|LOC-WIP-WELD/.test(combined)
+  ) {
+    return 'سالن جوشکاری';
+  }
+  if (proc === 'PAINT' || /رنگ|آبکاری|PAINT|COAT|LOC-WIP-PAINT/.test(combined)) {
+    return 'سالن رنگ';
+  }
+  return 'سالن پرس';
+}
+
 function mapRealMoToScheduleItem(
   mo: ManufacturingOrder,
   parts: Part[],
@@ -192,45 +224,102 @@ function mapRealMoToScheduleItem(
   );
   const unitWeightKg = matchedPart?.weightPerUnitKg || 0;
   const sortedOps = [...(mo.operations || [])].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber));
+  const baseTarget = Number(mo.targetQuantity || 0);
 
   const ops: ScheduledOpStep[] = sortedOps.map((op, idx) => {
     const isFinal = idx === sortedOps.length - 1;
-    const machineObj = machines.find(m => m.id === op.machineId || m.code === op.machineId);
+    const machineObj = machines.find(
+      m => m.id === op.machineId || m.code === op.machineId || (op.machineCode && m.code === op.machineCode)
+    );
     const overrideKey = `${mo.id}::${op.stepNumber}`;
     const ov = overrides[overrideKey];
     const rawOpStatus = String(op.status || '').toUpperCase();
-    const mappedStatus: ScheduledOpStep['status'] =
-      rawOpStatus === 'COMPLETED'
-        ? 'COMPLETED'
-        : rawOpStatus === 'IN_PROGRESS'
+    const goodQty = Number(op.goodOutputQty || 0);
+    const waitingQty = Number(op.waitingInputQty || 0);
+    const inProgressQty = Number(op.inProgressQty || 0);
+    const readyQty = Number(op.readyForTransferQty || 0);
+    const prevOp = idx > 0 ? sortedOps[idx - 1] : null;
+    const nextOp = idx < sortedOps.length - 1 ? sortedOps[idx + 1] : null;
+    const prevGoodQty = prevOp ? Number(prevOp.goodOutputQty || 0) : baseTarget;
+    const nextGoodQty = nextOp ? Number(nextOp.goodOutputQty || 0) : goodQty;
+    const nextStationWaiting = nextOp
+      ? Number(nextOp.waitingInputQty || 0) + Number(nextOp.inProgressQty || 0)
+      : 0;
+
+    const isEffectivelyCompleted =
+      rawOpStatus === 'COMPLETED' ||
+      (baseTarget > 0 && goodQty >= baseTarget && waitingQty + inProgressQty === 0);
+
+    const mappedStatus: ScheduledOpStep['status'] = isEffectivelyCompleted
+      ? 'COMPLETED'
+      : rawOpStatus === 'ON_HOLD' || rawOpStatus === 'PAUSED'
+        ? 'ON_HOLD'
+        : rawOpStatus === 'IN_PROGRESS' || inProgressQty > 0 || goodQty > 0
           ? 'IN_PROGRESS'
-          : rawOpStatus === 'ON_HOLD' || rawOpStatus === 'PAUSED'
-            ? 'ON_HOLD'
-            : 'PLANNED';
-    const baseTarget = Number(mo.targetQuantity || 0);
+          : 'PLANNED';
+
+    const resolvedShiftName: 'شیفت صبح' | 'شیفت عصر' | 'شیفت شب' =
+      ov?.shiftName ||
+      (op.shiftName?.includes('عصر')
+        ? 'شیفت عصر'
+        : op.shiftName?.includes('شب')
+          ? 'شیفت شب'
+          : 'شیفت صبح');
+
+    const stationInputWip =
+      waitingQty + inProgressQty > 0
+        ? waitingQty + inProgressQty
+        : idx === 0
+          ? Math.max(0, baseTarget - goodQty)
+          : Math.max(0, prevGoodQty - goodQty);
+
+    const stationOutputWip =
+      readyQty > 0
+        ? readyQty
+        : isFinal
+          ? goodQty
+          : Math.max(nextStationWaiting, Math.max(0, goodQty - nextGoodQty));
+
     return {
       opId: op.id || `MO-OP-${mo.id}-${op.stepNumber}`,
       opNo: Number(op.stepNumber || (idx + 1) * 10),
       opCode: op.stepCode || `OP${op.stepNumber || (idx + 1) * 10}`,
       opTitle: op.stepName || `مرحله ${op.stepNumber}`,
-      stationHall: machineObj?.location || op.warehouseLocation || 'سالن تولید',
-      machineCode: machineObj?.code || op.machineId || '—',
+      stationHall: inferCanonicalStationHall(
+        machineObj?.location,
+        op.processType,
+        op.stepCode,
+        op.stepName,
+        op.warehouseLocation,
+      ),
+      machineCode: op.machineCode || machineObj?.code || op.machineId || '—',
       machineName: op.machineName || machineObj?.name || 'ایستگاه کاری',
-      dieCode: op.dieMoldId || '—',
-      standardRatePerHour: 0,
+      dieCode: op.dieMoldName || op.dieMoldId || '—',
+      standardRatePerHour:
+        Number(op.standardCycleTimeSec || 0) > 0
+          ? Math.round(3600 / Number(op.standardCycleTimeSec))
+          : 0,
       scheduledDayIndex: ov?.scheduledDayIndex ?? todayIdx,
-      shiftName: ov?.shiftName ?? 'شیفت صبح',
+      shiftName: resolvedShiftName,
       basePlannedQty: baseTarget,
       carriedOverQty: 0,
       effectiveTargetQty: baseTarget,
-      completedGoodQty: Number(op.goodOutputQty || 0),
+      completedGoodQty: goodQty,
       scrapQty: Number(op.scrapQty || 0),
-      wipBufferBeforeOp: Number(op.waitingInputQty || 0),
-      wipBufferAfterOp: Number(op.readyForTransferQty || 0),
+      wipBufferBeforeOp: stationInputWip,
+      wipBufferAfterOp: stationOutputWip,
       isFinalOp: isFinal,
       status: mappedStatus,
     };
   });
+
+  const realIssuedKg = Number(mo.totalIssuedMaterialKg || 0);
+  const computedIssuedKg =
+    realIssuedKg > 0
+      ? Math.round(realIssuedKg * 100) / 100
+      : unitWeightKg > 0 && Number(mo.initialInputQuantity || 0) > 0
+        ? Math.round(Number(mo.initialInputQuantity || 0) * unitWeightKg * 100) / 100
+        : 0;
 
   return {
     id: `REAL-MO-${mo.id}`,
@@ -243,11 +332,13 @@ function mapRealMoToScheduleItem(
     carModel: matchedPart?.carModel || 'عمومی',
     partType: matchedPart?.category === 'FINISHED_GOOD' ? 'FINISHED_PRODUCT' : 'SUB_ASSEMBLY',
     parentProductCode: mo.parentMoNumber,
-    rawMaterialCode: '—',
-    rawMaterialName: 'بر اساس BOM و حواله انبار',
+    rawMaterialCode: mo.issuedMaterialCode || '—',
+    rawMaterialName:
+      mo.issuedMaterialName ||
+      (computedIssuedKg > 0 ? 'کلاف / ورق تحویلی به خط تولید' : 'بر اساس BOM و حواله انبار'),
     unitWeightKg,
-    weeklyTargetQty: Number(mo.targetQuantity || 0),
-    rawMaterialIssuedKg: unitWeightKg > 0 ? Math.round(Number(mo.targetQuantity || 0) * unitWeightKg) : 0,
+    weeklyTargetQty: baseTarget,
+    rawMaterialIssuedKg: computedIssuedKg,
     warehouseReceivedQty: Number(mo.completedQuantity || 0),
     status: mo.status === 'CANCELLED' ? 'CANCELLED' : 'ACTIVE',
     ops,
@@ -258,15 +349,17 @@ export const WORK_DAYS = getDynamicWorkDays();
 
 /**
  * فرمول محاسباتی استاندارد موجودی نیمه‌ساخته بین‌ایستگاهی (Enterprise Inter-OP WIP):
- * موجودی ورودی پای کار هر ایستگاه = (تولید سالم OP قبلی - مصرف‌شده/تولیدشده در OP فعلی)
- * برای OP10: کل تیراژ باقیمانده سفارش جهت تغذیه به خط برش/بلنک‌زنی
+ * برای دستورات ساخت واقعی (REAL_MO)، موجودی واقعی پای ایستگاه از دیتابیس (waitingInputQty + inProgressQty) خوانده می‌شود.
  */
 export function calculateOpInputWip(item: MultiPartScheduleItem, opIdx: number): number {
+  const currentOp = item.ops[opIdx];
+  if (item.sourceType === 'REAL_MO' && currentOp && Number.isFinite(currentOp.wipBufferBeforeOp)) {
+    return Math.max(0, currentOp.wipBufferBeforeOp);
+  }
   if (opIdx === 0) {
-    return Math.max(0, item.weeklyTargetQty - item.ops[0].completedGoodQty);
+    return Math.max(0, item.weeklyTargetQty - (item.ops[0]?.completedGoodQty || 0));
   }
   const prevOp = item.ops[opIdx - 1];
-  const currentOp = item.ops[opIdx];
   return Math.max(0, (prevOp?.completedGoodQty || 0) - (currentOp?.completedGoodQty || 0));
 }
 
@@ -582,6 +675,15 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       window.removeEventListener('kpims-wip-updated', handleSync);
     };
   }, [fetchRealManufacturingOrders]);
+
+  useEffect(() => {
+    void fetchRealManufacturingOrders();
+  }, [activeModuleTab, fetchRealManufacturingOrders]);
+
+  const handleUnifiedRefresh = React.useCallback(() => {
+    void fetchRealManufacturingOrders();
+    onRefreshData?.();
+  }, [fetchRealManufacturingOrders, onRefreshData]);
 
   // User-created local draft schedules only — NEVER seed fake ECU demo schedules or auto-fabricate from routings
   const [localDraftItems, setLocalDraftItems] = useState<MultiPartScheduleItem[]>(() => {
@@ -1473,9 +1575,123 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       return;
     }
 
-    // Local weekly schedule simulator updates planning progress only;
-    // official shop-floor production posting and inventory ledger movements execute exclusively
-    // through the relational WIP module (/api/wip/operations/production).
+    // For REAL_MO items, persist directly to PostgreSQL via /api/wip/operations/production
+    // so Tab 0 (Shop Floor), Tab 1 (OP Schedule), and Tab 2 (Daily Dispatch Sheet) share the single source of truth!
+    if (partItem.sourceType === 'REAL_MO' && partItem.moId) {
+      const deltaGoodQty =
+        logInputMode === 'SHIFT_PRODUCTION'
+          ? shiftQty
+          : Math.max(0, goodQty - opStep.completedGoodQty);
+      const deltaScrapQty = Math.max(0, scrapQty - opStep.scrapQty);
+
+      if (deltaGoodQty > 0 || deltaScrapQty > 0) {
+        try {
+          let resolvedMachineId = opStep.machineCode && opStep.machineCode !== '—' ? opStep.machineCode : '';
+          let resolvedShiftId = '';
+          try {
+            const ctxRes = await fetch(
+              `/api/wip/posting-context?moId=${encodeURIComponent(partItem.moId)}`
+            );
+            const ctxJson = await ctxRes.json();
+            if (ctxRes.ok && ctxJson?.success && ctxJson.data) {
+              const ctxMachines: any[] = Array.isArray(ctxJson.data.machines) ? ctxJson.data.machines : [];
+              const ctxShifts: any[] = Array.isArray(ctxJson.data.shifts) ? ctxJson.data.shifts : [];
+              const matchedMachine =
+                ctxMachines.find(
+                  m =>
+                    m.id === opStep.machineCode ||
+                    m.code === opStep.machineCode ||
+                    m.name === opStep.machineName
+                ) || ctxMachines[0];
+              if (matchedMachine?.id) resolvedMachineId = matchedMachine.id;
+
+              const matchedShift =
+                ctxShifts.find(s => String(s.name || '').includes(opStep.shiftName)) ||
+                ctxShifts[0];
+              if (matchedShift?.id) resolvedShiftId = matchedShift.id;
+            }
+          } catch {
+            // fallback handled by server if context lookup fails
+          }
+
+          const prodRes = await fetch('/api/wip/operations/production', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              moId: partItem.moId,
+              operationId: opStep.opId,
+              goodQty: deltaGoodQty,
+              scrapQty: deltaScrapQty,
+              reworkQty: 0,
+              rejectedQty: 0,
+              operatorName: 'اپراتور تولید (میز کار PP)',
+              machineId: resolvedMachineId || undefined,
+              shiftId: resolvedShiftId || undefined,
+              scrapReason: deltaScrapQty > 0 ? 'ضایعات ثبت‌شده در برنامه مراحل تولید / برگه کار روزانه' : undefined,
+              notes: `ثبت عملکرد مرحله ${opStep.opCode} از میز کار برنامه‌ریزی و کنترل تولید`,
+            }),
+          });
+          const prodJson = await prodRes.json();
+          if (!prodRes.ok || !prodJson?.success) {
+            setToastNotice({
+              type: 'warning',
+              title: `خطا در ثبت تولید مرحله ${opStep.opCode} در پایگاه داده`,
+              detail:
+                prodJson?.error ||
+                'امکان ثبت تولید در پایگاه داده وجود نداشت. لطفاً شارژ مواد اولیه در ایستگاه را بررسی کنید.',
+            });
+            setIsPostingReceipt(false);
+            return;
+          }
+        } catch (err: any) {
+          setToastNotice({
+            type: 'warning',
+            title: 'خطای شبکه در ثبت عملکرد تولید',
+            detail: err?.message || 'ارتباط با سرور برقرار نشد.',
+          });
+          setIsPostingReceipt(false);
+          return;
+        }
+      }
+
+      if (remainingQty > 0) {
+        const nextOverrides: Record<string, MoOpScheduleOverride> = {
+          ...moScheduleOverrides,
+          [`${partItem.moId}::${opStep.opNo}`]: {
+            scheduledDayIndex: rollForwardToDay,
+            shiftName: opStep.shiftName,
+          },
+        };
+        setMoScheduleOverrides(nextOverrides);
+        try {
+          window.localStorage.setItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES, JSON.stringify(nextOverrides));
+        } catch {
+          // ignore
+        }
+      }
+
+      await fetchRealManufacturingOrders();
+      setIsPostingReceipt(false);
+      setActiveLogContext(null);
+      onRefreshData?.();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+      window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+
+      setToastNotice({
+        type: 'success',
+        title: `عملکرد مرحله ${opStep.opCode} (${opStep.opTitle}) در پایگاه داده و اجرای کارگاه ثبت شد`,
+        detail: `تولید سالم تجمیعی: ${formatNumber(goodQty)} عدد${
+          remainingQty > 0
+            ? ` | مانده (${formatNumber(remainingQty)} عدد) به روز ${
+                WORK_DAYS.find(d => d.index === rollForwardToDay)?.shortName || 'بعد'
+              } منتقل شد.`
+            : ' | مرحله تکمیل و به ایستگاه بعدی منتقل شد.'
+        }`,
+      });
+      return;
+    }
+
+    // Local draft schedule simulator updates planning progress only
     const nextSchedule = scheduleItems.map(item => {
       if (item.id !== partItem.id) return item;
 
@@ -1494,8 +1710,6 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         };
       });
 
-      // Recompute WIP buffers between sequential operations:
-      // WIP after OP(k) = max(0, completedGoodQty(OP_k) - completedGoodQty(OP_k+1))
       const recalculatedOps = updatedOps.map((op, idx) => {
         const prevCompleted = idx === 0 ? item.weeklyTargetQty : updatedOps[idx - 1].completedGoodQty;
         const nextCompleted =
@@ -1532,7 +1746,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               WORK_DAYS.find(d => d.index === rollForwardToDay)?.shortName || 'بعد'
             } منتقل شد.`
           : '.'
-      } برای ثبت سند رسمی انبار و کاردکس تولید، عملکرد را در ماژول «عملیات تولید و WIP» ثبت کنید.`,
+      }`,
     });
   };
 
@@ -2259,7 +2473,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       {/* TAB -1: SHOP-FLOOR EXECUTION & CONTROL (KPIMS P3)                    */}
       {/* ==================================================================== */}
       {activeModuleTab === 'SHOP_FLOOR_EXECUTION' && (
-        <ShopFloorExecutionView onGlobalRefresh={onRefreshData} />
+        <ShopFloorExecutionView onGlobalRefresh={handleUnifiedRefresh} />
       )}
 
       {/* ==================================================================== */}
@@ -2269,7 +2483,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         <ManufacturingOrdersManagementView
           parts={parts}
           routings={routings}
-          onRefreshData={onRefreshData}
+          onRefreshData={handleUnifiedRefresh}
           onOpenVouchers={onOpenVouchers}
         />
       )}
@@ -2282,7 +2496,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           <MoQuickTrackerWidget
             parts={parts}
             routings={routings}
-            onRefreshData={onRefreshData}
+            onRefreshData={handleUnifiedRefresh}
             onOpenFullMoList={() => handleSelectModuleTab('MANUFACTURING_ORDERS_LIST')}
           />
 

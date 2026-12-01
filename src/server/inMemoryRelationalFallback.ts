@@ -3461,9 +3461,9 @@ export function getFallbackShopFloorBoard(
         scheduledEndDate: mo.dueDate,
         actualStartDate: null,
         actualEndDate: mo.closedAt || null,
-        totalIssuedMaterialKg: 0,
-        totalConsumedMaterialKg: Math.round(moConsumedKg * 100) / 100,
-        totalOutstandingMaterialKg: 0,
+        totalIssuedMaterialKg: Number((mo as any).totalIssuedMaterialKg || 0),
+        totalConsumedMaterialKg: Number((mo as any).totalConsumedMaterialKg || Math.round(moConsumedKg * 100) / 100),
+        totalOutstandingMaterialKg: Number((mo as any).totalOutstandingMaterialKg || 0),
         version: 1,
         operations: mappedOps,
       };

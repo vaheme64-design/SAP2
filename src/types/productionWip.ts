@@ -29,7 +29,10 @@ export interface ManufacturingOperation {
   processType: ProcessType;
   sequence: number;            // 1, 2, 3...
   machineId?: string;
+  machineCode?: string;
   machineName?: string;
+  shiftId?: string;
+  shiftName?: string;
   dieMoldId?: string;
   dieMoldName?: string;
   warehouseLocation: string;   // e.g. LOC-WIP-BLANK, LOC-WIP-DRAWN
@@ -64,6 +67,12 @@ export interface ManufacturingOrder {
   totalScrapQuantity: number;  // مجموع کل ضایعات تمام مراحل
   totalReworkQuantity: number; // مجموع قطعات دوباره‌کاری
   totalRejectedQuantity: number;// مجموع قطعات نامنطبق
+  totalIssuedMaterialKg?: number;
+  totalConsumedMaterialKg?: number;
+  totalOutstandingMaterialKg?: number;
+  issuedMaterialCode?: string;
+  issuedMaterialName?: string;
+  coilIssueRecords?: any[];
   routingId: string;
   routingVersion: string;      // e.g. V2.1 (route versioning)
   parentMoId?: string;

@@ -269,6 +269,11 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
       op.warehouseLocationCode ||
       op.location?.code ||
       getLocationForProcess(processType, op.stepNumber);
+    const activeAssignment = Array.isArray(op.assignments)
+      ? op.assignments.find((a: any) => a.status !== 'CANCELLED') || op.assignments[0]
+      : null;
+    const resolvedMachine = activeAssignment?.machine || op.plannedMachine;
+    const resolvedShift = activeAssignment?.shift;
     return {
       id: op.id,
       moId: moRow.id,
@@ -278,8 +283,11 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
       stepName: op.stepName || op.operation?.name || `مرحله ${op.stepNumber}`,
       processType,
       sequence: op.sequence || idx + 1,
-      machineId: op.plannedMachineId || undefined,
-      machineName: op.plannedMachine?.name || undefined,
+      machineId: activeAssignment?.machineId || op.plannedMachineId || undefined,
+      machineCode: resolvedMachine?.code || undefined,
+      machineName: resolvedMachine?.name || undefined,
+      shiftId: activeAssignment?.shiftId || undefined,
+      shiftName: resolvedShift?.name || undefined,
       dieMoldId: op.plannedDieId || undefined,
       dieMoldName: op.plannedDie?.name || undefined,
       warehouseLocation,
@@ -300,6 +308,52 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
     };
   });
 
+  const rawCirs = Array.isArray(moRow.coilIssueReturnRecords) ? moRow.coilIssueReturnRecords : [];
+  let totalIssuedMaterialKg = 0;
+  let totalConsumedMaterialKg = 0;
+  let totalOutstandingMaterialKg = 0;
+  let issuedMaterialCode = '';
+  let issuedMaterialName = '';
+  const coilIssueRecords = rawCirs.map((rec: any) => {
+    const issuedKg = num(rec.issuedWeightKg);
+    const consumedKg = num(rec.consumedWeightKg);
+    const returnedKg = num(rec.returnedWeightKg);
+    const outstandingKg = num(rec.outstandingWeightKg);
+    totalIssuedMaterialKg += issuedKg;
+    totalConsumedMaterialKg += consumedKg;
+    totalOutstandingMaterialKg += outstandingKg;
+    const pCode = rec.coil?.part?.partNumber || rec.part?.partNumber || '';
+    const pName = rec.coil?.part?.name || rec.part?.name || '';
+    if (!issuedMaterialCode && pCode) issuedMaterialCode = pCode;
+    if (!issuedMaterialName && pName) issuedMaterialName = pName;
+    return {
+      id: rec.id,
+      documentNumber: rec.documentNumber || rec.recordNumber || '',
+      recordNumber: rec.documentNumber || rec.recordNumber || '',
+      coilId: rec.coilId,
+      coilCode: rec.coil?.coilId || rec.coil?.coilPackNumber || '',
+      coilPackNumber: rec.coil?.coilPackNumber || rec.coil?.coilId || '',
+      partId: rec.coil?.partId || rec.partId || '',
+      partCode: pCode,
+      partName: pName,
+      manufacturingOrderId: moRow.id,
+      moNumber: moRow.moNumber,
+      productionOperationId: rec.productionOperationId || null,
+      operationStep: rec.productionOperation?.stepNumber,
+      inventoryDocumentId: rec.inventoryDocumentId || null,
+      contractId: rec.contractId || null,
+      issuedWeightKg: issuedKg,
+      consumedWeightKg: consumedKg,
+      returnedWeightKg: returnedKg,
+      outstandingWeightKg: outstandingKg,
+      varianceWeightKg: num(rec.varianceWeightKg),
+      status: rec.status || 'ISSUED_TO_LINE',
+      issuedAt: toIsoSafe(rec.issuedAt || rec.createdAt),
+      returnedAt: rec.returnedAt ? toIsoSafe(rec.returnedAt) : undefined,
+      notes: rec.notes || undefined,
+    };
+  });
+
   return {
     id: moRow.id,
     moNumber: moRow.moNumber,
@@ -312,6 +366,12 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
     totalScrapQuantity: num(moRow.scrapQty),
     totalReworkQuantity: num(moRow.totalReworkQty),
     totalRejectedQuantity: num(moRow.totalRejectedQty),
+    totalIssuedMaterialKg: Number(totalIssuedMaterialKg.toFixed(3)),
+    totalConsumedMaterialKg: Number(totalConsumedMaterialKg.toFixed(3)),
+    totalOutstandingMaterialKg: Number(totalOutstandingMaterialKg.toFixed(3)),
+    issuedMaterialCode: issuedMaterialCode || undefined,
+    issuedMaterialName: issuedMaterialName || undefined,
+    coilIssueRecords,
     routingId: moRow.routeId,
     routingVersion: moRow.route?.version || 'V1.0',
     parentMoId: moRow.parentMoId || undefined,
@@ -635,6 +695,13 @@ const MO_INCLUDE = {
   parentMo: { select: { id: true, moNumber: true } },
   outputWarehouse: true,
   outputLocation: true,
+  coilIssueReturnRecords: {
+    include: {
+      coil: { include: { part: true } },
+      part: true,
+    },
+    orderBy: { issuedAt: 'asc' as const },
+  },
   operations: {
     include: {
       operation: true,
@@ -642,6 +709,10 @@ const MO_INCLUDE = {
       plannedDie: true,
       warehouse: true,
       location: true,
+      assignments: {
+        include: { machine: true, shift: true },
+        orderBy: [{ assignedDate: 'asc' as const }, { createdAt: 'asc' as const }],
+      },
     },
     orderBy: [{ sequence: 'asc' as const }, { stepNumber: 'asc' as const }],
   },

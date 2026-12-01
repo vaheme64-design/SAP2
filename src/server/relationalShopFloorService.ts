@@ -302,17 +302,23 @@ export async function getRelationalShopFloorBoard(filters?: {
     const totalOutstandingMaterialKg = round2(
       openCoilIssues.reduce((s: number, r: any) => s + num(r.outstandingWeightKg), 0),
     );
-    const totalIssuedMaterialKg = round2(
+    let totalIssuedMaterialKg = round2(
       (mo.coilIssueReturnRecords || [])
         .filter((r: any) => num(r.issuedWeightKg) > 0)
         .reduce((s: number, r: any) => s + num(r.issuedWeightKg), 0),
     );
-    const totalConsumedMaterialKg = round2(
+    let totalConsumedMaterialKg = round2(
       (mo.coilIssueReturnRecords || []).reduce(
         (s: number, r: any) => s + num(r.consumedWeightKg) + num(r.varianceWeightKg),
         0,
       ),
     );
+    if (totalIssuedMaterialKg <= 0 && num(mo.initialInputQty) > 0) {
+      const unitWeightKg = Math.max(0, num(mo.part?.weightGrossKg || mo.part?.weightNetKg || 0));
+      if (unitWeightKg > 0) {
+        totalIssuedMaterialKg = round2(num(mo.initialInputQty) * unitWeightKg);
+      }
+    }
 
     const mappedOps = opsSorted.map((op: any, idx: number) => {
       const prevOp = idx > 0 ? opsSorted[idx - 1] : null;
