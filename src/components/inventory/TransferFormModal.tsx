@@ -49,8 +49,8 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
 
   const [sourceWarehouseId, setSourceWarehouseId] = useState<string>('WH-RAW');
   const [targetWarehouseId, setTargetWarehouseId] = useState<string>('WH-WIP-STAMP');
-  const [sourceLocationCode, setSourceLocationCode] = useState<string>('LOC-RAW-A1');
-  const [targetLocationCode, setTargetLocationCode] = useState<string>('LOC-WIP-S1');
+  const [sourceLocationCode, setSourceLocationCode] = useState<string>('');
+  const [targetLocationCode, setTargetLocationCode] = useState<string>('');
   const [materialFamilyFilter, setMaterialFamilyFilter] = useState<'ALL' | MaterialFamily>('ALL');
   const [selectedPartId, setSelectedPartId] = useState<string>('');
   const [selectedBalanceId, setSelectedBalanceId] = useState<string>('');
@@ -77,6 +77,18 @@ export const TransferFormModal: React.FC<TransferFormModalProps> = ({
 
   const sourceWh = localWarehouses.find(w => w.id === sourceWarehouseId);
   const targetWh = localWarehouses.find(w => w.id === targetWarehouseId);
+
+  useEffect(() => {
+    if (sourceWh && sourceWh.locations.length > 0 && !sourceWh.locations.includes(sourceLocationCode)) {
+      setSourceLocationCode(sourceWh.locations[0]);
+    }
+  }, [sourceWh, sourceLocationCode]);
+
+  useEffect(() => {
+    if (targetWh && targetWh.locations.length > 0 && !targetWh.locations.includes(targetLocationCode)) {
+      setTargetLocationCode(targetWh.locations[0]);
+    }
+  }, [targetWh, targetLocationCode]);
 
   const sourceLots = useMemo(() => {
     return balances.filter(

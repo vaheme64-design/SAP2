@@ -54,7 +54,7 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
 
   const [orderNumber, setOrderNumber] = useState(buildDefaultOrderNumber);
   const [customerName, setCustomerName] = useState('شرکت ساپکو');
-  const [contractNumber, setContractNumber] = useState('CNT-SAPCO-1403-Q4');
+  const [contractNumber, setContractNumber] = useState('');
   const [selectedPartId, setSelectedPartId] = useState('');
   const [quantity, setQuantity] = useState('1000');
   const [dueDate, setDueDate] = useState(
@@ -70,7 +70,7 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
     if (orderToEdit) {
       setOrderNumber(orderToEdit.orderNumber || buildDefaultOrderNumber());
       setCustomerName(orderToEdit.customerName || 'شرکت ساپکو');
-      setContractNumber(orderToEdit.contractNumber || 'CNT-SAPCO-1403-Q4');
+      setContractNumber(orderToEdit.contractNumber || '');
       setPriority((orderToEdit.priority as 1 | 2 | 3) || 2);
       setNotes(orderToEdit.notes || '');
       setDueDate(orderToEdit.dueDate ? new Date(orderToEdit.dueDate).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10));
@@ -83,7 +83,7 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
     } else {
       setOrderNumber(buildDefaultOrderNumber());
       setCustomerName('شرکت ساپکو');
-      setContractNumber('CNT-SAPCO-1403-Q4');
+      setContractNumber(localContracts[0]?.contractNumber || '');
       setSelectedPartId('');
       setQuantity('1000');
       setDueDate(new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString().slice(0, 10));
@@ -92,21 +92,26 @@ export const NewCustomerOrderModal: React.FC<NewCustomerOrderModalProps> = ({
     }
   }, [orderToEdit, isOpen]);
 
-  // Ensure customerName aligns with loaded customers/contracts when opening a new order
+  // Ensure customerName and contractNumber align with loaded master records when opening a new order
   useEffect(() => {
-    if (!isOpen || orderToEdit || localCustomers.length === 0) return;
-    const exactMatch = localCustomers.some(c => c.name === customerName);
-    if (!exactMatch) {
-      const sapcoMatch =
-        customerName.includes('ساپکو') &&
-        localCustomers.find(c => c.code === 'CUST-SAPCO' || c.name.includes('ساپکو'));
-      const defaultCust =
-        sapcoMatch || localCustomers.find(c => c.isDefault) || localCustomers[0];
-      if (defaultCust?.name) {
-        setCustomerName(defaultCust.name);
+    if (!isOpen || orderToEdit) return;
+    if (localCustomers.length > 0) {
+      const exactMatch = localCustomers.some(c => c.name === customerName);
+      if (!exactMatch) {
+        const sapcoMatch =
+          customerName.includes('ساپکو') &&
+          localCustomers.find(c => c.code === 'CUST-SAPCO' || c.name.includes('ساپکو'));
+        const defaultCust =
+          sapcoMatch || localCustomers.find(c => c.isDefault) || localCustomers[0];
+        if (defaultCust?.name) {
+          setCustomerName(defaultCust.name);
+        }
       }
     }
-  }, [isOpen, orderToEdit, localCustomers]);
+    if (!contractNumber && localContracts.length > 0 && localContracts[0]?.contractNumber) {
+      setContractNumber(localContracts[0].contractNumber);
+    }
+  }, [isOpen, orderToEdit, localCustomers, localContracts, contractNumber]);
 
   if (!isOpen) return null;
 

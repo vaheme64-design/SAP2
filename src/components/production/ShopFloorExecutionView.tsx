@@ -106,8 +106,12 @@ interface MaterialSourceOption {
   warehouseCode: string;
   warehouseName: string;
   locationCode: string | null;
-  coilNumber: string | null;
+  coilId?: string | null;
+  coilPackNumber?: string | null;
+  coilNumber?: string | null;
   lotNumber: string | null;
+  unitCode?: string;
+  unitSymbol?: string;
   ownership: string;
   quantityAvailable: number;
   weightKgAvailable: number;
@@ -785,6 +789,9 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
         throw new Error('تعداد بارگذاری مواد باید بزرگتر از صفر باشد.');
       }
+      if (!loadMatSourceId) {
+        throw new Error('انتخاب منبع موجودی انبار / کلاف برای بارگذاری الزامی است. ابتدا رسید ورود کالا را در انبار ثبت کنید.');
+      }
       const res = await fetch(`/api/wip/manufacturing-orders/${loadMatTarget.moId}/load-material`, {
         method: 'POST',
         headers: {
@@ -794,7 +801,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
         body: JSON.stringify({
           operationId: loadMatTarget.id,
           quantity: qtyNum,
-          sourceStockBalanceId: loadMatSourceId || undefined,
+          sourceStockBalanceId: loadMatSourceId,
           sourceWeightKg: loadMatWeightKg !== '' ? Number(loadMatWeightKg) : undefined,
           createdByUserId: loadMatOperatorId || undefined,
           operatorName: opUser?.fullName || 'اپراتور خط',
@@ -2478,8 +2485,8 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
             <button
               type="submit"
               form="sf-load-material-form"
-              disabled={submitting}
-              className="sap-btn-emphasized px-3.5 py-1.5 text-xs cursor-pointer"
+              disabled={submitting || !loadMatSourceId}
+              className="sap-btn-emphasized px-3.5 py-1.5 text-xs cursor-pointer disabled:opacity-50"
             >
               {submitting ? 'در حال ثبت...' : 'تأیید و بارگذاری در ایستگاه'}
             </button>
@@ -2492,25 +2499,37 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
               <span>قطعه: <strong className="text-[var(--fiori-text-primary)]">{loadMatTarget.partName}</strong> ({loadMatTarget.partCode})</span>
               <span className="font-mono">برنامه: {formatNumber(loadMatTarget.plannedQty)} | موجودی فعلی ایستگاه: {formatNumber(loadMatTarget.availableStationQty)}</span>
             </div>
+            {!loadingSources && materialSources.length === 0 && (
+              <FioriMessageStrip tone="warning" title="هیچ موجودی آزادی در انبار ثبت نشده است" compact>
+                برای بارگذاری مواد اولیه در ایستگاه، ابتدا باید از بخش «انبارداری ← ثبت رسید ورود کالا» موجودی رول یا قطعه را ثبت و قطعی نمایید.
+              </FioriMessageStrip>
+            )}
             <div>
-              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">منبع موجودی انبار / کلاف</label>
+              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                منبع موجودی انبار / کلاف <span className="text-[var(--fiori-negative)]">*</span>
+              </label>
               <select
+                required
                 value={loadMatSourceId}
                 onChange={e => setLoadMatSourceId(e.target.value)}
+                disabled={loadingSources || materialSources.length === 0}
                 className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5"
               >
                 {loadingSources ? (
                   <option value="">در حال بارگذاری منابع موجودی...</option>
                 ) : materialSources.length === 0 ? (
-                  <option value="">بارگذاری مستقیم (بدون انتخاب کلاف خاص)</option>
+                  <option value="">موجودی آزادی در انبار یافت نشد (ابتدا رسید انبار ثبت کنید)</option>
                 ) : (
-                  materialSources.map(src => (
-                    <option key={src.id} value={src.id}>
-                      {src.partCode} — {src.partName} | {src.warehouseCode}
-                      {src.coilNumber ? ` | کلاف ${src.coilNumber}` : src.lotNumber ? ` | لات ${src.lotNumber}` : ''}
-                      {' '}(موجود: {formatNumber(src.quantityAvailable)} / {formatNumber(src.weightKgAvailable)} kg)
-                    </option>
-                  ))
+                  materialSources.map(src => {
+                    const coilLabel = src.coilId || src.coilPackNumber || src.coilNumber;
+                    return (
+                      <option key={src.id} value={src.id}>
+                        {src.partCode} — {src.partName} | {src.warehouseCode}
+                        {coilLabel ? ` | کلاف ${coilLabel}` : src.lotNumber ? ` | لات ${src.lotNumber}` : ''}
+                        {' '}(موجود: {formatNumber(src.quantityAvailable)} {src.unitSymbol || ''} / {formatNumber(src.weightKgAvailable)} kg)
+                      </option>
+                    );
+                  })
                 )}
               </select>
             </div>

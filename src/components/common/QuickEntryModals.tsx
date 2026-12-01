@@ -38,15 +38,15 @@ export const QuickEntryModals: React.FC<QuickEntryModalsProps> = ({
   const [custContractType, setCustContractType] = useState('خرید قطعات پرسکاری و مونتاژی');
   const [custPhone, setCustPhone] = useState('');
 
-  // Part fields
+  // Part fields (no silent hardcoded thickness/grade defaults)
   const [partCode, setPartCode] = useState('');
   const [partName, setPartName] = useState('');
   const [partCategory, setPartCategory] = useState<'RAW_MATERIAL' | 'WIP_PART' | 'FINISHED_GOOD'>(defaultPartCategory);
   const [partUnit, setPartUnit] = useState<'PCS' | 'KG'>(defaultPartCategory === 'RAW_MATERIAL' ? 'KG' : 'PCS');
-  const [partWeight, setPartWeight] = useState('1.2');
-  const [partGrade, setPartGrade] = useState('DC04');
-  const [partThickness, setPartThickness] = useState('0.8');
-  const [partCarModel, setPartCarModel] = useState('پژو ۲۰۶ / تارا');
+  const [partWeight, setPartWeight] = useState('');
+  const [partGrade, setPartGrade] = useState('');
+  const [partThickness, setPartThickness] = useState('');
+  const [partCarModel, setPartCarModel] = useState('');
 
   // Warehouse fields
   const [whCode, setWhCode] = useState('');
@@ -117,9 +117,9 @@ export const QuickEntryModals: React.FC<QuickEntryModalsProps> = ({
           name: partName.trim(),
           category: partCategory,
           unit: partUnit,
-          weightPerUnitKg: partUnit === 'KG' ? 1 : Number(partWeight) || 1,
+          weightPerUnitKg: partUnit === 'KG' ? 1 : Number(partWeight) > 0 ? Number(partWeight) : 1,
           materialGrade: partGrade.trim() || undefined,
-          thicknessMm: Number(partThickness) || undefined,
+          thicknessMm: Number(partThickness) > 0 ? Number(partThickness) : undefined,
           carModel: partCarModel.trim() || undefined,
         }),
       });
@@ -128,6 +128,9 @@ export const QuickEntryModals: React.FC<QuickEntryModalsProps> = ({
         onCreated('PART', data.data);
         setPartCode('');
         setPartName('');
+        setPartWeight('');
+        setPartGrade('');
+        setPartThickness('');
         onClose();
       } else {
         setErrorMsg(data.error || 'خطا در ثبت کالا / قطعه جدید');
@@ -380,7 +383,7 @@ export const QuickEntryModals: React.FC<QuickEntryModalsProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div>
                 <label className="block text-[#333333] font-semibold mb-1">واحد سنجش</label>
                 <select
@@ -397,18 +400,32 @@ export const QuickEntryModals: React.FC<QuickEntryModalsProps> = ({
                 <input
                   type="number"
                   step="any"
+                  min="0"
+                  placeholder={partUnit === 'KG' ? '1' : 'مثلاً 0.45'}
                   value={partWeight}
                   onChange={e => setPartWeight(e.target.value)}
                   className="w-full bg-white border border-[#bfbfbf] rounded px-2.5 py-2 text-[#333333] font-mono focus:outline-none focus:border-[#007cc0]"
                 />
               </div>
               <div>
-                <label className="block text-[#333333] font-semibold mb-1">گرید / ضخامت</label>
+                <label className="block text-[#333333] font-semibold mb-1">گرید متریال</label>
                 <input
                   type="text"
-                  placeholder="ST14 / 1.0"
+                  placeholder="مثلاً S235JR"
                   value={partGrade}
                   onChange={e => setPartGrade(e.target.value)}
+                  className="w-full bg-white border border-[#bfbfbf] rounded px-2.5 py-2 text-[#333333] font-mono focus:outline-none focus:border-[#007cc0]"
+                />
+              </div>
+              <div>
+                <label className="block text-[#333333] font-semibold mb-1">ضخامت (mm)</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0"
+                  placeholder="اختیاری"
+                  value={partThickness}
+                  onChange={e => setPartThickness(e.target.value)}
                   className="w-full bg-white border border-[#bfbfbf] rounded px-2.5 py-2 text-[#333333] font-mono focus:outline-none focus:border-[#007cc0]"
                 />
               </div>

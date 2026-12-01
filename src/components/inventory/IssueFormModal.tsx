@@ -143,38 +143,53 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
     }
   }, [initialDraft, isOpen, localParts]);
 
-  // Suggested MO helper
-  const generateSuggestedMoNumber = () => {
-    const seq = 1010 + Math.floor(Math.random() * 890);
-    return `MO-1404-${seq}`;
-  };
-
-  // Adjust defaults when issuePurpose changes or modal opens
+  // Real active Manufacturing Orders fetched from backend (replaces hardcoded demo chips)
+  const [activeMoNumbers, setActiveMoNumbers] = useState<string[]>([]);
   useEffect(() => {
     if (!isOpen) return;
+    let cancelled = false;
+    fetch('/api/wip/manufacturing-orders')
+      .then(r => r.json())
+      .then(json => {
+        if (!cancelled && json?.success && Array.isArray(json.data)) {
+          const active = json.data
+            .filter((m: any) => m && m.moNumber && m.status !== 'COMPLETED' && m.status !== 'CANCELLED')
+            .slice(0, 6)
+            .map((m: any) => String(m.moNumber));
+          setActiveMoNumbers(active);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setActiveMoNumbers([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  // Adjust defaults when issuePurpose changes or modal opens (strictly using registered warehouses)
+  useEffect(() => {
+    if (!isOpen) return;
+    const findWh = (preferredId: string, fallbackType?: string) =>
+      localWarehouses.find(w => w.id === preferredId)?.id ||
+      (fallbackType ? localWarehouses.find(w => w.type === fallbackType)?.id : undefined) ||
+      localWarehouses[0]?.id ||
+      preferredId;
+
     if (issuePurpose === 'CUSTOMER_DELIVERY') {
-      setWarehouseId('WH-FINISHED');
-      setTargetWarehouseId('WH-OUTFLOW-CUSTOMER');
+      setWarehouseId(findWh('WH-FINISHED', 'FINISHED_GOODS'));
+      setTargetWarehouseId('');
       if (localCustomers.length > 0 && !selectedCustomerId) {
         setSelectedCustomerId(localCustomers[0].id || localCustomers[0].code);
       }
-      if (!referenceNumber || referenceNumber.startsWith('MO-')) {
-        setReferenceNumber(`SHP-1404-${2000 + Math.floor(Math.random() * 7999)}`);
-      }
     } else if (issuePurpose === 'PRODUCTION_LINE') {
-      setWarehouseId('WH-RAW');
-      setTargetWarehouseId('WH-WIP-STAMP');
-      if (!referenceNumber || referenceNumber.startsWith('SHP-')) {
-        setReferenceNumber(generateSuggestedMoNumber());
-      }
+      setWarehouseId(findWh('WH-RAW', 'RAW_MATERIALS'));
+      setTargetWarehouseId(findWh('WH-WIP-STAMP', 'WIP'));
     } else if (issuePurpose === 'SUBCONTRACTOR') {
-      setWarehouseId('WH-RAW');
-      setTargetWarehouseId('WH-SUBCONTRACTOR');
-      if (!referenceNumber) {
-        setReferenceNumber(`SUB-1404-${300 + Math.floor(Math.random() * 699)}`);
-      }
+      setWarehouseId(findWh('WH-RAW', 'RAW_MATERIALS'));
+      setTargetWarehouseId(findWh('WH-WIP-STAMP', 'WIP'));
     }
-  }, [issuePurpose, isOpen]);
+  }, [issuePurpose, isOpen, localWarehouses]);
 
   // Eligible items: filter based on purpose
   const eligibleParts = useMemo(() => {
@@ -451,7 +466,7 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
       documentType: docType,
       warehouseId,
       warehouseName: warehouse?.name,
-      targetWarehouseId,
+      targetWarehouseId: issuePurpose === 'CUSTOMER_DELIVERY' ? undefined : targetWarehouseId || undefined,
       targetWarehouseName: targetWh?.name || (issuePurpose === 'CUSTOMER_DELIVERY' ? `تحویل به ${customer?.name || 'مشتری'}` : undefined),
       ownership: selectedLotBalance?.ownership || 'COMPANY_OWNED',
       contractId: contract?.id || selectedLotBalance?.contractId,
@@ -469,7 +484,7 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
           ownership: selectedLotBalance?.ownership || 'COMPANY_OWNED',
           contractId: contract?.id || selectedLotBalance?.contractId,
           contractNumber: contract?.contractNumber || selectedLotBalance?.contractNumber,
-          locationCode: selectedLotBalance?.locationCode || 'LOC-01',
+          locationCode: selectedLotBalance?.locationCode || warehouse?.locations?.[0] || 'LOC-01',
           quantity: requestedQty,
           unit: selectedPart?.unit || 'PCS',
           qualityStatus: 'AVAILABLE',
@@ -706,18 +721,20 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                 ) : (
                   <div>
                     <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                      ایستگاه / انبار مقصد تحویل <span className="text-[var(--fiori-negative)]">*</span>
+                      انبار مقصد تحویل <span className="text-[var(--fiori-negative)]">*</span>
                     </label>
                     <select
                       value={targetWarehouseId}
                       onChange={e => setTargetWarehouseId(e.target.value)}
                       className="fiori-input w-full"
                     >
-                      <option value="WH-WIP-STAMP">انبار پای کار سالن پرس (WIP)</option>
-                      <option value="WH-WIP-WELD">انبار پای کار سالن جوشکاری و مونتاژ</option>
-                      <option value="LINE-SHEAR-01">خط نواربری و قیچی گیوتین</option>
-                      <option value="LINE-PRESS-800">پرس سنگین ۸۰۰ تن کشش عمیق</option>
-                      <option value="WH-SUBCONTRACTOR">انبار پیمانکار بیرونی</option>
+                      {localWarehouses
+                        .filter(w => w.id !== warehouseId)
+                        .map(w => (
+                          <option key={w.id} value={w.id}>
+                            {w.name} ({w.code})
+                          </option>
+                        ))}
                     </select>
                   </div>
                 )}
@@ -729,27 +746,18 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
                         ? 'شماره حواله خروج / بارنامه'
                         : 'شماره دستور ساخت (MO)'}
                     </label>
-                    {issuePurpose !== 'CUSTOMER_DELIVERY' && (
-                      <button
-                        type="button"
-                        onClick={() => setReferenceNumber(generateSuggestedMoNumber())}
-                        className="text-[10px] font-semibold text-[var(--fiori-brand)] hover:underline bg-[var(--fiori-brand-bg)] px-2 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)] cursor-pointer"
-                      >
-                        پیشنهاد کد جدید
-                      </button>
-                    )}
                   </div>
                   <input
                     type="text"
                     value={referenceNumber}
                     onChange={e => setReferenceNumber(e.target.value)}
-                    placeholder={issuePurpose === 'CUSTOMER_DELIVERY' ? 'مثلاً SHP-1404-8820' : 'مثلاً MO-1404-1025'}
+                    placeholder={issuePurpose === 'CUSTOMER_DELIVERY' ? 'شماره بارنامه یا حواله خروج...' : 'شماره دستور ساخت فعال (MO)...'}
                     className="fiori-input w-full fiori-ltr-code font-mono font-bold"
                   />
-                  {issuePurpose !== 'CUSTOMER_DELIVERY' && (
+                  {issuePurpose !== 'CUSTOMER_DELIVERY' && activeMoNumbers.length > 0 && (
                     <div className="flex items-center gap-1.5 mt-1.5 flex-wrap text-[10px]">
                       <span className="text-[var(--fiori-text-secondary)]">دستورات فعال:</span>
-                      {['MO-1404-1001', 'MO-1404-1002', 'MO-1404-5000'].map(moCode => (
+                      {activeMoNumbers.map(moCode => (
                         <button
                           key={moCode}
                           type="button"

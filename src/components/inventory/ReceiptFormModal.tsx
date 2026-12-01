@@ -115,12 +115,11 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
   const [sheetWidthMm, setSheetWidthMm] = useState<string>('');
   const submitIdempotencyKeyRef = useRef<string | null>(null);
 
-  // Multi-Coil Consignment Entry (e.g. 3 coils arrive at once)
+  // Multi-Coil Consignment Entry (e.g. multiple coils arriving together — starts clean without demo values)
   const [coilEntryMode, setCoilEntryMode] = useState<'SINGLE' | 'MULTI'>('SINGLE');
+  const [entryFormatOverride, setEntryFormatOverride] = useState<'AUTO' | 'COIL' | 'PIECE'>('AUTO');
   const [batchCoils, setBatchCoils] = useState<BatchCoilRow[]>([
-    { id: '1', coilPackNumber: 'CP-1403-101', physicalCoilCode: 'COIL-01', weightKg: '2150', heatNumber: 'HT-4401' },
-    { id: '2', coilPackNumber: 'CP-1403-102', physicalCoilCode: 'COIL-02', weightKg: '1980', heatNumber: 'HT-4401' },
-    { id: '3', coilPackNumber: 'CP-1403-103', physicalCoilCode: 'COIL-03', weightKg: '2050', heatNumber: 'HT-4401' },
+    { id: '1', coilPackNumber: '', physicalCoilCode: '', weightKg: '', heatNumber: '' },
   ]);
 
   // Quick-Create Modals State
@@ -128,20 +127,21 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
   const [isQuickPartOpen, setIsQuickPartOpen] = useState<boolean>(false);
   const [isQuickWarehouseOpen, setIsQuickWarehouseOpen] = useState<boolean>(false);
 
-  // Quick-create form fields
+  // Quick-create form fields (no silent hardcoded steel defaults for parts)
   const [qContractNumber, setQContractNumber] = useState<string>('');
   const [qContractCustomer, setQContractCustomer] = useState<string>('ساپکو');
-  const [qContractWeight, setQContractWeight] = useState<string>('50000');
-  const [qContractGrade, setQContractGrade] = useState<string>('DC04');
-  const [qContractThickness, setQContractThickness] = useState<string>('0.8');
+  const [qContractWeight, setQContractWeight] = useState<string>('');
+  const [qContractGrade, setQContractGrade] = useState<string>('');
+  const [qContractThickness, setQContractThickness] = useState<string>('');
 
   const [qPartCode, setQPartCode] = useState<string>('');
   const [qPartName, setQPartName] = useState<string>('');
   const [qPartCategory, setQPartCategory] = useState<'RAW_MATERIAL' | 'WIP_PART' | 'FINISHED_GOOD'>('RAW_MATERIAL');
   const [qPartUnit, setQPartUnit] = useState<string>('KG');
-  const [qPartGrade, setQPartGrade] = useState<string>('DC04');
-  const [qPartThickness, setQPartThickness] = useState<string>('0.8');
-  const [qPartWidth, setQPartWidth] = useState<string>('1250');
+  const [qPartGrade, setQPartGrade] = useState<string>('');
+  const [qPartThickness, setQPartThickness] = useState<string>('');
+  const [qPartWidth, setQPartWidth] = useState<string>('');
+  const [qPartWeightPerUnit, setQPartWeightPerUnit] = useState<string>('');
 
   const [qWhCode, setQWhCode] = useState<string>('');
   const [qWhName, setQWhName] = useState<string>('');
@@ -218,9 +218,25 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
     () => localWarehouses.find(w => w.id === warehouseId),
     [localWarehouses, warehouseId]
   );
-  const availableLocations = currentWarehouse ? currentWarehouse.locations : ['LOC-01'];
+  const availableLocations = currentWarehouse?.locations?.length
+    ? currentWarehouse.locations
+    : ['LOC-01'];
 
-  // Filter parts based on receipt type & search
+  // Keep locationCode strictly synced with the selected warehouse's registered locations
+  useEffect(() => {
+    if (
+      currentWarehouse &&
+      currentWarehouse.locations.length > 0 &&
+      !currentWarehouse.locations.includes(locationCode)
+    ) {
+      setLocationCode(currentWarehouse.locations[0]);
+    }
+  }, [currentWarehouse, locationCode]);
+
+  // Filter parts based on receipt type & search (normalizing Arabic/Persian characters)
+  const normalizeText = (s: string) =>
+    s.replace(/ك/g, 'ک').replace(/ي/g, 'ی').replace(/ى/g, 'ی').toLowerCase();
+
   const eligibleParts = useMemo(() => {
     const base =
       receiptSubType === 'FINISHED_PRODUCT'
@@ -230,17 +246,21 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
         : localParts.filter(p => p.category === 'RAW_MATERIAL' || p.category === 'WIP_PART');
 
     if (!partSearch.trim()) return base;
-    const q = partSearch.toLowerCase();
+    const q = normalizeText(partSearch.trim());
     return base.filter(
       p =>
-        p.name.toLowerCase().includes(q) ||
-        p.code.toLowerCase().includes(q) ||
-        (p.materialGrade && p.materialGrade.toLowerCase().includes(q))
+        normalizeText(p.name).includes(q) ||
+        normalizeText(p.code).includes(q) ||
+        (p.materialGrade && normalizeText(p.materialGrade).includes(q))
     );
   }, [localParts, receiptSubType, partSearch]);
 
   useEffect(() => {
-    if (eligibleParts.length > 0 && (!selectedPartId || !eligibleParts.some(p => p.id === selectedPartId))) {
+    if (eligibleParts.length === 0) {
+      if (selectedPartId) setSelectedPartId('');
+      return;
+    }
+    if (!selectedPartId || !eligibleParts.some(p => p.id === selectedPartId)) {
       setSelectedPartId(eligibleParts[0].id);
     }
   }, [eligibleParts, selectedPartId]);
@@ -249,6 +269,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
 
   // Sync sheet specifications from selected master-data part without inventing fallback values
   useEffect(() => {
+    setEntryFormatOverride('AUTO');
     if (selectedPart) {
       setSheetMaterialGrade(selectedPart.materialGrade ? String(selectedPart.materialGrade) : '');
       setSheetThicknessMm(
@@ -263,17 +284,37 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
     }
   }, [selectedPartId, selectedPart]);
 
-  // Determine if selected item is Sheet Metal (progressive disclosure)
-  const isSheetMetal = useMemo(() => {
+  // Determine if selected item is Sheet Metal / Coil / Strip (with Arabic/Persian normalization)
+  const isAutoSheetMetal = useMemo(() => {
     if (!selectedPart) return false;
+    const normalizedName = normalizeText(selectedPart.name || '');
+    const hasCoilKeyword =
+      normalizedName.includes('ورق') ||
+      normalizedName.includes('کلاف') ||
+      normalizedName.includes('رول') ||
+      normalizedName.includes('کویل') ||
+      normalizedName.includes('شیت') ||
+      normalizedName.includes('تسمه') ||
+      normalizedName.includes('نوار') ||
+      normalizedName.includes('پلیت') ||
+      normalizedName.includes('coil') ||
+      normalizedName.includes('sheet') ||
+      normalizedName.includes('roll') ||
+      normalizedName.includes('strip');
     return (
       selectedPart.unit === 'KG' ||
       Boolean(selectedPart.thicknessMm && selectedPart.thicknessMm > 0) ||
-      selectedPart.name.includes('ورق') ||
-      selectedPart.name.includes('کلاف') ||
-      selectedPart.name.includes('رول')
+      (selectedPart.category === 'RAW_MATERIAL' && hasCoilKeyword) ||
+      hasCoilKeyword
     );
   }, [selectedPart]);
+
+  const isSheetMetal = useMemo(() => {
+    if (!selectedPart) return false;
+    if (entryFormatOverride === 'COIL') return true;
+    if (entryFormatOverride === 'PIECE') return false;
+    return isAutoSheetMetal;
+  }, [selectedPart, entryFormatOverride, isAutoSheetMetal]);
 
   // Calculate total batch weight if in MULTI mode
   const totalBatchWeightKg = useMemo(() => {
@@ -283,9 +324,11 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
   // Sync quantity with multi-coil total when in MULTI mode
   useEffect(() => {
     if (isSheetMetal && coilEntryMode === 'MULTI') {
-      setQuantity(String(totalBatchWeightKg));
+      setQuantity(totalBatchWeightKg > 0 ? String(totalBatchWeightKg) : '');
       if (contractAllocations.length === 1) {
-        setContractAllocations([{ ...contractAllocations[0], allocatedWeightKg: String(totalBatchWeightKg) }]);
+        setContractAllocations([
+          { ...contractAllocations[0], allocatedWeightKg: totalBatchWeightKg > 0 ? String(totalBatchWeightKg) : '' },
+        ]);
       }
     }
   }, [isSheetMetal, coilEntryMode, totalBatchWeightKg, contractAllocations.length]);
@@ -300,9 +343,9 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
   const enteredQty = Number(quantity) || 0;
   const calculatedWeightKg = useMemo(() => {
     if (!selectedPart) return 0;
-    if (selectedPart.unit === 'KG') return enteredQty;
+    if (isSheetMetal || selectedPart.unit === 'KG') return enteredQty;
     return Number((enteredQty * (selectedPart.weightPerUnitKg || 1)).toFixed(3));
-  }, [enteredQty, selectedPart]);
+  }, [enteredQty, selectedPart, isSheetMetal]);
 
   // Multi-contract allocation calculations
   const totalAllocatedKg = useMemo(() => {
@@ -354,15 +397,14 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
   };
 
   const handleAddBatchCoilRow = () => {
-    const nextIdx = batchCoils.length + 1;
     setBatchCoils(prev => [
       ...prev,
       {
         id: String(Date.now()),
-        coilPackNumber: `CP-1403-10${nextIdx}`,
-        physicalCoilCode: `COIL-0${nextIdx}`,
-        weightKg: '2000',
-        heatNumber: batchCoils[0]?.heatNumber || '',
+        coilPackNumber: '',
+        physicalCoilCode: '',
+        weightKg: '',
+        heatNumber: prev[0]?.heatNumber || '',
       },
     ]);
   };
@@ -425,10 +467,15 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
           name: qPartName.trim(),
           category: qPartCategory,
           unit: qPartUnit,
-          materialGrade: qPartGrade.trim(),
-          thicknessMm: Number(qPartThickness) || undefined,
-          widthMm: Number(qPartWidth) || undefined,
-          weightPerUnitKg: qPartUnit === 'KG' ? 1 : 1,
+          materialGrade: qPartGrade.trim() || undefined,
+          thicknessMm: Number(qPartThickness) > 0 ? Number(qPartThickness) : undefined,
+          widthMm: Number(qPartWidth) > 0 ? Number(qPartWidth) : undefined,
+          weightPerUnitKg:
+            qPartUnit === 'KG'
+              ? 1
+              : Number(qPartWeightPerUnit) > 0
+                ? Number(qPartWeightPerUnit)
+                : 1,
         }),
       });
       const data = await res.json();
@@ -438,6 +485,10 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
         setIsQuickPartOpen(false);
         setQPartCode('');
         setQPartName('');
+        setQPartGrade('');
+        setQPartThickness('');
+        setQPartWidth('');
+        setQPartWeightPerUnit('');
         if (onItemCreated) onItemCreated();
       } else {
         setErrorMessage(data.error || 'خطا در ثبت قطعه');
@@ -461,7 +512,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
         body: JSON.stringify({
           code: qWhCode.trim(),
           name: qWhName.trim(),
-          type: 'RAW_MATERIAL',
+          type: 'RAW_MATERIALS',
           locations: locs.length > 0 ? locs : ['LOC-01'],
         }),
       });
@@ -662,7 +713,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
           locationCode,
           quantity: enteredQty,
           quantityKg: isSheetMetal ? calculatedWeightKg : undefined,
-          unit: selectedPart?.unit || 'KG',
+          unit: isSheetMetal ? 'KG' : selectedPart?.unit || 'PCS',
           qualityStatus,
           notes: notes.trim() || undefined,
         },
@@ -1003,41 +1054,93 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   <select
                     value={selectedPartId}
                     onChange={e => setSelectedPartId(e.target.value)}
+                    disabled={eligibleParts.length === 0}
                     className="fiori-input w-full font-semibold"
                   >
-                    {eligibleParts.map(p => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.code}) — واحد: {p.unit === 'KG' ? 'کیلوگرم' : 'عدد'}
-                      </option>
-                    ))}
+                    {eligibleParts.length === 0 ? (
+                      <option value="">هیچ کالایی با این عبارت جستجو یافت نشد</option>
+                    ) : (
+                      eligibleParts.map(p => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.code}) — واحد: {p.unit === 'KG' ? 'کیلوگرم' : 'عدد'}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
               </div>
 
-              {/* Automatic Read-Only Item Master Specification Banner */}
+              {eligibleParts.length === 0 && (
+                <FioriMessageStrip
+                  tone="warning"
+                  compact
+                  actions={
+                    <button
+                      type="button"
+                      onClick={() => setIsQuickPartOpen(true)}
+                      className="sap-btn-emphasized px-2.5 py-1 text-[11px] cursor-pointer"
+                    >
+                      تعریف فوری کالا / رول جدید
+                    </button>
+                  }
+                >
+                  کالایی مطابق با جستجوی «{partSearch}» در کاتالوگ یافت نشد. می‌توانید عبارت جستجو را پاک کنید یا کالای جدید ثبت نمایید.
+                </FioriMessageStrip>
+              )}
+
+              {/* Automatic Read-Only Item Master Specification Banner + Explicit Entry Mode Selector */}
               {selectedPart && (
                 <div className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <Info className="w-4 h-4 text-[var(--fiori-brand)] shrink-0" />
-                    <span className="text-[var(--fiori-text-secondary)]">مشخصات فنی کالا:</span>
-                    <strong className="text-[var(--fiori-text-primary)]">{selectedPart.name}</strong>
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Info className="w-4 h-4 text-[var(--fiori-brand)] shrink-0" />
+                      <span className="text-[var(--fiori-text-secondary)]">مشخصات فنی کالا:</span>
+                      <strong className="text-[var(--fiori-text-primary)]">{selectedPart.name}</strong>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--fiori-text-secondary)] font-mono">
+                      <span className="fiori-ltr-code">کد: {selectedPart.code}</span>
+                      {selectedPart.materialGrade && (
+                        <>
+                          <span>·</span>
+                          <span>گرید: {selectedPart.materialGrade}</span>
+                        </>
+                      )}
+                      {selectedPart.thicknessMm && (
+                        <>
+                          <span>·</span>
+                          <span>ضخامت: {selectedPart.thicknessMm} mm</span>
+                        </>
+                      )}
+                      <span>·</span>
+                      <span>واحد کاتالوگ: {selectedPart.unit === 'KG' ? 'کیلوگرم (KG)' : 'عدد (PCS)'}</span>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--fiori-text-secondary)] font-mono">
-                    <span className="fiori-ltr-code">کد: {selectedPart.code}</span>
-                    {selectedPart.materialGrade && (
-                      <>
-                        <span>·</span>
-                        <span>گرید: {selectedPart.materialGrade}</span>
-                      </>
-                    )}
-                    {selectedPart.thicknessMm && (
-                      <>
-                        <span>·</span>
-                        <span>ضخامت: {selectedPart.thicknessMm} mm</span>
-                      </>
-                    )}
-                    <span>·</span>
-                    <span>واحد: {selectedPart.unit === 'KG' ? 'کیلوگرم (KG)' : 'عدد (PCS)'}</span>
+
+                  {/* Explicit Roll/Coil vs Piece Mode Switcher */}
+                  <div className="flex items-center gap-1.5 bg-[var(--fiori-bg-surface)] p-1 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
+                    <span className="text-[10px] font-semibold text-[var(--fiori-text-secondary)] px-1.5">حالت ثبت:</span>
+                    <button
+                      type="button"
+                      onClick={() => setEntryFormatOverride('COIL')}
+                      className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold transition-all cursor-pointer ${
+                        isSheetMetal
+                          ? 'bg-[var(--fiori-brand)] text-white'
+                          : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
+                      }`}
+                    >
+                      رول / کلاف ورق (وزن kg)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEntryFormatOverride('PIECE')}
+                      className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold transition-all cursor-pointer ${
+                        !isSheetMetal
+                          ? 'bg-[var(--fiori-brand)] text-white'
+                          : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
+                      }`}
+                    >
+                      کالا / قطعه (عددی)
+                    </button>
                   </div>
                 </div>
               )}
@@ -1123,8 +1226,31 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   </div>
 
                   {coilEntryMode === 'SINGLE' ? (
-                    /* Single Coil Fields */
+                    /* Single Coil Fields — Roll Weight highlighted prominently */
                     <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                      <div>
+                        <label className="block text-[var(--fiori-text-primary)] font-bold mb-1">
+                          وزن رول / باسکول (کیلوگرم) <span className="text-[var(--fiori-negative)]">*</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={quantity}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setQuantity(val);
+                            if (contractAllocations.length === 1) {
+                              setContractAllocations([{ ...contractAllocations[0], allocatedWeightKg: val }]);
+                            }
+                          }}
+                          placeholder="وزن خالص رول به کیلوگرم (مثلاً 2450)"
+                          className={`fiori-input w-full font-mono font-bold ${
+                            enteredQty <= 0 ? '!border-[var(--fiori-brand)] ring-1 ring-[var(--fiori-brand-border)]' : ''
+                          }`}
+                        />
+                      </div>
+
                       <div>
                         <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                           شماره کویل‌پک (Coil-Pack) <span className="text-[var(--fiori-negative)]">*</span>
@@ -1148,26 +1274,6 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                           onChange={e => setPhysicalCoilCode(e.target.value)}
                           placeholder="مثلاً COIL-01"
                           className="fiori-input w-full fiori-ltr-code font-mono"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                          وزن باسکول (کیلوگرم) <span className="text-[var(--fiori-negative)]">*</span>
-                        </label>
-                        <input
-                          type="number"
-                          step="any"
-                          value={quantity}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setQuantity(val);
-                            if (contractAllocations.length === 1) {
-                              setContractAllocations([{ ...contractAllocations[0], allocatedWeightKg: val }]);
-                            }
-                          }}
-                          placeholder="مثلاً 2000"
-                          className="fiori-input w-full font-mono font-bold"
                         />
                       </div>
 
@@ -1709,7 +1815,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                 type="text"
                 value={qPartGrade}
                 onChange={e => setQPartGrade(e.target.value)}
-                placeholder="DC04"
+                placeholder="مثلاً S235JR"
                 className="fiori-input w-full fiori-ltr-code font-mono"
               />
             </div>
@@ -1717,22 +1823,38 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
               <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">ضخامت (mm)</label>
               <input
                 type="number"
-                step="0.1"
+                step="0.05"
+                min="0"
                 value={qPartThickness}
                 onChange={e => setQPartThickness(e.target.value)}
-                placeholder="0.8"
+                placeholder="مثلاً 1.5"
                 className="fiori-input w-full font-mono"
               />
             </div>
             <div>
-              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">عرض (mm)</label>
-              <input
-                type="number"
-                value={qPartWidth}
-                onChange={e => setQPartWidth(e.target.value)}
-                placeholder="1250"
-                className="fiori-input w-full font-mono"
-              />
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                {qPartUnit === 'PCS' ? 'وزن واحد (kg)' : 'عرض رول (mm)'}
+              </label>
+              {qPartUnit === 'PCS' ? (
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={qPartWeightPerUnit}
+                  onChange={e => setQPartWeightPerUnit(e.target.value)}
+                  placeholder="مثلاً 0.45"
+                  className="fiori-input w-full font-mono"
+                />
+              ) : (
+                <input
+                  type="number"
+                  min="0"
+                  value={qPartWidth}
+                  onChange={e => setQPartWidth(e.target.value)}
+                  placeholder="مثلاً 1250"
+                  className="fiori-input w-full font-mono"
+                />
+              )}
             </div>
           </div>
         </form>

@@ -372,6 +372,13 @@ export const ReturnFromProductionModal: React.FC<ReturnFromProductionModalProps>
                     );
                   })}
                 </select>
+                {returnableCoils.length === 0 && (
+                  <div className="mt-2">
+                    <FioriMessageStrip tone="info" compact>
+                      هیچ رول ورق صادرشده به خط تولید جهت ثبت برگشت ته‌کلاف وجود ندارد. در صورت برگشت کالاهای غیروَرقی یا عمومی، از تب «برگشت سایر قطعات و کالاها» استفاده کنید.
+                    </FioriMessageStrip>
+                  </div>
+                )}
               </div>
 
               {selectedCoil && (

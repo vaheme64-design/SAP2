@@ -64,6 +64,12 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
   const currentWh = localWarehouses.find(w => w.id === warehouseId);
   const selectedPart = localParts.find(p => p.id === selectedPartId);
 
+  useEffect(() => {
+    if (currentWh && currentWh.locations.length > 0 && !currentWh.locations.includes(locationCode)) {
+      setLocationCode(currentWh.locations[0]);
+    }
+  }, [currentWh, locationCode]);
+
   // Available stock in that warehouse
   const currentBalance = balances.find(
     b => b.partId === selectedPartId && b.warehouseId === warehouseId && (!lotNumber || b.lotNumber === lotNumber)
@@ -88,10 +94,11 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
       return;
     }
 
-    // Negative stock check if downward adjustment
-    if (adjustmentDirection === 'NEGATIVE' && currentBalance && rawQty > currentBalance.availableQty) {
+    // Negative stock check if downward adjustment (also blocks when currentBalance is undefined / 0)
+    const availableQty = currentBalance?.availableQty || 0;
+    if (adjustmentDirection === 'NEGATIVE' && rawQty > availableQty) {
       setErrorMessage(
-        `خطای ممیزی: کسری تعدیل درخواستی (${rawQty}) از موجودی آزاد فعلی (${currentBalance.availableQty}) بیشتر است و منجر به موجودی منفی خواهد شد.`
+        `خطای ممیزی: کسری تعدیل درخواستی (${formatNumber(rawQty)}) از موجودی آزاد فعلی (${formatNumber(availableQty)}) بیشتر است و منجر به موجودی منفی خواهد شد.`
       );
       return;
     }
@@ -270,8 +277,8 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
             </span>
           </div>
 
-          {/* Quantity and Lot Number */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {/* Quantity, Location and Lot Number */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
               <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                 مقدار تعدیل ({selectedPart?.unit}) <span className="text-[var(--fiori-negative)]">*</span>
@@ -297,13 +304,30 @@ export const AdjustmentFormModal: React.FC<AdjustmentFormModalProps> = ({
 
             <div>
               <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                موقعیت / قفسه انبار <span className="text-[var(--fiori-negative)]">*</span>
+              </label>
+              <select
+                value={locationCode}
+                onChange={e => setLocationCode(e.target.value)}
+                className="fiori-input w-full fiori-ltr-code font-mono"
+              >
+                {(currentWh?.locations?.length ? currentWh.locations : ['LOC-01']).map(loc => (
+                  <option key={loc} value={loc}>
+                    {loc}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
                 شماره سریال رول یا بچ (اختیاری)
               </label>
               <input
                 type="text"
                 value={lotNumber}
                 onChange={e => setLotNumber(e.target.value)}
-                placeholder="e.g. COIL-SAP-1403-0498"
+                placeholder="مثلاً COIL-..."
                 className="fiori-input w-full fiori-ltr-code font-mono"
               />
             </div>

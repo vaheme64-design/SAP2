@@ -234,6 +234,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
   const [loadMatModalMo, setLoadMatModalMo] = useState<ManufacturingOrder | null>(null);
   const [loadMatQty, setLoadMatQty] = useState<number>(0);
   const [loadMatSourceBalanceId, setLoadMatSourceBalanceId] = useState<string>('');
+  const [loadMatWeightKg, setLoadMatWeightKg] = useState<string>('');
   const [materialSources, setMaterialSources] = useState<any[]>([]);
   const [materialSourcesLoading, setMaterialSourcesLoading] = useState<boolean>(false);
   const [loadMatNotes, setLoadMatNotes] = useState<string>('');
@@ -583,6 +584,10 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
         body: JSON.stringify({
           quantity: loadMatQty,
           sourceStockBalanceId: loadMatSourceBalanceId,
+          sourceWeightKg:
+            loadMatWeightKg.trim() !== '' && Number(loadMatWeightKg) > 0
+              ? Number(loadMatWeightKg)
+              : undefined,
           expectedVersion: loadMatModalMo.version,
           operatorName: 'اپراتور خط تولید',
           notes: loadMatNotes || undefined,
@@ -606,6 +611,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
       setLoadMatModalMo(null);
       setLoadMatQty(0);
       setLoadMatSourceBalanceId('');
+      setLoadMatWeightKg('');
       setLoadMatNotes('');
       await loadWipData();
       if (onGlobalRefresh) await onGlobalRefresh();
@@ -2463,19 +2469,29 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
               </div>
             </div>
 
+            {!materialSourcesLoading && materialSources.length === 0 && (
+              <FioriMessageStrip tone="warning" title="هیچ موجودی آزاد در انبار یافت نشد" compact>
+                برای بارگذاری مواد اولیه در این دستور ساخت، ابتدا رسید ورود رول یا کالا را در بخش «انبارداری ← ثبت رسید ورود کالا» ثبت و قطعی نمایید.
+              </FioriMessageStrip>
+            )}
+
             <div>
               <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
                 منبع موجودی انبار / کلاف <span className="text-[var(--fiori-negative)]">*</span>
               </label>
-                <select
+              <select
                 required
                 value={loadMatSourceBalanceId}
                 onChange={e => setLoadMatSourceBalanceId(e.target.value)}
-                disabled={materialSourcesLoading}
+                disabled={materialSourcesLoading || materialSources.length === 0}
                 className="fiori-input"
               >
                 <option value="">
-                  {materialSourcesLoading ? 'در حال بارگذاری منابع موجودی انبار...' : '-- انتخاب منبع موجودی آزاد از انبار --'}
+                  {materialSourcesLoading
+                    ? 'در حال بارگذاری منابع موجودی انبار...'
+                    : materialSources.length === 0
+                    ? 'موجودی آزادی در انبار ثبت نشده است'
+                    : '-- انتخاب منبع موجودی آزاد از انبار --'}
                 </option>
                 {materialSources.map((src: any) => (
                   <option key={src.id} value={src.id}>
@@ -2487,30 +2503,48 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
               </select>
             </div>
 
-            <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                تعداد ورق / بلنک ورودی به مرحله نخست (عدد):
-              </label>
-              <input
-                type="number"
-                min={1}
-                required
-                value={loadMatQty || ''}
-                onChange={e => setLoadMatQty(Math.max(0, Number(e.target.value)))}
-                className="fiori-input font-mono tabular-nums"
-                dir="ltr"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+                  تعداد ورق / بلنک ورودی به مرحله نخست (عدد):
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={loadMatQty || ''}
+                  onChange={e => setLoadMatQty(Math.max(0, Number(e.target.value)))}
+                  className="fiori-input font-mono tabular-nums"
+                  dir="ltr"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
+                  وزن مصرفی از کلاف / ورق (kg - اختیاری):
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={loadMatWeightKg}
+                  onChange={e => setLoadMatWeightKg(e.target.value)}
+                  placeholder="خالی = محاسبه خودکار"
+                  className="fiori-input font-mono tabular-nums"
+                  dir="ltr"
+                />
+              </div>
             </div>
 
             <div>
               <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                توضیحات / شماره کویل مرجع (اختیاری):
+                یادداشت / توضیحات حواله (اختیاری):
               </label>
               <input
                 type="text"
                 value={loadMatNotes}
                 onChange={e => setLoadMatNotes(e.target.value)}
-                placeholder="مثال: بارگذاری بلنک برش‌خورده از کلاف COIL-ECU-001"
+                placeholder="یادداشت اپراتور یا شماره برگ حواله (خود کلاف از لیست بالا انتخاب می‌شود)"
                 className="fiori-input"
               />
             </div>

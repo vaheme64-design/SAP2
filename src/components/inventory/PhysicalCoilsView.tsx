@@ -471,14 +471,15 @@ export const PhysicalCoilsView: React.FC<PhysicalCoilsViewProps> = ({
       }
     } else {
       const issuedKg = Number(issueWeight);
+      const scrapKg = Math.max(0, Number(issueScrap) || 0);
       if (!issueMoId.trim() || !issueOperationId.trim()) {
         setNotification({ type: 'error', message: 'برای رهگیری مصرف، دستور ساخت و عملیات تولید را انتخاب کنید.' });
         return;
       }
-      if (!issuedKg || issuedKg <= 0 || issuedKg > selectedCoil.remainingWeightKg) {
+      if (!issuedKg || issuedKg <= 0 || issuedKg + scrapKg > selectedCoil.remainingWeightKg + 0.001) {
         setNotification({
           type: 'error',
-          message: `مقدار صادر شده باید بین ۱ تا ${selectedCoil.remainingWeightKg} کیلوگرم باشد.`,
+          message: `مجموع وزن صادرشده (${issuedKg || 0} kg) و ضایعات (${scrapKg} kg) باید مثبت و حداکثر برابر وزن باقیمانده کلاف (${selectedCoil.remainingWeightKg} kg) باشد.`,
         });
         return;
       }
@@ -568,10 +569,11 @@ export const PhysicalCoilsView: React.FC<PhysicalCoilsViewProps> = ({
 
   const openAllocateModal = (coil: PhysicalCoil) => {
     setSelectedCoil(coil);
+    const defaultContractNo = availableContracts[0]?.contractNumber || '';
     setAllocationsList(
       coil.allocations && coil.allocations.length > 0
         ? coil.allocations.map(a => ({ contractId: a.contractId, allocatedWeightKg: a.allocatedWeightKg }))
-        : [{ contractId: 'CNT-SAPCO-1403-Q3', allocatedWeightKg: coil.originalWeightKg }]
+        : [{ contractId: defaultContractNo, allocatedWeightKg: coil.originalWeightKg }]
     );
     setAllocateModalOpen(true);
   };
@@ -579,6 +581,17 @@ export const PhysicalCoilsView: React.FC<PhysicalCoilsViewProps> = ({
   const handleAllocateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCoil) return;
+
+    const invalidRow = allocationsList.find(
+      a => !String(a.contractId || '').trim() || !Number(a.allocatedWeightKg) || Number(a.allocatedWeightKg) <= 0
+    );
+    if (invalidRow) {
+      setNotification({
+        type: 'error',
+        message: 'در تمامی ردیف‌های تسهیم، انتخاب قرارداد معتبر و ثبت وزن مثبت الزامی است.',
+      });
+      return;
+    }
 
     const totalAlloc = allocationsList.reduce((sum, a) => sum + Number(a.allocatedWeightKg || 0), 0);
     if (totalAlloc > selectedCoil.originalWeightKg) {

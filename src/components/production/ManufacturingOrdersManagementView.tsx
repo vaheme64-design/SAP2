@@ -151,6 +151,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   const [loadMaterialOrder, setLoadMaterialOrder] = useState<ManufacturingOrder | null>(null);
   const [loadMaterialQty, setLoadMaterialQty] = useState('500');
   const [loadMaterialSourceId, setLoadMaterialSourceId] = useState('');
+  const [loadMaterialWeightKg, setLoadMaterialWeightKg] = useState('');
   const [materialSources, setMaterialSources] = useState<any[]>([]);
   const [materialSourcesLoading, setMaterialSourcesLoading] = useState(false);
   const [loadMaterialNotes, setLoadMaterialNotes] = useState('');
@@ -356,6 +357,10 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
             operationId: firstOp?.id,
             quantity: qty,
             sourceStockBalanceId: loadMaterialSourceId,
+            sourceWeightKg:
+              loadMaterialWeightKg.trim() !== '' && Number(loadMaterialWeightKg) > 0
+                ? Number(loadMaterialWeightKg)
+                : undefined,
             expectedVersion: loadMaterialOrder.version,
             operatorName: activeUser.displayName,
             notes:
@@ -384,6 +389,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         });
         setLoadMaterialOrder(null);
         setLoadMaterialSourceId('');
+        setLoadMaterialWeightKg('');
         await fetchOrders();
         onRefreshData?.();
         window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
@@ -485,6 +491,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   const openLoadMaterialDialog = useCallback((mo: ManufacturingOrder) => {
     setLoadMaterialOrder(mo);
     setLoadMaterialQty(String(mo.targetQuantity || 500));
+    setLoadMaterialWeightKg('');
     setLoadMaterialNotes('');
   }, []);
 
@@ -1568,6 +1575,29 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
               نماید.
             </FioriMessageStrip>
 
+            {!materialSourcesLoading && materialSources.length === 0 && (
+              <FioriMessageStrip
+                tone="warning"
+                title="هیچ موجودی آزاد در انبار برای بارگذاری یافت نشد"
+                compact
+                actions={
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoadMaterialOrder(null);
+                      router.navigate({ tab: 'inventory', inventorySubTab: 'MOVEMENT' });
+                    }}
+                    className="sap-btn-emphasized px-2.5 py-1 text-[11px] cursor-pointer"
+                  >
+                    رفتن به ثبت رسید ورود کالا / رول
+                  </button>
+                }
+              >
+                در این لیست فقط رول‌ها و مواد اولیه‌ای نمایش داده می‌شوند که ابتدا از طریق «انبارداری ← ثبت رسید ورود کالا»
+                در انبار رسید شده و موجودی آزاد بزرگتر از صفر داشته باشند. ابتدا رسید ورود رول ورق را ثبت و قطعی کنید.
+              </FioriMessageStrip>
+            )}
+
             <div className="space-y-1">
               <label className="font-semibold text-[var(--fiori-text-primary)] block">
                 منبع موجودی انبار / کلاف (حواله اتمیک انبار){' '}
@@ -1577,12 +1607,14 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
                 required
                 value={loadMaterialSourceId}
                 onChange={e => setLoadMaterialSourceId(e.target.value)}
-                disabled={materialSourcesLoading}
+                disabled={materialSourcesLoading || materialSources.length === 0}
                 className="fiori-input w-full p-2"
               >
                 <option value="">
                   {materialSourcesLoading
                     ? 'در حال بارگذاری منابع موجودی انبار...'
+                    : materialSources.length === 0
+                    ? 'موجودی آزادی در انبار ثبت نشده است'
                     : '-- انتخاب منبع موجودی آزاد از انبار --'}
                 </option>
                 {materialSources.map((src: any) => (
@@ -1619,16 +1651,31 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
 
               <div className="space-y-1">
                 <label className="font-semibold text-[var(--fiori-text-primary)] block">
-                  شماره کلاف / ذوب یا توضیحات حواله
+                  وزن مصرفی از کلاف / ورق (kg - اختیاری)
                 </label>
                 <input
-                  type="text"
-                  value={loadMaterialNotes}
-                  onChange={e => setLoadMaterialNotes(e.target.value)}
-                  placeholder="مثال: سرکلاف MOB-DC01A - ذوب HT-9921"
-                  className="fiori-input w-full p-2"
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={loadMaterialWeightKg}
+                  onChange={e => setLoadMaterialWeightKg(e.target.value)}
+                  placeholder="خالی = محاسبه خودکار از وزن ناخالص قطعه"
+                  className="fiori-input w-full p-2 font-mono text-left"
                 />
               </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="font-semibold text-[var(--fiori-text-primary)] block">
+                یادداشت / توضیحات حواله (اختیاری)
+              </label>
+              <input
+                type="text"
+                value={loadMaterialNotes}
+                onChange={e => setLoadMaterialNotes(e.target.value)}
+                placeholder="یادداشت اپراتور یا شماره برگ حواله دستی (خود کلاف از فهرست بالا انتخاب می‌شود)"
+                className="fiori-input w-full p-2"
+              />
             </div>
           </form>
         )}

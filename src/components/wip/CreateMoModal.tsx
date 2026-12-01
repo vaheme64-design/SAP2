@@ -50,6 +50,7 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
   const [targetQuantity, setTargetQuantity] = useState('500');
   const [initialInputQuantity, setInitialInputQuantity] = useState('0');
   const [sourceStockBalanceId, setSourceStockBalanceId] = useState('');
+  const [sourceWeightKg, setSourceWeightKg] = useState('');
   const [materialSources, setMaterialSources] = useState<MaterialSourceOption[]>([]);
   const [sourcesLoading, setSourcesLoading] = useState(false);
   const [startDate, setStartDate] = useState(new Date().toISOString().slice(0, 10));
@@ -65,6 +66,7 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
     let cancelled = false;
     setSourcesLoading(true);
     setSourceStockBalanceId('');
+    setSourceWeightKg('');
     setInitialInputQuantity('0');
     setErrorMsg(null);
     fetch('/api/wip/material-sources')
@@ -158,6 +160,10 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
         targetQuantity: targetQty,
         initialInputQuantity: inputQty,
         sourceStockBalanceId: inputQty > 0 ? sourceStockBalanceId : undefined,
+        sourceWeightKg:
+          inputQty > 0 && sourceWeightKg.trim() !== '' && Number(sourceWeightKg) > 0
+            ? Number(sourceWeightKg)
+            : undefined,
         routingId: matchingRouting?.id,
         startDate,
         dueDate,
@@ -299,6 +305,12 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
               </select>
             </div>
 
+            {!sourcesLoading && materialSources.length === 0 && (
+              <FioriMessageStrip tone="info" compact>
+                در حال حاضر هیچ موجودی آزادی در انبار ثبت نشده است. می‌توانید دستور ساخت را با ورودی اولیه ۰ صادر کرده و پس از ثبت رسید ورود رول در انبار، از دکمه «شارژ OP10» مواد اولیه را تزریق کنید.
+              </FioriMessageStrip>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label className="font-semibold text-[var(--fiori-text-primary)] block">
@@ -328,6 +340,23 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
                 />
               </div>
             </div>
+
+            {selectedSource && selectedSource.unitCode === 'KG' && (
+              <div className="space-y-1.5">
+                <label className="font-semibold text-[var(--fiori-text-primary)] block">
+                  وزن مصرفی از کلاف / ورق (kg - اختیاری)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={sourceWeightKg}
+                  onChange={e => setSourceWeightKg(e.target.value)}
+                  placeholder="خالی = محاسبه خودکار از وزن ناخالص قطعه"
+                  className="fiori-input w-full p-2 font-mono text-left"
+                />
+              </div>
+            )}
           </div>
 
           {/* Group 3: Schedule (Jalali) & Notes */}
