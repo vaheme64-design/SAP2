@@ -1329,28 +1329,50 @@ function AppContent() {
             >
               <div className="space-y-3">
                 {productionViewMode === 'VOUCHERS' && (
-                  <div className="sap-card px-2 flex items-center justify-between">
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setProductionViewMode('ERP_WORKBENCH');
-                          router.navigate({ tab: 'production', productionViewMode: 'ERP_WORKBENCH' });
-                        }}
-                        className="sap-icon-tab"
-                      >
-                        میز کار و برنامه تولید (PP)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setProductionViewMode('VOUCHERS');
-                          router.navigate({ tab: 'production', productionViewMode: 'VOUCHERS' });
-                        }}
-                        className="sap-icon-tab sap-icon-tab-active"
-                      >
-                        ثبت قبض تکی کارگاه (MIGO)
-                      </button>
+                  <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 px-3">
+                      <div className="sap-icon-tab-bar border-b-0 flex-1">
+                        {(
+                          [
+                            { id: 'SHOP_FLOOR_EXECUTION', title: '۰. اجرای کارگاه و کنترل تولید (Shop Floor)' },
+                            { id: 'MANUFACTURING_ORDERS_LIST', title: 'مدیریت دستورات ساخت (MO) و سرکلاف' },
+                            { id: 'MULTI_PART_SCHEDULER', title: '۱. برنامه مراحل تولید (OP)' },
+                            { id: 'DAILY_DISPATCH_SHEET', title: '۲. برگه کار روزانه شیفت' },
+                            { id: 'LIVE_WIP_OP_TRACKER', title: '۳. موجودی پای خط (WIP)' },
+                            { id: 'KPI_OEE_REPORTS', title: '۴. شاخص‌های OEE و راندمان' },
+                            { id: 'MATERIAL_REQUIREMENT_PROJECTION', title: '۵. کسری ورق و مواد (MRP)' },
+                            { id: 'TREE_TIMELINE_REPORT', title: '۶. نمودار درختی و توقفات' },
+                            { id: 'SAP_PP_WORKFLOW', title: '۷. راهنمای گردش کار' },
+                          ] as const
+                        ).map(tab => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => {
+                              setActiveProductionModuleTab(tab.id);
+                              setProductionViewMode('ERP_WORKBENCH');
+                              router.navigate({
+                                tab: 'production',
+                                productionViewMode: 'ERP_WORKBENCH',
+                                productionModuleTab: tab.id,
+                              });
+                            }}
+                            className="sap-icon-tab"
+                          >
+                            <span>{tab.title}</span>
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProductionViewMode('VOUCHERS');
+                            router.navigate({ tab: 'production', productionViewMode: 'VOUCHERS' });
+                          }}
+                          className="sap-icon-tab sap-icon-tab-active"
+                        >
+                          <span>قبض تکی (MIGO)</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}

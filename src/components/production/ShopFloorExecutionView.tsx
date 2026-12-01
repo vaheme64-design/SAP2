@@ -442,6 +442,18 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     fetchBoard();
   }, [fetchBoard]);
 
+  useEffect(() => {
+    const handleLiveRefresh = () => {
+      void fetchBoard(false);
+    };
+    window.addEventListener('kpims-wip-updated', handleLiveRefresh);
+    window.addEventListener('kpims-master-data-updated', handleLiveRefresh);
+    return () => {
+      window.removeEventListener('kpims-wip-updated', handleLiveRefresh);
+      window.removeEventListener('kpims-master-data-updated', handleLiveRefresh);
+    };
+  }, [fetchBoard]);
+
   const masterMachines = board?.masterData?.machines || [];
   const masterShifts = board?.masterData?.shifts || [];
   const masterOperators = board?.masterData?.operators || [];

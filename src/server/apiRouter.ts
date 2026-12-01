@@ -6222,7 +6222,7 @@ apiRouter.post('/db/sync/push', async (req: Request, res: Response) => {
     const deactivatedNote =
       writeRes.deactivatedPartsCount > 0 ? `، ${writeRes.deactivatedPartsCount} قطعه حذف‌شده غیرفعال شد` : '';
     const relDetailsNote = cloudRelationalSync
-      ? ` + جداول رابطه‌ای (${cloudRelationalSync.contractsSynced} قرارداد، ${cloudRelationalSync.bomsSynced} BOM، ${cloudRelationalSync.routingsSynced} مسیر، ${cloudRelationalSync.operationsSynced} عملیات)`
+      ? ` + جداول رابطه‌ای (${cloudRelationalSync.contractsSynced} قرارداد، ${cloudRelationalSync.bomsSynced} BOM، ${cloudRelationalSync.routingsSynced} مسیر، ${cloudRelationalSync.operationsSynced} عملیات، ${cloudRelationalSync.manufacturingOrdersSynced} دستور کار)`
       : '';
     const combinedWarning = [writeRes.relationalSyncWarning, cloudRelationalSyncWarning]
       .filter(Boolean)
@@ -6433,7 +6433,7 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
 
     const deactivatedNote = localDeactivatedCount > 0 ? `، ${localDeactivatedCount} قطعه حذف‌شده پاکسازی شد` : '';
     const relSyncNote = effectiveRelationalSync
-      ? ` + به‌روزرسانی جداول رابطه‌ای (${effectiveRelationalSync.contractsSynced} قرارداد، ${effectiveRelationalSync.bomsSynced} BOM، ${effectiveRelationalSync.routingsSynced} مسیر، ${effectiveRelationalSync.operationsSynced} عملیات)`
+      ? ` + به‌روزرسانی جداول رابطه‌ای (${effectiveRelationalSync.contractsSynced} قرارداد، ${effectiveRelationalSync.bomsSynced} BOM، ${effectiveRelationalSync.routingsSynced} مسیر، ${effectiveRelationalSync.operationsSynced} عملیات، ${effectiveRelationalSync.manufacturingOrdersSynced} دستور کار)`
       : '';
     const combinedPullWarning = [activeRelationalWarning, localPgWarning].filter(Boolean).join(' | ') || undefined;
     const summary = `به‌روزرسانی محلی (Pull #${resolvedManifest.revision}) از «${resolvedManifest.deviceLabel}» با موفقیت انجام شد (${postPullInfo.counts.parts} قطعه، ${postPullInfo.counts.manufacturingOrders} دستور تولید${relSyncNote}${localPgUpdated ? ` + ذخیره در PostgreSQL محلی${deactivatedNote}` : ''}).`;
@@ -6539,7 +6539,7 @@ apiRouter.post('/db/sync', async (_req: Request, res: Response) => {
     }
 
     const relSummaryNote = relationalSync
-      ? `، ${relationalSync.bomsSynced} BOM، ${relationalSync.routingsSynced} مسیر تولید و ${relationalSync.operationsSynced} عملیات`
+      ? `، ${relationalSync.bomsSynced} BOM، ${relationalSync.routingsSynced} مسیر تولید، ${relationalSync.operationsSynced} عملیات و ${relationalSync.manufacturingOrdersSynced} دستور کار`
       : '';
     const summary = `همگام‌سازی کامل با PostgreSQL (${status.dualLinks?.resolvedTarget || 'PG'}): ${pRes.syncedCount} قطعه، ${Math.max(cRes.syncedCount, relationalSync?.contractsSynced || 0)} قرارداد، ${coilRes.syncedCount} کلاف${relSummaryNote} و Snapshot تولید/انبار ثبت شد.`;
     recordDualDbSyncResult(summary);

@@ -136,6 +136,9 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
     bomItems: [],
     contracts: [],
     commercialLines: [],
+    manufacturingOrders: [],
+    productionOperations: [],
+    productionTransfers: [],
   };
 
   const matches = (row: any, where: any): boolean => {
@@ -187,6 +190,31 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
       'id', 'contractId', 'lineType', 'partId', 'partCode', 'partName', 'contractQty',
       'contractWeightKg', 'deliveredOrReceivedQty', 'deliveredOrReceivedKg', 'remainingQty',
       'remainingKg', 'unit', 'notes', 'createdAt',
+    ]),
+    manufacturingOrders: new Set([
+      'id', 'moNumber', 'partId', 'routeId', 'planId', 'planLineId', 'targetQty',
+      'initialInputQty', 'completedQty', 'scrapQty', 'totalReworkQty', 'totalRejectedQty',
+      'parentMoId', 'bomId', 'outputWarehouseId', 'outputLocationId', 'scheduledStartDate',
+      'scheduledEndDate', 'actualStartDate', 'actualEndDate', 'closedAt', 'priority',
+      'status', 'notes', 'createdByName', 'version', 'createdAt', 'updatedAt',
+    ]),
+    productionOperations: new Set([
+      'id', 'manufacturingOrderId', 'operationId', 'routeOperationId', 'stepNumber',
+      'sequence', 'stepCode', 'stepName', 'plannedMachineId', 'plannedDieId', 'plannedQty',
+      'inputQty', 'waitingInputQty', 'inProgressQty', 'outputGoodQty', 'outputScrapQty',
+      'outputReworkQty', 'outputRejectedQty', 'readyForTransferQty', 'transferredQty',
+      'warehouseLocationCode', 'warehouseId', 'locationId', 'standardCycleTimeSec',
+      'scrapNormPercent', 'status', 'startDate', 'endDate', 'lastActivityAt', 'version',
+      'createdAt', 'updatedAt',
+    ]),
+    productionTransfers: new Set([
+      'id', 'transferNumber', 'manufacturingOrderId', 'partId', 'fromStageOperationId',
+      'toStageOperationId', 'fromWarehouseId', 'toWarehouseId', 'fromLocationId',
+      'toLocationId', 'fromLocationCode', 'toLocationCode', 'fromStepNumber', 'toStepNumber',
+      'fromStepName', 'toStepName', 'quantity', 'unitId', 'dispatchedByUserId',
+      'dispatchedByName', 'dispatchedAt', 'receivedByUserId', 'receivedByName',
+      'receivedAt', 'rejectedByUserId', 'rejectedByName', 'rejectedAt', 'rejectionReason',
+      'status', 'inventoryDocId', 'notes', 'version',
     ]),
   };
 
@@ -241,6 +269,14 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
     die: makeModel('dies'),
     partRoute: {
       ...makeModel('partRoutes'),
+      findFirst: async (args?: any) => {
+        const row = db.partRoutes.find(r => matches(r, args?.where));
+        if (!row) return null;
+        return {
+          ...row,
+          operations: db.routeOperations.filter(o => o.routeId === row.id),
+        };
+      },
       findUnique: async (args: any) => {
         const row = db.partRoutes.find(r => matches(r, args?.where));
         if (!row) return null;
@@ -279,6 +315,9 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
     bomItem: makeModel('bomItems'),
     materialContract: makeModel('contracts'),
     contractCommercialLine: makeModel('commercialLines'),
+    manufacturingOrder: makeModel('manufacturingOrders'),
+    productionOperation: makeModel('productionOperations'),
+    productionTransfer: makeModel('productionTransfers'),
     $transaction: async (fn: any) => fn(mockPrisma),
   };
 
@@ -389,7 +428,68 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
     ],
   };
 
-  const result = await syncSnapshotBundleToRelationalPostgres(mockPrisma, snapshot, {});
+  const wipSnapshotPass1 = {
+    manufacturingOrders: [
+      {
+        id: 'MO-REAL-1',
+        moNumber: 'MO-2026-611402',
+        partId: 'P-611402',
+        partCode: '611402',
+        routingId: 'RTG-611402',
+        targetQuantity: 1000,
+        initialInputQuantity: 200,
+        completedQuantity: 0,
+        totalScrapQuantity: 0,
+        status: 'RELEASED',
+        startDate: '2026-04-10',
+        dueDate: '2026-04-17',
+        operations: [
+          {
+            id: 'MO-REAL-1-OP10',
+            stepNumber: 10,
+            sequence: 1,
+            stepCode: 'OP-10',
+            stepName: 'برش رول',
+            machineId: 'MCH-80T',
+            warehouseLocation: 'LOC-RAW-A1',
+            waitingInputQty: 200,
+            inProgressQty: 0,
+            goodOutputQty: 0,
+            scrapQty: 0,
+            status: 'READY',
+          },
+        ],
+      },
+      {
+        id: 'MO-ORPHAN-ECU',
+        moNumber: 'MO-LEGACY-ECU-99',
+        partId: 'PRT-DELETED-ECU',
+        partCode: 'SAPCO-DELETED-ECU',
+        targetQuantity: 500,
+        status: 'RELEASED',
+        operations: [],
+      },
+    ],
+    wipTransfers: [
+      {
+        id: 'TRF-REAL-1',
+        transferNumber: 'TRF-2026-001',
+        moId: 'MO-REAL-1',
+        moNumber: 'MO-2026-611402',
+        partId: 'P-611402',
+        partCode: '611402',
+        fromOperationId: 'MO-REAL-1-OP10',
+        toOperationId: 'STORE-FINISHED',
+        fromLocation: 'LOC-RAW-A1',
+        toLocation: 'LOC-RAW-B1',
+        quantity: 100,
+        status: 'PENDING_APPROVAL',
+        dispatchedBy: 'سرپرست سالن',
+      },
+    ],
+  };
+
+  const result = await syncSnapshotBundleToRelationalPostgres(mockPrisma, snapshot, wipSnapshotPass1);
 
   assert.equal(result.warehousesSynced, 1, 'Warehouse WH-RAW must sync without invalid `location` column');
   assert.equal(result.shiftsSynced, 1, 'Shift SHIFT-A must sync without invalid `effectiveMinutes` column');
@@ -399,6 +499,13 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
   assert.equal(result.diesSynced, 1, 'Real Die 611402 must be synced');
   assert.equal(result.machinesSynced, 1, 'Real Machine PRS-80T-401 must be synced');
   assert.equal(result.operationsSynced, 1, 'Real Operation OP-10 must be synced');
+  assert.equal(result.manufacturingOrdersSynced, 1, 'Real MO-2026-611402 must sync while orphan MO is skipped');
+  assert.equal(result.productionTransfersSynced, 1, 'Real WIP transfer must sync');
+  assert.equal(db.manufacturingOrders.length, 1);
+  assert.equal(db.manufacturingOrders[0].moNumber, 'MO-2026-611402');
+  assert.equal(db.productionOperations.length, 1);
+  assert.equal(Number(db.productionOperations[0].waitingInputQty), 200);
+  assert.equal(db.productionTransfers.length, 1);
   assert.equal(db.warehouses.length, 1);
   assert.equal(db.warehouses[0].address, 'سالن ۱');
   assert.equal(db.warehouseLocations.length, 2, 'Warehouse locations must also be synced');
@@ -410,10 +517,10 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
   assert.equal(db.boms.length, 1);
   assert.equal(db.partRoutes.length, 1);
   assert.equal(db.dies.length, 1);
-  assert.ok(result.skippedOrphans.length >= 3, 'Legacy ECU orphans should be skipped cleanly without failing');
+  assert.ok(result.skippedOrphans.length >= 4, 'Legacy ECU orphans (including orphan MO) should be skipped cleanly without failing');
   assert.equal(result.warnings.length, 0, `Unexpected warnings: ${result.warnings.join('; ')}`);
 
-  // Pass 2: Simulate receiving updated data on Pull (verify existing rows are UPDATED, not silently skipped)
+  // Pass 2: Simulate receiving updated data on Pull (verify existing rows & MOs are UPDATED, not silently skipped)
   const updatedSnapshot = {
     ...snapshot,
     warehouses: [
@@ -461,8 +568,44 @@ async function testRelationalSyncSkipsLegacyOrphansAndSyncsRealUserData() {
     ],
   };
 
-  const result2 = await syncSnapshotBundleToRelationalPostgres(mockPrisma, updatedSnapshot, {});
+  const wipSnapshotPass2 = {
+    manufacturingOrders: [
+      {
+        ...wipSnapshotPass1.manufacturingOrders[0],
+        status: 'IN_PROGRESS',
+        completedQuantity: 350,
+        totalScrapQuantity: 5,
+        operations: [
+          {
+            ...wipSnapshotPass1.manufacturingOrders[0].operations[0],
+            waitingInputQty: 50,
+            inProgressQty: 45,
+            goodOutputQty: 350,
+            scrapQty: 5,
+            status: 'IN_PROGRESS',
+          },
+        ],
+      },
+    ],
+    wipTransfers: [
+      {
+        ...wipSnapshotPass1.wipTransfers[0],
+        status: 'RECEIVED',
+        receivedBy: 'انباردار نهایی',
+      },
+    ],
+  };
+
+  const result2 = await syncSnapshotBundleToRelationalPostgres(mockPrisma, updatedSnapshot, wipSnapshotPass2);
   assert.equal(result2.warnings.length, 0, `Unexpected warnings on update pass: ${result2.warnings.join('; ')}`);
+  assert.equal(db.manufacturingOrders.length, 1, 'Existing MO must be updated idempotently without duplicate rows');
+  assert.equal(db.manufacturingOrders[0].status, 'IN_PROGRESS');
+  assert.equal(Number(db.manufacturingOrders[0].completedQty), 350);
+  assert.equal(db.productionOperations.length, 1, 'Existing ProductionOperation must be updated idempotently');
+  assert.equal(Number(db.productionOperations[0].outputGoodQty), 350);
+  assert.equal(Number(db.productionOperations[0].waitingInputQty), 50);
+  assert.equal(db.productionTransfers.length, 1);
+  assert.equal(db.productionTransfers[0].status, 'RECEIVED');
   assert.equal(db.warehouses[0].name, 'انبار مرکزی ورق (به‌روزرسانی‌شده)');
   assert.equal(db.warehouses[0].address, 'سالن ۲');
   assert.equal(db.warehouseLocations.length, 3, 'New warehouse location must be added on Pull update');

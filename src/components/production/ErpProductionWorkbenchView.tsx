@@ -1016,6 +1016,15 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   // Pre-flight WIP inspection modal state for Multi-OP schedule (Tree View)
   const [inspectingPreflightOrder, setInspectingPreflightOrder] = useState<HighwayPartScenario | null>(null);
   const [pendingNewItem, setPendingNewItem] = useState<MultiPartScheduleItem | null>(null);
+  const [pendingRealMoDraft, setPendingRealMoDraft] = useState<{
+    partId: string;
+    partCode: string;
+    partName: string;
+    routingId: string;
+    targetQuantity: number;
+    stepDayMap: Record<number, number>;
+  } | null>(null);
+  const [isIssuingNewMo, setIsIssuingNewMo] = useState<boolean>(false);
 
   // Sync create-mo and wip-check modal state with URL router
   useEffect(() => {
@@ -1527,115 +1536,168 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     });
   };
 
-  // Add a New Part with Staggered Multi-OP Schedule (بر اساس استاندارد SAP PP / Odoo mrp.routing / ERPNext)
-  const handleAddNewScheduledPart = (e: React.FormEvent) => {
+  // Persist a real Manufacturing Order into PostgreSQL via /api/wip/manufacturing-orders
+  // so it immediately appears in Shop Floor (Tab 0), MO Management, OP Schedule (Tab 1), and syncs to Cloud/VPS.
+  const persistRealManufacturingOrder = async (payload: {
+    partId: string;
+    partCode: string;
+    partName: string;
+    routingId: string;
+    targetQuantity: number;
+    stepDayMap?: Record<number, number>;
+    notes?: string;
+  }): Promise<boolean> => {
+    setIsIssuingNewMo(true);
+    try {
+      const res = await fetch('/api/wip/manufacturing-orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          partId: payload.partId,
+          partCode: payload.partCode,
+          routingId: payload.routingId,
+          targetQuantity: payload.targetQuantity,
+          initialInputQuantity: 0,
+          notes: payload.notes || 'صادرشده از میز کار و دستورات تولید (PP)',
+          createdBy: 'میز کار و دستورات تولید (PP)',
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success || !json?.data) {
+        setToastNotice({
+          type: 'warning',
+          title: 'خطا در صدور دستور کار رسمی در پایگاه داده',
+          detail:
+            json?.error ||
+            'دستور کار در پایگاه داده ثبت نشد. لطفاً فعال بودن قطعه و مسیر تولید (Routing) را بررسی کنید.',
+        });
+        return false;
+      }
+
+      const createdMo: ManufacturingOrder = json.data;
+
+      // Save user-selected OP day schedule overrides keyed by real MO id & stepNumber
+      if (payload.stepDayMap && Array.isArray(createdMo.operations) && createdMo.operations.length > 0) {
+        const nextOverrides: Record<string, MoOpScheduleOverride> = { ...moScheduleOverrides };
+        createdMo.operations.forEach((op, idx) => {
+          const dayIdx = payload.stepDayMap?.[idx];
+          if (dayIdx) {
+            nextOverrides[`${createdMo.id}::${op.stepNumber}`] = {
+              scheduledDayIndex: dayIdx,
+              shiftName: idx % 2 === 0 ? 'شیفت صبح' : 'شیفت عصر',
+            };
+          }
+        });
+        setMoScheduleOverrides(nextOverrides);
+        try {
+          window.localStorage.setItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES, JSON.stringify(nextOverrides));
+        } catch {
+          // ignore localStorage quota errors
+        }
+      }
+
+      await fetchRealManufacturingOrders();
+      if (onRefreshData) onRefreshData();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated', { detail: { type: 'MO_CREATED', mo: createdMo } }));
+      window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'MO_CREATED', mo: createdMo } }));
+
+      setToastNotice({
+        type: 'success',
+        title: `دستور ساخت رسمی ${createdMo.moNumber} برای «${payload.partName}» با موفقیت صادر شد`,
+        detail: `تیراژ هدف: ${formatNumber(payload.targetQuantity)} عدد (${createdMo.operations?.length || 0} مرحله) — بلافاصله در اجرای کارگاه (Shop Floor)، مدیریت MO و برنامه مراحل تولید (OP) فعال شد.`,
+      });
+      return true;
+    } catch (err) {
+      setToastNotice({
+        type: 'warning',
+        title: 'خطای ارتباط با سرور هنگام صدور دستور کار',
+        detail: err instanceof Error ? err.message : 'ارتباط با سرور برقرار نشد.',
+      });
+      return false;
+    } finally {
+      setIsIssuingNewMo(false);
+    }
+  };
+
+  // Add a New Part with Staggered Multi-OP Schedule — creates a real PostgreSQL MO (Single Source of Truth)
+  const handleAddNewScheduledPart = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isIssuingNewMo) return;
+
     const foundPart = parts.find(p => p.code === newPartCode || p.id === newPartCode);
-    const code = foundPart ? foundPart.code : newPartCode || `SAPCO-PRT-${Date.now().toString().slice(-3)}`;
-    const name = foundPart ? foundPart.name : 'قطعه جدید برنامه‌ریزی‌شده';
+    if (!foundPart) {
+      setToastNotice({
+        type: 'warning',
+        title: 'لطفاً یک قطعه معتبر انتخاب کنید',
+        detail: 'برای صدور دستور ساخت رسمی که در کارگاه (Shop Floor) و دیتابیس ثبت شود، انتخاب قطعه ثبت‌شده الزامی است.',
+      });
+      return;
+    }
+
+    const code = foundPart.code;
+    const name = foundPart.name;
+    const targetQty = Math.max(1, Number(newPartTargetQty) || 0);
 
     const matchingRouting =
       selectedPartRouting ||
       routings.find(
         r =>
-          (foundPart && (r.partId === foundPart.id || r.partCode === foundPart.code)) ||
-          r.partCode === code ||
-          (foundPart && r.partName === foundPart.name)
+          r.partId === foundPart.id ||
+          r.partCode === foundPart.code ||
+          r.partName === foundPart.name
       );
 
-    let ops: ScheduledOpStep[] = [];
-
-    if (matchingRouting && matchingRouting.operations && matchingRouting.operations.length > 0) {
-      // DYNAMIC EXPLOSION DIRECTLY FROM USER'S DEFINED ROUTING (Odoo mrp.routing / ERPNext Work Order Operation sequence)
-      ops = matchingRouting.operations.map((op, idx) => {
-        const isFinal = idx === matchingRouting.operations.length - 1;
-        const assignedDay = customStepDays[idx] || (idx < 2 ? 1 : idx < 4 ? 2 : 3);
-        const ratePerHour =
-          op.standardCycleTimeSec > 0 ? Math.round(3600 / op.standardCycleTimeSec) : 350;
-        const hallName =
-          op.processType === 'SHEARING'
-            ? 'سالن برش'
-            : op.processType === 'SPOT_WELD' || op.processType === 'CO2_WELD' || op.processType === 'ASSEMBLY'
-            ? 'سالن جوشکاری'
-            : op.processType === 'PAINT'
-            ? 'سالن رنگ'
-            : 'سالن پرس';
-
-        return {
-          opId: `OP-${Date.now()}-${op.stepNumber || (idx + 1) * 10}`,
-          opNo: op.stepNumber || (idx + 1) * 10,
-          opCode: op.stepCode || `OP${op.stepNumber || (idx + 1) * 10}`,
-          opTitle: `${op.stepName}${
-            op.isSharedOperation && op.sharedPartName ? ` (قالب مشترک با ${op.sharedPartName})` : ''
-          }`,
-          stationHall: hallName,
-          machineCode: op.machineId || 'PRS-250T-01',
-          machineName: op.machineName || 'پرس ۲۵۰ تن',
-          dieCode: op.dieMoldName || op.dieMoldId || 'قالب اختصاصی قطعه',
-          standardRatePerHour: ratePerHour,
-          scheduledDayIndex: assignedDay,
-          shiftName: idx % 2 === 0 ? 'شیفت صبح' : 'شیفت عصر',
-          basePlannedQty: newPartTargetQty,
-          carriedOverQty: 0,
-          effectiveTargetQty: newPartTargetQty,
-          completedGoodQty: 0,
-          scrapQty: 0,
-          wipBufferBeforeOp: idx === 0 ? newPartTargetQty : 0,
-          wipBufferAfterOp: 0,
-          isFinalOp: isFinal,
-          status: 'PLANNED',
-        };
+    if (!matchingRouting || !matchingRouting.operations || matchingRouting.operations.length === 0) {
+      setToastNotice({
+        type: 'warning',
+        title: `مسیر تولید (Routing) برای قطعه «${name}» تعریف نشده است`,
+        detail:
+          'برای صدور دستور ساخت واقعی که در «اجرای کارگاه (Shop Floor)» و پایگاه داده سرور ثبت شود، ابتدا از دکمه «تعریف مسیر تولید اختصاصی در Routings» مسیر عملیات این قطعه را ثبت کنید.',
       });
-    } else {
-      const enabledCustomOps = customNewOps.filter(o => o.enabled);
-      if (enabledCustomOps.length === 0) {
-        setToastNotice({
-          type: 'warning',
-          title: 'مسیر تولید یا عملیات انتخاب نشده است',
-          detail: 'برای این قطعه مسیر تولید مصوب (Routing) وجود ندارد. حداقل یک عملیات را از فهرست عملیات استاندارد انتخاب و شخصی‌سازی کنید یا ابتدا در «مسیرهای تولید» تعریف نمایید.',
-        });
-        return;
-      }
-      ops = enabledCustomOps.map((op, idx) => ({
-        opId: `OP-${Date.now()}-${op.opNo || (idx + 1) * 10}`,
-        opNo: op.opNo || (idx + 1) * 10,
-        opCode: op.code || `OP${(idx + 1) * 10}`,
-        opTitle: op.name,
-        stationHall: op.hall || 'سالن تولید',
-        machineCode: op.machineCode || machines[0]?.code || 'PRS-250T-01',
-        machineName: op.machineName || machines[0]?.name || 'ماشین تولید',
-        dieCode: 'قابل انتخاب در مسیر',
-        standardRatePerHour: op.ratePerHour || 350,
-        scheduledDayIndex: op.dayIndex || 1,
-        shiftName: idx % 2 === 0 ? 'شیفت صبح' : 'شیفت عصر',
-        basePlannedQty: newPartTargetQty,
-        carriedOverQty: 0,
-        effectiveTargetQty: newPartTargetQty,
-        completedGoodQty: 0,
-        scrapQty: 0,
-        wipBufferBeforeOp: idx === 0 ? newPartTargetQty : 0,
-        wipBufferAfterOp: 0,
-        isFinalOp: idx === enabledCustomOps.length - 1,
-        status: 'PLANNED',
-      }));
+      return;
     }
 
-    const newItem: MultiPartScheduleItem = {
-      id: `MPS-ITEM-${Date.now()}`,
-      orderCode: `MO-1404-${Math.floor(3000 + Math.random() * 6000)}`,
-      partId: foundPart?.id || `PRT-${Date.now()}`,
-      partCode: code,
-      partName: name,
-      carModel: foundPart?.carModel || 'پژو ۲۰۶',
-      partType: 'FINISHED_PRODUCT',
-      rawMaterialCode: 'RM-COIL-DC01A-2.0-1140',
-      rawMaterialName: 'رول ورق DC01A ضخامت 2 عرض 1140',
-      unitWeightKg: foundPart?.weightPerUnitKg || 1.2,
-      weeklyTargetQty: newPartTargetQty,
-      rawMaterialIssuedKg: Math.round(newPartTargetQty * (foundPart?.weightPerUnitKg || 1.2)),
-      warehouseReceivedQty: 0,
-      ops,
-    };
+    const stepDayMap: Record<number, number> = {};
+    const ops: ScheduledOpStep[] = matchingRouting.operations.map((op, idx) => {
+      const isFinal = idx === matchingRouting.operations.length - 1;
+      const assignedDay = customStepDays[idx] || (idx < 2 ? 1 : idx < 4 ? 2 : 3);
+      stepDayMap[idx] = assignedDay;
+      const ratePerHour =
+        op.standardCycleTimeSec > 0 ? Math.round(3600 / op.standardCycleTimeSec) : 350;
+      const hallName =
+        op.processType === 'SHEARING'
+          ? 'سالن برش'
+          : op.processType === 'SPOT_WELD' || op.processType === 'CO2_WELD' || op.processType === 'ASSEMBLY'
+          ? 'سالن جوشکاری'
+          : op.processType === 'PAINT'
+          ? 'سالن رنگ'
+          : 'سالن پرس';
+
+      return {
+        opId: `OP-${Date.now()}-${op.stepNumber || (idx + 1) * 10}`,
+        opNo: op.stepNumber || (idx + 1) * 10,
+        opCode: op.stepCode || `OP${op.stepNumber || (idx + 1) * 10}`,
+        opTitle: `${op.stepName}${
+          op.isSharedOperation && op.sharedPartName ? ` (قالب مشترک با ${op.sharedPartName})` : ''
+        }`,
+        stationHall: hallName,
+        machineCode: op.machineId || 'PRS-250T-01',
+        machineName: op.machineName || 'پرس ۲۵۰ تن',
+        dieCode: op.dieMoldName || op.dieMoldId || 'قالب اختصاصی قطعه',
+        standardRatePerHour: ratePerHour,
+        scheduledDayIndex: assignedDay,
+        shiftName: idx % 2 === 0 ? 'شیفت صبح' : 'شیفت عصر',
+        basePlannedQty: targetQty,
+        carriedOverQty: 0,
+        effectiveTargetQty: targetQty,
+        completedGoodQty: 0,
+        scrapQty: 0,
+        wipBufferBeforeOp: idx === 0 ? targetQty : 0,
+        wipBufferAfterOp: 0,
+        isFinalOp: isFinal,
+        status: 'PLANNED',
+      };
+    });
 
     const isMultiLevelAssembly =
       code.includes('ECU') ||
@@ -1643,28 +1705,46 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       name.includes('مجموعه') ||
       name.includes('براکت') ||
       Boolean(
-        matchingRouting?.operations?.some(
+        matchingRouting.operations.some(
           o => o.processType === 'ASSEMBLY' || o.processType === 'SPOT_WELD' || o.processType === 'CO2_WELD'
         )
       );
 
     if (isMultiLevelAssembly) {
+      const previewOrderCode = `MO-PREVIEW-${Date.now().toString().slice(-4)}`;
+      const previewItem: MultiPartScheduleItem = {
+        id: `MPS-PREVIEW-${Date.now()}`,
+        orderCode: previewOrderCode,
+        partId: foundPart.id,
+        partCode: code,
+        partName: name,
+        carModel: foundPart.carModel || 'عمومی',
+        partType: 'FINISHED_PRODUCT',
+        rawMaterialCode: '—',
+        rawMaterialName: 'بر اساس BOM و حواله انبار',
+        unitWeightKg: foundPart.weightPerUnitKg || 1.2,
+        weeklyTargetQty: targetQty,
+        rawMaterialIssuedKg: Math.round(targetQty * (foundPart.weightPerUnitKg || 1.2)),
+        warehouseReceivedQty: 0,
+        ops,
+      };
+
       const preflightScenario: HighwayPartScenario = {
-        id: newItem.id,
-        orderCode: newItem.orderCode,
-        productionBatchCode: `BCH-${newItem.orderCode.replace('MO-', '')}`,
-        partId: newItem.partId,
-        partCode: newItem.partCode,
-        partName: newItem.partName,
-        carModel: newItem.carModel,
+        id: previewItem.id,
+        orderCode: previewOrderCode,
+        productionBatchCode: `BCH-${previewOrderCode.replace('MO-', '')}`,
+        partId: previewItem.partId,
+        partCode: previewItem.partCode,
+        partName: previewItem.partName,
+        carModel: previewItem.carModel,
         customerName: 'ساپکو',
-        orderQty: newPartTargetQty,
-        unitWeightKg: newItem.unitWeightKg,
+        orderQty: targetQty,
+        unitWeightKg: previewItem.unitWeightKg,
         scrapAllowancePct: 2,
-        rawMaterialCode: newItem.rawMaterialCode,
-        rawMaterialName: newItem.rawMaterialName,
+        rawMaterialCode: previewItem.rawMaterialCode,
+        rawMaterialName: previewItem.rawMaterialName,
         warehouseAvailableKg: 1200,
-        bomSubComponents: resolveBomSubComponents(newItem.partId, newItem.partCode),
+        bomSubComponents: resolveBomSubComponents(previewItem.partId, previewItem.partCode),
         operations: ops.map(o => ({
           stepCode: o.opCode,
           stepName: o.opTitle,
@@ -1679,26 +1759,36 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         notes: 'ارزیابی موازنه WIP و قطعات پیش‌ساخته قبل از صدور نهایی دستور کار',
       };
 
-      setPendingNewItem(newItem);
+      setPendingNewItem(previewItem);
+      setPendingRealMoDraft({
+        partId: foundPart.id,
+        partCode: code,
+        partName: name,
+        routingId: matchingRouting.id,
+        targetQuantity: targetQty,
+        stepDayMap,
+      });
       setInspectingPreflightOrder(preflightScenario);
       setIsAddPartModalOpen(false);
-      router.openWipCheckModal(newItem.orderCode, newItem.partId);
+      router.openWipCheckModal(previewOrderCode, previewItem.partId);
       return;
     }
 
-    saveSchedule([newItem, ...scheduleItems]);
-    setIsAddPartModalOpen(false);
-    router.closeModal();
-    setToastNotice({
-      type: 'success',
-      title: `قطعه «${name}» با ${ops.length} مرحله عملیاتی ${
-        matchingRouting ? '(برگرفته از مسیر تولید مصوب)' : '(سفارشی‌شده از عملیات استاندارد)'
-      } زمان‌بندی شد`,
-      detail: `کد دستور کار: ${newItem.orderCode} | تیراژ هدف: ${formatNumber(newPartTargetQty)} عدد`,
+    const ok = await persistRealManufacturingOrder({
+      partId: foundPart.id,
+      partCode: code,
+      partName: name,
+      routingId: matchingRouting.id,
+      targetQuantity: targetQty,
+      stepDayMap,
     });
+    if (ok) {
+      setIsAddPartModalOpen(false);
+      router.closeModal();
+    }
   };
 
-  // Action: Issue Sub-MO ONLY after operator confirmation, driven strictly by live Routing (or customizable standard operations)
+  // Action: Issue Sub-MO ONLY after operator confirmation, persisted directly to PostgreSQL
   const handleIssueSubMo = (subMoData: {
     parentMoId: string;
     parentOrderCode: string;
@@ -1736,8 +1826,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       confirmLabel: 'تایید و صدور Sub-MO',
       variant: 'info',
       onConfirm: async () => {
-        let issuedMoNumber = `SUB-MO-${Math.floor(4000 + Math.random() * 5000)}`;
         try {
+          const isRealParentMo = !String(subMoData.parentMoId || '').startsWith('MPS-');
           const res = await fetch('/api/wip/manufacturing-orders', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1747,88 +1837,50 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               routingId: liveRouting.id,
               targetQuantity: subMoData.requiredQty,
               initialInputQuantity: 0,
-              parentMoId: subMoData.parentMoId,
-              parentMoNumber: subMoData.parentOrderCode,
+              ...(isRealParentMo ? { parentMoId: subMoData.parentMoId, parentMoNumber: subMoData.parentOrderCode } : {}),
               notes: `دستور کار فرعی منشعب از دستور کار اصلی ${subMoData.parentOrderCode}`,
               createdBy: 'میز کار زمان‌بندی تولید',
             }),
           });
           const data = await res.json();
-          if (res.ok && data.success && data.data?.moNumber) {
-            issuedMoNumber = data.data.moNumber;
+          if (!res.ok || !data?.success || !data?.data?.moNumber) {
+            setToastNotice({
+              type: 'warning',
+              title: 'خطا در صدور دستور کار فرعی (Sub-MO)',
+              detail: data?.error || 'ثبت دستور کار فرعی در پایگاه داده انجام نشد.',
+            });
+            return;
           }
-        } catch {
-          // keep local scheduler sync if offline
+
+          await fetchRealManufacturingOrders();
+          if (onRefreshData) onRefreshData();
+          window.dispatchEvent(new CustomEvent('kpims-wip-updated', { detail: { type: 'SUB_MO_CREATED', mo: data.data } }));
+          window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'SUB_MO_CREATED', mo: data.data } }));
+
+          setToastNotice({
+            type: 'success',
+            title: `دستور کار فرعی واقعی ${data.data.moNumber} بر اساس مسیر «${liveRouting.version}» صادر شد`,
+            detail: `تولید «${matchedPart?.name || subMoData.componentPartName}» به تیراژ ${formatNumber(subMoData.requiredQty)} عدد با ${liveRouting.operations.length} مرحله واقعی ثبت و در اجرای کارگاه فعال گردید.`,
+          });
+        } catch (err) {
+          setToastNotice({
+            type: 'warning',
+            title: 'خطای ارتباط با سرور هنگام صدور Sub-MO',
+            detail: err instanceof Error ? err.message : 'ارتباط با سرور برقرار نشد.',
+          });
         }
-
-        const subOps: ScheduledOpStep[] = liveRouting.operations.map((op, idx) => ({
-          opId: `OP-SUB-${Date.now()}-${op.stepNumber || (idx + 1) * 10}`,
-          opNo: op.stepNumber || (idx + 1) * 10,
-          opCode: op.stepCode || `OP${op.stepNumber || (idx + 1) * 10}`,
-          opTitle: op.stepName,
-          stationHall:
-            op.processType === 'SHEARING'
-              ? 'سالن برش'
-              : op.processType === 'SPOT_WELD' || op.processType === 'CO2_WELD' || op.processType === 'ASSEMBLY'
-              ? 'سالن جوشکاری'
-              : op.processType === 'PAINT'
-              ? 'سالن رنگ'
-              : 'سالن پرس',
-          machineCode: op.machineId || 'PRS-160T-01',
-          machineName: op.machineName || 'ماشین ایستگاه',
-          dieCode: op.dieMoldName || op.dieMoldId || 'قالب ایستگاه',
-          standardRatePerHour: op.standardCycleTimeSec > 0 ? Math.round(3600 / op.standardCycleTimeSec) : 350,
-          scheduledDayIndex: idx < 2 ? 1 : 2,
-          shiftName: idx % 2 === 0 ? 'شیفت صبح' : 'شیفت عصر',
-          basePlannedQty: subMoData.requiredQty,
-          carriedOverQty: 0,
-          effectiveTargetQty: subMoData.requiredQty,
-          completedGoodQty: 0,
-          scrapQty: 0,
-          wipBufferBeforeOp: idx === 0 ? subMoData.requiredQty : 0,
-          wipBufferAfterOp: 0,
-          isFinalOp: idx === liveRouting.operations.length - 1,
-          status: 'PLANNED',
-        }));
-
-        const subItem: MultiPartScheduleItem = {
-          id: `MPS-SUB-${Date.now()}`,
-          orderCode: issuedMoNumber,
-          partId: matchedPart?.id || subMoData.componentPartId,
-          partCode: matchedPart?.code || subMoData.componentPartCode,
-          partName: matchedPart?.name || subMoData.componentPartName,
-          carModel: matchedPart?.carModel || inspectingPreflightOrder?.carModel || 'مشترک',
-          partType: 'SUB_ASSEMBLY',
-          parentProductCode: inspectingPreflightOrder?.partCode,
-          rawMaterialCode: 'RM-COIL-DC01A-2.0-1140',
-          rawMaterialName: 'ماده اولیه تخصیصی بر اساس BOM',
-          unitWeightKg: matchedPart?.weightPerUnitKg || 0.65,
-          weeklyTargetQty: subMoData.requiredQty,
-          rawMaterialIssuedKg: Math.round(subMoData.requiredQty * (matchedPart?.weightPerUnitKg || 0.65)),
-          warehouseReceivedQty: 0,
-          ops: subOps,
-        };
-
-        saveSchedule([subItem, ...scheduleItems]);
-        if (onRefreshData) onRefreshData();
-        setToastNotice({
-          type: 'success',
-          title: `دستور کار فرعی واقعی ${issuedMoNumber} بر اساس مسیر «${liveRouting.version}» صادر شد`,
-          detail: `تولید «${subItem.partName}» به تیراژ ${formatNumber(subMoData.requiredQty)} عدد با ${subOps.length} مرحله واقعی ثبت گردید.`,
-        });
       },
     });
   };
 
-  // Final confirmation to commit main scheduled MO after pre-flight checks
-  const handleConfirmIssueOrder = () => {
-    if (pendingNewItem) {
-      saveSchedule([pendingNewItem, ...scheduleItems]);
-      setToastNotice({
-        type: 'success',
-        title: `دستور کار اصلی ${pendingNewItem.orderCode} با موفقیت صادر شد`,
-        detail: `قطعه «${pendingNewItem.partName}» با تیراژ ${formatNumber(pendingNewItem.weeklyTargetQty)} عدد در ماتریس تولید ثبت شد.`,
-      });
+  // Final confirmation to commit main scheduled MO into PostgreSQL after pre-flight checks
+  const handleConfirmIssueOrder = async () => {
+    if (pendingRealMoDraft) {
+      const ok = await persistRealManufacturingOrder(pendingRealMoDraft);
+      if (!ok) return;
+      setPendingRealMoDraft(null);
+      setPendingNewItem(null);
+    } else if (pendingNewItem) {
       setPendingNewItem(null);
     }
     setInspectingPreflightOrder(null);
@@ -2027,10 +2079,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     <div className="space-y-4 text-right font-sans" dir="rtl">
       {/* ==================================================================== */}
       {/* SAP FIORI WORKSPACE ICON TAB BAR & FILTER BAR                        */}
-      {/* (Hidden on standalone MANUFACTURING_ORDERS_LIST page to avoid        */}
-      {/* duplicating the expanded PP sidebar navigation)                      */}
+      {/* Always visible across ALL PP sub-tabs for seamless UI continuity     */}
       {/* ==================================================================== */}
-      {activeModuleTab !== 'MANUFACTURING_ORDERS_LIST' && (
       <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 px-3 border-b border-[var(--fiori-border-subtle)]">
           <div className="sap-icon-tab-bar border-b-0 flex-1">
@@ -2124,7 +2174,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         </div>
 
         {/* Compact Single-Row Search & Filter Bar (only for schedule-based PP sub-tabs) */}
-        {activeModuleTab !== 'SHOP_FLOOR_EXECUTION' && (
+        {activeModuleTab !== 'SHOP_FLOOR_EXECUTION' && activeModuleTab !== 'MANUFACTURING_ORDERS_LIST' && (
         <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 text-xs items-center bg-[var(--fiori-bg-subtle)]">
           <div className="lg:col-span-5 relative">
             <Search className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)] absolute right-3 top-2" />
@@ -2193,7 +2243,6 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         </div>
         )}
       </div>
-      )}
 
       {/* Live Toast Notification */}
       {toastNotice && (
@@ -4908,9 +4957,10 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                 </button>
                 <button
                   type="submit"
-                  className="sap-btn-emphasized px-5 py-1.5 flex items-center gap-1.5"
+                  disabled={isIssuingNewMo}
+                  className="sap-btn-emphasized px-5 py-1.5 flex items-center gap-1.5 disabled:opacity-60"
                 >
-                  <span>افزودن و ارزیابی پیش‌نیازها</span>
+                  <span>{isIssuingNewMo ? 'در حال صدور دستور ساخت...' : 'صدور دستور ساخت و ثبت در کارگاه'}</span>
                 </button>
               </div>
             </form>

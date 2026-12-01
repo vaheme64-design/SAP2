@@ -162,7 +162,7 @@ export async function getRelationalShopFloorBoard(filters?: {
   ] = await Promise.all([
     safeFindMany(prisma.manufacturingOrder, {
       where: {
-        status: { in: ['RELEASED', 'IN_PROGRESS', 'SUSPENDED', 'COMPLETED'] },
+        status: { in: ['PLANNED', 'RELEASED', 'IN_PROGRESS', 'SUSPENDED', 'COMPLETED'] },
       },
       include: SHOP_FLOOR_MO_INCLUDE,
       orderBy: [{ priority: 'desc' }, { scheduledStartDate: 'asc' }, { createdAt: 'desc' }],

@@ -22,7 +22,10 @@ import {
   DieType,
   MachineStatus,
   MachineType,
+  MOStatus,
   Prisma,
+  ProductionOpStatus,
+  TransferStatus,
   type PrismaClient,
 } from '@prisma/client';
 import {
@@ -44,6 +47,8 @@ export interface RelationalSyncSummary {
   routingsSynced: number;
   bomsSynced: number;
   contractsSynced: number;
+  manufacturingOrdersSynced: number;
+  productionTransfersSynced: number;
   backfillInserts: number;
   skippedOrphans: string[];
   warnings: string[];
@@ -111,7 +116,44 @@ function mapDieStatus(raw: unknown): DieStatus {
 function mapContractStatus(raw: unknown): ContractStatus {
   const s = String(raw || '').trim().toUpperCase();
   if (Object.values(ContractStatus).includes(s as ContractStatus)) return s as ContractStatus;
+  if (s === 'CLOSED' || s === 'COMPLETED') return ContractStatus.FULFILLED;
+  if (s === 'CANCELLED') return ContractStatus.TERMINATED;
   return ContractStatus.ACTIVE;
+}
+
+function mapMoStatus(raw: unknown): MOStatus {
+  const s = String(raw || '').trim().toUpperCase();
+  if (Object.values(MOStatus).includes(s as MOStatus)) return s as MOStatus;
+  if (s === 'PAUSED' || s === 'ON_HOLD') return MOStatus.SUSPENDED;
+  if (s === 'OPEN') return MOStatus.RELEASED;
+  return MOStatus.RELEASED;
+}
+
+function mapProductionOpStatus(raw: unknown): ProductionOpStatus {
+  const s = String(raw || '').trim().toUpperCase();
+  if (Object.values(ProductionOpStatus).includes(s as ProductionOpStatus)) {
+    return s as ProductionOpStatus;
+  }
+  if (s === 'WAITING' || s === 'WAITING_INPUT' || s === 'READY_FOR_TRANSFER') {
+    return ProductionOpStatus.READY;
+  }
+  if (s === 'RUNNING' || s === 'ACTIVE' || s === 'PAUSED') {
+    return ProductionOpStatus.IN_PROGRESS;
+  }
+  if (s === 'DONE' || s === 'FINISHED') {
+    return ProductionOpStatus.COMPLETED;
+  }
+  return ProductionOpStatus.PENDING;
+}
+
+function mapTransferStatus(raw: unknown): TransferStatus {
+  const s = String(raw || '').trim().toUpperCase();
+  if (Object.values(TransferStatus).includes(s as TransferStatus)) return s as TransferStatus;
+  if (s === 'PENDING_APPROVAL' || s === 'PENDING' || s === 'IN_TRANSIT') {
+    return TransferStatus.DISPATCHED;
+  }
+  if (s === 'APPROVED' || s === 'COMPLETED') return TransferStatus.RECEIVED;
+  return TransferStatus.DISPATCHED;
 }
 
 function inferWarehouseType(raw: unknown, code: string) {
@@ -170,6 +212,8 @@ export async function syncSnapshotBundleToRelationalPostgres(
     routingsSynced: 0,
     bomsSynced: 0,
     contractsSynced: 0,
+    manufacturingOrdersSynced: 0,
+    productionTransfersSynced: 0,
     backfillInserts: 0,
     skippedOrphans: [],
     warnings: [],
@@ -848,27 +892,402 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
-  // 12. Transactional entities (physicalCoils, customerOrders, MOs, inventoryDocuments, reservations)
+  // 11.5 Manufacturing Orders, Production Operations & WIP Transfers
+  // Fault-isolated per MO and supports both CREATE and idempotent UPDATE so real shop-floor MOs
+  // always synchronize reliably between PC and VPS even if another snapshot entity has an issue.
+  const rawMos: any[] = Array.isArray(wipPayload?.manufacturingOrders)
+    ? wipPayload.manufacturingOrders
+    : [];
+  const syncedMoByNumber = new Map<string, { id: string; moNumber: string; partId: string }>();
+  const syncedMoBySnapshotId = new Map<string, { id: string; moNumber: string; partId: string }>();
+  const syncedOpBySnapshotId = new Map<string, string>();
+
+  if (rawMos.length > 0) {
+    const [existingMos, existingLocations, existingDbOps, existingWhs, existingUnits] = await Promise.all([
+      prisma.manufacturingOrder.findMany({ select: { id: true, moNumber: true, partId: true } }),
+      prisma.warehouseLocation.findMany({ select: { id: true, code: true, warehouseId: true } }),
+      prisma.operation.findMany({ select: { id: true, code: true, name: true } }),
+      prisma.warehouse.findMany({ select: { id: true, code: true, type: true } }),
+      prisma.unitOfMeasure.findMany({ select: { id: true, code: true } }),
+    ]);
+
+    for (const m of existingMos) {
+      syncedMoByNumber.set(m.moNumber.trim().toUpperCase(), m);
+      syncedMoBySnapshotId.set(m.id, m);
+    }
+
+    const locationByCodeUpper = new Map(
+      existingLocations.map(l => [l.code.trim().toUpperCase(), l])
+    );
+    const dbOpByCodeUpper = new Map(existingDbOps.map(o => [o.code.trim().toUpperCase(), o]));
+    const fallbackDbOpId = existingDbOps[0]?.id || null;
+    const whByCodeUpper = new Map(existingWhs.map(w => [w.code.trim().toUpperCase(), w]));
+    const whById = new Map(existingWhs.map(w => [w.id, w]));
+    const defaultWipWh =
+      existingWhs.find(w => w.type === 'WIP') || existingWhs[0] || null;
+    const defaultFgWh =
+      existingWhs.find(w => w.type === 'FINISHED_GOODS') || defaultWipWh;
+    const defaultPcsUnit =
+      existingUnits.find(u => u.code.trim().toUpperCase() === 'PCS') || existingUnits[0] || null;
+
+    // Sort parents before child sub-MOs so parentMoId resolves cleanly
+    const orderedMos = [...rawMos].sort((a, b) => {
+      const aChild = a?.parentMoId || a?.parentMoNumber ? 1 : 0;
+      const bChild = b?.parentMoId || b?.parentMoNumber ? 1 : 0;
+      return aChild - bChild;
+    });
+
+    for (const mo of orderedMos) {
+      const moNumber = String(mo?.moNumber || mo?.id || '').trim();
+      if (!moNumber) continue;
+      const moNumberKey = moNumber.toUpperCase();
+
+      const part = resolveExistingDbPart(mo.partId, mo.partCode);
+      if (!part) {
+        summary.skippedOrphans.push(
+          `MO ${moNumber} (missing part ${mo.partCode || mo.partId})`
+        );
+        continue;
+      }
+
+      try {
+        // Resolve route in target DB: exact routingId -> active default route for part -> any route for part
+        let route = mo.routingId
+          ? await prisma.partRoute.findFirst({
+              where: { id: String(mo.routingId), partId: part.id },
+              include: { operations: { orderBy: { stepNumber: 'asc' } } },
+            })
+          : null;
+        if (!route) {
+          route = await prisma.partRoute.findFirst({
+            where: { partId: part.id, status: 'ACTIVE' },
+            include: { operations: { orderBy: { stepNumber: 'asc' } } },
+            orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+          });
+        }
+        if (!route) {
+          route = await prisma.partRoute.findFirst({
+            where: { partId: part.id },
+            include: { operations: { orderBy: { stepNumber: 'asc' } } },
+            orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+          });
+        }
+        if (!route) {
+          summary.warnings.push(
+            `MO ${moNumber}: مسیر تولید (PartRoute) برای قطعه ${part.partNumber} در دیتابیس مقصد یافت نشد`
+          );
+          continue;
+        }
+
+        const existingMo =
+          syncedMoByNumber.get(moNumberKey) ||
+          (mo.id ? syncedMoBySnapshotId.get(String(mo.id)) : undefined);
+
+        const parentRef =
+          (mo.parentMoNumber
+            ? syncedMoByNumber.get(String(mo.parentMoNumber).trim().toUpperCase())
+            : undefined) ||
+          (mo.parentMoId ? syncedMoBySnapshotId.get(String(mo.parentMoId)) : undefined);
+
+        const scheduledStartDate = parseDateSafe(
+          mo.startDate ?? mo.scheduledStartDate ?? mo.createdAt
+        );
+        const scheduledEndDate = parseDateSafe(
+          mo.dueDate ?? mo.scheduledEndDate,
+          new Date(scheduledStartDate.getTime() + 7 * 86400_000)
+        );
+        const closedAt = mo.closedAt ? parseDateSafe(mo.closedAt) : null;
+
+        const moData = {
+          partId: part.id,
+          routeId: route.id,
+          targetQty: toDec(mo.targetQuantity ?? mo.targetQty ?? 0),
+          initialInputQty: toDec(mo.initialInputQuantity ?? mo.initialInputQty ?? 0),
+          completedQty: toDec(mo.completedQuantity ?? mo.completedQty ?? 0),
+          scrapQty: toDec(mo.totalScrapQuantity ?? mo.scrapQty ?? 0),
+          totalReworkQty: toDec(mo.totalReworkQuantity ?? mo.totalReworkQty ?? 0),
+          totalRejectedQty: toDec(mo.totalRejectedQuantity ?? mo.totalRejectedQty ?? 0),
+          parentMoId: parentRef && parentRef.id !== existingMo?.id ? parentRef.id : null,
+          bomId: mo.bomId ? String(mo.bomId) : null,
+          scheduledStartDate,
+          scheduledEndDate,
+          closedAt,
+          status: mapMoStatus(mo.status),
+          notes: mo.notes ? String(mo.notes) : null,
+          createdByName: mo.createdBy ? String(mo.createdBy) : mo.createdByName ? String(mo.createdByName) : null,
+        };
+
+        let dbMo: { id: string; moNumber: string; partId: string };
+        if (!existingMo) {
+          const created = await prisma.manufacturingOrder.create({
+            data: {
+              id: mo.id ? String(mo.id) : undefined,
+              moNumber,
+              ...moData,
+            },
+            select: { id: true, moNumber: true, partId: true },
+          });
+          dbMo = created;
+        } else {
+          const updated = await prisma.manufacturingOrder.update({
+            where: { id: existingMo.id },
+            data: moData,
+            select: { id: true, moNumber: true, partId: true },
+          });
+          dbMo = updated;
+        }
+
+        syncedMoByNumber.set(moNumberKey, dbMo);
+        syncedMoBySnapshotId.set(dbMo.id, dbMo);
+        if (mo.id) syncedMoBySnapshotId.set(String(mo.id), dbMo);
+
+        // Sync operations for this MO
+        const snapshotOps: any[] = Array.isArray(mo.operations) && mo.operations.length > 0
+          ? mo.operations
+          : route.operations.map((rOp, idx) => ({
+              stepNumber: rOp.stepNumber,
+              sequence: idx + 1,
+              stepCode: rOp.stepCode,
+              stepName: rOp.stepName,
+              machineId: rOp.machineId,
+              dieMoldId: rOp.dieId,
+              standardCycleTimeSec: rOp.standardCycleTimeSec,
+              scrapNormPercent: Number(rOp.scrapNormPercent || 0),
+              status: idx === 0 ? 'READY' : 'PENDING',
+            }));
+
+        const routeOpByStep = new Map(route.operations.map(ro => [ro.stepNumber, ro]));
+        const routeOpByCode = new Map(
+          route.operations.map(ro => [String(ro.stepCode || '').trim().toUpperCase(), ro])
+        );
+
+        const existingProdOps = await prisma.productionOperation.findMany({
+          where: { manufacturingOrderId: dbMo.id },
+          select: { id: true, stepNumber: true },
+        });
+        const existingProdOpByStep = new Map(existingProdOps.map(op => [op.stepNumber, op]));
+
+        for (let idx = 0; idx < snapshotOps.length; idx++) {
+          const sOp = snapshotOps[idx];
+          const stepNumber = Number.isFinite(Number(sOp.stepNumber))
+            ? Math.round(Number(sOp.stepNumber))
+            : (idx + 1) * 10;
+          const stepCode = String(sOp.stepCode || `OP${stepNumber}`).trim();
+          const stepCodeKey = stepCode.toUpperCase();
+          const matchedRouteOp =
+            routeOpByStep.get(stepNumber) || routeOpByCode.get(stepCodeKey) || route.operations[idx];
+
+          const resolvedOpId =
+            matchedRouteOp?.operationId ||
+            dbOpByCodeUpper.get(stepCodeKey)?.id ||
+            route.operations[0]?.operationId ||
+            fallbackDbOpId;
+          if (!resolvedOpId) continue;
+
+          const resolvedMachineId =
+            sOp.machineId && machineById.has(String(sOp.machineId))
+              ? String(sOp.machineId)
+              : matchedRouteOp?.machineId && machineById.has(matchedRouteOp.machineId)
+                ? matchedRouteOp.machineId
+                : null;
+          const resolvedDieId =
+            sOp.dieMoldId && dieById.has(String(sOp.dieMoldId))
+              ? String(sOp.dieMoldId)
+              : matchedRouteOp?.dieId && dieById.has(matchedRouteOp.dieId)
+                ? matchedRouteOp.dieId
+                : null;
+
+          const locCode = sOp.warehouseLocation
+            ? String(sOp.warehouseLocation).trim()
+            : sOp.warehouseLocationCode
+              ? String(sOp.warehouseLocationCode).trim()
+              : null;
+          const matchedLoc = locCode ? locationByCodeUpper.get(locCode.toUpperCase()) : undefined;
+
+          const opPayload = {
+            operationId: resolvedOpId,
+            routeOperationId: matchedRouteOp?.id || null,
+            sequence: Number.isFinite(Number(sOp.sequence)) ? Math.round(Number(sOp.sequence)) : idx + 1,
+            stepCode,
+            stepName: String(sOp.stepName || matchedRouteOp?.stepName || `مرحله ${stepNumber}`),
+            plannedMachineId: resolvedMachineId,
+            plannedDieId: resolvedDieId,
+            plannedQty: toDec(sOp.plannedQty ?? mo.targetQuantity ?? mo.targetQty ?? 0),
+            waitingInputQty: toDec(sOp.waitingInputQty ?? 0),
+            inProgressQty: toDec(sOp.inProgressQty ?? 0),
+            outputGoodQty: toDec(sOp.goodOutputQty ?? sOp.outputGoodQty ?? 0),
+            outputScrapQty: toDec(sOp.scrapQty ?? sOp.outputScrapQty ?? 0),
+            outputReworkQty: toDec(sOp.reworkQty ?? sOp.outputReworkQty ?? 0),
+            outputRejectedQty: toDec(sOp.rejectedQty ?? sOp.outputRejectedQty ?? 0),
+            readyForTransferQty: toDec(sOp.readyForTransferQty ?? 0),
+            transferredQty: toDec(sOp.transferredQty ?? 0),
+            warehouseLocationCode: locCode,
+            warehouseId: matchedLoc?.warehouseId || null,
+            locationId: matchedLoc?.id || null,
+            standardCycleTimeSec: Number.isFinite(Number(sOp.standardCycleTimeSec))
+              ? Math.round(Number(sOp.standardCycleTimeSec))
+              : matchedRouteOp?.standardCycleTimeSec ?? 0,
+            scrapNormPercent: toDec(
+              sOp.scrapNormPercent ?? matchedRouteOp?.scrapNormPercent ?? 0
+            ),
+            status: mapProductionOpStatus(sOp.status),
+            lastActivityAt: sOp.lastActivityAt ? parseDateSafe(sOp.lastActivityAt) : null,
+          };
+
+          const existingOp = existingProdOpByStep.get(stepNumber);
+          let dbOpId: string;
+          if (!existingOp) {
+            const createdOp = await prisma.productionOperation.create({
+              data: {
+                id: sOp.id && !existingProdOps.some(e => e.id === String(sOp.id)) ? String(sOp.id) : undefined,
+                manufacturingOrderId: dbMo.id,
+                stepNumber,
+                ...opPayload,
+              },
+              select: { id: true },
+            });
+            dbOpId = createdOp.id;
+            existingProdOpByStep.set(stepNumber, { id: createdOp.id, stepNumber });
+          } else {
+            await prisma.productionOperation.update({
+              where: { id: existingOp.id },
+              data: opPayload,
+            });
+            dbOpId = existingOp.id;
+          }
+          if (sOp.id) syncedOpBySnapshotId.set(String(sOp.id), dbOpId);
+        }
+
+        summary.manufacturingOrdersSynced += 1;
+      } catch (err) {
+        summary.warnings.push(
+          `MO ${moNumber}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    // Sync inter-operation WIP transfers idempotently
+    const rawTransfers: any[] = Array.isArray(wipPayload?.wipTransfers)
+      ? wipPayload.wipTransfers
+      : [];
+    if (rawTransfers.length > 0 && defaultWipWh && defaultPcsUnit) {
+      const existingTransfers = await prisma.productionTransfer.findMany({
+        select: { id: true, transferNumber: true },
+      });
+      const transferByNumber = new Map(
+        existingTransfers.map(t => [t.transferNumber.trim().toUpperCase(), t])
+      );
+
+      for (const tr of rawTransfers) {
+        const transferNumber = String(tr?.transferNumber || tr?.id || '').trim();
+        if (!transferNumber) continue;
+        const trKey = transferNumber.toUpperCase();
+        const dbMo =
+          (tr.moNumber ? syncedMoByNumber.get(String(tr.moNumber).trim().toUpperCase()) : undefined) ||
+          (tr.moId ? syncedMoBySnapshotId.get(String(tr.moId)) : undefined);
+        const part = resolveExistingDbPart(tr.partId, tr.partCode);
+        if (!dbMo || !part) continue;
+
+        try {
+          const fromLoc = tr.fromLocation
+            ? locationByCodeUpper.get(String(tr.fromLocation).trim().toUpperCase())
+            : undefined;
+          const toLoc = tr.toLocation
+            ? locationByCodeUpper.get(String(tr.toLocation).trim().toUpperCase())
+            : undefined;
+          const fromWhId =
+            fromLoc?.warehouseId ||
+            (tr.fromLocation ? whByCodeUpper.get(String(tr.fromLocation).trim().toUpperCase())?.id : undefined) ||
+            defaultWipWh.id;
+          const toWhId =
+            toLoc?.warehouseId ||
+            (tr.toLocation ? whByCodeUpper.get(String(tr.toLocation).trim().toUpperCase())?.id : undefined) ||
+            (tr.toOperationId === 'STORE-FINISHED' && defaultFgWh ? defaultFgWh.id : defaultWipWh.id);
+
+          const trData = {
+            fromStageOperationId: tr.fromOperationId
+              ? syncedOpBySnapshotId.get(String(tr.fromOperationId)) || String(tr.fromOperationId)
+              : null,
+            toStageOperationId:
+              tr.toOperationId && tr.toOperationId !== 'STORE-FINISHED'
+                ? syncedOpBySnapshotId.get(String(tr.toOperationId)) || String(tr.toOperationId)
+                : null,
+            fromWarehouseId: whById.has(fromWhId) ? fromWhId : defaultWipWh.id,
+            toWarehouseId: whById.has(toWhId) ? toWhId : defaultWipWh.id,
+            fromLocationId: fromLoc?.id || null,
+            toLocationId: toLoc?.id || null,
+            fromLocationCode: tr.fromLocation ? String(tr.fromLocation) : null,
+            toLocationCode: tr.toLocation ? String(tr.toLocation) : null,
+            fromStepNumber: Number.isFinite(Number(tr.fromStepNumber)) ? Math.round(Number(tr.fromStepNumber)) : null,
+            toStepNumber: Number.isFinite(Number(tr.toStepNumber)) ? Math.round(Number(tr.toStepNumber)) : null,
+            fromStepName: tr.fromStepName ? String(tr.fromStepName) : null,
+            toStepName: tr.toStepName ? String(tr.toStepName) : null,
+            quantity: toDec(tr.quantity ?? 0),
+            unitId: part.unitId || defaultPcsUnit.id,
+            dispatchedByName: tr.dispatchedBy ? String(tr.dispatchedBy) : null,
+            dispatchedAt: parseDateSafe(tr.dispatchedAt),
+            receivedByName: tr.receivedBy ? String(tr.receivedBy) : null,
+            receivedAt: tr.receivedAt ? parseDateSafe(tr.receivedAt) : null,
+            rejectionReason: tr.rejectionReason ? String(tr.rejectionReason) : null,
+            status: mapTransferStatus(tr.status),
+            notes: tr.notes ? String(tr.notes) : null,
+          };
+
+          const existingTr = transferByNumber.get(trKey);
+          if (!existingTr) {
+            const createdTr = await prisma.productionTransfer.create({
+              data: {
+                id: tr.id ? String(tr.id) : undefined,
+                transferNumber,
+                manufacturingOrderId: dbMo.id,
+                partId: part.id,
+                ...trData,
+              },
+              select: { id: true, transferNumber: true },
+            });
+            transferByNumber.set(trKey, createdTr);
+          } else {
+            await prisma.productionTransfer.update({
+              where: { id: existingTr.id },
+              data: trData,
+            });
+          }
+          summary.productionTransfersSynced += 1;
+        } catch (err) {
+          summary.warnings.push(
+            `Transfer ${transferNumber}: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+  }
+
+  // 12. Remaining transactional entities (physicalCoils, customerOrders, inventoryDocuments, reservations)
   const hasTransactionalEntities =
     (Array.isArray(inventoryPayload.physicalCoils) && inventoryPayload.physicalCoils.length > 0) ||
     (Array.isArray(inventoryPayload.customerOrders) && inventoryPayload.customerOrders.length > 0) ||
     (Array.isArray(inventoryPayload.inventoryDocuments) && inventoryPayload.inventoryDocuments.length > 0) ||
-    (Array.isArray(inventoryPayload.reservations) && inventoryPayload.reservations.length > 0) ||
-    (Array.isArray(wipPayload?.manufacturingOrders) && wipPayload.manufacturingOrders.length > 0);
+    (Array.isArray(inventoryPayload.reservations) && inventoryPayload.reservations.length > 0);
 
   if (hasTransactionalEntities) {
     try {
-      // Filter out orphan legacy dies/routings from the copy passed to backfill so transactional backfill succeeds cleanly
+      // Filter out orphan legacy dies/routings from the copy passed to backfill so transactional backfill succeeds cleanly.
+      // MOs and WIP transfers were already synced idempotently with per-MO fault isolation in Step 11.5.
       const sanitizedInvPayload = {
         ...inventoryPayload,
         dies: dies.filter(d => Boolean(resolveExistingDbPart(d.partId, d.partCode))),
         routings: routings.filter(r => Boolean(resolveExistingDbPart(r.partId, r.partCode))),
       };
+      const sanitizedWipPayload = {
+        ...(wipPayload || {}),
+        manufacturingOrders: [],
+        wipTransfers: [],
+      };
       const report = await runSnapshotToRelationalBackfill(
         prisma,
         {
           inventoryPayload: sanitizedInvPayload,
-          wipPayload: wipPayload || {},
+          wipPayload: sanitizedWipPayload,
         },
         { mode: 'apply', reconcileCoilWeights: true }
       );
