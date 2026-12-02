@@ -561,11 +561,11 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
           activeTab={activeSubTab}
           onChange={id => handleSelectSubTab(id as PlanningSubTabKey)}
           tabs={[
-            { id: 'mrp', label: '۱. انفجار BOM و نیاز ورق (MRP)' },
-            { id: 'capacity_planning', label: '۲. تقویم ظرفیت ماشین‌آلات' },
-            { id: 'orders', label: '۳. سفارشات مشتریان', count: customerOrders.length },
-            { id: 'recommendations', label: '۴. پیشنهاد برنامه و پرس', count: proposalCount },
-            { id: 'daily_schedule', label: '۵. تقویم روزانه سالن‌ها' },
+            { id: 'daily_schedule', label: '۱. برنامه تولید (MPS ماهانه/هفتگی/روزانه)' },
+            { id: 'mrp', label: '۲. انفجار BOM و نیاز ورق (MRP)' },
+            { id: 'capacity_planning', label: '۳. تقویم ظرفیت ماشین‌آلات' },
+            { id: 'orders', label: '۴. سفارشات مشتریان', count: customerOrders.length },
+            { id: 'recommendations', label: '۵. پیشنهاد برنامه و پرس', count: proposalCount },
             { id: 'dashboard', label: '۶. موازنه تقاضا و ظرفیت' },
           ]}
         />
@@ -604,9 +604,16 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
         />
       )}
 
-      {/* 1.0. Daily Production Schedule Sub-Tab (برنامه روزانه شرکت به تفکیک سالن) */}
+      {/* 1.0. Unified MPS (Monthly / Weekly / Daily) + MRP + Standalone MO Sync Hub */}
       {activeSubTab === 'daily_schedule' && (
-        <DailyProductionScheduleView embedded />
+        <DailyProductionScheduleView
+          embedded
+          parts={parts}
+          onGlobalRefresh={async () => {
+            await loadPlanningData();
+            if (onGlobalRefresh) await onGlobalRefresh();
+          }}
+        />
       )}
 
       {/* 1.05. Machine Capacity Timeline Sub-Tab (تقویم ظرفیت ماشین‌آلات - Capacity Planning) */}

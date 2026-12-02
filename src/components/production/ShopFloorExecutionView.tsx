@@ -17,6 +17,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { formatDateTime, formatNumber, toPersianDigits } from '../../utils/formatters';
+import { formatToJalali } from '../../utils/jalali';
 import {
   FioriDataTable,
   FioriDialog,
@@ -69,6 +70,11 @@ interface ShopFloorOperationDto {
   actualStartedAt: string | null;
   startDate: string | null;
   endDate: string | null;
+  scheduledDate?: string | null;
+  scheduledEndDate?: string | null;
+  isCarryover?: boolean;
+  carryoverDays?: number;
+  planSource?: 'MPS_PLAN' | 'STANDALONE_MO';
   lastActivityAt: string | null;
   version: number;
   plannedMachineId: string | null;
@@ -875,11 +881,23 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
           <div className="font-mono font-semibold text-[var(--fiori-brand)] fiori-ltr-code inline-block">
             {wo.moNumber}
           </div>
-          {wo.planNumber && (
-            <div className="text-[11px] text-[var(--fiori-text-secondary)] font-mono">
-              برنامه: <span className="fiori-ltr-code">{wo.planNumber}</span>
-            </div>
-          )}
+          <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 flex items-center gap-1 flex-wrap">
+            {wo.planNumber ? (
+              <span className="font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-1 py-0.2">
+                MPS: <span className="fiori-ltr-code">{wo.planNumber}</span>
+              </span>
+            ) : (
+              <span className="text-sky-700 bg-sky-50 border border-sky-200 rounded px-1 py-0.2">
+                MO مستقل
+              </span>
+            )}
+            {wo.scheduledStartDate && (
+              <span className="font-mono tabular-nums text-[10px] text-[var(--fiori-text-muted)]">
+                {formatToJalali(wo.scheduledStartDate)}
+                {wo.scheduledEndDate ? ` ← ${formatToJalali(wo.scheduledEndDate)}` : ''}
+              </span>
+            )}
+          </div>
         </div>
       ),
     },
@@ -1009,6 +1027,33 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
           </div>
         </div>
       ),
+    },
+    {
+      key: 'scheduleDate',
+      header: 'تاریخ اجرا / انتقالی',
+      sortable: true,
+      sortValue: op => op.scheduledDate || op.assignedDate || op.startDate || '',
+      cellClassName: 'align-top',
+      render: op => {
+        const effDate = op.scheduledDate || op.assignedDate || op.startDate;
+        return (
+          <div className="space-y-1">
+            <div className="font-mono text-xs font-semibold text-[var(--fiori-text-primary)] tabular-nums">
+              {effDate ? formatToJalali(effDate) : '—'}
+            </div>
+            {op.scheduledEndDate && op.scheduledEndDate !== effDate && (
+              <div className="text-[10px] font-mono text-[var(--fiori-text-muted)] tabular-nums">
+                موعد: {formatToJalali(op.scheduledEndDate)}
+              </div>
+            )}
+            {op.isCarryover && (
+              <span className="inline-block text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+                انتقالی ({toPersianDigits(op.carryoverDays || 1)} روز) · مانده {formatNumber(op.remainingQty)}
+              </span>
+            )}
+          </div>
+        );
+      },
     },
     {
       key: 'machine',

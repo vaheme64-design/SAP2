@@ -431,6 +431,47 @@ export async function getRelationalShopFloorBoard(filters?: {
         actualStartedAt: execMeta.actualStartedAt,
         startDate: op.startDate ? new Date(op.startDate).toISOString() : null,
         endDate: op.endDate ? new Date(op.endDate).toISOString() : null,
+        scheduledDate: (op.startDate
+          ? new Date(op.startDate)
+          : currentAssignment?.assignedDate
+          ? new Date(currentAssignment.assignedDate)
+          : mo.scheduledStartDate
+          ? new Date(mo.scheduledStartDate)
+          : new Date(mo.createdAt)
+        ).toISOString().slice(0, 10),
+        scheduledEndDate: (op.endDate
+          ? new Date(op.endDate)
+          : mo.scheduledEndDate
+          ? new Date(mo.scheduledEndDate)
+          : mo.scheduledStartDate
+          ? new Date(mo.scheduledStartDate)
+          : new Date(mo.createdAt)
+        ).toISOString().slice(0, 10),
+        planSource: mo.planId ? ('MPS_PLAN' as const) : ('STANDALONE_MO' as const),
+        ...(() => {
+          const schedIso = (op.startDate
+            ? new Date(op.startDate)
+            : currentAssignment?.assignedDate
+            ? new Date(currentAssignment.assignedDate)
+            : mo.scheduledStartDate
+            ? new Date(mo.scheduledStartDate)
+            : new Date(mo.createdAt)
+          ).toISOString().slice(0, 10);
+          const todayIso = new Date().toISOString().slice(0, 10);
+          const rem = Math.max(0, round6(plannedQty - outputGoodQty));
+          const isCarryover = !['COMPLETED', 'SKIPPED'].includes(op.status) && rem > 0 && schedIso < todayIso;
+          const carryoverDays = isCarryover
+            ? Math.max(
+                1,
+                Math.floor(
+                  (new Date(`${todayIso}T00:00:00Z`).getTime() -
+                    new Date(`${schedIso}T00:00:00Z`).getTime()) /
+                    86400_000,
+                ),
+              )
+            : 0;
+          return { isCarryover, carryoverDays };
+        })(),
         lastActivityAt: op.lastActivityAt ? new Date(op.lastActivityAt).toISOString() : null,
         version: Number(op.version ?? 1),
         plannedMachineId: op.plannedMachineId || null,
@@ -446,6 +487,8 @@ export async function getRelationalShopFloorBoard(filters?: {
         shiftName: currentAssignment?.shift?.name || shiftsRaw[0]?.name || null,
         assignedDate: currentAssignment?.assignedDate
           ? new Date(currentAssignment.assignedDate).toISOString().slice(0, 10)
+          : op.startDate
+          ? new Date(op.startDate).toISOString().slice(0, 10)
           : mo.scheduledStartDate
           ? new Date(mo.scheduledStartDate).toISOString().slice(0, 10)
           : null,

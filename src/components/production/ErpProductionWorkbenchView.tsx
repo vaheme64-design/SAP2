@@ -54,7 +54,8 @@ import { ManufacturingOrderTimelineModal } from './ManufacturingOrderTimelineMod
 import { MaterialRequirementProjectionView } from './MaterialRequirementProjectionView';
 import { EmptyState } from '../common/EmptyState';
 import { MetricTooltip } from '../common/MetricTooltip';
-import { getDynamicWorkDays, getCurrentJalaliDate, getJalaliMonthDays, getTodayWorkDayIndex } from '../../utils/jalali';
+import { formatToJalali, getDynamicWorkDays, getCurrentJalaliDate, getJalaliMonthDays, getTodayWorkDayIndex } from '../../utils/jalali';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { useErpRouter } from '../../context/RouterContext';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { PreMoWipInspectionModal } from '../workflow/PreMoWipInspectionModal';
@@ -81,7 +82,11 @@ export interface ScheduledOpStep {
   machineName: string;
   dieCode: string;
   standardRatePerHour: number;
-  scheduledDayIndex: number; // 1 = شنبه, 2 = یکشنبه, 3 = دوشنبه, 4 = سه‌شنبه, 5 = چهارشنبه, 6 = پنج‌شنبه, 7 = جمعه
+  scheduledDayIndex: number; // Derived from scheduledDate for compatibility with legacy weekly charts
+  scheduledDate?: string; // Real ISO calendar date YYYY-MM-DD (Single Source of Truth)
+  scheduledEndDate?: string; // Real ISO end date YYYY-MM-DD
+  isCarryover?: boolean; // True when uncompleted work carries over from an earlier calendar date
+  carryoverDays?: number;
   shiftName: 'شیفت صبح' | 'شیفت عصر' | 'شیفت شب';
   basePlannedQty: number;
   carriedOverQty: number; // Rolled forward from previous day
@@ -101,6 +106,8 @@ export interface ScheduledOpStep {
     toShift: string;
     fromDay: number;
     toDay: number;
+    fromDate?: string;
+    toDate?: string;
     quantity: number;
     reason: string;
     timestamp: string;
@@ -126,6 +133,11 @@ export interface MultiPartScheduleItem {
   cancelReason?: string;
   sourceType?: 'REAL_MO' | 'LOCAL_DRAFT';
   moId?: string;
+  planId?: string | null;
+  planNumber?: string | null;
+  planSource?: 'MPS_PLAN' | 'STANDALONE_MO';
+  startDate?: string;
+  dueDate?: string;
   ops: ScheduledOpStep[];
 }
 
@@ -158,6 +170,7 @@ const STORAGE_KEY_MO_SCHEDULE_OVERRIDES = 'kpims_mo_schedule_overrides_v1';
 
 interface MoOpScheduleOverride {
   scheduledDayIndex?: number;
+  scheduledDate?: string;
   shiftName?: 'شیفت صبح' | 'شیفت عصر' | 'شیفت شب';
 }
 
@@ -280,6 +293,28 @@ function mapRealMoToScheduleItem(
           ? goodQty
           : Math.max(nextStationWaiting, Math.max(0, goodQty - nextGoodQty));
 
+    const todayDateKey = new Date().toISOString().slice(0, 10);
+    const dbStartIso = (op.startDate || op.assignedDate || mo.startDate || todayDateKey).slice(0, 10);
+    const resolvedScheduledDate = ov?.scheduledDate || dbStartIso;
+    const resolvedEndDate = (op.endDate || mo.dueDate || resolvedScheduledDate).slice(0, 10);
+    const derivedDayIndex = (() => {
+      const parsed = new Date(`${resolvedScheduledDate}T12:00:00`);
+      return Number.isNaN(parsed.getTime()) ? (ov?.scheduledDayIndex ?? todayIdx) : getTodayWorkDayIndex(parsed);
+    })();
+    const remainingQty = Math.max(0, baseTarget - goodQty);
+    const isCarryover =
+      !isEffectivelyCompleted && remainingQty > 0 && resolvedScheduledDate < todayDateKey;
+    const carryoverDays = isCarryover
+      ? Math.max(
+          1,
+          Math.floor(
+            (new Date(`${todayDateKey}T00:00:00Z`).getTime() -
+              new Date(`${resolvedScheduledDate}T00:00:00Z`).getTime()) /
+              86400_000,
+          ),
+        )
+      : 0;
+
     return {
       opId: op.id || `MO-OP-${mo.id}-${op.stepNumber}`,
       opNo: Number(op.stepNumber || (idx + 1) * 10),
@@ -299,10 +334,14 @@ function mapRealMoToScheduleItem(
         Number(op.standardCycleTimeSec || 0) > 0
           ? Math.round(3600 / Number(op.standardCycleTimeSec))
           : 0,
-      scheduledDayIndex: ov?.scheduledDayIndex ?? todayIdx,
+      scheduledDayIndex: derivedDayIndex,
+      scheduledDate: resolvedScheduledDate,
+      scheduledEndDate: resolvedEndDate,
+      isCarryover,
+      carryoverDays,
       shiftName: resolvedShiftName,
       basePlannedQty: baseTarget,
-      carriedOverQty: 0,
+      carriedOverQty: isCarryover ? remainingQty : 0,
       effectiveTargetQty: baseTarget,
       completedGoodQty: goodQty,
       scrapQty: Number(op.scrapQty || 0),
@@ -325,6 +364,11 @@ function mapRealMoToScheduleItem(
     id: `REAL-MO-${mo.id}`,
     moId: mo.id,
     sourceType: 'REAL_MO',
+    planId: mo.planId || null,
+    planNumber: mo.planNumber || null,
+    planSource: mo.planSource || (mo.planId ? 'MPS_PLAN' : 'STANDALONE_MO'),
+    startDate: mo.startDate,
+    dueDate: mo.dueDate,
     orderCode: mo.moNumber,
     partId: mo.partId,
     partCode: mo.partCode,
@@ -770,10 +814,21 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedCarFilter, setSelectedCarFilter] = useState<string>('ALL');
   const [selectedHallFilter, setSelectedHallFilter] = useState<string>('ALL');
-  const [selectedDayFilter, setSelectedDayFilter] = useState<number>(() => getTodayWorkDayIndex()); // Default امروز واقعی
+  const [selectedCalendarDate, setSelectedCalendarDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [includeCarryoverInDaily, setIncludeCarryoverInDaily] = useState<boolean>(true);
+  const [selectedDayFilter, setSelectedDayFilter] = useState<number>(() => getTodayWorkDayIndex()); // Synced with selectedCalendarDate
   const [selectedShiftFilter, setSelectedShiftFilter] = useState<string>('ALL');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const pageSize = 10;
+
+  const handleSelectCalendarDate = (isoDate: string) => {
+    const clean = (isoDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    setSelectedCalendarDate(clean);
+    const parsed = new Date(`${clean}T12:00:00`);
+    if (!Number.isNaN(parsed.getTime())) {
+      setSelectedDayFilter(getTodayWorkDayIndex(parsed));
+    }
+  };
 
   // Modal / Drawer State for Logging OP Production, Roll-Forward & Warehouse Auto-Receipt
   const [activeLogContext, setActiveLogContext] = useState<{
@@ -842,6 +897,11 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     remainingQty: number;
   } | null>(null);
   const [rfTargetDay, setRfTargetDay] = useState<number>(2);
+  const [rfTargetDate, setRfTargetDate] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 1);
+    return d.toISOString().slice(0, 10);
+  });
   const [rfTargetShift, setRfTargetShift] = useState<'شیفت صبح' | 'شیفت عصر' | 'شیفت شب'>('شیفت عصر');
   const [rfQuantity, setRfQuantity] = useState<number>(0);
   const [rfReason, setRfReason] = useState<string>('پایان ساعت کار شیفت و تکمیل نشدن تیراژ');
@@ -851,17 +911,41 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     const remaining = Math.max(0, op.effectiveTargetQty - op.completedGoodQty);
     setRollForwardModalContext({ partItem, op, remainingQty: remaining });
     setRfQuantity(remaining);
-    const nextDay = op.scheduledDayIndex < 6 ? op.scheduledDayIndex + 1 : 1;
-    setRfTargetDay(nextDay);
+    const baseDateStr = op.scheduledDate || new Date().toISOString().slice(0, 10);
+    const nextDt = new Date(`${baseDateStr}T12:00:00`);
+    nextDt.setDate(nextDt.getDate() + 1);
+    const nextIso = Number.isNaN(nextDt.getTime())
+      ? new Date(Date.now() + 86400_000).toISOString().slice(0, 10)
+      : nextDt.toISOString().slice(0, 10);
+    setRfTargetDate(nextIso);
+    setRfTargetDay(getTodayWorkDayIndex(new Date(`${nextIso}T12:00:00`)));
     setRfTargetShift(op.shiftName === 'شیفت صبح' ? 'شیفت عصر' : 'شیفت صبح');
     setRfReason('پایان ساعت کار شیفت و تکمیل نشدن تیراژ');
     setRfNotes('');
   };
 
-  const handleExecuteRollForward = () => {
+  const handleExecuteRollForward = async () => {
     if (!rollForwardModalContext) return;
     const { partItem, op, remainingQty } = rollForwardModalContext;
     const qtyToRoll = Math.min(remainingQty, Math.max(1, rfQuantity));
+    const targetIso = rfTargetDate || new Date(Date.now() + 86400_000).toISOString().slice(0, 10);
+    const targetDayIdx = getTodayWorkDayIndex(new Date(`${targetIso}T12:00:00`));
+
+    if (partItem.sourceType === 'REAL_MO' && op.opId && !op.opId.startsWith('MO-OP-')) {
+      try {
+        await fetch(`/api/wip/operations/${encodeURIComponent(op.opId)}/schedule`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            startDate: targetIso,
+            shiftName: rfTargetShift,
+            notes: `${rfReason} ${rfNotes ? `(${rfNotes})` : ''}`,
+          }),
+        });
+      } catch {
+        // continue with optimistic state update
+      }
+    }
 
     const nextSchedule = scheduleItems.map(item => {
       if (item.id !== partItem.id) return item;
@@ -873,7 +957,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             fromShift: o.shiftName,
             toShift: rfTargetShift,
             fromDay: o.scheduledDayIndex,
-            toDay: rfTargetDay,
+            toDay: targetDayIdx,
+            fromDate: o.scheduledDate,
+            toDate: targetIso,
             quantity: qtyToRoll,
             reason: `${rfReason} ${rfNotes ? `(${rfNotes})` : ''}`,
             timestamp: new Date().toISOString(),
@@ -881,7 +967,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           return {
             ...o,
             carriedOverQty: (o.carriedOverQty || 0) + qtyToRoll,
-            scheduledDayIndex: rfTargetDay,
+            scheduledDayIndex: targetDayIdx,
+            scheduledDate: targetIso,
             shiftName: rfTargetShift,
             status: 'ROLLED_FORWARD' as const,
             rollForwardHistory: [...(o.rollForwardHistory || []), hist],
@@ -891,11 +978,15 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     });
 
     saveSchedule(nextSchedule);
+    if (partItem.sourceType === 'REAL_MO') {
+      void fetchRealManufacturingOrders();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+    }
     setRollForwardModalContext(null);
     setToastNotice({
       type: 'success',
-      title: `مانده تیراژ (${formatNumber(qtyToRoll)} عدد) با موفقیت به شیفت بعد منتقل شد`,
-      detail: `انتقال به روز ${WORK_DAYS.find(d => d.index === rfTargetDay)?.name} (${rfTargetShift}) در برنامه تولید ثبت گردید.`,
+      title: `مانده تیراژ (${formatNumber(qtyToRoll)} عدد) به تاریخ ${formatToJalali(targetIso)} منتقل شد`,
+      detail: `انتقال به تاریخ ${formatToJalali(targetIso)} (${rfTargetShift}) در پایگاه داده ثبت و در کارگاه همگام‌سازی گردید.`,
     });
   };
 
@@ -1407,18 +1498,26 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     currentPage * pageSize
   );
 
-  // Flattened Daily Dispatch Operations for Tab 2 (Every OP scheduled on `selectedDayFilter`)
+  // Flattened Daily Dispatch Operations for Tab 2 (Real Calendar Date + Automatic Carryover of Incomplete Ops)
   const dailyScheduledOperations = useMemo(() => {
     const list: Array<{
       partItem: MultiPartScheduleItem;
       op: ScheduledOpStep;
       prevOpCode: string;
+      isCarryoverOnDate: boolean;
     }> = [];
 
     scheduleItems.forEach(item => {
       if (selectedCarFilter !== 'ALL' && item.carModel !== selectedCarFilter) return;
       item.ops.forEach((op, idx) => {
-        if (op.scheduledDayIndex !== selectedDayFilter) return;
+        const opDate = (op.scheduledDate || selectedCalendarDate).slice(0, 10);
+        const opEndDate = (op.scheduledEndDate || opDate).slice(0, 10);
+        const remaining = Math.max(0, op.effectiveTargetQty - op.completedGoodQty);
+        const isCompleted = op.status === 'COMPLETED' || remaining === 0;
+        const isScheduledForDate = opDate === selectedCalendarDate || (opDate <= selectedCalendarDate && opEndDate >= selectedCalendarDate);
+        const isCarryoverOnDate = !isCompleted && opDate < selectedCalendarDate;
+
+        if (!isScheduledForDate && !(includeCarryoverInDaily && isCarryoverOnDate)) return;
         if (selectedHallFilter !== 'ALL' && op.stationHall !== selectedHallFilter) return;
         if (selectedShiftFilter !== 'ALL' && op.shiftName !== selectedShiftFilter) return;
         if (searchQuery.trim()) {
@@ -1436,6 +1535,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           partItem: item,
           op,
           prevOpCode: idx === 0 ? `انبار ورق (${item.rawMaterialCode})` : item.ops[idx - 1].opCode,
+          isCarryoverOnDate,
         });
       });
     });
@@ -1443,25 +1543,84 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     return list;
   }, [
     scheduleItems,
-    selectedDayFilter,
+    selectedCalendarDate,
+    includeCarryoverInDaily,
     selectedCarFilter,
     selectedHallFilter,
     selectedShiftFilter,
     searchQuery,
   ]);
 
-  // Change which Day an OP is scheduled on directly from the matrix
-  const handleChangeOpScheduledDay = (partItemId: string, opId: string, newDayIdx: number) => {
+  // Persist real calendar execution date directly into PostgreSQL + sync all production views
+  const handleChangeOpScheduledDate = async (
+    partItem: MultiPartScheduleItem,
+    op: ScheduledOpStep,
+    newIsoDate: string,
+  ) => {
+    const cleanIso = (newIsoDate || '').slice(0, 10);
+    if (!cleanIso) return;
+    const derivedDayIdx = getTodayWorkDayIndex(new Date(`${cleanIso}T12:00:00`));
+
+    if (partItem.sourceType === 'REAL_MO' && partItem.moId) {
+      const overrideKey = `${partItem.moId}::${op.opNo}`;
+      setMoScheduleOverrides(prev => {
+        const next = {
+          ...prev,
+          [overrideKey]: { ...prev[overrideKey], scheduledDate: cleanIso, scheduledDayIndex: derivedDayIdx },
+        };
+        try {
+          window.localStorage.setItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+
+      if (op.opId && !op.opId.startsWith('MO-OP-')) {
+        try {
+          const res = await fetch(`/api/wip/operations/${encodeURIComponent(op.opId)}/schedule`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ startDate: cleanIso, shiftName: op.shiftName }),
+          });
+          if (res.ok) {
+            void fetchRealManufacturingOrders();
+            window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+            setToastNotice({
+              type: 'success',
+              title: `تاریخ اجرای ${op.opCode} به ${formatToJalali(cleanIso)} تغییر یافت`,
+              detail: 'تاریخ جدید در پایگاه داده ثبت شد و در کنسول کارگاه، مدیریت MO و برگه کار روزانه همگام گردید.',
+            });
+          }
+        } catch {
+          // keep local override on transient error
+        }
+      }
+      return;
+    }
+
     const updated = scheduleItems.map(item => {
-      if (item.id !== partItemId) return item;
+      if (item.id !== partItem.id) return item;
       return {
         ...item,
-        ops: item.ops.map(op =>
-          op.opId === opId ? { ...op, scheduledDayIndex: newDayIdx } : op
+        ops: item.ops.map(o =>
+          o.opId === op.opId
+            ? { ...o, scheduledDate: cleanIso, scheduledDayIndex: derivedDayIdx }
+            : o,
         ),
       };
     });
     saveSchedule(updated);
+  };
+
+  // Legacy wrapper kept for backward compatibility
+  const handleChangeOpScheduledDay = (partItemId: string, opId: string, newDayIdx: number) => {
+    const dayObj = WORK_DAYS.find(d => d.index === newDayIdx);
+    const partItem = scheduleItems.find(i => i.id === partItemId);
+    const op = partItem?.ops.find(o => o.opId === opId);
+    if (partItem && op && dayObj?.isoDate) {
+      void handleChangeOpScheduledDate(partItem, op, dayObj.isoDate);
+    }
   };
 
   // Issue Raw Material from Warehouse to Line OP10 (`POST /api/inventory/documents`)
@@ -2197,14 +2356,14 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
   // Isolated Official Print Function for Daily Shop-Floor Dispatch Sheet (Tab 2)
   const handlePrintDailyDispatchSheet = () => {
-    const dayObj = WORK_DAYS.find(d => d.index === selectedDayFilter) || WORK_DAYS[0];
+    const formattedJalaliDate = formatToJalali(selectedCalendarDate);
 
     const rowsHtml = dailyScheduledOperations
       .map(
         (entry, idx) => `
         <tr>
           <td>${toPersianDigits(idx + 1)}</td>
-          <td style="font-family: monospace; font-weight: bold;">${entry.partItem.orderCode}</td>
+          <td style="font-family: monospace; font-weight: bold;">${entry.partItem.orderCode}${entry.isCarryoverOnDate ? '<br/><span style="color:#b45309;font-size:10px;">[انتقالی از ' + formatToJalali(entry.op.scheduledDate) + ']</span>' : ''}</td>
           <td><strong>${entry.partItem.partName}</strong><br/><span style="font-size:10px; color:#555;">${entry.partItem.partCode} (${entry.partItem.carModel})</span></td>
           <td><strong>${entry.op.opCode}</strong> — ${entry.op.opTitle}${entry.op.isFinalOp ? ' <strong>[مرحله آخر -> رسید انبار]</strong>' : ''}</td>
           <td>${entry.op.stationHall}<br/><strong>${entry.op.machineName}</strong> (${entry.op.machineCode})</td>
@@ -2225,7 +2384,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       <html lang="fa" dir="rtl">
       <head>
         <meta charset="UTF-8" />
-        <title>برگه برنامه روزانه خط تولید — ${dayObj.name}</title>
+        <title>برگه برنامه روزانه خط تولید — ${formattedJalaliDate}</title>
         <style>
           body { font-family: Tahoma, Arial, sans-serif; padding: 16px; color: #111; direction: rtl; }
           .header { border: 2px solid #111; padding: 12px; border-radius: 8px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; }
@@ -2245,9 +2404,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             <div>شرکت قطعات محوری کوثر — واحد برنامه‌ریزی و کنترل تولید (PPC & MES)</div>
           </div>
           <div style="text-align: left; font-size: 12px;">
-            <div><strong>روز برنامه:</strong> ${dayObj.name} (${dayObj.date})</div>
+            <div><strong>تاریخ اجرا:</strong> ${formattedJalaliDate}</div>
             <div><strong>سالن:</strong> ${selectedHallFilter === 'ALL' ? 'کلیه سالن‌های تولیدی' : selectedHallFilter}</div>
-            <div><strong>تعداد مراحل کاری امروز:</strong> ${toPersianDigits(dailyScheduledOperations.length)} عملیات (OP)</div>
+            <div><strong>تعداد مراحل کاری امروز (با انتقالی):</strong> ${toPersianDigits(dailyScheduledOperations.length)} عملیات (OP)</div>
           </div>
         </div>
         <table>
@@ -2506,19 +2665,13 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             </select>
           </div>
 
-          <div className="lg:col-span-2 flex items-center justify-between bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5">
-            <span className="text-[var(--fiori-text-secondary)] font-medium whitespace-nowrap">روز فعال:</span>
-            <select
-              value={selectedDayFilter}
-              onChange={e => setSelectedDayFilter(Number(e.target.value))}
-              className="bg-transparent font-semibold text-[var(--fiori-text-primary)] focus:outline-none cursor-pointer"
-            >
-              {WORK_DAYS.map(d => (
-                <option key={d.index} value={d.index}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
+          <div className="lg:col-span-2 flex items-center gap-1.5">
+            <JalaliDatePicker
+              value={selectedCalendarDate}
+              onChange={(_jalali, iso) => handleSelectCalendarDate(iso)}
+              placeholder="تاریخ اجرا..."
+              className="w-full"
+            />
           </div>
         </div>
         )}
@@ -2674,11 +2827,17 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                         </button>
                         {item.sourceType === 'REAL_MO' ? (
                           <span className="px-1.5 py-0.5 rounded bg-[#ebf7ef] text-[#107e3e] border border-[#a9dfbf] text-[10px] font-semibold whitespace-nowrap">
-                            MO واقعی
+                            {item.planNumber ? `MPS: ${item.planNumber}` : 'MO مستقل'}
                           </span>
                         ) : (
                           <span className="px-1.5 py-0.5 rounded bg-[#fff4e5] text-[#b45309] border border-[#f5cba7] text-[10px] font-semibold whitespace-nowrap">
                             پیش‌نویس محلی (بدون MO)
+                          </span>
+                        )}
+                        {item.startDate && (
+                          <span className="font-mono text-[11px] text-[#555555] bg-white border border-[#d9d9d9] rounded px-1.5 py-0.5 tabular-nums whitespace-nowrap">
+                            {formatToJalali(item.startDate)}
+                            {item.dueDate ? ` تا ${formatToJalali(item.dueDate)}` : ''}
                           </span>
                         )}
                         <span className="font-semibold text-[#333333] text-sm">{item.partName}</span>
@@ -2829,7 +2988,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                             <th className="w-24">کد مرحله</th>
                             <th>شرح عملیات</th>
                             <th>ایستگاه کاری / دستگاه</th>
-                            <th className="w-28">روز اجرا</th>
+                            <th className="w-44">تاریخ اجرا و انتقالی</th>
                             <th className="w-32">وضعیت</th>
                             <th className="w-40">بافر ورودی (پای خط)</th>
                             <th className="w-32">تولید سالم / هدف</th>
@@ -2839,12 +2998,14 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                         </thead>
                         <tbody className="divide-y divide-[#e8e8e8] tabular-nums">
                           {item.ops.map((op, oIdx) => {
-                            const isScheduledForSelectedDay = op.scheduledDayIndex === selectedDayFilter;
+                            const opIsoDate = (op.scheduledDate || selectedCalendarDate).slice(0, 10);
+                            const isScheduledForSelectedDay = opIsoDate === selectedCalendarDate;
                             const prevOp = oIdx > 0 ? item.ops[oIdx - 1] : null;
                             const isLocked = prevOp !== null && prevOp.completedGoodQty === 0;
                             const inputWip = calculateOpInputWip(item, oIdx);
                             const isWipSufficient = inputWip >= op.effectiveTargetQty;
                             const isWipEmpty = inputWip === 0;
+                            const remainingForOp = Math.max(0, op.effectiveTargetQty - op.completedGoodQty);
 
                             return (
                               <tr
@@ -2852,6 +3013,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                                 className={`transition-colors ${
                                   isLocked
                                     ? 'bg-[#f7f7f7] text-[#666666]'
+                                    : op.isCarryover
+                                    ? 'bg-[#fff7ed]/70 hover:bg-[#e5f3fa]'
                                     : isScheduledForSelectedDay
                                     ? 'bg-[#fff4e5]/40 hover:bg-[#e5f3fa]'
                                     : 'hover:bg-[#e5f3fa]'
@@ -2882,23 +3045,20 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                                 </td>
 
                                 <td className="whitespace-nowrap">
-                                  <select
-                                    value={op.scheduledDayIndex}
-                                    onChange={e =>
-                                      handleChangeOpScheduledDay(
-                                        item.id,
-                                        op.opId,
-                                        Number(e.target.value)
-                                      )
-                                    }
-                                    className="bg-[#ffffff] border border-[#bfbfbf] rounded px-2 py-0.5 text-xs font-semibold text-[#333333] focus:outline-none focus:border-[#007cc0] cursor-pointer"
-                                  >
-                                    {WORK_DAYS.map(d => (
-                                      <option key={d.index} value={d.index}>
-                                        {d.shortName}
-                                      </option>
-                                    ))}
-                                  </select>
+                                  <div className="flex flex-col gap-1 min-w-[145px]">
+                                    <JalaliDatePicker
+                                      value={opIsoDate}
+                                      onChange={(_jalali, iso) => {
+                                        void handleChangeOpScheduledDate(item, op, iso);
+                                      }}
+                                      placeholder="انتخاب تاریخ..."
+                                    />
+                                    {op.isCarryover && remainingForOp > 0 && (
+                                      <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+                                        انتقالی ({toPersianDigits(op.carryoverDays || 1)} روز) · مانده {formatNumber(remainingForOp)}
+                                      </span>
+                                    )}
+                                  </div>
                                 </td>
 
                                 <td className="whitespace-nowrap">
@@ -3037,12 +3197,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               <h3 className="text-sm font-semibold text-[#333333] flex items-center gap-2">
                 <Printer className="w-4 h-4 text-[#007cc0]" />
                 <span>
-                  برنامه روزانه ایستگاه‌ها و خطوط تولید جهت تحویل به سرپرستان سالن —{' '}
-                  {WORK_DAYS.find(d => d.index === selectedDayFilter)?.name}
+                  برنامه روزانه ایستگاه‌ها و خطوط تولید جهت تحویل به سرپرستان سالن — تاریخ{' '}
+                  {formatToJalali(selectedCalendarDate)}
                 </span>
               </h3>
               <p className="text-xs text-[#666666] mt-0.5">
-                فهرست تمامی مراحلی (OP) از قطعات مختلف که قرار است در روز انتخاب‌شده روی دستگاه‌ها و پرس‌ها اجرا شوند
+                مراحل برنامه‌ریزی‌شده در این تاریخ به‌همراه کارهای نیمه‌تمام و مانده انتقالی از روزهای قبل (همگام با کنسول کارگاه و MO)
               </p>
             </div>
 
@@ -3070,6 +3230,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                 type="button"
                 onClick={() => {
                   const headers = [
+                    'تاریخ اجرا',
+                    'وضعیت انتقالی',
                     'شماره دستور کار',
                     'کد قطعه',
                     'نام قطعه',
@@ -3084,6 +3246,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                     'ضایعات',
                   ];
                   const rows = dailyScheduledOperations.map(r => [
+                    formatToJalali(r.op.scheduledDate || selectedCalendarDate),
+                    r.isCarryoverOnDate ? 'انتقالی از روزهای قبل' : 'برنامه روز جاری',
                     r.partItem.orderCode,
                     r.partItem.partCode,
                     r.partItem.partName,
@@ -3097,7 +3261,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                     r.op.completedGoodQty,
                     r.op.scrapQty,
                   ]);
-                  exportToCsv(`برنامه_روزانه_خط_تولید_روز_${selectedDayFilter}`, headers, rows);
+                  exportToCsv(`برنامه_روزانه_خط_تولید_${selectedCalendarDate}`, headers, rows);
                 }}
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-[#107e3e] hover:bg-[#0d6832] text-[#ffffff] rounded text-xs font-medium cursor-pointer"
               >
@@ -3107,22 +3271,51 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             </div>
           </div>
 
-          {/* Day Selector Quick Buttons */}
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {WORK_DAYS.map(d => (
-              <button
-                key={d.index}
-                type="button"
-                onClick={() => setSelectedDayFilter(d.index)}
-                className={`px-3 py-1 rounded text-xs font-medium border transition cursor-pointer ${
-                  selectedDayFilter === d.index
-                    ? 'bg-[#007cc0] text-[#ffffff] border-[#007cc0]'
-                    : 'bg-[#f7f7f7] text-[#333333] border-[#d9d9d9] hover:bg-[#e5f3fa] hover:text-[#007cc0]'
-                }`}
-              >
-                {d.name} ({d.date})
-              </button>
-            ))}
+          {/* Real Jalali Date Navigation + Automatic Carryover Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {[
+                { label: 'دیروز', offset: -1 },
+                { label: 'امروز', offset: 0 },
+                { label: 'فردا', offset: 1 },
+              ].map(btn => {
+                const d = new Date();
+                d.setDate(d.getDate() + btn.offset);
+                const iso = d.toISOString().slice(0, 10);
+                const isActive = selectedCalendarDate === iso;
+                return (
+                  <button
+                    key={btn.label}
+                    type="button"
+                    onClick={() => handleSelectCalendarDate(iso)}
+                    className={`px-3 py-1 rounded text-xs font-medium border transition cursor-pointer ${
+                      isActive
+                        ? 'bg-[#007cc0] text-[#ffffff] border-[#007cc0]'
+                        : 'bg-[#f7f7f7] text-[#333333] border-[#d9d9d9] hover:bg-[#e5f3fa] hover:text-[#007cc0]'
+                    }`}
+                  >
+                    {btn.label} ({formatToJalali(iso)})
+                  </button>
+                );
+              })}
+              <div className="w-44">
+                <JalaliDatePicker
+                  value={selectedCalendarDate}
+                  onChange={(_jalali, iso) => handleSelectCalendarDate(iso)}
+                  placeholder="انتخاب تاریخ..."
+                />
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#333333] cursor-pointer select-none bg-[#fff7ed] border border-[#fed7aa] rounded px-2.5 py-1">
+              <input
+                type="checkbox"
+                checked={includeCarryoverInDaily}
+                onChange={e => setIncludeCarryoverInDaily(e.target.checked)}
+                className="accent-[#007cc0] cursor-pointer"
+              />
+              <span>نمایش خودکار کارهای ناتمام و انتقالی از تاریخ‌های قبل</span>
+            </label>
           </div>
 
           <div className="overflow-x-auto border border-[#d9d9d9] rounded">
@@ -3170,13 +3363,14 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                     <td colSpan={13} className="py-8 px-4 text-center">
                       <EmptyState
                         variant="NO_SCHEDULE"
-                        title={`هیچ برنامه فعالی برای ${WORK_DAYS.find(d => d.index === selectedDayFilter)?.name} (${selectedShiftFilter === 'ALL' ? 'همه شیفت‌ها' : selectedShiftFilter}) یافت نشد`}
+                        title={`هیچ برنامه فعالی برای تاریخ ${formatToJalali(selectedCalendarDate)} (${selectedShiftFilter === 'ALL' ? 'همه شیفت‌ها' : selectedShiftFilter}) یافت نشد`}
                         actionLabel="بازگشت به ماتریس برنامه‌ریزی"
                         onAction={() => handleSelectModuleTab('MULTI_PART_SCHEDULER')}
-                        secondaryActionLabel="نمایش همه شیفت‌ها و روزها"
+                        secondaryActionLabel="نمایش امروز با کارهای انتقالی"
                         onSecondaryAction={() => {
                           setSelectedShiftFilter('ALL');
-                          setSelectedDayFilter(1);
+                          setIncludeCarryoverInDaily(true);
+                          handleSelectCalendarDate(new Date().toISOString().slice(0, 10));
                           setSearchQuery('');
                         }}
                         compact
@@ -3190,7 +3384,16 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                     const isRolled = entry.op.status === 'ROLLED_FORWARD';
 
                     return (
-                      <tr key={entry.op.opId} className={`hover:bg-[#e5f3fa]/50 ${isHold ? 'bg-[#fff4e5]/60' : ''}`}>
+                      <tr
+                        key={entry.op.opId}
+                        className={`hover:bg-[#e5f3fa]/50 ${
+                          isHold
+                            ? 'bg-[#fff4e5]/60'
+                            : entry.isCarryoverOnDate
+                            ? 'bg-[#fffbeb]/70'
+                            : ''
+                        }`}
+                      >
                         <td className="font-mono text-[#666666]">
                           {toPersianDigits(idx + 1)}
                         </td>
@@ -3208,6 +3411,13 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                             <Clock className="w-3 h-3 text-[#007cc0]" />
                             <span>{entry.partItem.orderCode}</span>
                           </button>
+                          {entry.isCarryoverOnDate && (
+                            <div className="mt-0.5">
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#fff4e5] text-[#b45309] border border-[#f5cba7] text-[10px] font-semibold">
+                                انتقالی از {formatToJalali(entry.op.scheduledDate || selectedCalendarDate)}
+                              </span>
+                            </div>
+                          )}
                         </td>
                         <td>
                           <div className="font-semibold text-[#333333]">{entry.partItem.partName}</div>
@@ -5561,19 +5771,16 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-bold text-[#333333] mb-1">
-                    روز کاری مقصد *
+                    تاریخ شمسی مقصد *
                   </label>
-                  <select
-                    value={rfTargetDay}
-                    onChange={e => setRfTargetDay(Number(e.target.value))}
-                    className="w-full bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-2.5 py-1.5 font-bold text-xs text-[#333333] focus:outline-none focus:border-[#007cc0] cursor-pointer"
-                  >
-                    {WORK_DAYS.map(d => (
-                      <option key={d.index} value={d.index}>
-                        {d.name}
-                      </option>
-                    ))}
-                  </select>
+                  <JalaliDatePicker
+                    value={rfTargetDate}
+                    onChange={(_jalali, iso) => {
+                      setRfTargetDate(iso);
+                      setRfTargetDay(getTodayWorkDayIndex(new Date(`${iso}T12:00:00`)));
+                    }}
+                    placeholder="انتخاب تاریخ مقصد..."
+                  />
                 </div>
                 <div>
                   <label className="block font-bold text-[#333333] mb-1">

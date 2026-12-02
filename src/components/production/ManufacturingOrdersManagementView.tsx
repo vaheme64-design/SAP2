@@ -887,6 +887,28 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
           ),
         },
         {
+          key: 'scheduledDate',
+          header: 'تاریخ اجرا / انتقالی',
+          width: '8.5rem',
+          render: op => {
+            const rawDate = op.startDate || op.assignedDate || mo.startDate;
+            const jalali = rawDate ? formatToJalali(rawDate) : '—';
+            const isOverdue = Boolean(op.isCarryover) && op.status !== 'COMPLETED';
+            return (
+              <div className="space-y-0.5 text-[11px]">
+                <div className="font-mono font-semibold text-[var(--fiori-text-primary)] tabular-nums">
+                  {toPersianDigits(jalali)}
+                </div>
+                {isOverdue && (
+                  <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[var(--fiori-critical-bg)] text-[var(--fiori-critical)] border border-[var(--fiori-critical-border)] text-[10px] font-semibold">
+                    انتقالی ({toPersianDigits(op.carryoverDays || 1)} روز)
+                  </span>
+                )}
+              </div>
+            );
+          },
+        },
+        {
           key: 'status',
           header: 'وضعیت',
           width: '7.5rem',
@@ -1056,19 +1078,32 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
 
             {/* Quick Contextual Links & Secondary Info */}
             <div className="flex items-center gap-2 flex-wrap text-[11px] text-[var(--fiori-text-secondary)]">
+              <span
+                className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                  mo.planId || mo.planSource === 'MPS_PLAN'
+                    ? 'bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] border-[var(--fiori-brand-border)]'
+                    : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-secondary)] border-[var(--fiori-border-default)]'
+                }`}
+              >
+                {mo.planId || mo.planSource === 'MPS_PLAN'
+                  ? `منبع: برنامه MPS${mo.planNumber ? ` (${mo.planNumber})` : ''}`
+                  : 'منبع: دستور کار مستقل (MO)'}
+              </span>
+              <span>·</span>
               <span>
                 ورودی خط:{' '}
                 <strong className="font-mono text-[var(--fiori-text-primary)]">
                   {formatNumber(mo.initialInputQuantity || 0)}
                 </strong>
               </span>
-              {mo.dueDate && (
+              {(mo.startDate || mo.dueDate) && (
                 <>
                   <span>·</span>
                   <span>
-                    موعد تحویل:{' '}
+                    بازه اجرا:{' '}
                     <strong className="font-mono tabular-nums text-[var(--fiori-text-primary)]">
-                      {toPersianDigits(formatToJalali(mo.dueDate))}
+                      {mo.startDate ? toPersianDigits(formatToJalali(mo.startDate)) : '—'}
+                      {mo.dueDate ? ` تا ${toPersianDigits(formatToJalali(mo.dueDate))}` : ''}
                     </strong>
                   </span>
                 </>

@@ -141,6 +141,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
 
   // Report Data Stores
   const [planVsActualData, setPlanVsActualData] = useState<PlanVsActualItem[]>([]);
+  const [planSourceFilter, setPlanSourceFilter] = useState<'ALL' | 'MPS_PLAN' | 'STANDALONE_MO'>('ALL');
   const [fulfillmentData, setFulfillmentData] = useState<CustomerOrderFulfillmentItem[]>([]);
   const [backlogData, setBacklogData] = useState<ProductionBacklogItem[]>([]);
   const [wipOpData, setWipOpData] = useState<WipByPartAndOperationItem[]>([]);
@@ -165,7 +166,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
 
   const reportDefinitions: { id: ReportTypeKey; title: string; category: string; description: string }[] = [
     { id: 'custom_builder', title: '★ گزارش‌ساز پویا و سفارشی (موجودی ۳ سطحی پس از مصرف، انحراف BOM و زنجیره رهگیری اسناد)', category: 'انبار', description: 'ساخت گزارش سفارشی با انتخاب ستون‌ها، ذخیره قالب، خروجی اکسل و رهگیری از شماره ذوب تا محصول نهایی' },
-    { id: 'plan_vs_actual', title: '۱. تطبیق برنامه در برابر تولید واقعی (Plan vs Actual)', category: 'تولید', description: 'مقایسه تناژ و تیراژ مصوب ماهانه با آمار تولید واقعی پرس‌ها و محاسبه درصد تحقق' },
+    { id: 'plan_vs_actual', title: '۱. تطبیق برنامه در برابر تولید واقعی (Plan vs Actual)', category: 'تولید', description: 'مقایسه برنامه جامع تولید (MPS ماهانه/هفتگی/روزانه) و دستورات کار مستقل (MO) با آمار تولید واقعی کارگاه و مانده انتقالی' },
     { id: 'fulfillment', title: '۲. وضعیت تحقق سفارشات مشتریان (ساپکو/سایپا)', category: 'فروش', description: 'تعهدات تحویل قطعات بدنه به خطوط خودروساز و پایش کسری‌های خطوط مشتری' },
     { id: 'backlog', title: '۳. تعهدات معوق و عقب‌افتاده تولید (Backlog)', category: 'فروش', description: 'سفارشات باز و دارای تأخیر نسبت به موعد تحویل و پوشش با موجودی محصول و WIP' },
     { id: 'wip_operation', title: '۴. کار در جریان ساخت به تفکیک قطعه و مرحله (WIP)', category: 'تولید', description: 'ردیابی قطعات در صف برش، پرس ضربه‌ای، پرس هیدرولیک و جوشکاری' },
@@ -1155,14 +1156,56 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
 
           {/* Unified FioriDataTable for All 16 Standard Reports */}
           {activeReport === 'plan_vs_actual' && (
-            <FioriDataTable
-              toolbar={tableToolbar}
-              columns={planVsActualCols}
-              data={filterRows(planVsActualData)}
-              rowKey={r => r.planId}
-              onRowClick={r => setDrillDownItem(buildPlanVsActualDrillDown(r))}
-              emptyState={renderStandardEmptyState()}
-            />
+            <div className="space-y-3">
+              <div className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
+                <div className="text-[var(--fiori-text-secondary)] leading-relaxed">
+                  <strong className="text-[var(--fiori-text-primary)]">مبنای محاسبه گزارش: </strong>
+                  ردیف‌های برنامه جامع تولید (MPS ماهانه، هفتگی و روزانه) به‌همراه دستورات ساخت مستقل (MO بدون برنامه مادر) در برابر تولید سالم و ضایعات واقعی ثبت‌شده در کارگاه. کارهای تکمیل‌نشده پس از موعد به صورت «انتقالی» نمایش داده می‌شوند.
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                  {[
+                    { id: 'ALL', label: `همه (${toPersianDigits(planVsActualData.length)})` },
+                    {
+                      id: 'MPS_PLAN',
+                      label: `برنامه‌های MPS (${toPersianDigits(
+                        planVsActualData.filter(x => x.planSource === 'MPS_PLAN').length,
+                      )})`,
+                    },
+                    {
+                      id: 'STANDALONE_MO',
+                      label: `دستورات کار مستقل (${toPersianDigits(
+                        planVsActualData.filter(x => x.planSource === 'STANDALONE_MO').length,
+                      )})`,
+                    },
+                  ].map(opt => (
+                    <button
+                      type="button"
+                      key={opt.id}
+                      onClick={() => setPlanSourceFilter(opt.id as 'ALL' | 'MPS_PLAN' | 'STANDALONE_MO')}
+                      className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border text-[11px] font-medium cursor-pointer transition whitespace-nowrap ${
+                        planSourceFilter === opt.id
+                          ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)] font-semibold'
+                          : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <FioriDataTable
+                toolbar={tableToolbar}
+                columns={planVsActualCols}
+                data={filterRows(
+                  planVsActualData.filter(
+                    r => planSourceFilter === 'ALL' || r.planSource === planSourceFilter,
+                  ),
+                )}
+                rowKey={(r, i) => `${r.planId}-${r.partId}-${i}`}
+                onRowClick={r => setDrillDownItem(buildPlanVsActualDrillDown(r))}
+                emptyState={renderStandardEmptyState()}
+              />
+            </div>
           )}
 
           {activeReport === 'fulfillment' && (

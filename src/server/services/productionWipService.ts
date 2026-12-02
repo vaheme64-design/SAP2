@@ -339,6 +339,35 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
       : null;
     const resolvedMachine = activeAssignment?.machine || op.plannedMachine;
     const resolvedShift = activeAssignment?.shift;
+    const scheduledStartIso = op.startDate
+      ? toIsoSafe(op.startDate).slice(0, 10)
+      : activeAssignment?.assignedDate
+      ? toIsoSafe(activeAssignment.assignedDate).slice(0, 10)
+      : toIsoSafe(moRow.scheduledStartDate || moRow.createdAt).slice(0, 10);
+    const scheduledEndIso = op.endDate
+      ? toIsoSafe(op.endDate).slice(0, 10)
+      : toIsoSafe(moRow.scheduledEndDate || moRow.scheduledStartDate || moRow.createdAt).slice(0, 10);
+    const assignedDateIso = activeAssignment?.assignedDate
+      ? toIsoSafe(activeAssignment.assignedDate).slice(0, 10)
+      : scheduledStartIso;
+    const mappedOpStatus = mapOpStatusToDto(op.status);
+    const todayDateKey = new Date().toISOString().slice(0, 10);
+    const remainingForCarryover = Math.max(0, num(op.plannedQty || moRow.targetQty) - num(op.outputGoodQty));
+    const isCarryover =
+      mappedOpStatus !== 'COMPLETED' &&
+      remainingForCarryover > 0 &&
+      scheduledStartIso < todayDateKey;
+    const carryoverDays = isCarryover
+      ? Math.max(
+          1,
+          Math.floor(
+            (new Date(`${todayDateKey}T00:00:00Z`).getTime() -
+              new Date(`${scheduledStartIso}T00:00:00Z`).getTime()) /
+              86400_000,
+          ),
+        )
+      : 0;
+
     return {
       id: op.id,
       moId: moRow.id,
@@ -356,7 +385,7 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
       dieMoldId: op.plannedDieId || undefined,
       dieMoldName: op.plannedDie?.name || undefined,
       warehouseLocation,
-      status: mapOpStatusToDto(op.status),
+      status: mappedOpStatus,
       waitingInputQty: num(op.waitingInputQty),
       inProgressQty: num(op.inProgressQty),
       goodOutputQty: num(op.outputGoodQty),
@@ -367,6 +396,11 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
       transferredQty: num(op.transferredQty),
       standardCycleTimeSec: Number(op.standardCycleTimeSec || 0),
       scrapNormPercent: num(op.scrapNormPercent),
+      startDate: scheduledStartIso,
+      endDate: scheduledEndIso,
+      assignedDate: assignedDateIso,
+      carryoverDays,
+      isCarryover,
       lastActivityAt: toIsoSafe(op.lastActivityAt || op.updatedAt || moRow.updatedAt || op.createdAt),
       createdAt: toIsoSafe(op.createdAt || moRow.createdAt),
       version: Number(op.version ?? 1),
@@ -442,9 +476,16 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
     parentMoId: moRow.parentMoId || undefined,
     parentMoNumber: moRow.parentMo?.moNumber || undefined,
     bomId: moRow.bomId || undefined,
+    planId: moRow.planId || null,
+    planNumber: moRow.plan?.planNumber || null,
+    planTitle: moRow.plan?.title || null,
+    planLineId: moRow.planLineId || null,
+    planSource: moRow.planId ? 'MPS_PLAN' : 'STANDALONE_MO',
     status: mapMoStatusToDto(moRow.status),
     startDate: toIsoSafe(moRow.scheduledStartDate || moRow.createdAt).slice(0, 10),
     dueDate: toIsoSafe(moRow.scheduledEndDate || moRow.createdAt).slice(0, 10),
+    actualStartDate: moRow.actualStartDate ? toIsoSafe(moRow.actualStartDate).slice(0, 10) : null,
+    actualEndDate: moRow.actualEndDate ? toIsoSafe(moRow.actualEndDate).slice(0, 10) : null,
     closedAt: moRow.closedAt ? toIsoSafe(moRow.closedAt) : undefined,
     operations,
     notes: moRow.notes || undefined,
@@ -757,6 +798,8 @@ export async function resolveOutputDestination(tx: any, mo: any, part: any) {
 const MO_INCLUDE = {
   part: { include: { unit: true } },
   route: { select: { id: true, version: true } },
+  plan: { select: { id: true, planNumber: true, title: true, startDate: true, endDate: true, status: true } },
+  planLine: { select: { id: true, plannedQty: true, producedQty: true, plannedStartDate: true, plannedEndDate: true } },
   parentMo: { select: { id: true, moNumber: true } },
   outputWarehouse: true,
   outputLocation: true,
@@ -1918,6 +1961,8 @@ export async function createManufacturingOrderDb(params: {
   parentMoId?: string;
   parentMoNumber?: string;
   bomId?: string;
+  planId?: string;
+  planLineId?: string;
   targetQuantity: number;
   initialInputQuantity?: number;
   sourceStockBalanceId?: string;
@@ -1928,6 +1973,7 @@ export async function createManufacturingOrderDb(params: {
   createdBy?: string;
   createdByUserId?: string;
   stepMachineOverrides?: Array<{ stepNumber: number; machineId: string | null }>;
+  stepScheduleOverrides?: Array<{ stepNumber: number; startDate?: string; endDate?: string }>;
   allowCompatibilityWarnings?: boolean;
 }) {
   const prisma = getWipPrisma();
@@ -2041,11 +2087,25 @@ export async function createManufacturingOrderDb(params: {
         const scheduledStartDate = params.startDate ? new Date(params.startDate) : now;
         const scheduledEndDate = params.dueDate ? new Date(params.dueDate) : new Date(now.getTime() + 7 * 86400_000);
 
+        const stepScheduleMap = new Map<number, { startDate?: string; endDate?: string }>();
+        for (const item of params.stepScheduleOverrides || []) {
+          if (Number.isFinite(Number(item?.stepNumber))) {
+            stepScheduleMap.set(Number(item.stepNumber), item);
+          }
+        }
+
         const opCreates = [];
         for (let idx = 0; idx < effectiveRouteOps.length; idx += 1) {
           const rOp = effectiveRouteOps[idx];
           const locCode = getLocationForProcess(rOp.operation.processType, rOp.stepNumber);
           const loc = await resolveLocationByCodeOrId(tx, locCode);
+          const schedOv = stepScheduleMap.get(Number(rOp.stepNumber));
+          const opStart = schedOv?.startDate && !Number.isNaN(new Date(schedOv.startDate).getTime())
+            ? new Date(schedOv.startDate)
+            : scheduledStartDate;
+          const opEnd = schedOv?.endDate && !Number.isNaN(new Date(schedOv.endDate).getTime())
+            ? new Date(schedOv.endDate)
+            : scheduledEndDate;
           opCreates.push({
             operationId: rOp.operationId,
             routeOperationId: rOp.id,
@@ -2070,6 +2130,8 @@ export async function createManufacturingOrderDb(params: {
             standardCycleTimeSec: Number(rOp.standardCycleTimeSec || 0),
             scrapNormPercent: num(rOp.scrapNormPercent),
             status: idx === 0 ? 'READY' : 'PENDING',
+            startDate: opStart,
+            endDate: opEnd,
             lastActivityAt: now,
           });
         }
@@ -2079,6 +2141,8 @@ export async function createManufacturingOrderDb(params: {
             moNumber,
             partId: part.id,
             routeId: route.id,
+            planId: params.planId || null,
+            planLineId: params.planLineId || null,
             targetQty,
             initialInputQty: 0,
             completedQty: 0,

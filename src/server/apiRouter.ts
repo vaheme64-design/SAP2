@@ -83,6 +83,14 @@ import {
 } from './services/machineCapabilityValidationService';
 import { apiReadCacheMiddleware } from './services/apiReadCache';
 import {
+  updateOperationScheduleDb,
+  getUnifiedMpsScheduleDb,
+  createMpsPlanDb,
+  issueMoFromMpsLineDb,
+  getUnifiedPlanVsActualReportDb,
+  type MpsHorizon,
+} from './services/mpsPlanningService';
+import {
   evaluateRelationalMachineEligibility,
   getRelationalMachineCapacity,
   createRelationalMachineAssignment,
@@ -14654,6 +14662,8 @@ apiRouter.post('/wip/manufacturing-orders', async (req: Request, res: Response) 
         parentMoId: req.body?.parentMoId,
         parentMoNumber: req.body?.parentMoNumber,
         bomId: req.body?.bomId,
+        planId: typeof req.body?.planId === 'string' && req.body.planId.trim() ? req.body.planId.trim() : undefined,
+        planLineId: typeof req.body?.planLineId === 'string' && req.body.planLineId.trim() ? req.body.planLineId.trim() : undefined,
         targetQuantity: Number(req.body?.targetQuantity),
         initialInputQuantity: req.body?.initialInputQuantity != null ? Number(req.body.initialInputQuantity) : 0,
         sourceStockBalanceId: typeof req.body?.sourceStockBalanceId === 'string' && req.body.sourceStockBalanceId.trim()
@@ -14666,6 +14676,7 @@ apiRouter.post('/wip/manufacturing-orders', async (req: Request, res: Response) 
         createdBy: req.body?.createdBy,
         createdByUserId: req.body?.createdByUserId,
         stepMachineOverrides: Array.isArray(req.body?.stepMachineOverrides) ? req.body.stepMachineOverrides : undefined,
+        stepScheduleOverrides: Array.isArray(req.body?.stepScheduleOverrides) ? req.body.stepScheduleOverrides : undefined,
         allowCompatibilityWarnings: Boolean(req.body?.allowCompatibilityWarnings),
       });
       return res.status(201).json({
@@ -17310,7 +17321,104 @@ apiRouter.get('/reports/dashboard-summary', async (req: Request, res: Response) 
   }
 });
 
-// 19.1 Plan vs Actual
+// 19.0.1 Persist real calendar date & shift on a ProductionOperation (replaces weekday-only scheduling)
+apiRouter.patch('/wip/operations/:operationId/schedule', async (req: Request, res: Response) => {
+  try {
+    const operationId = String(req.params.operationId || '').trim();
+    if (!operationId) {
+      return res.status(400).json({ success: false, error: 'شناسه عملیات الزامی است.' });
+    }
+    const updated = await updateOperationScheduleDb(operationId, {
+      startDate: typeof req.body?.startDate === 'string' ? req.body.startDate : undefined,
+      endDate: typeof req.body?.endDate === 'string' ? req.body.endDate : undefined,
+      shiftName: typeof req.body?.shiftName === 'string' ? req.body.shiftName : undefined,
+      notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+    });
+    return res.json({
+      success: true,
+      message: 'تاریخ اجرای عملیات با موفقیت در پایگاه داده ثبت و در تمام بخش‌ها همگام‌سازی شد.',
+      data: updated,
+    });
+  } catch (error) {
+    return res.status(400).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در به‌روزرسانی تاریخ اجرای عملیات',
+    });
+  }
+});
+
+// 19.0.2 Unified MPS (Monthly / Weekly / Daily) + MRP + Carryover + Standalone MO Sync API
+apiRouter.get('/planning/mps-schedule', async (req: Request, res: Response) => {
+  try {
+    const rawHorizon = String(req.query.horizon || 'ALL').toUpperCase();
+    const horizon: MpsHorizon | 'ALL' =
+      rawHorizon === 'DAILY' || rawHorizon === 'WEEKLY' || rawHorizon === 'MONTHLY' ? rawHorizon : 'ALL';
+    const date = typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : undefined;
+    const data = await getUnifiedMpsScheduleDb({ horizon, date });
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در دریافت برنامه جامع تولید (MPS)',
+    });
+  }
+});
+
+// 19.0.3 Create Persisted MPS Plan (Monthly / Weekly / Daily)
+apiRouter.post('/planning/mps-plans', async (req: Request, res: Response) => {
+  try {
+    const rawHorizon = String(req.body?.horizon || 'WEEKLY').toUpperCase();
+    const horizon: MpsHorizon =
+      rawHorizon === 'DAILY' || rawHorizon === 'WEEKLY' || rawHorizon === 'MONTHLY' ? rawHorizon : 'WEEKLY';
+    const result = await createMpsPlanDb({
+      title: String(req.body?.title || ''),
+      horizon,
+      startDate: String(req.body?.startDate || new Date().toISOString().slice(0, 10)),
+      endDate: String(req.body?.endDate || req.body?.startDate || new Date().toISOString().slice(0, 10)),
+      notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+      autoApprove: req.body?.autoApprove !== false,
+      autoIssueMo: Boolean(req.body?.autoIssueMo),
+      createdBy: typeof req.body?.createdBy === 'string' ? req.body.createdBy : undefined,
+      lines: Array.isArray(req.body?.lines) ? req.body.lines : [],
+    });
+    return res.status(201).json({
+      success: true,
+      message: `برنامه تولید ${result.plan.planNumber} با موفقیت ثبت شد${result.issuedMos.length > 0 ? ` و ${result.issuedMos.length} دستور کار صادر گردید` : ''}.`,
+      data: result,
+    });
+  } catch (error) {
+    return res.status(400).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در ثبت برنامه تولید (MPS)',
+    });
+  }
+});
+
+// 19.0.4 Issue a Linked Manufacturing Order Directly from an MPS Plan Line
+apiRouter.post('/planning/mps-plans/:planLineId/issue-mo', async (req: Request, res: Response) => {
+  try {
+    const planLineId = String(req.params.planLineId || '').trim();
+    const mo = await issueMoFromMpsLineDb(planLineId, {
+      quantity: req.body?.quantity != null ? Number(req.body.quantity) : undefined,
+      startDate: typeof req.body?.startDate === 'string' ? req.body.startDate : undefined,
+      dueDate: typeof req.body?.dueDate === 'string' ? req.body.dueDate : undefined,
+      createdBy: typeof req.body?.createdBy === 'string' ? req.body.createdBy : undefined,
+      notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+    });
+    return res.status(201).json({
+      success: true,
+      message: `دستور کار ${mo.moNumber} با اتصال مستقیم به برنامه MPS صادر شد.`,
+      data: mo,
+    });
+  } catch (error) {
+    return res.status(400).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در صدور دستور کار از برنامه MPS',
+    });
+  }
+});
+
+// 19.1 Plan vs Actual (Unified MPS Plans + Standalone MOs vs Actual Shop-Floor Output)
 apiRouter.get('/reports/plan-vs-actual', async (req: Request, res: Response) => {
   try {
     if (!isDatabaseUrlConfigured()) {
@@ -17319,73 +17427,12 @@ apiRouter.get('/reports/plan-vs-actual', async (req: Request, res: Response) => 
       return res.json({ success: true, source: 'IN_MEMORY_RELATIONAL_PARITY', ...report });
     }
     const filters = extractReportFilters(req);
-    const prisma = getPrismaClient();
-    const planStatusMap: Record<string, string> = {
-      DRAFT_SUGGESTION: 'DRAFT',
-      APPROVED: 'APPROVED',
-      COMPLETED: 'COMPLETED',
-      REJECTED: 'CANCELLED',
-    };
-    const dbPlanStatus = filters.status && filters.status !== 'ALL' ? planStatusMap[filters.status] : undefined;
-    const plans = await prisma.productionPlan.findMany({
-      where: {
-        ...(dbPlanStatus ? { status: dbPlanStatus as any } : {}),
-        ...(filters.startDate || filters.endDate ? {
-          endDate: {
-            ...(filters.startDate ? { gte: new Date(filters.startDate) } : {}),
-            ...(filters.endDate ? { lte: new Date(filters.endDate + 'T23:59:59.999Z') } : {}),
-          },
-        } : {}),
-      },
-      include: {
-        planLines: {
-          where: filters.partId ? { OR: [{ partId: filters.partId }, { part: { is: { partNumber: filters.partId } } }] } : undefined,
-          include: {
-            part: { select: { id: true, partNumber: true, name: true } },
-            manufacturingOrders: { select: { id: true, moNumber: true, completedQty: true, scrapQty: true } },
-          },
-          orderBy: [{ priority: 'desc' }, { plannedEndDate: 'asc' }],
-        },
-      },
-      orderBy: [{ startDate: 'desc' }, { planNumber: 'asc' }],
-    });
-    const data = plans.flatMap((plan: any) => plan.planLines.map((line: any) => {
-      const actualProducedQuantity = line.manufacturingOrders.reduce((sum: number, mo: any) => sum + Number(mo.completedQty), 0);
-      const actualScrapQuantity = line.manufacturingOrders.reduce((sum: number, mo: any) => sum + Number(mo.scrapQty), 0);
-      const plannedQuantity = Number(line.plannedQty);
-      return {
-        planId: plan.id,
-        planNumber: plan.planNumber,
-        planVersion: '—',
-        partId: line.part.id,
-        partCode: line.part.partNumber,
-        partName: line.part.name,
-        plannedQuantity,
-        actualProducedQuantity,
-        actualScrapQuantity,
-        achievementRatePercent: plannedQuantity > 0 ? Math.round((actualProducedQuantity / plannedQuantity) * 1000) / 10 : 0,
-        varianceQuantity: actualProducedQuantity - plannedQuantity,
-        status: plan.status === 'COMPLETED' ? 'COMPLETED' : plan.status === 'DRAFT' ? 'DRAFT_SUGGESTION' : plan.status === 'CANCELLED' ? 'REJECTED' : 'APPROVED',
-        targetDueDate: line.plannedEndDate.toISOString(),
-        isEstimate: line.manufacturingOrders.length === 0,
-        linkedMoNumbers: line.manufacturingOrders.map((mo: any) => mo.moNumber),
-      };
-    }));
-    if (data.length === 0) {
-      const report = getFallbackPlanVsActual(filters);
-      return res.json({ success: true, source: 'POSTGRESQL_SNAPSHOT_PARITY', ...report });
-    }
-    res.json({
+    const planSource = typeof req.query.planSource === 'string' ? req.query.planSource.toUpperCase() : 'ALL';
+    const horizon = typeof req.query.horizon === 'string' ? req.query.horizon.toUpperCase() : 'ALL';
+    const report = await getUnifiedPlanVsActualReportDb({ ...filters, planSource, horizon });
+    return res.json({
       success: true,
-      source: 'POSTGRESQL_PRODUCTION_PLANS_AND_MANUFACTURING_ORDERS',
-      meta: {
-        reportTitle: 'تطبیق برنامه تولید با عملکرد واقعی دستورات ساخت',
-        generatedAt: new Date().toISOString(),
-        totalRecordsCount: data.length,
-        appliedFilters: filters,
-        note: 'نسخه برنامه در مدل فعلی ثبت نمی‌شود؛ مقدار نسخه با — نمایش داده شده است.',
-      },
-      data,
+      ...report,
     });
   } catch (error) {
     res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در گزارش برنامه در برابر واقعی' });

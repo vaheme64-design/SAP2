@@ -50,6 +50,11 @@ export interface ManufacturingOperation {
 
   standardCycleTimeSec: number;
   scrapNormPercent: number;
+  startDate?: string | null;
+  endDate?: string | null;
+  assignedDate?: string | null;
+  carryoverDays?: number;
+  isCarryover?: boolean;
   version?: number;
   lastActivityAt: string;
   createdAt: string;
@@ -78,9 +83,16 @@ export interface ManufacturingOrder {
   parentMoId?: string;
   parentMoNumber?: string;
   bomId?: string;
+  planId?: string | null;
+  planNumber?: string | null;
+  planTitle?: string | null;
+  planLineId?: string | null;
+  planSource?: 'MPS_PLAN' | 'STANDALONE_MO';
   status: ManufacturingOrderStatus;
   startDate: string;
   dueDate: string;
+  actualStartDate?: string | null;
+  actualEndDate?: string | null;
   closedAt?: string;
   operations: ManufacturingOperation[];
   notes?: string;

@@ -36,22 +36,36 @@ const DELAY_CAUSE_LABELS: Record<ProductionDelaysItem['primaryDelayCause'], stri
 };
 
 export function buildPlanVsActualDrillDown(r: PlanVsActualItem): DrillDownData {
+  const sourceLabel =
+    r.planSource === 'STANDALONE_MO'
+      ? 'دستور کار مستقل (Standalone MO)'
+      : `برنامه تولید جامع (${r.planVersion})`;
   return {
     title: `سند برنامه تولید: ${r.planNumber} (${r.planVersion})`,
-    subtitle: `${r.partName} - موعد تحویل: ${formatToJalali(r.targetDueDate)}`,
-    badge: { text: r.status, color: 'bg-amber-100 text-amber-800' },
+    subtitle: `${r.partName}${r.planTitle ? ` · ${r.planTitle}` : ''} — موعد تحویل: ${formatToJalali(r.targetDueDate)}`,
+    badge: {
+      text: r.isOverdueCarryover ? 'دارای مانده انتقالی' : sourceLabel,
+      color: r.isOverdueCarryover ? 'bg-amber-100 text-amber-800' : 'bg-sky-100 text-sky-800',
+    },
     fields: [
+      { label: 'منبع برنامه', value: sourceLabel },
       { label: 'کد قطعه', value: r.partCode, isMono: true },
+      { label: 'تاریخ شروع برنامه', value: r.plannedStartDate ? formatToJalali(r.plannedStartDate) : '—' },
+      { label: 'موعد پایان / تحویل', value: formatToJalali(r.targetDueDate) },
       { label: 'تیراژ مصوب برنامه', value: r.plannedQuantity, isHighlight: true },
       { label: 'تولید واقعی تایید شده', value: r.actualProducedQuantity, isHighlight: true },
+      { label: 'مانده / انتقالی', value: r.remainingQuantity ?? Math.max(0, r.plannedQuantity - r.actualProducedQuantity) },
       { label: 'تعداد ضایعات ثبت شده', value: r.actualScrapQuantity },
-      { label: 'درصد تحقق برنامه', value: `${r.achievementRatePercent}%` },
+      { label: 'درصد تحقق برنامه', value: `${toPersianDigits(r.achievementRatePercent)}%` },
       { label: 'انحراف از برنامه', value: r.varianceQuantity },
     ],
     detailsList: [
       {
         title: 'دستور کارهای مرتبط (Manufacturing Orders):',
-        lines: r.linkedMoNumbers.map(m => ({ label: 'شماره MO', value: m })),
+        lines:
+          r.linkedMoNumbers.length > 0
+            ? r.linkedMoNumbers.map(m => ({ label: 'شماره MO', value: m }))
+            : [{ label: 'وضعیت', value: 'هنوز دستور کار (MO) صادر نشده است' }],
       },
     ],
   };
@@ -174,7 +188,7 @@ export function getPlanVsActualColumns(traceDocument: TraceFn): FioriTableColumn
     },
     {
       key: 'varianceQuantity',
-      header: 'انحراف',
+      header: 'انحراف / مانده',
       align: 'center',
       isMono: true,
       sortable: true,
@@ -185,28 +199,54 @@ export function getPlanVsActualColumns(traceDocument: TraceFn): FioriTableColumn
             ? 'text-[var(--fiori-negative)]'
             : 'text-[var(--fiori-positive)]'
         }`,
-      render: r => formatNumber(r.varianceQuantity),
+      render: r => (
+        <div className="flex flex-col items-center gap-0.5">
+          <span>{formatNumber(r.varianceQuantity)}</span>
+          {r.isOverdueCarryover && (r.carryoverQuantity || 0) > 0 && (
+            <span className="text-[10px] font-sans font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+              انتقالی: {formatNumber(r.carryoverQuantity || 0)}
+            </span>
+          )}
+        </div>
+      ),
     },
     {
-      key: 'isEstimate',
-      header: 'نوع داده',
+      key: 'planSource',
+      header: 'منبع برنامه',
       align: 'center',
       render: r => (
         <FioriObjectStatus
-          tone={r.isEstimate ? 'critical' : 'positive'}
-          label={r.isEstimate ? 'برآوردی' : 'قطعی واقعی'}
-          icon
+          tone={r.planSource === 'STANDALONE_MO' ? 'info' : r.isEstimate ? 'critical' : 'positive'}
+          label={
+            r.planSource === 'STANDALONE_MO'
+              ? 'MO مستقل'
+              : r.isEstimate
+              ? `${r.planVersion} (بدون MO)`
+              : `${r.planVersion} (متصل به MO)`
+          }
+          size="sm"
         />
       ),
     },
     {
       key: 'targetDueDate',
-      header: 'موعد تحویل',
+      header: 'بازه تاریخ (شروع تا موعد)',
       align: 'center',
       sortable: true,
       sortValue: r => r.targetDueDate,
       cellClassName: 'text-[11px] text-[var(--fiori-text-secondary)]',
-      render: r => formatToJalali(r.targetDueDate),
+      render: r => (
+        <div className="font-mono tabular-nums">
+          {r.plannedStartDate && (
+            <div className="text-[10px] text-[var(--fiori-text-muted)]">
+              از {formatToJalali(r.plannedStartDate)}
+            </div>
+          )}
+          <div className="font-semibold text-[var(--fiori-text-primary)]">
+            تا {formatToJalali(r.targetDueDate)}
+          </div>
+        </div>
+      ),
     },
     {
       key: 'details',

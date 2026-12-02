@@ -24,15 +24,22 @@ export interface PlanVsActualItem {
   planId: string;
   planNumber: string;
   planVersion: string;
+  planTitle?: string;
+  planSource?: 'MPS_PLAN' | 'STANDALONE_MO';
+  planHorizon?: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'STANDALONE';
   partId: string;
   partCode: string;
   partName: string;
   plannedQuantity: number;
   actualProducedQuantity: number;
   actualScrapQuantity: number;
+  remainingQuantity?: number;
+  carryoverQuantity?: number;
+  isOverdueCarryover?: boolean;
   achievementRatePercent: number; // (actual / planned) * 100
   varianceQuantity: number;       // actual - planned
   status: 'DRAFT_SUGGESTION' | 'APPROVED' | 'REJECTED' | 'CONVERTED_TO_MO' | 'COMPLETED';
+  plannedStartDate?: string;
   targetDueDate: string;
   isEstimate: boolean;
   linkedMoNumbers: string[];
