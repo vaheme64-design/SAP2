@@ -494,12 +494,16 @@ export const DailyProductionScheduleView: React.FC<{
           notes: planNotes.trim() || undefined,
           autoApprove: true,
           autoIssueMo,
-          lines: validLines.map(l => ({
-            partId: l.partId,
-            plannedQty: Number(l.plannedQty),
-            plannedStartDate: planStartDate,
-            plannedEndDate: planEndDate,
-          })),
+          lines: validLines.map(l => {
+            const lineStart = l.plannedStartDate || planStartDate;
+            const lineEnd = l.plannedEndDate && l.plannedEndDate >= lineStart ? l.plannedEndDate : planEndDate >= lineStart ? planEndDate : lineStart;
+            return {
+              partId: l.partId,
+              plannedQty: Number(l.plannedQty),
+              plannedStartDate: lineStart,
+              plannedEndDate: lineEnd,
+            };
+          }),
         }),
       }).then(r => r.json());
 
@@ -1628,20 +1632,27 @@ export const DailyProductionScheduleView: React.FC<{
               </div>
 
               {/* Column Header */}
-              <div className="hidden lg:grid lg:grid-cols-12 gap-3 px-2 py-2 mt-2 bg-[var(--fiori-bg-subtle)] rounded text-[11px] font-semibold text-[var(--fiori-text-secondary)]">
+              <div className="hidden lg:grid lg:grid-cols-12 gap-2.5 px-2 py-2 mt-2 bg-[var(--fiori-bg-subtle)] rounded text-[11px] font-semibold text-[var(--fiori-text-secondary)]">
                 <div className="col-span-1 text-center">ردیف</div>
-                <div className="col-span-5">انتخاب قطعه از کاتالوگ (جستجو با نام یا کد فنی)</div>
-                <div className="col-span-2">تیراژ هدف (عدد)</div>
-                <div className="col-span-3">مشخصات فنی و برآورد ورق</div>
+                <div className="col-span-4">انتخاب قطعه از کاتالوگ (جستجو با نام یا کد فنی)</div>
+                <div className="col-span-1">تیراژ هدف</div>
+                <div className="col-span-4">بازه تاریخ اجرای پیوسته (شروع ← پایان شمسی)</div>
+                <div className="col-span-1">برآورد ورق</div>
                 <div className="col-span-1 text-left">عملیات</div>
               </div>
 
-              {/* Unclipped natural page-flow rows so SearchableSelect dropdown never gets cut off */}
+              {/* Unclipped natural page-flow rows so SearchableSelect & JalaliDatePicker never get cut off */}
               <div className="mt-2 space-y-2.5 overflow-visible">
                 {draftLines.map((row, idx) => {
                   const selectedPart = row.partId ? partLookup.get(row.partId) : undefined;
                   const unitWeight = Number(selectedPart?.weightPerUnitKg || 0);
                   const rowWeightKg = Math.round(unitWeight * (Number(row.plannedQty) || 0) * 100) / 100;
+                  const rowStart = row.plannedStartDate || planStartDate;
+                  const rowEnd = row.plannedEndDate || planEndDate;
+                  const spanDays = Math.max(
+                    1,
+                    Math.round((new Date(rowEnd).getTime() - new Date(rowStart).getTime()) / 86400000) + 1,
+                  );
 
                   return (
                     <div
@@ -1652,7 +1663,7 @@ export const DailyProductionScheduleView: React.FC<{
                         {toPersianDigits(idx + 1)}
                       </div>
 
-                      <div className="col-span-10 lg:col-span-5 overflow-visible">
+                      <div className="col-span-10 lg:col-span-4 overflow-visible">
                         <SearchableSelect
                           options={partOptions}
                           value={row.partId}
@@ -1667,7 +1678,7 @@ export const DailyProductionScheduleView: React.FC<{
                         />
                       </div>
 
-                      <div className="col-span-5 lg:col-span-2">
+                      <div className="col-span-4 lg:col-span-1">
                         <input
                           type="number"
                           min={1}
@@ -1682,31 +1693,63 @@ export const DailyProductionScheduleView: React.FC<{
                             )
                           }
                           placeholder="تیراژ"
-                          className="w-full bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded px-3 py-2 text-xs font-mono font-semibold text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
+                          className="w-full bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded px-2.5 py-2 text-xs font-mono font-semibold text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
                         />
                       </div>
 
-                      <div className="col-span-5 lg:col-span-3 text-[11px]">
+                      <div className="col-span-8 lg:col-span-4 grid grid-cols-2 gap-1.5 items-center overflow-visible">
+                        <JalaliDatePicker
+                          value={rowStart}
+                          onChange={(_j, iso) => {
+                            if (!iso) return;
+                            setDraftLines(prev =>
+                              prev.map(item =>
+                                item.key === row.key
+                                  ? {
+                                      ...item,
+                                      plannedStartDate: iso,
+                                      plannedEndDate:
+                                        (item.plannedEndDate || planEndDate) < iso
+                                          ? iso
+                                          : item.plannedEndDate || planEndDate,
+                                    }
+                                  : item,
+                              ),
+                            );
+                          }}
+                        />
+                        <div className="flex items-center gap-1 overflow-visible">
+                          <div className="flex-1 min-w-0">
+                            <JalaliDatePicker
+                              value={rowEnd}
+                              onChange={(_j, iso) => {
+                                if (!iso) return;
+                                setDraftLines(prev =>
+                                  prev.map(item =>
+                                    item.key === row.key ? { ...item, plannedEndDate: iso } : item,
+                                  ),
+                                );
+                              }}
+                            />
+                          </div>
+                          <span className="shrink-0 px-1.5 py-1 rounded bg-[var(--fiori-info-bg)] text-[var(--fiori-brand)] border border-[var(--fiori-info-border)] text-[10px] font-bold tabular-nums">
+                            {toPersianDigits(spanDays)} روز
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="col-span-8 lg:col-span-1 text-[11px]">
                         {selectedPart ? (
-                          <div className="space-y-0.5">
-                            <div className="text-[var(--fiori-text-primary)] font-medium truncate">
-                              {[selectedPart.carModel, selectedPart.materialGrade]
-                                .filter(Boolean)
-                                .join(' · ') || 'مشخصات استاندارد'}
-                            </div>
-                            <div className="text-[10px] font-mono tabular-nums text-[var(--fiori-text-secondary)]">
-                              وزن واحد: {formatNumber(unitWeight)} ک‌گ · نیاز ورق:{' '}
-                              <strong className="text-[var(--fiori-brand)]">
-                                {formatNumber(rowWeightKg)} ک‌گ
-                              </strong>
-                            </div>
+                          <div className="font-mono tabular-nums text-[var(--fiori-text-secondary)]">
+                            <strong className="text-[var(--fiori-brand)] block">{formatNumber(rowWeightKg)} ک‌گ</strong>
+                            <span className="text-[9px] truncate block">{selectedPart.materialGrade || 'ورق'}</span>
                           </div>
                         ) : (
-                          <span className="text-[var(--fiori-text-muted)]">قطعه انتخاب نشده</span>
+                          <span className="text-[var(--fiori-text-muted)] text-[10px]">—</span>
                         )}
                       </div>
 
-                      <div className="col-span-2 lg:col-span-1 flex items-center justify-end gap-1">
+                      <div className="col-span-4 lg:col-span-1 flex items-center justify-end gap-1">
                         <button
                           type="button"
                           onClick={() =>
@@ -1716,6 +1759,8 @@ export const DailyProductionScheduleView: React.FC<{
                                 key: `line-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                                 partId: row.partId,
                                 plannedQty: row.plannedQty,
+                                plannedStartDate: row.plannedStartDate,
+                                plannedEndDate: row.plannedEndDate,
                               },
                               ...prev.slice(idx + 1),
                             ])
@@ -1747,7 +1792,13 @@ export const DailyProductionScheduleView: React.FC<{
                   onClick={() =>
                     setDraftLines(prev => [
                       ...prev,
-                      { key: `line-${Date.now()}-${prev.length}`, partId: '', plannedQty: 500 },
+                      {
+                        key: `line-${Date.now()}-${prev.length}`,
+                        partId: '',
+                        plannedQty: 500,
+                        plannedStartDate: planStartDate,
+                        plannedEndDate: planEndDate,
+                      },
                     ])
                   }
                   className="sap-btn-standard inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
@@ -1757,10 +1808,99 @@ export const DailyProductionScheduleView: React.FC<{
                 </button>
 
                 <div className="text-[11px] text-[var(--fiori-text-secondary)]">
-                  تمامی ردیف‌ها به‌صورت خودکار در حافظه مرورگر نگه داشته می‌شوند.
+                  تمامی ردیف‌ها و بازه‌های تاریخ پیوسته به‌صورت خودکار در حافظه مرورگر نگه داشته می‌شوند.
                 </div>
               </div>
             </div>
+
+            {/* Section 3: Visual Continuous Multi-Day Timeline Strip (Zero Weekday Columns) */}
+            {draftLines.some(l => Boolean(l.partId)) && (() => {
+              const filled = draftLines.filter(l => Boolean(l.partId));
+              const allStarts = filled.map(l => l.plannedStartDate || planStartDate);
+              const allEnds = filled.map(l => l.plannedEndDate || planEndDate);
+              const minStartMs = Math.min(
+                new Date(planStartDate).getTime(),
+                ...allStarts.map(d => new Date(d).getTime()),
+              );
+              const maxEndMs = Math.max(
+                new Date(planEndDate).getTime(),
+                ...allEnds.map(d => new Date(d).getTime()),
+              );
+              const totalDays = Math.max(1, Math.round((maxEndMs - minStartMs) / 86400000) + 1);
+              const axisTicks = Array.from({ length: Math.min(totalDays, 10) }, (_, i) => {
+                const stepDays = totalDays <= 10 ? i : Math.round((i * (totalDays - 1)) / 9);
+                const dIso = new Date(minStartMs + stepDays * 86400000).toISOString().slice(0, 10);
+                return { dIso, pct: (stepDays / totalDays) * 100 };
+              });
+
+              return (
+                <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] p-4 space-y-3">
+                  <div className="flex items-center justify-between flex-wrap gap-2 border-b border-[var(--fiori-border-subtle)] pb-2">
+                    <div>
+                      <h3 className="text-xs font-bold text-[var(--fiori-text-primary)]">
+                        ۳. پیش‌نمایش خط زمان پیوسته چندروزه (Continuous Schedule Timeline)
+                      </h3>
+                      <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
+                        افق پیوسته {toPersianDigits(totalDays)} روزه از {toPersianDigits(formatToJalali(new Date(minStartMs).toISOString().slice(0, 10)))} تا {toPersianDigits(formatToJalali(new Date(maxEndMs).toISOString().slice(0, 10)))} — بدون وابستگی به روزهای هفته
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Continuous Date Axis */}
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-12 gap-2 items-center text-[10px] font-mono text-[var(--fiori-text-muted)]">
+                      <div className="col-span-4 sm:col-span-3 font-sans font-semibold text-[var(--fiori-text-secondary)]">
+                        قطعه / تیراژ
+                      </div>
+                      <div className="col-span-8 sm:col-span-9 flex items-center justify-between px-1 border-b border-[var(--fiori-border-subtle)] pb-1">
+                        {axisTicks.map((t, i) => (
+                          <span key={i} className="tabular-nums">
+                            {toPersianDigits(formatToJalali(t.dIso).slice(5))}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    {filled.map(row => {
+                      const part = partLookup.get(row.partId);
+                      const sIso = row.plannedStartDate || planStartDate;
+                      const eIso = row.plannedEndDate || planEndDate;
+                      const startOffset = Math.max(0, Math.round((new Date(sIso).getTime() - minStartMs) / 86400000));
+                      const durationDays = Math.max(1, Math.round((new Date(eIso).getTime() - new Date(sIso).getTime()) / 86400000) + 1);
+                      const rightPct = (startOffset / totalDays) * 100;
+                      const widthPct = Math.min(100 - rightPct, Math.max(8, (durationDays / totalDays) * 100));
+
+                      return (
+                        <div key={row.key} className="grid grid-cols-12 gap-2 items-center text-xs">
+                          <div className="col-span-4 sm:col-span-3 truncate">
+                            <span className="font-semibold text-[var(--fiori-text-primary)]">
+                              {part?.name || 'قطعه'}
+                            </span>
+                            <span className="text-[10px] text-[var(--fiori-text-muted)] mr-1.5 font-mono tabular-nums">
+                              ({formatNumber(row.plannedQty)})
+                            </span>
+                          </div>
+                          <div className="col-span-8 sm:col-span-9 relative h-7 bg-[var(--fiori-bg-subtle)] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)] overflow-hidden">
+                            <div
+                              className="absolute top-1 bottom-1 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand)]/90 text-white px-2 flex items-center justify-between text-[10px] font-mono tabular-nums shadow-xs"
+                              style={{ right: `${rightPct}%`, width: `${widthPct}%` }}
+                              title={`${part?.name || ''}: ${formatToJalali(sIso)} تا ${formatToJalali(eIso)}`}
+                            >
+                              <span className="truncate">
+                                {toPersianDigits(formatToJalali(sIso).slice(5))} ← {toPersianDigits(formatToJalali(eIso).slice(5))}
+                              </span>
+                              <span className="shrink-0 mr-1 opacity-90">
+                                ({toPersianDigits(durationDays)} روز)
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Sticky Action Footer Bar */}
             <div className="sticky bottom-3 z-20 bg-[var(--fiori-bg-surface)]/95 backdrop-blur border border-[var(--fiori-border-strong)] rounded-[var(--fiori-radius-md)] shadow-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">

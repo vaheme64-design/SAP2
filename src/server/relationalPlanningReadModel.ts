@@ -1,5 +1,10 @@
 import { getPrismaClient } from './db/prisma';
 import { getOrComputeCached } from './services/apiReadCache';
+import {
+  isDbDieCompatExcluded,
+  isPressMachineLike,
+  isPressProcessType,
+} from '../utils/factoryLineStandards';
 
 export interface RelationalMachineCandidate {
   id: string;
@@ -673,6 +678,17 @@ async function computeRelationalPlanningReadModel() {
       const eligibleMachines: RelationalMachineCandidate[] = machines
         .map((machine: any) => {
           const stepProcessType = step.operation?.processType ? String(step.operation.processType).toUpperCase() : '';
+          const naturalPressCap =
+            isPressMachineLike(machine) && isPressProcessType(stepProcessType)
+              ? {
+                  operationId: step.operationId,
+                  maxTonnage: machine.tonnageCapacity,
+                  minThicknessMm: null,
+                  maxThicknessMm: null,
+                  efficiencyFactor: 1,
+                  isPreferred: false,
+                }
+              : undefined;
           const capability =
             machine.capabilities.find((item: any) => item.operationId === step.operationId) ||
             (stepProcessType
@@ -680,6 +696,7 @@ async function computeRelationalPlanningReadModel() {
                   (item: any) => String(item.operation?.processType || '').toUpperCase() === stepProcessType
                 )
               : undefined) ||
+            naturalPressCap ||
             (step.machineId && machine.id === step.machineId
               ? {
                   operationId: step.operationId,
@@ -687,13 +704,17 @@ async function computeRelationalPlanningReadModel() {
                   minThicknessMm: null,
                   maxThicknessMm: null,
                   efficiencyFactor: 1,
+                  isPreferred: true,
                 }
               : undefined);
-          const hasDieCompatibility =
-            !step.dieId ||
-            (step.machineId && machine.id === step.machineId) ||
-            machine.dieCompatibilities.length === 0 ||
-            machine.dieCompatibilities.some((item: any) => item.dieId === step.dieId);
+          // Factory die rule: Any press with tonnage >= requiredTonnage is eligible as a substitute
+          // unless explicitly excluded by an expert (`setupDifficulty = 'EXCLUDED'`).
+          const explicitlyExcludedForDie =
+            Boolean(step.dieId) &&
+            (machine.dieCompatibilities || []).some(
+              (item: any) => item.dieId === step.dieId && isDbDieCompatExcluded(item),
+            );
+          const hasDieCompatibility = !explicitlyExcludedForDie;
           const tonnageFits = requiredTonnage <= 0
             ? true
             : n(machine.tonnageCapacity) >= requiredTonnage &&

@@ -9,6 +9,11 @@ import {
   syncWipReadCacheFromPostgres,
 } from './services/productionWipService';
 import { releaseMoReservationsInTx } from './services/inventoryLedgerService';
+import {
+  isDbDieCompatExcluded,
+  isPressMachineLike,
+  isPressProcessType,
+} from '../utils/factoryLineStandards';
 
 const num = (v: unknown): number => {
   const n = Number(v ?? 0);
@@ -242,7 +247,12 @@ export async function getRelationalShopFloorBoard(filters?: {
       maxTonnage: c.maxTonnage != null ? num(c.maxTonnage) : null,
       isPreferred: Boolean(c.isPreferred),
     })),
-    compatibleDieIds: (m.dieCompatibilities || []).map((dc: any) => dc.dieId),
+    compatibleDieIds: (m.dieCompatibilities || [])
+      .filter((dc: any) => !isDbDieCompatExcluded(dc))
+      .map((dc: any) => dc.dieId),
+    excludedDieIds: (m.dieCompatibilities || [])
+      .filter((dc: any) => isDbDieCompatExcluded(dc))
+      .map((dc: any) => dc.dieId),
   }));
 
   const hasCapabilitiesMaster = machineList.some(m => m.capabilities.length > 0);
@@ -276,16 +286,28 @@ export async function getRelationalShopFloorBoard(filters?: {
       inferredProcessTypes.add('ASSEMBLY');
     }
 
+    const opIsPressStep = [...inferredProcessTypes].some(pt => isPressProcessType(pt));
+
     return machineList
       .filter(m => {
         if (!m.active || m.status !== 'ACTIVE') return false;
+        if (op.plannedDieId && m.excludedDieIds.includes(op.plannedDieId)) return false;
         if (op.plannedMachineId && m.id === op.plannedMachineId) return true;
         if (hasCapabilitiesMaster) {
-          const cap = m.capabilities.find(
-            (c: any) =>
-              c.operationId === op.operationId ||
-              (c.processType && inferredProcessTypes.has(String(c.processType))),
-          );
+          const cap =
+            m.capabilities.find(
+              (c: any) =>
+                c.operationId === op.operationId ||
+                (c.processType && inferredProcessTypes.has(String(c.processType))),
+            ) ||
+            (isPressMachineLike(m) && opIsPressStep
+              ? {
+                  operationId: op.operationId,
+                  maxTonnage: m.tonnageCapacity,
+                  minThicknessMm: null,
+                  maxThicknessMm: null,
+                }
+              : undefined);
           if (!cap) return false;
           if (reqTonnage > 0 && ((m.tonnageCapacity != null && m.tonnageCapacity < reqTonnage) || (cap.maxTonnage != null && cap.maxTonnage < reqTonnage))) {
             return false;
@@ -296,10 +318,6 @@ export async function getRelationalShopFloorBoard(filters?: {
           }
         } else if (reqTonnage > 0 && m.tonnageCapacity != null && m.tonnageCapacity < reqTonnage) {
           return false;
-        }
-        if (op.plannedDieId && m.compatibleDieIds.length > 0 && !m.compatibleDieIds.includes(op.plannedDieId)) {
-          const anyMachineHasDie = machineList.some(cand => cand.compatibleDieIds.includes(op.plannedDieId));
-          if (anyMachineHasDie && !m.compatibleDieIds.includes(op.plannedDieId)) return false;
         }
         return true;
       })

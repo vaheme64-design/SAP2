@@ -32,6 +32,11 @@ import {
   FACTORY_HALLS,
 } from '../types/inventory';
 import {
+  getFactoryLineStandard,
+  inferFactoryLineFromMachine,
+  PRESS_PROCESS_TYPES,
+} from '../utils/factoryLineStandards';
+import {
   checkDatabaseConnection,
   getPrismaClient,
   isDatabaseUrlConfigured,
@@ -3330,18 +3335,16 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
         where: { OR: [{ code }, { id: machineObj.id }] },
       });
       const pt = String(machineObj.processType || '').toUpperCase();
+      const factoryLine = inferFactoryLineFromMachine(machineObj);
+      const lineStd = getFactoryLineStandard(factoryLine);
       const mappedMachineType =
-        pt === 'SHEARING'
-          ? 'SHEARING_MACHINE'
-          : pt === 'BENDING'
+        factoryLine === 'PRESS'
+          ? pt === 'BENDING' && Number(machineObj.tonnage || 0) <= 0
             ? 'PRESS_BRAKE'
-            : pt === 'SPOT_WELD' || pt === 'CO2_WELD'
-              ? 'SPOT_WELDER'
-              : pt === 'INSPECTION'
-                ? 'INSPECTION_BENCH'
-                : Number(machineObj.tonnage || 0) >= 200
-                  ? 'HYDRAULIC_PRESS'
-                  : 'MECHANICAL_PRESS';
+            : Number(machineObj.tonnage || 0) >= 200
+              ? 'HYDRAULIC_PRESS'
+              : 'MECHANICAL_PRESS'
+          : lineStd.prismaMachineType;
       const rawStatus = String(machineObj.status || 'ACTIVE').toUpperCase();
       const mappedStatus =
         rawStatus === 'MAINTENANCE'
@@ -3358,7 +3361,7 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
               name: machineObj.name,
               machineType: mappedMachineType as any,
               tonnageCapacity: Number(machineObj.tonnage) || 0,
-              hallLocation: machineObj.location || existingDbMachine.hallLocation || 'سالن تولید',
+              hallLocation: machineObj.location || existingDbMachine.hallLocation || lineStd.defaultHallName,
               status: mappedStatus as any,
               active: rawStatus !== 'INACTIVE',
             },
@@ -3370,7 +3373,7 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
               name: machineObj.name,
               machineType: mappedMachineType as any,
               tonnageCapacity: Number(machineObj.tonnage) || 0,
-              hallLocation: machineObj.location || 'سالن تولید',
+              hallLocation: machineObj.location || lineStd.defaultHallName,
               status: mappedStatus as any,
               active: rawStatus !== 'INACTIVE',
             },
@@ -3383,6 +3386,13 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
         ).map(c => String(c || '').trim().toUpperCase()).filter(Boolean)
       );
       selectedCaps.add(pt);
+      // Real factory rule: Every PRESS can execute ALL press operations (blank, draw, punch, form, bend, trim)
+      // determined by die tonnage rather than manually ticking individual press operations.
+      if (factoryLine === 'PRESS') {
+        for (const pressPt of PRESS_PROCESS_TYPES) {
+          selectedCaps.add(pressPt);
+        }
+      }
 
       const allOps = await prisma.operation.findMany();
       const matchingOps = allOps.filter(op =>
@@ -3396,7 +3406,9 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
               operationId: op.id,
             },
           },
-          update: {},
+          update: {
+            maxTonnage: dbMachine.tonnageCapacity,
+          },
           create: {
             machineId: dbMachine.id,
             operationId: op.id,
@@ -3411,17 +3423,27 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
     }
   };
 
+  const inferredLine = inferFactoryLineFromMachine(payload);
+  const lineStandard = getFactoryLineStandard(inferredLine);
+  const normalizedCapabilities =
+    inferredLine === 'PRESS'
+      ? Array.from(new Set([...(payload.capabilities || []), payload.processType, ...PRESS_PROCESS_TYPES].filter(Boolean))) as any
+      : (payload.capabilities && payload.capabilities.length > 0)
+        ? payload.capabilities
+        : lineStandard.defaultCapabilities;
+
   const existingIndex = machinesStore.findIndex(m => m.id === payload.id || m.code === payload.code);
   if (existingIndex >= 0) {
+    const prev = machinesStore[existingIndex];
     const merged: Machine = {
-      ...machinesStore[existingIndex],
+      ...prev,
       ...payload,
-      capabilities:
-        payload.capabilities && payload.capabilities.length > 0
-          ? payload.capabilities
-          : machinesStore[existingIndex].capabilities?.length
-            ? machinesStore[existingIndex].capabilities
-            : [payload.processType],
+      productionLine: payload.productionLine || inferredLine,
+      shearingMode: inferredLine === 'SHEARING' ? (payload.shearingMode || prev.shearingMode || 'BOTH') : undefined,
+      toolingHeads: inferredLine === 'SPOT_WELD' ? (payload.toolingHeads || prev.toolingHeads || []) : undefined,
+      executionMode: payload.executionMode || lineStandard.executionMode,
+      maxConcurrentParts: Number(payload.maxConcurrentParts || prev.maxConcurrentParts || lineStandard.defaultMaxConcurrentParts),
+      capabilities: normalizedCapabilities,
     };
     machinesStore[existingIndex] = merged;
     await syncMachineToPostgres(merged);
@@ -3432,14 +3454,19 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
       id: payload.id || `MCH-${Date.now()}`,
       code: payload.code,
       name: payload.name,
-      capabilities: (payload.capabilities && payload.capabilities.length > 0) ? payload.capabilities : [payload.processType],
+      productionLine: payload.productionLine || inferredLine,
+      shearingMode: inferredLine === 'SHEARING' ? (payload.shearingMode || 'BOTH') : undefined,
+      toolingHeads: inferredLine === 'SPOT_WELD' ? (payload.toolingHeads || []) : undefined,
+      executionMode: payload.executionMode || lineStandard.executionMode,
+      maxConcurrentParts: Number(payload.maxConcurrentParts || lineStandard.defaultMaxConcurrentParts),
+      capabilities: normalizedCapabilities,
       processType: payload.processType,
       tonnage: Number(payload.tonnage) || 0,
       bolsterSize: payload.bolsterSize || '',
       strokeLengthMm: Number(payload.strokeLengthMm) || 0,
       strokesPerMinute: Number(payload.strokesPerMinute) || 0,
       hallId: payload.hallId || '',
-      location: payload.location || 'سالن تولید',
+      location: payload.location || lineStandard.defaultHallName,
       status: payload.status || 'ACTIVE',
       operatorName: payload.operatorName || '',
       isDemo: false,
@@ -4561,6 +4588,102 @@ apiRouter.post('/dies', async (req: Request, res: Response) => {
     return res.status(400).json({ success: false, error: 'کد قالب، عنوان قالب و قطعه مربوطه الزامی هستند.' });
   }
 
+  const syncDieToPostgres = async (dieObj: DieMold) => {
+    if (!isDatabaseUrlConfigured()) return;
+    try {
+      const prisma = getPrismaClient();
+      const code = String(dieObj.code || '').trim().toUpperCase();
+      if (!code) return;
+      const existingDbDie = await prisma.die.findFirst({
+        where: { OR: [{ code }, { id: dieObj.id }] },
+      });
+      const dbPart = dieObj.partCode
+        ? await prisma.part.findFirst({ where: { OR: [{ partNumber: dieObj.partCode }, { id: dieObj.partId }] } })
+        : null;
+      const rawDieStatus = String(dieObj.status || 'READY').toUpperCase();
+      const mappedStatus =
+        rawDieStatus === 'IN_USE'
+          ? 'IN_USE'
+          : rawDieStatus === 'UNDER_MAINTENANCE' || rawDieStatus === 'REPAIR' || rawDieStatus === 'CALIBRATION'
+            ? 'MAINTENANCE'
+            : rawDieStatus === 'SCRAPPED' || rawDieStatus === 'RETIRED'
+              ? 'RETIRED'
+              : 'AVAILABLE';
+      const dbDie = existingDbDie
+        ? await prisma.die.update({
+            where: { id: existingDbDie.id },
+            data: {
+              name: dieObj.name,
+              partId: dbPart?.id ?? existingDbDie.partId,
+              tonnageRequired: Number(dieObj.requiredTonnage) || 0,
+              maxStrokes: Number(dieObj.strokeLifeTarget) || 250000,
+              currentStrokes: Number(dieObj.currentStrokes) || 0,
+              storageLocation: dieObj.location || existingDbDie.storageLocation || 'انبار قالب‌ها',
+              status: mappedStatus as any,
+              notes: dieObj.notes || null,
+            },
+          })
+        : await prisma.die.create({
+            data: {
+              id: dieObj.id,
+              code,
+              name: dieObj.name,
+              ...(dbPart?.id ? { partId: dbPart.id } : {}),
+              tonnageRequired: Number(dieObj.requiredTonnage) || 0,
+              maxStrokes: Number(dieObj.strokeLifeTarget) || 250000,
+              currentStrokes: Number(dieObj.currentStrokes) || 0,
+              storageLocation: dieObj.location || 'انبار قالب‌ها',
+              status: mappedStatus as any,
+              notes: dieObj.notes || null,
+            } as any,
+          });
+
+      // Sync explicit expert exclusions into MachineDieCompatibility using setupDifficulty = 'EXCLUDED'
+      const excludedCodes = new Set(
+        (dieObj.excludedMachineCodes || []).map(c => String(c || '').trim().toUpperCase()).filter(Boolean)
+      );
+      const excludedIds = new Set(
+        (dieObj.excludedMachineIds || []).map(id => String(id || '').trim()).filter(Boolean)
+      );
+      const dbMachines = await prisma.machine.findMany();
+      // Remove stale exclusion rows for this die
+      await prisma.machineDieCompatibility.deleteMany({
+        where: {
+          dieId: dbDie.id,
+          setupDifficulty: 'EXCLUDED',
+        },
+      });
+      for (const m of dbMachines) {
+        const isExcluded =
+          excludedIds.has(m.id) || excludedCodes.has(String(m.code || '').trim().toUpperCase());
+        if (isExcluded) {
+          await prisma.machineDieCompatibility.upsert({
+            where: {
+              machineId_dieId: {
+                machineId: m.id,
+                dieId: dbDie.id,
+              },
+            },
+            update: {
+              isOptimal: false,
+              setupDifficulty: 'EXCLUDED',
+              notes: '[EXCLUDED] مستثنی شده توسط کارشناس برای این قالب',
+            },
+            create: {
+              machineId: m.id,
+              dieId: dbDie.id,
+              isOptimal: false,
+              setupDifficulty: 'EXCLUDED',
+              notes: '[EXCLUDED] مستثنی شده توسط کارشناس برای این قالب',
+            },
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('[POST /api/dies] Warning syncing die & exclusions to PostgreSQL:', err);
+    }
+  };
+
   const part = partsStore.find(p => p.id === payload.partId);
   const existingIndex = diesStore.findIndex(d => d.id === payload.id || d.code === payload.code);
 
@@ -4568,11 +4691,14 @@ apiRouter.post('/dies', async (req: Request, res: Response) => {
     diesStore[existingIndex] = {
       ...diesStore[existingIndex],
       ...payload,
+      excludedMachineCodes: payload.excludedMachineCodes ?? diesStore[existingIndex].excludedMachineCodes ?? [],
+      excludedMachineIds: payload.excludedMachineIds ?? diesStore[existingIndex].excludedMachineIds ?? [],
       partCode: part ? part.code : diesStore[existingIndex].partCode,
       partName: part ? part.name : diesStore[existingIndex].partName,
     };
+    await syncDieToPostgres(diesStore[existingIndex]);
     await persistInventoryAppState();
-    return res.json({ success: true, message: 'مشخصات قالب پرس به‌روزرسانی شد.', data: diesStore[existingIndex] });
+    return res.json({ success: true, message: 'مشخصات قالب پرس و استثنائات ماشین در پایگاه داده به‌روزرسانی شد.', data: diesStore[existingIndex] });
   } else {
     const newDie: DieMold = {
       id: payload.id || `DIE-${Date.now()}`,
@@ -4584,6 +4710,8 @@ apiRouter.post('/dies', async (req: Request, res: Response) => {
       processType: payload.processType || 'BLANKING',
       requiredTonnage: Number(payload.requiredTonnage) || 250,
       compatibleMachineCodes: payload.compatibleMachineCodes || [],
+      excludedMachineCodes: payload.excludedMachineCodes || [],
+      excludedMachineIds: payload.excludedMachineIds || [],
       strokeLifeTarget: Number(payload.strokeLifeTarget) || 250000,
       currentStrokes: Number(payload.currentStrokes) || 0,
       status: payload.status || 'READY',
@@ -4592,6 +4720,7 @@ apiRouter.post('/dies', async (req: Request, res: Response) => {
       isDemo: false,
     };
     diesStore.unshift(newDie);
+    await syncDieToPostgres(newDie);
     await persistInventoryAppState();
     return res.status(201).json({ success: true, message: 'قالب پرس جدید ثبت گردید.', data: newDie });
   }

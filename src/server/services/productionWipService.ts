@@ -22,6 +22,7 @@ import { consumeMoReservationsInTx, releaseMoReservationsInTx } from './inventor
 import { resolveProcessType } from './engineeringMasterDataService';
 import { validateRouteMachineCompatibilityInTx } from './machineCapabilityValidationService';
 import { getOrComputeCached } from './apiReadCache';
+import { isDbDieCompatExcluded } from '../../utils/factoryLineStandards';
 
 let testPrismaOverride: any = null;
 
@@ -188,10 +189,14 @@ export async function assertMachineEligibleForOpInTx(
       where: { dieId: op.plannedDieId },
     });
     if (Array.isArray(dieCompats) && dieCompats.length > 0) {
-      const compatible = dieCompats.some((dc: any) => dc.machineId === machine.id);
-      if (!compatible) {
+      // Real factory rule: Any press with tonnage >= requiredTonnage is eligible as a substitute
+      // UNLESS an expert explicitly excluded this machine for this die (`setupDifficulty = 'EXCLUDED'`).
+      const explicitlyExcluded = dieCompats.some(
+        (dc: any) => dc.machineId === machine.id && isDbDieCompatExcluded(dc),
+      );
+      if (explicitlyExcluded) {
         throw new WipServiceError(
-          `قالب ${die?.code || op.plannedDieId} با ماشین ${machine.code || machine.name} سازگار نیست.`,
+          `قالب ${die?.code || op.plannedDieId} توسط کارشناس برای ماشین ${machine.code || machine.name} غیرمجاز (مستثنی) اعلام شده است.`,
           400,
         );
       }

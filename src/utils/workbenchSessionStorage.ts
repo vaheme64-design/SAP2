@@ -17,6 +17,8 @@ export interface PersistedMpsDraftLine {
   key: string;
   partId: string;
   plannedQty: number;
+  plannedStartDate?: string;
+  plannedEndDate?: string;
 }
 
 export interface PersistedMpsDraft {

@@ -7,6 +7,13 @@ import {
   resolveOutputDestination,
   syncWipReadCacheFromPostgres,
 } from './services/productionWipService';
+import {
+  getMaxConcurrentPartsForMachine,
+  isDbDieCompatExcluded,
+  isMultiPartConcurrentMachineLike,
+  isPressMachineLike,
+  isPressProcessType,
+} from '../utils/factoryLineStandards';
 
 const today = () => new Date(new Date().toISOString().slice(0, 10));
 const dateKey = (date: Date) => date.toISOString().slice(0, 10).replace(/-/g, '');
@@ -164,7 +171,22 @@ function annotateProposalLineSlotConflicts(
       const capHours = (op.shiftId && shiftHoursById.get(op.shiftId)) || 7.5;
       const prevHours = existing.reduce((s, item) => s + item.hours, 0);
       const nextHours = round2(prevHours + Math.min(capHours, numeric(op.estimatedHours || 1)));
-      if (existing.length > 0 || nextHours > capHours) {
+      const machineLike = {
+        processType: op.processType,
+        code: op.machineCode,
+        name: op.machineName,
+      };
+      const isMultiConcurrent = isMultiPartConcurrentMachineLike(machineLike);
+      const maxConcurrent = getMaxConcurrentPartsForMachine(machineLike);
+
+      if (isMultiConcurrent) {
+        if (existing.length >= maxConcurrent) {
+          op.hasCapacityConflict = true;
+          op.conflictMessage = `تعداد قطعات هم‌زمان روی خط (${existing.length + 1}) از ظرفیت کانوایر/آویز (${maxConcurrent} قطعه) بیش‌تر است`;
+          const warnMsg = `عملیات ${op.stepCode} (${op.machineCode || op.machineId}): ${op.conflictMessage}`;
+          if (!line.warnings.includes(warnMsg)) line.warnings.push(warnMsg);
+        }
+      } else if (existing.length > 0 || nextHours > capHours) {
         op.hasCapacityConflict = true;
         const reasons: string[] = [];
         if (existing.length > 0) {
@@ -419,6 +441,15 @@ export async function reviseRelationalPlanProposal(id: string, changes: any[], n
                       (c: any) => String(c.operation?.processType || '').toUpperCase() === targetProcessType
                     )
                   : undefined) ||
+                (isPressMachineLike(machine) && isPressProcessType(targetProcessType)
+                  ? {
+                      operationId: original.operationId,
+                      maxTonnage: machine.tonnageCapacity,
+                      minThicknessMm: null,
+                      maxThicknessMm: null,
+                      efficiencyFactor: 1,
+                    }
+                  : undefined) ||
                 (routeOp?.machineId === machine.id || original.machineId === machine.id
                   ? {
                       operationId: original.operationId,
@@ -442,12 +473,10 @@ export async function reviseRelationalPlanProposal(id: string, changes: any[], n
               }
               if (
                 original.dieId &&
-                routeOp?.machineId !== machine.id &&
                 Array.isArray(machine.dieCompatibilities) &&
-                machine.dieCompatibilities.length > 0 &&
-                !machine.dieCompatibilities.some((d: any) => d.dieId === original.dieId)
+                machine.dieCompatibilities.some((d: any) => d.dieId === original.dieId && isDbDieCompatExcluded(d))
               ) {
-                throw new Error(`قالب عملیات ${original.stepCode} با ماشین انتخاب‌شده سازگار نیست.`);
+                throw new Error(`قالب عملیات ${original.stepCode} توسط کارشناس برای ماشین انتخاب‌شده مستثنی (غیرمجاز) اعلام شده است.`);
               }
               machineCode = machine.code;
               machineName = machine.name;
@@ -660,6 +689,15 @@ export async function releaseRelationalPlanProposal(id: string, releasedBy: stri
                 (c: any) => String(c.operation?.processType || '').toUpperCase() === targetProcessType
               )
             : undefined) ||
+          (machine && isPressMachineLike(machine) && isPressProcessType(targetProcessType)
+            ? {
+                operationId: assignment.operationId,
+                maxTonnage: machine.tonnageCapacity,
+                minThicknessMm: null,
+                maxThicknessMm: null,
+                efficiencyFactor: 1,
+              }
+            : undefined) ||
           (routeOperation?.machineId === machine?.id
             ? {
                 operationId: assignment.operationId,
@@ -684,12 +722,10 @@ export async function releaseRelationalPlanProposal(id: string, releasedBy: stri
         }
         if (
           assignment.dieId &&
-          routeOperation?.machineId !== machine.id &&
           Array.isArray(machine.dieCompatibilities) &&
-          machine.dieCompatibilities.length > 0 &&
-          !machine.dieCompatibilities.some((item: any) => item.dieId === assignment.dieId)
+          machine.dieCompatibilities.some((item: any) => item.dieId === assignment.dieId && isDbDieCompatExcluded(item))
         ) {
-          throw new Error(`سازگاری قالب با ماشین برای عملیات ${assignment.stepCode} تایید نشد.`);
+          throw new Error(`قالب عملیات ${assignment.stepCode} توسط کارشناس برای ماشین انتخاب‌شده مستثنی (غیرمجاز) اعلام شده است.`);
         }
       }
       const customerLine = line.customerOrderLine;

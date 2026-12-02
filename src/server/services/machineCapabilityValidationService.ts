@@ -122,13 +122,24 @@ function getNaturalProcessTypesForMachineType(machineType: string): Set<string> 
   } else if (mt === 'PRESS_BRAKE') {
     natural.add('BENDING');
     natural.add('PUNCH_FORM');
+    natural.add('BLANKING');
+    natural.add('DRAWING');
+    natural.add('TRIMMING');
   } else if (mt === 'SPOT_WELDER' || mt === 'WELDING_ROBOT') {
     natural.add('SPOT_WELD');
+    natural.add('ASSEMBLY');
+  } else if (mt === 'CO2_WELDING_CELL') {
     natural.add('CO2_WELD');
     natural.add('ASSEMBLY');
+  } else if (mt === 'PAINT_LINE') {
+    natural.add('PAINT');
+  } else if (mt === 'ASSEMBLY_BENCH') {
+    natural.add('ASSEMBLY');
+    natural.add('PACKAGING');
   } else if (mt === 'INSPECTION_BENCH') {
     natural.add('INSPECTION');
     natural.add('PACKAGING');
+    natural.add('ASSEMBLY');
   } else if (mt === 'MECHANICAL_PRESS' || mt === 'HYDRAULIC_PRESS') {
     natural.add('BLANKING');
     natural.add('DRAWING');

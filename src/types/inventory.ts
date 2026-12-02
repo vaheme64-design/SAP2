@@ -118,8 +118,10 @@ export interface DieMold {
   partName: string;
   processType: ProcessType;   // نوع عملیات این قالب
   requiredTonnage: number;    // تناژ مورد نیاز پرس برای کار با این قالب (تن)
-  compatibleMachineCodes?: string[]; // کدهای پرس‌های سازگار
-  compatibleMachineIds?: string[];   // شناسه‌های پرس‌های سازگار
+  compatibleMachineCodes?: string[]; // کدهای پرس‌های پیشنهادی/سازگار
+  compatibleMachineIds?: string[];   // شناسه‌های پرس‌های پیشنهادی/سازگار
+  excludedMachineCodes?: string[];   // پرس‌های مستثنی‌شده (غیرمجاز) توسط کارشناس با وجود تناژ کافی
+  excludedMachineIds?: string[];     // شناسه‌های پرس‌های مستثنی‌شده توسط کارشناس
   strokeLifeTarget: number;   // عمر اسمی قالب برحسب ضرب
   currentStrokes: number;     // کارکرد ضرب تا کنون
   status: 'READY' | 'UNDER_MAINTENANCE' | 'CALIBRATION';
@@ -190,7 +192,12 @@ export interface Machine {
   id: string;
   code: string;               // PRS-800-01, BRK-160-02
   name: string;               // پرس هیدرولیک کشش عمیق ۸۰۰ تن
-  capabilities: ProcessType[]; // قابلیت‌های چندگانه پرس (پانچ، خم، کشش، بلنکینگ بسته به قالب)
+  productionLine?: 'SHEARING' | 'PRESS' | 'SPOT_WELD' | 'CO2_WELD' | 'PAINT' | 'ASSEMBLY' | 'PACKAGING';
+  shearingMode?: 'COIL_TO_BAND' | 'SHEET_TO_BLANK' | 'BOTH'; // نوع گیوتین: رول‌بازکن مستقیم باند یا برش سایز کوچک مطابق قالب
+  toolingHeads?: string[];    // سری‌های قابل تعویض در پرس جوش (نقطه‌جوش، پیچ‌جوش، مهره‌جوش...)
+  executionMode?: 'SINGLE_PART' | 'MULTI_PART_CONCURRENT'; // تک‌قطعه (پرس/جوش) یا چندقطعه هم‌زمان (خط رنگ پودری)
+  maxConcurrentParts?: number; // ظرفیت تعداد قطعه هم‌زمان (خط رنگ پودری مثلاً ۱۰ قطعه، پرس ۱ قطعه)
+  capabilities: ProcessType[]; // قابلیت‌های چندگانه دستگاه
   processType: ProcessType;   // فرایند اصلی پیش‌فرض
   tonnage?: number;           // تناژ اسمی پرس (تن)
   bolsterSize?: string;       // ابعاد میز پرس (میلیمتر)

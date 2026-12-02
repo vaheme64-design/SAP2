@@ -585,6 +585,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       machineName: string;
       ratePerHour: number;
       dayIndex: number;
+      startDate?: string;
+      endDate?: string;
       enabled: boolean;
     }>
   >([]);
@@ -627,6 +629,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   machineName: machines[0]?.name || 'ماشین اختصاصی',
                   ratePerHour: op.cycleTimeSec > 0 ? Math.round(3600 / op.cycleTimeSec) : 350,
                   dayIndex: Math.min(5, idx + 1),
+                  startDate: new Date().toISOString().slice(0, 10),
+                  endDate: new Date(Date.now() + Math.min(5, idx + 1) * 86400000).toISOString().slice(0, 10),
                   enabled: idx < 3,
                 })),
           );
@@ -1234,6 +1238,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [newPartOp3Day, setNewPartOp3Day] = useState<number>(2);
   const [newPartOp4Day, setNewPartOp4Day] = useState<number>(2);
   const [customStepDays, setCustomStepDays] = useState<Record<number, number>>({});
+  const [customStepRanges, setCustomStepRanges] = useState<Record<number, { startDate: string; endDate: string }>>({});
 
   // Pre-flight WIP inspection modal state for Multi-OP schedule (Tree View)
   const [inspectingPreflightOrder, setInspectingPreflightOrder] = useState<HighwayPartScenario | null>(null);
@@ -2138,6 +2143,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           ? 'سالن رنگ'
           : 'سالن پرس';
 
+      const stepRange = customStepRanges[idx];
       return {
         opId: `OP-${Date.now()}-${op.stepNumber || (idx + 1) * 10}`,
         opNo: op.stepNumber || (idx + 1) * 10,
@@ -2151,6 +2157,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         dieCode: op.dieMoldName || op.dieMoldId || 'قالب اختصاصی قطعه',
         standardRatePerHour: ratePerHour,
         scheduledDayIndex: assignedDay,
+        scheduledDate: stepRange?.startDate || new Date().toISOString().slice(0, 10),
+        scheduledEndDate: stepRange?.endDate || new Date(Date.now() + Math.min(6, idx + 1) * 86400000).toISOString().slice(0, 10),
         shiftName: idx % 2 === 0 ? 'شیفت صبح' : 'شیفت عصر',
         basePlannedQty: targetQty,
         carriedOverQty: 0,
@@ -5264,16 +5272,16 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                     {newRemaining > 0 && (
                       <div className="p-2.5 rounded-sm bg-[#fff4e5] border border-[#f5cba7] flex items-center justify-between gap-2">
                         <span className="text-[#e9730c] font-bold">
-                          انتقال مانده ({formatNumber(newRemaining)} عدد) به روز:
+                          انتقال مانده ({formatNumber(newRemaining)} عدد) به تاریخ پیوسته:
                         </span>
                         <select
                           value={rollForwardToDay}
                           onChange={e => setRollForwardToDay(Number(e.target.value))}
-                          className="bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-2.5 py-1 font-bold text-[#333333] focus:outline-none focus:border-[#007cc0] cursor-pointer"
+                          className="bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-2.5 py-1 font-mono font-bold text-[#333333] focus:outline-none focus:border-[#007cc0] cursor-pointer"
                         >
                           {WORK_DAYS.map(d => (
                             <option key={d.index} value={d.index}>
-                              {d.name}
+                              {toPersianDigits(formatToJalali(d.isoDate))} ({d.index === getTodayWorkDayIndex() ? 'امروز' : `+${toPersianDigits(Math.max(1, d.index))} روز`})
                             </option>
                           ))}
                         </select>
@@ -5341,6 +5349,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   onChange={val => {
                     setNewPartCode(val);
                     setCustomStepDays({});
+                    setCustomStepRanges({});
                   }}
                   placeholder="جستجو و انتخاب قطعه..."
                   searchPlaceholder="نام یا کد قطعه..."
@@ -5376,16 +5385,28 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                     </span>
                   </div>
                   <p className="text-[10px] text-[#333333]">
-                    توالی عملیات، پرس و قالب مستقیماً از مسیر تولید تعریف‌شده خوانده شد. روز اجرای هر مرحله را در زیر تعیین کنید:
+                    توالی عملیات، پرس و قالب مستقیماً از مسیر تولید تعریف‌شده خوانده شد. بازه تاریخ اجرای پیوسته (شروع ← پایان شمسی) هر مرحله را تعیین کنید:
                   </p>
-                  <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                    {selectedPartRouting.operations.map((op, idx) => (
-                      <div key={idx} className="flex items-center justify-between bg-[#ffffff] p-2 rounded-sm border border-[#d9d9d9] text-[11px]">
-                        <div className="flex-1 ml-2">
-                          <div className="font-bold text-[#333333]">
-                            {op.stepCode || `OP${op.stepNumber || (idx + 1) * 10}`}: {op.stepName}
+                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                    {selectedPartRouting.operations.map((op, idx) => {
+                      const todayIso = new Date().toISOString().slice(0, 10);
+                      const defEndIso = new Date(Date.now() + Math.min(6, idx + 1) * 86400000).toISOString().slice(0, 10);
+                      const range = customStepRanges[idx] || { startDate: todayIso, endDate: defEndIso };
+                      const spanDays = Math.max(
+                        1,
+                        Math.round((new Date(range.endDate).getTime() - new Date(range.startDate).getTime()) / 86400000) + 1,
+                      );
+                      return (
+                        <div key={idx} className="bg-[#ffffff] p-2.5 rounded-sm border border-[#d9d9d9] text-[11px] space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="font-bold text-[#333333]">
+                              {op.stepCode || `OP${op.stepNumber || (idx + 1) * 10}`}: {op.stepName}
+                            </div>
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#e8f2fc] text-[#0070f2] border border-[#b3d4fc] tabular-nums">
+                              {toPersianDigits(spanDays)} روز پیوسته
+                            </span>
                           </div>
-                          <div className="text-[10px] text-[#666666] flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+                          <div className="text-[10px] text-[#666666] flex flex-wrap items-center gap-x-2 gap-y-0.5">
                             <span>پرس: {op.machineName || 'پرس ۲۵۰ تن'}</span>
                             <span>•</span>
                             <span>قالب: {op.dieMoldName || 'قالب اختصاصی'}</span>
@@ -5395,20 +5416,37 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                               </span>
                             )}
                           </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <JalaliDatePicker
+                              value={range.startDate}
+                              onChange={(_j, iso) => {
+                                if (!iso) return;
+                                setCustomStepRanges(prev => ({
+                                  ...prev,
+                                  [idx]: {
+                                    startDate: iso,
+                                    endDate: range.endDate < iso ? iso : range.endDate,
+                                  },
+                                }));
+                              }}
+                            />
+                            <JalaliDatePicker
+                              value={range.endDate}
+                              onChange={(_j, iso) => {
+                                if (!iso) return;
+                                setCustomStepRanges(prev => ({
+                                  ...prev,
+                                  [idx]: {
+                                    startDate: range.startDate,
+                                    endDate: iso < range.startDate ? range.startDate : iso,
+                                  },
+                                }));
+                              }}
+                            />
+                          </div>
                         </div>
-                        <select
-                          value={customStepDays[idx] || (idx < 2 ? 1 : idx < 4 ? 2 : 3)}
-                          onChange={e => setCustomStepDays(prev => ({ ...prev, [idx]: Number(e.target.value) }))}
-                          className="bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-2.5 py-1 font-bold text-[#333333] text-xs focus:outline-none focus:border-[#007cc0]"
-                        >
-                          {WORK_DAYS.map(d => (
-                            <option key={d.index} value={d.index}>
-                              {d.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               ) : (
@@ -5431,55 +5469,72 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                     </button>
                   </div>
                   <p className="text-[11px] text-[#bb0000] bg-[#ffecec] border border-[#f5b7b1] rounded-sm px-2.5 py-1.5">
-                    برای این قطعه مسیر تولید اختصاصی ثبت نشده است. هیچ مرحله از پیش فرض‌شده‌ای به صورت پنهان اعمال نمی‌شود؛ می‌توانید مراحل را مستقیماً از کتابخانه عملیات استاندارد زیر انتخاب و سفارشی کنید:
+                    برای این قطعه مسیر تولید اختصاصی ثبت نشده است. هیچ مرحله از پیش فرض‌شده‌ای به صورت پنهان اعمال نمی‌شود؛ می‌توانید مراحل را مستقیماً از کتابخانه عملیات استاندارد زیر انتخاب و بازه تاریخ پیوسته آن را تنظیم کنید:
                   </p>
-                  <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                  <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
                     {customNewOps.length === 0 ? (
                       <div className="text-[11px] text-[#666666] py-2">
                         عملیات استانداردی یافت نشد. ابتدا از منوی اطلاعات پایه › عملیات استاندارد یا مسیرهای تولید، ایستگاه‌ها را تعریف کنید.
                       </div>
                     ) : (
-                      customNewOps.map((st, idx) => (
-                        <div key={`${st.code}-${idx}`} className="flex items-center justify-between gap-2 bg-white p-2 rounded-sm border border-[#e0e0e0]">
-                          <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={st.enabled}
-                              onChange={e =>
-                                setCustomNewOps(prev =>
-                                  prev.map((row, rIdx) => (rIdx === idx ? { ...row, enabled: e.target.checked } : row)),
-                                )
-                              }
-                              className="w-4 h-4 rounded-sm shrink-0"
-                            />
-                            <input
-                              type="text"
-                              value={st.name}
-                              onChange={e =>
-                                setCustomNewOps(prev =>
-                                  prev.map((row, rIdx) => (rIdx === idx ? { ...row, name: e.target.value } : row)),
-                                )
-                              }
-                              className="flex-1 min-w-0 bg-transparent border-b border-transparent focus:border-[#007cc0] text-xs font-medium text-[#333333] focus:outline-none"
-                            />
-                          </label>
-                          <select
-                            value={st.dayIndex}
-                            onChange={e =>
-                              setCustomNewOps(prev =>
-                                prev.map((row, rIdx) => (rIdx === idx ? { ...row, dayIndex: Number(e.target.value) } : row)),
-                              )
-                            }
-                            className="bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-2 py-1 font-bold text-[#333333] text-xs focus:outline-none focus:border-[#007cc0]"
-                          >
-                            {WORK_DAYS.map(d => (
-                              <option key={d.index} value={d.index}>
-                                {d.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      ))
+                      customNewOps.map((st, idx) => {
+                        const sDate = st.startDate || new Date().toISOString().slice(0, 10);
+                        const eDate = st.endDate || sDate;
+                        return (
+                          <div key={`${st.code}-${idx}`} className="bg-white p-2 rounded-sm border border-[#e0e0e0] space-y-1.5">
+                            <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={st.enabled}
+                                onChange={e =>
+                                  setCustomNewOps(prev =>
+                                    prev.map((row, rIdx) => (rIdx === idx ? { ...row, enabled: e.target.checked } : row)),
+                                  )
+                                }
+                                className="w-4 h-4 rounded-sm shrink-0"
+                              />
+                              <input
+                                type="text"
+                                value={st.name}
+                                onChange={e =>
+                                  setCustomNewOps(prev =>
+                                    prev.map((row, rIdx) => (rIdx === idx ? { ...row, name: e.target.value } : row)),
+                                  )
+                                }
+                                className="flex-1 min-w-0 bg-transparent border-b border-transparent focus:border-[#007cc0] text-xs font-medium text-[#333333] focus:outline-none"
+                              />
+                            </label>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <JalaliDatePicker
+                                value={sDate}
+                                onChange={(_j, iso) => {
+                                  if (!iso) return;
+                                  setCustomNewOps(prev =>
+                                    prev.map((row, rIdx) =>
+                                      rIdx === idx
+                                        ? { ...row, startDate: iso, endDate: eDate < iso ? iso : eDate }
+                                        : row,
+                                    ),
+                                  );
+                                }}
+                              />
+                              <JalaliDatePicker
+                                value={eDate}
+                                onChange={(_j, iso) => {
+                                  if (!iso) return;
+                                  setCustomNewOps(prev =>
+                                    prev.map((row, rIdx) =>
+                                      rIdx === idx
+                                        ? { ...row, endDate: iso < sDate ? sDate : iso }
+                                        : row,
+                                    ),
+                                  );
+                                }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })
                     )}
                   </div>
                 </div>

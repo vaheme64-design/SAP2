@@ -1,6 +1,13 @@
 import { getPrismaClient } from './db/prisma';
 import type { MachineEligibilityCheck } from '../types/productionPlanning';
 import type { ProcessType } from '../types/inventory';
+import {
+  getMaxConcurrentPartsForMachine,
+  isDbDieCompatExcluded,
+  isMultiPartConcurrentMachineLike,
+  isPressMachineLike,
+  isPressProcessType,
+} from '../utils/factoryLineStandards';
 
 const n = (value: unknown): number => Number(value ?? 0);
 const round1 = (value: number): number => Math.round(value * 10) / 10;
@@ -163,12 +170,22 @@ export async function evaluateRelationalMachineEligibility(params: {
   const results: MachineEligibilityCheck[] = machines.map((machine: any) => {
     const ineligibilityReasons: string[] = [];
 
-    const matchingCap = (machine.capabilities || []).find((c: any) => {
-      if (params.operationId && c.operationId === params.operationId) return true;
-      if (params.operationCode && c.operation?.code === params.operationCode) return true;
-      if (params.processType && c.operation?.processType === params.processType) return true;
-      return false;
-    });
+    const matchingCap =
+      (machine.capabilities || []).find((c: any) => {
+        if (params.operationId && c.operationId === params.operationId) return true;
+        if (params.operationCode && c.operation?.code === params.operationCode) return true;
+        if (params.processType && c.operation?.processType === params.processType) return true;
+        return false;
+      }) ||
+      (isPressMachineLike(machine) && isPressProcessType(params.processType)
+        ? {
+            operationId: params.operationId || null,
+            maxTonnage: machine.tonnageCapacity,
+            minThicknessMm: null,
+            maxThicknessMm: null,
+            efficiencyFactor: 1,
+          }
+        : undefined);
     const supportsProcess = Boolean(matchingCap);
     if (!supportsProcess) {
       ineligibilityReasons.push(`دستگاه فرایند ${params.operationCode || params.processType || 'موردنظر'} را پشتیبانی نمی‌کند.`);
@@ -201,10 +218,14 @@ export async function evaluateRelationalMachineEligibility(params: {
       dieCompatible = false;
       ineligibilityReasons.push(`قالب «${params.assignedDieCode || params.assignedDieId}» در اطلاعات پایه یافت نشد.`);
     } else if (assignedDie) {
-      const compat = (machine.dieCompatibilities || []).some((dc: any) => dc.dieId === assignedDie.id);
-      if (!compat) {
+      // Real factory rule: Any press with sufficient tonnage is automatically eligible as a substitute
+      // unless explicitly excluded by an expert (`setupDifficulty = 'EXCLUDED'`).
+      const explicitlyExcluded = (machine.dieCompatibilities || []).some(
+        (dc: any) => dc.dieId === assignedDie.id && isDbDieCompatExcluded(dc),
+      );
+      if (explicitlyExcluded) {
         dieCompatible = false;
-        ineligibilityReasons.push(`قالب ${assignedDie.code} با میز/کورس این دستگاه سازگار نیست.`);
+        ineligibilityReasons.push(`قالب ${assignedDie.code} توسط کارشناس برای این پرس غیرمجاز (مستثنی) اعلام شده است.`);
       }
     }
 
@@ -528,10 +549,25 @@ export async function getRelationalMachineCapacity(filters?: {
     message: string;
   }> = [];
 
+  const machineById = new Map<string, any>(machines.map((m: any) => [m.id, m]));
+
   for (const [, list] of byMachineDateShift) {
     if (list.length > 1) {
       const first = list[0];
-      const msg = `تداخل همزمان روی ${first.machineCode} در تاریخ ${first.assignedDate} (${first.shiftName}) بین ${list.map(x => `${x.moNumber}/${x.stepCode}`).join(' و ')}`;
+      const machineObj = machineById.get(first.machineId) || {
+        code: first.machineCode,
+        name: first.machineName,
+        processType: first.processType,
+      };
+      // Real factory rule: Powder-coating paint line (and packaging) can run multiple different parts
+      // concurrently on the conveyor/racks without triggering SHIFT_DOUBLE_BOOKING up to maxConcurrentParts.
+      const maxConcurrent = getMaxConcurrentPartsForMachine(machineObj);
+      if (isMultiPartConcurrentMachineLike(machineObj) && list.length <= maxConcurrent) {
+        continue;
+      }
+      const msg = isMultiPartConcurrentMachineLike(machineObj)
+        ? `تعداد قطعات هم‌زمان روی ${first.machineCode} در تاریخ ${first.assignedDate} (${list.length} قطعه) از ظرفیت آویز/کانوایر (${maxConcurrent} قطعه) بیش‌تر است`
+        : `تداخل همزمان روی ${first.machineCode} در تاریخ ${first.assignedDate} (${first.shiftName}) بین ${list.map(x => `${x.moNumber}/${x.stepCode}`).join(' و ')}`;
       for (const item of list) {
         item.hasConflict = true;
         if (!item.conflictReasons.includes(msg)) item.conflictReasons.push(msg);
@@ -555,10 +591,18 @@ export async function getRelationalMachineCapacity(filters?: {
   }
 
   for (const [, list] of byMachineDate) {
+    const first = list[0];
+    const machineObj = machineById.get(first.machineId) || {
+      code: first.machineCode,
+      name: first.machineName,
+      processType: first.processType,
+    };
+    const effectiveDailyCap = isMultiPartConcurrentMachineLike(machineObj)
+      ? round2(dailyCapacityHours * getMaxConcurrentPartsForMachine(machineObj))
+      : dailyCapacityHours;
     const totalHrs = round2(list.reduce((s, x) => s + x.estimatedHours, 0));
-    if (totalHrs > dailyCapacityHours) {
-      const first = list[0];
-      const msg = `اضافه‌بار روزانه ${first.machineCode} در ${first.assignedDate}: ${totalHrs} ساعت بارگذاری > ${dailyCapacityHours} ساعت ظرفیت`;
+    if (totalHrs > effectiveDailyCap) {
+      const msg = `اضافه‌بار روزانه ${first.machineCode} در ${first.assignedDate}: ${totalHrs} ساعت بارگذاری > ${effectiveDailyCap} ساعت ظرفیت`;
       for (const item of list) {
         item.hasConflict = true;
         if (!item.conflictReasons.includes(msg)) item.conflictReasons.push(msg);
@@ -573,7 +617,7 @@ export async function getRelationalMachineCapacity(filters?: {
         shiftId: null,
         shiftName: 'کل روز کاری',
         totalHours: totalHrs,
-        capacityHours: dailyCapacityHours,
+        capacityHours: effectiveDailyCap,
         assignmentIds: list.map(x => x.id),
         moNumbers: list.map(x => x.moNumber),
         message: msg,
@@ -600,6 +644,15 @@ export async function getRelationalMachineCapacity(filters?: {
                   (c: any) => String(c.operation?.processType || '').toUpperCase() === opProcessType
                 )
               : undefined) ||
+            (isPressMachineLike(m) && isPressProcessType(opProcessType)
+              ? {
+                  operationId: op.operationId,
+                  maxTonnage: m.tonnageCapacity,
+                  minThicknessMm: null,
+                  maxThicknessMm: null,
+                  efficiencyFactor: 1,
+                }
+              : undefined) ||
             (op.plannedMachineId && m.id === op.plannedMachineId
               ? {
                   operationId: op.operationId,
@@ -621,9 +674,7 @@ export async function getRelationalMachineCapacity(filters?: {
           }
           if (
             die?.id &&
-            m.id !== op.plannedMachineId &&
-            (m.dieCompatibilities || []).length > 0 &&
-            !(m.dieCompatibilities || []).some((dc: any) => dc.dieId === die.id)
+            (m.dieCompatibilities || []).some((dc: any) => dc.dieId === die.id && isDbDieCompatExcluded(dc))
           ) {
             return false;
           }
@@ -780,6 +831,15 @@ function validateMachineOperationCompatibility(params: {
           (c: any) => String(c.operation?.processType || '').toUpperCase() === targetPt
         )
       : undefined) ||
+    (isPressMachineLike(machine) && isPressProcessType(targetPt)
+      ? {
+          operationId,
+          maxTonnage: machine.tonnageCapacity,
+          minThicknessMm: null,
+          maxThicknessMm: null,
+          efficiencyFactor: 1,
+        }
+      : undefined) ||
     (plannedMachineId && machine.id === plannedMachineId
       ? {
           operationId,
@@ -815,12 +875,10 @@ function validateMachineOperationCompatibility(params: {
   }
   if (
     dieId &&
-    machine.id !== plannedMachineId &&
-    (machine.dieCompatibilities || []).length > 0 &&
-    !(machine.dieCompatibilities || []).some((dc: any) => dc.dieId === dieId)
+    (machine.dieCompatibilities || []).some((dc: any) => dc.dieId === dieId && isDbDieCompatExcluded(dc))
   ) {
     throw Object.assign(
-      new Error(`قالب عملیات ${stepCode} با ماشین ${machine.code} سازگار نیست.`),
+      new Error(`قالب عملیات ${stepCode} توسط کارشناس برای ماشین ${machine.code} مستثنی (غیرمجاز) اعلام شده است.`),
       { statusCode: 400 },
     );
   }
@@ -942,14 +1000,24 @@ export async function createRelationalMachineAssignment(payload: {
     }, 0);
 
     const conflictMessages: string[] = [];
-    if (sameShiftConflicts.length > 0) {
+    const isMultiConcurrent = isMultiPartConcurrentMachineLike(machine);
+    const maxConcurrentParts = getMaxConcurrentPartsForMachine(machine);
+    const effectiveDailyCap = isMultiConcurrent ? round2(dailyCapHours * maxConcurrentParts) : dailyCapHours;
+
+    if (isMultiConcurrent) {
+      if (sameShiftConflicts.length >= maxConcurrentParts) {
+        conflictMessages.push(
+          `تعداد قطعات هم‌زمان روی ${machine.code} در تاریخ ${dateKey} و ${shift.name} به سقف ظرفیت (${maxConcurrentParts} قطعه هم‌زمان) رسیده است.`,
+        );
+      }
+    } else if (sameShiftConflicts.length > 0) {
       conflictMessages.push(
         `ماشین ${machine.code} در تاریخ ${dateKey} و ${shift.name} قبلاً به ${sameShiftConflicts.map((c: any) => c.productionOperation?.manufacturingOrder?.moNumber || c.id).join('، ')} تخصیص یافته است.`,
       );
     }
-    if (round2(existingHours + newOpHours) > dailyCapHours) {
+    if (round2(existingHours + newOpHours) > effectiveDailyCap) {
       conflictMessages.push(
-        `بارگذاری روزانه (${round2(existingHours + newOpHours)} ساعت) از ظرفیت کل شیفت‌ها (${dailyCapHours} ساعت) فراتر می‌رود.`,
+        `بارگذاری روزانه (${round2(existingHours + newOpHours)} ساعت) از ظرفیت کل شیفت‌ها (${effectiveDailyCap} ساعت) فراتر می‌رود.`,
       );
     }
 
