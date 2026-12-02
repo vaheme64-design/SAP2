@@ -1,5 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
+  readPersistedProductionWorkbenchState,
+  savePersistedProductionWorkbenchState,
+} from '../../utils/workbenchSessionStorage';
+import {
   Factory,
   Layers,
   Calendar,
@@ -814,12 +818,34 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedCarFilter, setSelectedCarFilter] = useState<string>('ALL');
   const [selectedHallFilter, setSelectedHallFilter] = useState<string>('ALL');
-  const [selectedCalendarDate, setSelectedCalendarDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
-  const [includeCarryoverInDaily, setIncludeCarryoverInDaily] = useState<boolean>(true);
-  const [selectedDayFilter, setSelectedDayFilter] = useState<number>(() => getTodayWorkDayIndex()); // Synced with selectedCalendarDate
-  const [selectedShiftFilter, setSelectedShiftFilter] = useState<string>('ALL');
+  const persistedWb = useMemo(() => readPersistedProductionWorkbenchState(), []);
+  const [selectedCalendarDate, setSelectedCalendarDate] = useState<string>(
+    () => persistedWb?.selectedCalendarDate || new Date().toISOString().slice(0, 10),
+  );
+  const [includeCarryoverInDaily, setIncludeCarryoverInDaily] = useState<boolean>(
+    () => persistedWb?.includeCarryoverInDaily ?? true,
+  );
+  const [selectedDayFilter, setSelectedDayFilter] = useState<number>(() => {
+    const initialIso = persistedWb?.selectedCalendarDate;
+    if (initialIso) {
+      const parsed = new Date(`${initialIso}T12:00:00`);
+      if (!Number.isNaN(parsed.getTime())) return getTodayWorkDayIndex(parsed);
+    }
+    return getTodayWorkDayIndex();
+  }); // Synced with selectedCalendarDate
+  const [selectedShiftFilter, setSelectedShiftFilter] = useState<string>(
+    () => persistedWb?.selectedShiftFilter || 'ALL',
+  );
   const [currentPage, setCurrentPage] = useState<number>(1);
   const pageSize = 10;
+
+  useEffect(() => {
+    savePersistedProductionWorkbenchState({
+      selectedCalendarDate,
+      selectedShiftFilter,
+      includeCarryoverInDaily,
+    });
+  }, [selectedCalendarDate, selectedShiftFilter, includeCarryoverInDaily]);
 
   const handleSelectCalendarDate = (isoDate: string) => {
     const clean = (isoDate || new Date().toISOString().slice(0, 10)).slice(0, 10);

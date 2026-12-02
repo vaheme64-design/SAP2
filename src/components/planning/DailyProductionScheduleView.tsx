@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Printer,
   Cpu,
@@ -13,6 +13,11 @@ import {
   Send,
   Trash2,
   ClipboardList,
+  ArrowRight,
+  Copy,
+  RotateCcw,
+  FilePlus2,
+  Scale,
 } from 'lucide-react';
 import { Part } from '../../types/inventory';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
@@ -21,8 +26,16 @@ import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { SearchableSelect, SearchableOption } from '../common/SearchableSelect';
 import { useErpRouter } from '../../context/RouterContext';
 import {
+  PersistedMpsDraftLine,
+  PersistedMpsTabKey,
+  getViewScrollPosition,
+  readPersistedMpsState,
+  savePersistedMpsState,
+  saveViewScrollPosition,
+} from '../../utils/workbenchSessionStorage';
+import { invalidateErpCacheTags } from '../../utils/erpDataCacheTags';
+import {
   FioriDataTable,
-  FioriDialog,
   FioriDynamicPage,
   FioriIconTabBar,
   FioriKpiStrip,
@@ -34,7 +47,7 @@ import {
 import { EmptyState } from '../common/EmptyState';
 
 type MpsHorizon = 'DAILY' | 'WEEKLY' | 'MONTHLY';
-type ViewTabKey = 'DAILY_DISPATCH' | 'WEEKLY_MPS' | 'MONTHLY_MPS' | 'STANDALONE_MO';
+type ViewTabKey = PersistedMpsTabKey;
 
 interface MpsLinkedMo {
   id: string;
@@ -162,16 +175,24 @@ interface UnifiedMpsPayload {
   };
 }
 
-interface NewPlanDraftLine {
-  key: string;
-  partId: string;
-  plannedQty: number;
-}
-
 const getIsoDateOffset = (daysOffset = 0): string => {
   const d = new Date();
   d.setDate(d.getDate() + daysOffset);
   return d.toISOString().slice(0, 10);
+};
+
+const addDaysToIso = (isoDate: string, daysOffset: number): string => {
+  const base = new Date(`${isoDate.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(base.getTime())) return getIsoDateOffset(daysOffset);
+  base.setUTCDate(base.getUTCDate() + daysOffset);
+  return base.toISOString().slice(0, 10);
+};
+
+const buildDefaultTitle = (h: MpsHorizon, startIso: string): string => {
+  const jalali = toPersianDigits(formatToJalali(startIso));
+  if (h === 'DAILY') return `برنامه تولید روزانه ${jalali}`;
+  if (h === 'WEEKLY') return `برنامه تولید هفتگی از ${jalali}`;
+  return `برنامه تولید ماهانه از ${jalali}`;
 };
 
 const horizonLabel = (h: MpsHorizon | 'STANDALONE'): string => {
@@ -187,11 +208,27 @@ export const DailyProductionScheduleView: React.FC<{
   onGlobalRefresh?: () => Promise<void> | void;
 }> = ({ embedded = false, parts = [], onGlobalRefresh }) => {
   const { traceDocument, navigate } = useErpRouter();
-  const [activeTab, setActiveTab] = useState<ViewTabKey>('DAILY_DISPATCH');
-  const [selectedIsoDate, setSelectedIsoDate] = useState<string>(() => getIsoDateOffset(0));
-  const [selectedHall, setSelectedHall] = useState<string>('ALL');
-  const [sourceFilter, setSourceFilter] = useState<'ALL' | 'MPS_PLAN' | 'STANDALONE_MO'>('ALL');
-  const [showCarryoverOnly, setShowCarryoverOnly] = useState<boolean>(false);
+  const persisted = useMemo(() => readPersistedMpsState(), []);
+
+  const [activeTab, setActiveTab] = useState<ViewTabKey>(
+    () => persisted?.activeTab || 'DAILY_DISPATCH',
+  );
+  const [returnTabAfterCreate, setReturnTabAfterCreate] = useState<Exclude<ViewTabKey, 'CREATE_MPS'>>(
+    () =>
+      persisted?.activeTab && persisted.activeTab !== 'CREATE_MPS'
+        ? persisted.activeTab
+        : 'WEEKLY_MPS',
+  );
+  const [selectedIsoDate, setSelectedIsoDate] = useState<string>(
+    () => persisted?.selectedIsoDate || getIsoDateOffset(0),
+  );
+  const [selectedHall, setSelectedHall] = useState<string>(() => persisted?.selectedHall || 'ALL');
+  const [sourceFilter, setSourceFilter] = useState<'ALL' | 'MPS_PLAN' | 'STANDALONE_MO'>(
+    () => persisted?.sourceFilter || 'ALL',
+  );
+  const [showCarryoverOnly, setShowCarryoverOnly] = useState<boolean>(
+    () => persisted?.showCarryoverOnly ?? false,
+  );
 
   const [data, setData] = useState<UnifiedMpsPayload | null>(null);
   const [fetchedParts, setFetchedParts] = useState<Part[]>([]);
@@ -199,20 +236,37 @@ export const DailyProductionScheduleView: React.FC<{
   const [issuingLineId, setIssuingLineId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ tone: 'success' | 'error' | 'warning'; text: string } | null>(null);
 
-  // Create MPS Plan modal state
-  const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
-  const [planHorizon, setPlanHorizon] = useState<MpsHorizon>('WEEKLY');
-  const [planTitle, setPlanTitle] = useState('');
-  const [planStartDate, setPlanStartDate] = useState<string>(() => getIsoDateOffset(0));
-  const [planEndDate, setPlanEndDate] = useState<string>(() => getIsoDateOffset(6));
-  const [planNotes, setPlanNotes] = useState('');
-  const [autoIssueMo, setAutoIssueMo] = useState(true);
-  const [draftLines, setDraftLines] = useState<NewPlanDraftLine[]>([
-    { key: 'line-1', partId: '', plannedQty: 500 },
-  ]);
+  // Full-Page Independent MPS Plan Builder State (Persisted in localStorage so reloads & clicks never lose work)
+  const [planHorizon, setPlanHorizon] = useState<MpsHorizon>(
+    () => persisted?.draft?.horizon || 'WEEKLY',
+  );
+  const [planStartDate, setPlanStartDate] = useState<string>(
+    () => persisted?.draft?.startDate || getIsoDateOffset(0),
+  );
+  const [planEndDate, setPlanEndDate] = useState<string>(
+    () => persisted?.draft?.endDate || getIsoDateOffset(6),
+  );
+  const [planTitle, setPlanTitle] = useState<string>(
+    () => persisted?.draft?.title || buildDefaultTitle('WEEKLY', getIsoDateOffset(0)),
+  );
+  const [planNotes, setPlanNotes] = useState<string>(() => persisted?.draft?.notes || '');
+  const [autoIssueMo, setAutoIssueMo] = useState<boolean>(() => persisted?.draft?.autoIssueMo ?? true);
+  const [draftLines, setDraftLines] = useState<PersistedMpsDraftLine[]>(() =>
+    persisted?.draft?.lines && persisted.draft.lines.length > 0
+      ? persisted.draft.lines
+      : [{ key: 'line-1', partId: '', plannedQty: 500 }],
+  );
   const [creatingPlan, setCreatingPlan] = useState(false);
 
   const effectiveParts = parts.length > 0 ? parts : fetchedParts;
+
+  const partLookup = useMemo(() => {
+    const map = new Map<string, Part>();
+    for (const p of effectiveParts) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [effectiveParts]);
 
   const partOptions: SearchableOption[] = useMemo(
     () =>
@@ -227,6 +281,95 @@ export const DailyProductionScheduleView: React.FC<{
       }),
     [effectiveParts],
   );
+
+  // Persist MPS dashboard session state + unsaved draft continuously to localStorage
+  useEffect(() => {
+    savePersistedMpsState({
+      activeTab,
+      selectedIsoDate,
+      selectedHall,
+      sourceFilter,
+      showCarryoverOnly,
+      draft: {
+        horizon: planHorizon,
+        title: planTitle,
+        startDate: planStartDate,
+        endDate: planEndDate,
+        notes: planNotes,
+        autoIssueMo,
+        lines: draftLines,
+        updatedAt: Date.now(),
+      },
+    });
+  }, [
+    activeTab,
+    selectedIsoDate,
+    selectedHall,
+    sourceFilter,
+    showCarryoverOnly,
+    planHorizon,
+    planTitle,
+    planStartDate,
+    planEndDate,
+    planNotes,
+    autoIssueMo,
+    draftLines,
+  ]);
+
+  // Sub-tab specific scroll restoration so switching MPS sub-tabs or reloading returns to exact scrollY
+  const mpsScrollKey = `planning:mps:${activeTab}`;
+  const isRestoringSubScrollRef = useRef(false);
+
+  useEffect(() => {
+    let timer: number | null = null;
+    const onScroll = () => {
+      if (isRestoringSubScrollRef.current) return;
+      if (timer !== null) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        saveViewScrollPosition(mpsScrollKey, window.scrollY);
+      }, 150);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        saveViewScrollPosition(mpsScrollKey, window.scrollY);
+      }
+    };
+  }, [mpsScrollKey]);
+
+  useEffect(() => {
+    const savedY = getViewScrollPosition(mpsScrollKey);
+    if (savedY <= 0) return;
+    isRestoringSubScrollRef.current = true;
+    let userScrolled = false;
+    const onUserScroll = () => {
+      userScrolled = true;
+      isRestoringSubScrollRef.current = false;
+    };
+    window.addEventListener('wheel', onUserScroll, { passive: true, once: true });
+    window.addEventListener('touchstart', onUserScroll, { passive: true, once: true });
+
+    const rafId = window.requestAnimationFrame(() => {
+      if (!userScrolled) window.scrollTo({ top: savedY, behavior: 'auto' });
+    });
+    const lateId = window.setTimeout(() => {
+      if (!userScrolled && Math.abs(window.scrollY - savedY) > 40) {
+        window.scrollTo({ top: savedY, behavior: 'auto' });
+      }
+      isRestoringSubScrollRef.current = false;
+    }, 320);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(lateId);
+      window.removeEventListener('wheel', onUserScroll);
+      window.removeEventListener('touchstart', onUserScroll);
+      isRestoringSubScrollRef.current = false;
+    };
+  }, [mpsScrollKey]);
 
   const loadSchedule = useCallback(async (isoDate: string) => {
     setLoading(true);
@@ -283,55 +426,58 @@ export const DailyProductionScheduleView: React.FC<{
   }, [loadSchedule, selectedIsoDate]);
 
   const notifySystemSync = useCallback(async () => {
+    // Incremental cache-tag invalidation: only re-fetch affected planning/summary slices
+    invalidateErpCacheTags(['plans', 'summary']);
     window.dispatchEvent(new Event('kpims-wip-updated'));
-    window.dispatchEvent(new Event('kpims-master-data-updated'));
     await loadSchedule(selectedIsoDate);
     if (onGlobalRefresh) {
       await onGlobalRefresh();
     }
   }, [loadSchedule, onGlobalRefresh, selectedIsoDate]);
 
-  const handleOpenCreateModal = (defaultHorizon: MpsHorizon) => {
-    setPlanHorizon(defaultHorizon);
+  const handleOpenFullPageBuilder = (defaultHorizon?: MpsHorizon) => {
+    if (activeTab !== 'CREATE_MPS') {
+      setReturnTabAfterCreate(activeTab);
+    }
+    if (defaultHorizon) {
+      const start = selectedIsoDate || getIsoDateOffset(0);
+      const offset = defaultHorizon === 'DAILY' ? 0 : defaultHorizon === 'WEEKLY' ? 6 : 29;
+      setPlanHorizon(defaultHorizon);
+      setPlanStartDate(start);
+      setPlanEndDate(addDaysToIso(start, offset));
+      // Only overwrite title if user hasn't started filling parts in a custom draft
+      const hasFilledDraft = draftLines.some(l => Boolean(l.partId));
+      if (!hasFilledDraft) {
+        setPlanTitle(buildDefaultTitle(defaultHorizon, start));
+      }
+    }
+    setActiveTab('CREATE_MPS');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleHorizonChangeInBuilder = (h: MpsHorizon) => {
+    setPlanHorizon(h);
+    const offset = h === 'DAILY' ? 0 : h === 'WEEKLY' ? 6 : 29;
+    setPlanEndDate(addDaysToIso(planStartDate, offset));
+    setPlanTitle(buildDefaultTitle(h, planStartDate));
+  };
+
+  const handleResetDraft = () => {
     const start = selectedIsoDate || getIsoDateOffset(0);
-    const offset = defaultHorizon === 'DAILY' ? 0 : defaultHorizon === 'WEEKLY' ? 6 : 29;
-    const endDateObj = new Date(`${start}T00:00:00Z`);
-    endDateObj.setUTCDate(endDateObj.getUTCDate() + offset);
-    const end = endDateObj.toISOString().slice(0, 10);
+    const offset = planHorizon === 'DAILY' ? 0 : planHorizon === 'WEEKLY' ? 6 : 29;
     setPlanStartDate(start);
-    setPlanEndDate(end);
-    setPlanTitle(
-      defaultHorizon === 'DAILY'
-        ? `برنامه تولید روزانه ${toPersianDigits(formatToJalali(start))}`
-        : defaultHorizon === 'WEEKLY'
-        ? `برنامه تولید هفتگی از ${toPersianDigits(formatToJalali(start))}`
-        : `برنامه تولید ماهانه از ${toPersianDigits(formatToJalali(start))}`,
-    );
+    setPlanEndDate(addDaysToIso(start, offset));
+    setPlanTitle(buildDefaultTitle(planHorizon, start));
     setPlanNotes('');
     setAutoIssueMo(true);
     setDraftLines([{ key: `line-${Date.now()}`, partId: '', plannedQty: 500 }]);
-    setIsCreateModalOpen(true);
-  };
-
-  const handleHorizonChangeInModal = (h: MpsHorizon) => {
-    setPlanHorizon(h);
-    const offset = h === 'DAILY' ? 0 : h === 'WEEKLY' ? 6 : 29;
-    const endDateObj = new Date(`${planStartDate}T00:00:00Z`);
-    endDateObj.setUTCDate(endDateObj.getUTCDate() + offset);
-    setPlanEndDate(endDateObj.toISOString().slice(0, 10));
-    setPlanTitle(
-      h === 'DAILY'
-        ? `برنامه تولید روزانه ${toPersianDigits(formatToJalali(planStartDate))}`
-        : h === 'WEEKLY'
-        ? `برنامه تولید هفتگی از ${toPersianDigits(formatToJalali(planStartDate))}`
-        : `برنامه تولید ماهانه از ${toPersianDigits(formatToJalali(planStartDate))}`,
-    );
   };
 
   const handleCreateMpsPlan = async () => {
     const validLines = draftLines.filter(l => l.partId && Number(l.plannedQty) > 0);
     if (validLines.length === 0) {
       setBanner({ tone: 'warning', text: 'حداقل یک قطعه با تیراژ معتبر انتخاب کنید.' });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
     setCreatingPlan(true);
@@ -363,7 +509,10 @@ export const DailyProductionScheduleView: React.FC<{
 
       const issuedCount = Array.isArray(res.data?.issuedMos) ? res.data.issuedMos.length : 0;
       const warnings: string[] = Array.isArray(res.data?.moWarnings) ? res.data.moWarnings : [];
-      setIsCreateModalOpen(false);
+      // Clear submitted draft cleanly
+      setDraftLines([{ key: `line-${Date.now()}`, partId: '', plannedQty: 500 }]);
+      setPlanNotes('');
+
       setBanner({
         tone: warnings.length > 0 ? 'warning' : 'success',
         text:
@@ -377,11 +526,13 @@ export const DailyProductionScheduleView: React.FC<{
       else setActiveTab('DAILY_DISPATCH');
 
       await notifySystemSync();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
       setBanner({
         tone: 'error',
         text: err instanceof Error ? err.message : 'خطا در ثبت برنامه تولید (MPS).',
       });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } finally {
       setCreatingPlan(false);
     }
@@ -464,6 +615,27 @@ export const DailyProductionScheduleView: React.FC<{
   );
   const dailyAchievementRate =
     dailyTotalPlanned > 0 ? Math.round((dailyTotalProduced / dailyTotalPlanned) * 100) : 0;
+
+  // Live summary stats for the Full-Page MPS Builder
+  const draftStats = useMemo(() => {
+    let validCount = 0;
+    let totalQty = 0;
+    let totalWeightKg = 0;
+    for (const row of draftLines) {
+      if (row.partId && row.plannedQty > 0) {
+        validCount += 1;
+        totalQty += Number(row.plannedQty) || 0;
+        const part = partLookup.get(row.partId);
+        const unitWeight = Number(part?.weightPerUnitKg || 0);
+        totalWeightKg += unitWeight * (Number(row.plannedQty) || 0);
+      }
+    }
+    return {
+      validCount,
+      totalQty,
+      totalWeightKg: Math.round(totalWeightKg * 100) / 100,
+    };
+  }, [draftLines, partLookup]);
 
   // --- Columns: Tab 1 (Daily Dispatch + Carryover) ---
   const dailyColumns: FioriTableColumn<DailyOperationDto>[] = useMemo(
@@ -874,14 +1046,33 @@ export const DailyProductionScheduleView: React.FC<{
       }}
       headerActions={
         <div className="flex items-center gap-2 flex-wrap no-print">
-          <button
-            type="button"
-            onClick={() => handleOpenCreateModal(activeTab === 'MONTHLY_MPS' ? 'MONTHLY' : activeTab === 'WEEKLY_MPS' ? 'WEEKLY' : 'DAILY')}
-            className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>ثبت برنامه جدید MPS</span>
-          </button>
+          {activeTab === 'CREATE_MPS' ? (
+            <button
+              type="button"
+              onClick={() => setActiveTab(returnTabAfterCreate)}
+              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+            >
+              <ArrowRight className="w-3.5 h-3.5" />
+              <span>بازگشت به فهرست برنامه‌ها</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() =>
+                handleOpenFullPageBuilder(
+                  activeTab === 'MONTHLY_MPS'
+                    ? 'MONTHLY'
+                    : activeTab === 'WEEKLY_MPS'
+                    ? 'WEEKLY'
+                    : 'DAILY',
+                )
+              }
+              className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>ثبت برنامه جدید MPS</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => navigate({ tab: 'production' })}
@@ -958,12 +1149,18 @@ export const DailyProductionScheduleView: React.FC<{
           ]}
         />
 
-        {/* Sub-Tabs for Daily / Weekly MPS / Monthly MPS / Standalone MOs */}
+        {/* Sub-Tabs for Daily / Weekly MPS / Monthly MPS / Standalone MOs / Full-Page MPS Builder */}
         <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)]">
           <FioriIconTabBar
             ariaLabel="افق‌های برنامه‌ریزی تولید"
             activeTab={activeTab}
-            onChange={id => setActiveTab(id as ViewTabKey)}
+            onChange={id => {
+              const next = id as ViewTabKey;
+              if (next !== 'CREATE_MPS') {
+                setReturnTabAfterCreate(next);
+              }
+              setActiveTab(next);
+            }}
             tabs={[
               {
                 id: 'DAILY_DISPATCH',
@@ -984,6 +1181,11 @@ export const DailyProductionScheduleView: React.FC<{
                 id: 'STANDALONE_MO',
                 label: 'دستورات کار مستقل (همگام)',
                 count: standaloneMos.length,
+              },
+              {
+                id: 'CREATE_MPS',
+                label: 'ثبت برنامه جدید MPS (صفحه کامل)',
+                count: draftStats.validCount > 0 ? draftStats.validCount : undefined,
               },
             ]}
           />
@@ -1104,7 +1306,7 @@ export const DailyProductionScheduleView: React.FC<{
                           setSourceFilter('ALL');
                           setShowCarryoverOnly(false);
                         }
-                      : () => handleOpenCreateModal('DAILY')
+                      : () => handleOpenFullPageBuilder('DAILY')
                   }
                 />
               }
@@ -1130,7 +1332,7 @@ export const DailyProductionScheduleView: React.FC<{
                 endContent={
                   <button
                     type="button"
-                    onClick={() => handleOpenCreateModal('WEEKLY')}
+                    onClick={() => handleOpenFullPageBuilder('WEEKLY')}
                     className="sap-btn-emphasized inline-flex items-center gap-1 px-2.5 py-1 text-xs cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -1145,7 +1347,7 @@ export const DailyProductionScheduleView: React.FC<{
                 compact
                 title="هنوز برنامه هفتگی یا روزانه (MPS) ثبت نشده است"
                 actionLabel="ثبت اولین برنامه هفتگی MPS"
-                onAction={() => handleOpenCreateModal('WEEKLY')}
+                onAction={() => handleOpenFullPageBuilder('WEEKLY')}
               />
             }
           />
@@ -1169,7 +1371,7 @@ export const DailyProductionScheduleView: React.FC<{
                 endContent={
                   <button
                     type="button"
-                    onClick={() => handleOpenCreateModal('MONTHLY')}
+                    onClick={() => handleOpenFullPageBuilder('MONTHLY')}
                     className="sap-btn-emphasized inline-flex items-center gap-1 px-2.5 py-1 text-xs cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -1184,7 +1386,7 @@ export const DailyProductionScheduleView: React.FC<{
                 compact
                 title="هنوز برنامه تولید ماهانه (Monthly MPS) ثبت نشده است"
                 actionLabel="ثبت اولین برنامه ماهانه MPS"
-                onAction={() => handleOpenCreateModal('MONTHLY')}
+                onAction={() => handleOpenFullPageBuilder('MONTHLY')}
               />
             }
           />
@@ -1221,198 +1423,387 @@ export const DailyProductionScheduleView: React.FC<{
             />
           </div>
         )}
-      </div>
 
-      {/* Create MPS Plan Modal */}
-      <FioriDialog
-        isOpen={isCreateModalOpen}
-        onClose={() => !creatingPlan && setIsCreateModalOpen(false)}
-        title="ثبت برنامه تولید جدید (MPS ماهانه / هفتگی / روزانه)"
-        subtitle="برنامه در پایگاه داده PostgreSQL ثبت شده و در صورت انتخاب، دستور کار رسمی (MO) به‌صورت خودکار به کارگاه و OP ابلاغ می‌شود."
-        icon={<Calendar className="w-4 h-4" />}
-        tone="brand"
-        size="lg"
-        footer={
-          <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              disabled={creatingPlan}
-              onClick={() => setIsCreateModalOpen(false)}
-              className="sap-btn-standard px-3.5 py-1.5 text-xs cursor-pointer"
-            >
-              انصراف
-            </button>
-            <button
-              type="button"
-              disabled={creatingPlan}
-              onClick={handleCreateMpsPlan}
-              className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer"
-            >
-              {creatingPlan ? 'در حال ثبت و همگام‌سازی...' : 'ثبت برنامه MPS'}
-            </button>
-          </div>
-        }
-      >
-        <div className="space-y-4 text-xs">
-          {/* Horizon selector */}
-          <div className="grid grid-cols-3 gap-2">
-            {(
-              [
-                { id: 'MONTHLY', label: 'برنامه ماهانه (Monthly MPS)' },
-                { id: 'WEEKLY', label: 'برنامه هفتگی (Weekly MPS)' },
-                { id: 'DAILY', label: 'برنامه روزانه (Daily MPS)' },
-              ] as const
-            ).map(opt => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => handleHorizonChangeInModal(opt.id)}
-                className={`py-2 px-3 rounded border font-semibold cursor-pointer transition ${
-                  planHorizon === opt.id
-                    ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
-                    : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div className="md:col-span-3">
-              <label className="block font-semibold text-[var(--fiori-text-secondary)] mb-1">
-                عنوان برنامه تولید
-              </label>
-              <input
-                type="text"
-                value={planTitle}
-                onChange={e => setPlanTitle(e.target.value)}
-                placeholder="مثلاً برنامه تولید هفتگی خط پرس"
-                className="w-full bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded px-3 py-1.5 text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-              />
-            </div>
-
-            <div>
-              <label className="block font-semibold text-[var(--fiori-text-secondary)] mb-1">
-                تاریخ شروع (شمسی)
-              </label>
-              <JalaliDatePicker
-                value={planStartDate}
-                onChange={(_j, iso) => {
-                  if (iso) setPlanStartDate(iso);
-                }}
-              />
-            </div>
-
-            <div>
-              <label className="block font-semibold text-[var(--fiori-text-secondary)] mb-1">
-                تاریخ پایان (شمسی)
-              </label>
-              <JalaliDatePicker
-                value={planEndDate}
-                onChange={(_j, iso) => {
-                  if (iso) setPlanEndDate(iso);
-                }}
-              />
-            </div>
-
-            <div>
-              <label className="block font-semibold text-[var(--fiori-text-secondary)] mb-1">
-                توضیحات (اختیاری)
-              </label>
-              <input
-                type="text"
-                value={planNotes}
-                onChange={e => setPlanNotes(e.target.value)}
-                placeholder="اولویت یا پروژه..."
-                className="w-full bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded px-3 py-1.5 text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-              />
-            </div>
-          </div>
-
-          {/* Lines */}
-          <div className="space-y-2 border-t border-[var(--fiori-border-default)] pt-3">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-[var(--fiori-text-primary)]">
-                اقلام و تیراژ برنامه تولید
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  setDraftLines(prev => [
-                    ...prev,
-                    { key: `line-${Date.now()}-${prev.length}`, partId: '', plannedQty: 500 },
-                  ])
-                }
-                className="sap-btn-standard inline-flex items-center gap-1 px-2.5 py-1 text-[11px] cursor-pointer"
-              >
-                <Plus className="w-3 h-3" />
-                <span>افزودن ردیف قطعه</span>
-              </button>
-            </div>
-
-            <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-              {draftLines.map(row => (
-                <div key={row.key} className="grid grid-cols-12 gap-2 items-center">
-                  <div className="col-span-8">
-                    <SearchableSelect
-                      options={partOptions}
-                      value={row.partId}
-                      onChange={val =>
-                        setDraftLines(prev =>
-                          prev.map(item => (item.key === row.key ? { ...item, partId: val } : item)),
-                        )
-                      }
-                      placeholder="انتخاب قطعه از کاتالوگ..."
-                      searchPlaceholder="جستجو با نام یا کد فنی قطعه..."
-                    />
+        {/* TAB 5: FULL-PAGE DEDICATED MPS PLAN BUILDER (NO MODAL CLIPPING, NO OUTSIDE-CLICK DISMISS) */}
+        {activeTab === 'CREATE_MPS' && (
+          <div className="space-y-4 pb-44">
+            {/* Builder Top Header & Live Summary */}
+            <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] p-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-[var(--fiori-border-default)] pb-3.5">
+                <div className="flex items-start gap-2.5">
+                  <div className="w-9 h-9 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] flex items-center justify-center shrink-0">
+                    <FilePlus2 className="w-4 h-4" />
                   </div>
-                  <div className="col-span-3">
-                    <input
-                      type="number"
-                      min={1}
-                      value={row.plannedQty}
-                      onChange={e =>
-                        setDraftLines(prev =>
-                          prev.map(item =>
-                            item.key === row.key ? { ...item, plannedQty: Number(e.target.value) || 0 } : item,
-                          ),
-                        )
-                      }
-                      placeholder="تیراژ"
-                      className="w-full bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded px-2.5 py-1.5 text-xs font-mono text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-                    />
-                  </div>
-                  <div className="col-span-1 flex justify-end">
-                    {draftLines.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setDraftLines(prev => prev.filter(item => item.key !== row.key))}
-                        className="p-1.5 rounded text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] cursor-pointer"
-                        title="حذف ردیف"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                  <div>
+                    <h2 className="text-sm font-bold text-[var(--fiori-text-primary)]">
+                      صفحه مستقل ثبت برنامه جامع تولید (MPS ماهانه / هفتگی / روزانه)
+                    </h2>
+                    <p className="text-xs text-[var(--fiori-text-secondary)] mt-0.5">
+                      پیش‌نویس شما به‌صورت خودکار ذخیره می‌شود و با کلیک در خارج از فرم بسته نمی‌شود. لیست انتخاب قطعات با فضای کامل باز می‌شود.
+                    </p>
                   </div>
                 </div>
-              ))}
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="inline-flex items-center gap-3 px-3 py-1.5 rounded bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] text-xs font-mono tabular-nums">
+                    <span className="text-[var(--fiori-text-secondary)]">
+                      اقلام معتبر:{' '}
+                      <strong className="text-[var(--fiori-text-primary)]">
+                        {toPersianDigits(draftStats.validCount)}
+                      </strong>
+                    </span>
+                    <span className="text-[var(--fiori-border-strong)]">|</span>
+                    <span className="text-[var(--fiori-text-secondary)]">
+                      جمع تیراژ:{' '}
+                      <strong className="text-[var(--fiori-brand)]">
+                        {formatNumber(draftStats.totalQty)}
+                      </strong>
+                    </span>
+                    <span className="text-[var(--fiori-border-strong)]">|</span>
+                    <span className="inline-flex items-center gap-1 text-[var(--fiori-text-secondary)]">
+                      <Scale className="w-3.5 h-3.5 text-[var(--fiori-text-muted)]" />
+                      ورق تقریبی:{' '}
+                      <strong className="text-[var(--fiori-text-primary)]">
+                        {formatNumber(draftStats.totalWeightKg)} ک‌گ
+                      </strong>
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleResetDraft}
+                    disabled={creatingPlan}
+                    className="sap-btn-standard inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>پاک‌سازی پیش‌نویس</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Section 1: Plan Horizon & Period Metadata */}
+              <div className="mt-4 space-y-4 text-xs">
+                <div>
+                  <label className="block font-semibold text-[var(--fiori-text-secondary)] mb-1.5">
+                    ۱. انتخاب افق زمانی برنامه (MPS Horizon)
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    {(
+                      [
+                        {
+                          id: 'MONTHLY',
+                          label: 'برنامه ماهانه (Monthly MPS)',
+                          desc: 'افق ۳۰ روزه جهت برنامه‌ریزی کلان و تأمین ورق',
+                        },
+                        {
+                          id: 'WEEKLY',
+                          label: 'برنامه هفتگی (Weekly MPS)',
+                          desc: 'افق ۷ روزه جهت توازن بار پرس‌ها و قالب‌ها',
+                        },
+                        {
+                          id: 'DAILY',
+                          label: 'برنامه روزانه (Daily MPS)',
+                          desc: 'افق روزانه جهت ابلاغ مستقیم به شیفت و خط',
+                        },
+                      ] as const
+                    ).map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleHorizonChangeInBuilder(opt.id)}
+                        className={`text-right p-3 rounded-[var(--fiori-radius-sm)] border cursor-pointer transition ${
+                          planHorizon === opt.id
+                            ? 'bg-[var(--fiori-brand-bg)] border-[var(--fiori-brand)] ring-1 ring-[var(--fiori-brand)]'
+                            : 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 font-bold text-[var(--fiori-text-primary)]">
+                          <Calendar
+                            className={`w-3.5 h-3.5 ${
+                              planHorizon === opt.id
+                                ? 'text-[var(--fiori-brand)]'
+                                : 'text-[var(--fiori-text-muted)]'
+                            }`}
+                          />
+                          <span>{opt.label}</span>
+                        </div>
+                        <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-1">
+                          {opt.desc}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5">
+                  <div className="md:col-span-5">
+                    <label className="block font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                      عنوان برنامه تولید
+                    </label>
+                    <input
+                      type="text"
+                      value={planTitle}
+                      onChange={e => setPlanTitle(e.target.value)}
+                      placeholder="مثلاً برنامه تولید هفتگی خط پرس"
+                      className="w-full bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded px-3 py-2 text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
+                    />
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label className="block font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                      تاریخ شروع (شمسی)
+                    </label>
+                    <JalaliDatePicker
+                      value={planStartDate}
+                      onChange={(_j, iso) => {
+                        if (iso) setPlanStartDate(iso);
+                      }}
+                    />
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label className="block font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                      تاریخ پایان (شمسی)
+                    </label>
+                    <JalaliDatePicker
+                      value={planEndDate}
+                      onChange={(_j, iso) => {
+                        if (iso) setPlanEndDate(iso);
+                      }}
+                    />
+                  </div>
+
+                  <div className="md:col-span-3">
+                    <label className="block font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                      توضیحات / اولویت (اختیاری)
+                    </label>
+                    <input
+                      type="text"
+                      value={planNotes}
+                      onChange={e => setPlanNotes(e.target.value)}
+                      placeholder="نام پروژه، قرارداد یا اولویت..."
+                      className="w-full bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded px-3 py-2 text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2.5 p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] font-medium cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={autoIssueMo}
+                    onChange={e => setAutoIssueMo(e.target.checked)}
+                    className="w-4 h-4 cursor-pointer accent-[var(--fiori-brand)]"
+                  />
+                  <span>
+                    صدور هم‌زمان دستور کار رسمی (MO) و ارسال فوری به کنسول اجرای کارگاه و جدول مراحل تولید (OP)
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            {/* Section 2: Full-Width Unclipped Part & Quantity Lines Card */}
+            <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] p-4 overflow-visible">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--fiori-border-default)]">
+                <div>
+                  <h3 className="text-xs font-bold text-[var(--fiori-text-primary)]">
+                    ۲. اقلام و تیراژ برنامه تولید ({toPersianDigits(draftLines.length)} ردیف)
+                  </h3>
+                  <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
+                    با جستجوی نام یا کد فنی، قطعات مورد نظر و تیراژ هدف هر ردیف را وارد کنید.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDraftLines(prev => [
+                      ...prev,
+                      { key: `line-${Date.now()}-${prev.length}`, partId: '', plannedQty: 500 },
+                    ])
+                  }
+                  className="sap-btn-emphasized inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>افزودن ردیف قطعه جدید</span>
+                </button>
+              </div>
+
+              {/* Column Header */}
+              <div className="hidden lg:grid lg:grid-cols-12 gap-3 px-2 py-2 mt-2 bg-[var(--fiori-bg-subtle)] rounded text-[11px] font-semibold text-[var(--fiori-text-secondary)]">
+                <div className="col-span-1 text-center">ردیف</div>
+                <div className="col-span-5">انتخاب قطعه از کاتالوگ (جستجو با نام یا کد فنی)</div>
+                <div className="col-span-2">تیراژ هدف (عدد)</div>
+                <div className="col-span-3">مشخصات فنی و برآورد ورق</div>
+                <div className="col-span-1 text-left">عملیات</div>
+              </div>
+
+              {/* Unclipped natural page-flow rows so SearchableSelect dropdown never gets cut off */}
+              <div className="mt-2 space-y-2.5 overflow-visible">
+                {draftLines.map((row, idx) => {
+                  const selectedPart = row.partId ? partLookup.get(row.partId) : undefined;
+                  const unitWeight = Number(selectedPart?.weightPerUnitKg || 0);
+                  const rowWeightKg = Math.round(unitWeight * (Number(row.plannedQty) || 0) * 100) / 100;
+
+                  return (
+                    <div
+                      key={row.key}
+                      className="grid grid-cols-12 gap-2.5 items-center p-2.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-surface)] hover:border-[var(--fiori-brand-border)] transition-colors overflow-visible"
+                    >
+                      <div className="col-span-2 lg:col-span-1 text-center font-mono font-bold text-xs text-[var(--fiori-text-secondary)]">
+                        {toPersianDigits(idx + 1)}
+                      </div>
+
+                      <div className="col-span-10 lg:col-span-5 overflow-visible">
+                        <SearchableSelect
+                          options={partOptions}
+                          value={row.partId}
+                          onChange={val =>
+                            setDraftLines(prev =>
+                              prev.map(item => (item.key === row.key ? { ...item, partId: val } : item)),
+                            )
+                          }
+                          placeholder="جستجو و انتخاب قطعه..."
+                          searchPlaceholder="نام قطعه، کد فنی یا مدل خودرو را تایپ کنید..."
+                          allowClear
+                        />
+                      </div>
+
+                      <div className="col-span-5 lg:col-span-2">
+                        <input
+                          type="number"
+                          min={1}
+                          value={row.plannedQty}
+                          onChange={e =>
+                            setDraftLines(prev =>
+                              prev.map(item =>
+                                item.key === row.key
+                                  ? { ...item, plannedQty: Math.max(0, Number(e.target.value) || 0) }
+                                  : item,
+                              ),
+                            )
+                          }
+                          placeholder="تیراژ"
+                          className="w-full bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded px-3 py-2 text-xs font-mono font-semibold text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
+                        />
+                      </div>
+
+                      <div className="col-span-5 lg:col-span-3 text-[11px]">
+                        {selectedPart ? (
+                          <div className="space-y-0.5">
+                            <div className="text-[var(--fiori-text-primary)] font-medium truncate">
+                              {[selectedPart.carModel, selectedPart.materialGrade]
+                                .filter(Boolean)
+                                .join(' · ') || 'مشخصات استاندارد'}
+                            </div>
+                            <div className="text-[10px] font-mono tabular-nums text-[var(--fiori-text-secondary)]">
+                              وزن واحد: {formatNumber(unitWeight)} ک‌گ · نیاز ورق:{' '}
+                              <strong className="text-[var(--fiori-brand)]">
+                                {formatNumber(rowWeightKg)} ک‌گ
+                              </strong>
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-[var(--fiori-text-muted)]">قطعه انتخاب نشده</span>
+                        )}
+                      </div>
+
+                      <div className="col-span-2 lg:col-span-1 flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraftLines(prev => [
+                              ...prev.slice(0, idx + 1),
+                              {
+                                key: `line-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                                partId: row.partId,
+                                plannedQty: row.plannedQty,
+                              },
+                              ...prev.slice(idx + 1),
+                            ])
+                          }
+                          className="p-1.5 rounded text-[var(--fiori-text-secondary)] hover:bg-[var(--fiori-bg-subtle)] hover:text-[var(--fiori-brand)] cursor-pointer"
+                          title="کپی ردیف"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                        {draftLines.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setDraftLines(prev => prev.filter(item => item.key !== row.key))}
+                            className="p-1.5 rounded text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] cursor-pointer"
+                            title="حذف ردیف"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="mt-3 pt-3 border-t border-dashed border-[var(--fiori-border-default)] flex items-center justify-between flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDraftLines(prev => [
+                      ...prev,
+                      { key: `line-${Date.now()}-${prev.length}`, partId: '', plannedQty: 500 },
+                    ])
+                  }
+                  className="sap-btn-standard inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>افزودن ردیف قطعه دیگر</span>
+                </button>
+
+                <div className="text-[11px] text-[var(--fiori-text-secondary)]">
+                  تمامی ردیف‌ها به‌صورت خودکار در حافظه مرورگر نگه داشته می‌شوند.
+                </div>
+              </div>
+            </div>
+
+            {/* Sticky Action Footer Bar */}
+            <div className="sticky bottom-3 z-20 bg-[var(--fiori-bg-surface)]/95 backdrop-blur border border-[var(--fiori-border-strong)] rounded-[var(--fiori-radius-md)] shadow-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-[var(--fiori-text-secondary)]">
+                <strong className="text-[var(--fiori-text-primary)]">{horizonLabel(planHorizon)}</strong>
+                {' · '}
+                بازه {toPersianDigits(formatToJalali(planStartDate))} تا{' '}
+                {toPersianDigits(formatToJalali(planEndDate))}
+                {' · '}
+                <strong className="text-[var(--fiori-brand)]">
+                  {toPersianDigits(draftStats.validCount)} قلم ({formatNumber(draftStats.totalQty)} عدد)
+                </strong>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={creatingPlan}
+                  onClick={() => setActiveTab(returnTabAfterCreate)}
+                  className="sap-btn-standard px-3.5 py-2 text-xs cursor-pointer"
+                >
+                  بازگشت بدون ثبت
+                </button>
+                <button
+                  type="button"
+                  disabled={creatingPlan || draftStats.validCount === 0}
+                  onClick={handleCreateMpsPlan}
+                  className="sap-btn-emphasized inline-flex items-center gap-1.5 px-5 py-2 text-xs cursor-pointer disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>
+                    {creatingPlan
+                      ? 'در حال ثبت در پایگاه داده و همگام‌سازی...'
+                      : autoIssueMo
+                      ? 'ثبت نهایی برنامه MPS و صدور خودکار MO'
+                      : 'ثبت نهایی برنامه MPS در پایگاه داده'}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
-
-          <label className="flex items-center gap-2 p-2.5 rounded bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] font-medium cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={autoIssueMo}
-              onChange={e => setAutoIssueMo(e.target.checked)}
-              className="cursor-pointer"
-            />
-            <span>
-              صدور هم‌زمان دستور کار رسمی (MO) و ارسال فوری به کنسول اجرای کارگاه و جدول مراحل تولید (OP)
-            </span>
-          </label>
-        </div>
-      </FioriDialog>
+        )}
+      </div>
     </FioriDynamicPage>
   );
 };

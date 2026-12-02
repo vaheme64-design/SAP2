@@ -52,6 +52,14 @@ import {
   updateActiveUserRole,
 } from './utils/userDirectoryStorage';
 import {
+  ALL_ERP_SLICE_TAGS,
+  ERP_CACHE_INVALIDATE_EVENT,
+  ErpCacheTagInput,
+  ErpDataSliceTag,
+  SLICE_STALE_TTL_MS,
+  resolveErpCacheTags,
+} from './utils/erpDataCacheTags';
+import {
   CloudDownload,
   CloudUpload,
   RefreshCw,
@@ -244,45 +252,43 @@ function AppContent() {
     return () => unsubscribe();
   }, []);
 
-  // Fetch all data from server with Offline Factory Floor Cache fallback
-  const loadAllData = useCallback(async () => {
-    if (!hasHydratedDataRef.current) {
-      setLoading(true);
+  // Cache-Tagging Metadata for Incremental Sub-Module Data Fetching
+  const sliceFetchedAtRef = useRef<Partial<Record<ErpDataSliceTag, number>>>({});
+  const dirtySlicesRef = useRef<Set<ErpDataSliceTag>>(new Set(ALL_ERP_SLICE_TAGS));
+  const inFlightSlicesRef = useRef<Partial<Record<ErpDataSliceTag, Promise<void>>>>({});
+
+  const markSlicesDirty = useCallback((tags: ErpCacheTagInput) => {
+    for (const tag of resolveErpCacheTags(tags)) {
+      dirtySlicesRef.current.add(tag);
     }
-    try {
-      const [
-        sumRes,
-        txRes,
-        partsRes,
-        machinesRes,
-        routingsRes,
-        diesRes,
-        opsRes,
-        hallsRes,
-        plansRes,
-        coilsRes,
-      ] = await Promise.all([
-        fetch('/api/inventory/summary').then(r => r.json()),
-        fetch('/api/inventory/transactions').then(r => r.json()),
-        fetch('/api/parts').then(r => r.json()),
-        fetch('/api/machines').then(r => r.json()),
-        fetch('/api/routings').then(r => r.json()),
-        fetch('/api/dies').then(r => r.json()).catch(() => ({ success: false })),
-        fetch('/api/operators').then(r => r.json()).catch(() => ({ success: false })),
-        fetch('/api/halls').then(r => r.json()).catch(() => ({ success: false })),
-        fetch('/api/planning').then(r => r.json()).catch(() => ({ success: false })),
-        fetch('/api/sapco/coils')
-          .then(async r => {
-            if (!r.ok) {
-              return { success: false, error: `خطای سرور در دریافت کلاف‌های ساپکو (HTTP ${r.status})` };
-            }
-            return r.json();
-          })
-          .catch(() => ({
-            success: false,
-            error: 'ارتباط با سرور برای دریافت فهرست کلاف‌های ساپکو برقرار نشد.',
-          })),
-      ]);
+  }, []);
+
+  /**
+   * Incremental cache-tagged data loader.
+   * Only fetches endpoints for tags that were explicitly requested & forced, marked dirty,
+   * or exceeded their per-slice stale TTL — avoiding redundant full reloads of all 10 endpoints.
+   */
+  const loadAllData = useCallback(
+    async (tags?: ErpCacheTagInput, options?: { force?: boolean }) => {
+      const requestedTags = resolveErpCacheTags(tags);
+      const force = Boolean(options?.force);
+      const now = Date.now();
+
+      const tagsToFetch = requestedTags.filter(tag => {
+        if (force) return true;
+        if (dirtySlicesRef.current.has(tag)) return true;
+        const lastFetched = sliceFetchedAtRef.current[tag];
+        if (!lastFetched) return true;
+        return now - lastFetched > SLICE_STALE_TTL_MS[tag];
+      });
+
+      if (tagsToFetch.length === 0) {
+        return;
+      }
+
+      if (!hasHydratedDataRef.current) {
+        setLoading(true);
+      }
 
       const uniqueById = <T extends { id?: string }>(items: T[]): T[] => {
         if (!Array.isArray(items)) return [];
@@ -294,93 +300,220 @@ function AppContent() {
         return Array.from(map.values());
       };
 
-      const cleanParts = partsRes.success ? uniqueById<Part>(partsRes.data) : undefined;
-      const cleanMachines = machinesRes.success ? uniqueById<Machine>(machinesRes.data) : undefined;
-      const cleanRoutings = routingsRes.success ? uniqueById<Routing>(routingsRes.data) : undefined;
-      const cleanDies = diesRes.success ? uniqueById<DieMold>(diesRes.data) : undefined;
-      const cleanOps = opsRes.success ? uniqueById<Operator>(opsRes.data) : undefined;
-      const cleanHalls = hallsRes.success ? uniqueById<FactoryHall>(hallsRes.data) : undefined;
-      const cleanPlans = plansRes.success ? uniqueById<ProductionPlan>(plansRes.data) : undefined;
-      const cleanCoils =
-        coilsRes.success && Array.isArray(coilsRes.data)
-          ? uniqueById<SapcoCoilReceipt>(coilsRes.data)
-          : undefined;
+      const snapshotPatch: Record<string, unknown> = {};
 
-      if (sumRes.success) setSummary(sumRes.data);
-      if (txRes.success) setTransactions(uniqueById(txRes.data));
-      if (cleanParts) setParts(cleanParts);
-      if (cleanMachines) setMachines(cleanMachines);
-      if (cleanRoutings) setRoutings(cleanRoutings);
-      if (cleanDies) setDies(cleanDies);
-      if (cleanOps) setOperators(cleanOps);
-      if (cleanHalls) setHalls(cleanHalls);
-      if (cleanPlans) setPlans(cleanPlans);
-      if (cleanCoils) {
-        setCoils(cleanCoils);
-        setCoilsFetchError(null);
-      } else {
-        setCoilsFetchError(
-          coilsRes?.error || 'دریافت فهرست کلاف‌های ساپکو از سرور ناموفق بود.'
-        );
-      }
-
-      try {
-        localStorage.setItem(
-          'kpims_offline_erp_snapshot',
-          JSON.stringify({
-            summary: sumRes.data,
-            transactions: txRes.success ? uniqueById(txRes.data) : txRes.data,
-            parts: cleanParts || partsRes.data,
-            machines: cleanMachines || machinesRes.data,
-            routings: cleanRoutings || routingsRes.data,
-            dies: cleanDies || diesRes.data,
-            operators: cleanOps || opsRes.data,
-            halls: cleanHalls || hallsRes.data,
-            plans: cleanPlans || plansRes.data,
-            coils: cleanCoils || coilsRes.data,
-          })
-        );
-      } catch {
-        // ignore quota errors
-      }
-      hasHydratedDataRef.current = true;
-    } catch (err) {
-      console.warn('Network unavailable — loading factory data from offline snapshot:', err);
-      try {
-        const cached = localStorage.getItem('kpims_offline_erp_snapshot');
-        if (cached) {
-          const dedup = <T extends { id?: string }>(arr: T[]) => {
-            const map = new Map<string, T>();
-            for (const x of arr || []) {
-              const k = (x?.id || '').trim();
-              if (k) map.set(k, x);
-            }
-            return Array.from(map.values());
-          };
-          const snap = JSON.parse(cached);
-          if (snap.summary) setSummary(snap.summary);
-          if (snap.transactions) setTransactions(dedup(snap.transactions));
-          if (snap.parts) setParts(dedup(snap.parts));
-          if (snap.machines) setMachines(dedup(snap.machines));
-          if (snap.routings) setRoutings(dedup(snap.routings));
-          if (snap.dies) setDies(dedup(snap.dies));
-          if (snap.operators) setOperators(dedup(snap.operators));
-          if (snap.halls) setHalls(dedup(snap.halls));
-          if (snap.plans) setPlans(dedup(snap.plans));
-          if (snap.coils) setCoils(dedup(snap.coils));
+      const fetchSlice = async (tag: ErpDataSliceTag): Promise<void> => {
+        const existingPromise = inFlightSlicesRef.current[tag];
+        if (existingPromise && !force) {
+          return existingPromise;
         }
-      } catch {
-        // ignore
+
+        const task = (async () => {
+          switch (tag) {
+            case 'summary': {
+              const res = await fetch('/api/inventory/summary').then(r => r.json());
+              if (res?.success) {
+                setSummary(res.data);
+                snapshotPatch.summary = res.data;
+              }
+              break;
+            }
+            case 'transactions': {
+              const res = await fetch('/api/inventory/transactions').then(r => r.json());
+              if (res?.success) {
+                const clean = uniqueById<InventoryTransaction>(res.data);
+                setTransactions(clean);
+                snapshotPatch.transactions = clean;
+              }
+              break;
+            }
+            case 'parts': {
+              const res = await fetch('/api/parts').then(r => r.json());
+              if (res?.success) {
+                const clean = uniqueById<Part>(res.data);
+                setParts(clean);
+                snapshotPatch.parts = clean;
+              }
+              break;
+            }
+            case 'machines': {
+              const res = await fetch('/api/machines').then(r => r.json());
+              if (res?.success) {
+                const clean = uniqueById<Machine>(res.data);
+                setMachines(clean);
+                snapshotPatch.machines = clean;
+              }
+              break;
+            }
+            case 'routings': {
+              const res = await fetch('/api/routings').then(r => r.json());
+              if (res?.success) {
+                const clean = uniqueById<Routing>(res.data);
+                setRoutings(clean);
+                snapshotPatch.routings = clean;
+              }
+              break;
+            }
+            case 'dies': {
+              const res = await fetch('/api/dies')
+                .then(r => r.json())
+                .catch(() => ({ success: false }));
+              if (res?.success) {
+                const clean = uniqueById<DieMold>(res.data);
+                setDies(clean);
+                snapshotPatch.dies = clean;
+              }
+              break;
+            }
+            case 'operators': {
+              const res = await fetch('/api/operators')
+                .then(r => r.json())
+                .catch(() => ({ success: false }));
+              if (res?.success) {
+                const clean = uniqueById<Operator>(res.data);
+                setOperators(clean);
+                snapshotPatch.operators = clean;
+              }
+              break;
+            }
+            case 'halls': {
+              const res = await fetch('/api/halls')
+                .then(r => r.json())
+                .catch(() => ({ success: false }));
+              if (res?.success) {
+                const clean = uniqueById<FactoryHall>(res.data);
+                setHalls(clean);
+                snapshotPatch.halls = clean;
+              }
+              break;
+            }
+            case 'plans': {
+              const res = await fetch('/api/planning')
+                .then(r => r.json())
+                .catch(() => ({ success: false }));
+              if (res?.success) {
+                const clean = uniqueById<ProductionPlan>(res.data);
+                setPlans(clean);
+                snapshotPatch.plans = clean;
+              }
+              break;
+            }
+            case 'coils': {
+              const res = await fetch('/api/sapco/coils')
+                .then(async r => {
+                  if (!r.ok) {
+                    return {
+                      success: false,
+                      error: `خطای سرور در دریافت کلاف‌های ساپکو (HTTP ${r.status})`,
+                    };
+                  }
+                  return r.json();
+                })
+                .catch(() => ({
+                  success: false,
+                  error: 'ارتباط با سرور برای دریافت فهرست کلاف‌های ساپکو برقرار نشد.',
+                }));
+              if (res?.success && Array.isArray(res.data)) {
+                const clean = uniqueById<SapcoCoilReceipt>(res.data);
+                setCoils(clean);
+                setCoilsFetchError(null);
+                snapshotPatch.coils = clean;
+              } else {
+                setCoilsFetchError(
+                  res?.error || 'دریافت فهرست کلاف‌های ساپکو از سرور ناموفق بود.',
+                );
+              }
+              break;
+            }
+          }
+
+          sliceFetchedAtRef.current[tag] = Date.now();
+          dirtySlicesRef.current.delete(tag);
+        })().finally(() => {
+          delete inFlightSlicesRef.current[tag];
+        });
+
+        inFlightSlicesRef.current[tag] = task;
+        return task;
+      };
+
+      try {
+        await Promise.all(tagsToFetch.map(tag => fetchSlice(tag)));
+
+        if (Object.keys(snapshotPatch).length > 0) {
+          try {
+            const rawPrev = localStorage.getItem('kpims_offline_erp_snapshot');
+            const prevSnap = rawPrev ? JSON.parse(rawPrev) : {};
+            localStorage.setItem(
+              'kpims_offline_erp_snapshot',
+              JSON.stringify({
+                ...prevSnap,
+                ...snapshotPatch,
+              }),
+            );
+          } catch {
+            // ignore quota errors
+          }
+        }
+        hasHydratedDataRef.current = true;
+      } catch (err) {
+        console.warn('Network unavailable — loading factory data from offline snapshot:', err);
+        try {
+          const cached = localStorage.getItem('kpims_offline_erp_snapshot');
+          if (cached) {
+            const snap = JSON.parse(cached);
+            if (snap.summary && tagsToFetch.includes('summary')) setSummary(snap.summary);
+            if (snap.transactions && tagsToFetch.includes('transactions'))
+              setTransactions(uniqueById(snap.transactions));
+            if (snap.parts && tagsToFetch.includes('parts')) setParts(uniqueById(snap.parts));
+            if (snap.machines && tagsToFetch.includes('machines'))
+              setMachines(uniqueById(snap.machines));
+            if (snap.routings && tagsToFetch.includes('routings'))
+              setRoutings(uniqueById(snap.routings));
+            if (snap.dies && tagsToFetch.includes('dies')) setDies(uniqueById(snap.dies));
+            if (snap.operators && tagsToFetch.includes('operators'))
+              setOperators(uniqueById(snap.operators));
+            if (snap.halls && tagsToFetch.includes('halls')) setHalls(uniqueById(snap.halls));
+            if (snap.plans && tagsToFetch.includes('plans')) setPlans(uniqueById(snap.plans));
+            if (snap.coils && tagsToFetch.includes('coils')) setCoils(uniqueById(snap.coils));
+          }
+        } catch {
+          // ignore
+        }
+      } finally {
+        setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [],
+  );
+
+  // Scoped refresh helpers so child modules only trigger fetches for their relevant cache tags
+  const refreshAllForce = useCallback(() => loadAllData('all', { force: true }), [loadAllData]);
+  const refreshPlanningSlices = useCallback(
+    () => loadAllData(['plans', 'summary'], { force: true }),
+    [loadAllData],
+  );
+  const refreshProductionSlices = useCallback(
+    () => loadAllData(['summary', 'transactions', 'plans'], { force: true }),
+    [loadAllData],
+  );
+  const refreshInventorySlices = useCallback(
+    () => loadAllData(['summary', 'transactions', 'coils'], { force: true }),
+    [loadAllData],
+  );
+  const refreshMasterDataSlices = useCallback(
+    () => loadAllData('master_data', { force: true }),
+    [loadAllData],
+  );
+  const refreshSapcoSlices = useCallback(
+    () => loadAllData(['coils', 'summary'], { force: true }),
+    [loadAllData],
+  );
 
   useEffect(() => {
     let cancelled = false;
     let warmTimer: number | null = null;
-    loadAllData().then(() => {
+    loadAllData('all', { force: true }).then(() => {
       if (cancelled) return;
       // Gently warm the hottest module endpoints in background so first tab clicks are instant
       warmTimer = window.setTimeout(() => {
@@ -393,19 +526,38 @@ function AppContent() {
           '/api/planning/net-requirements',
           '/api/inventory/documents',
         ];
-        void Promise.allSettled(warmUrls.map((u) => fetch(u).catch(() => null)));
+        void Promise.allSettled(warmUrls.map(u => fetch(u).catch(() => null)));
       }, 1200);
     });
+
     const handlePartsImported = () => {
-      loadAllData();
+      markSlicesDirty(['parts', 'summary']);
+      void loadAllData(['parts', 'summary'], { force: true });
     };
+
+    const handleWipUpdated = () => {
+      markSlicesDirty(['summary', 'transactions', 'plans']);
+      void loadAllData(['summary', 'transactions', 'plans'], { force: true });
+    };
+
+    const handleCacheInvalidate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ tags?: ErpCacheTagInput }>).detail;
+      const targetTags = detail?.tags || 'all';
+      markSlicesDirty(targetTags);
+      void loadAllData(targetTags, { force: true });
+    };
+
     window.addEventListener('kpims-parts-imported', handlePartsImported);
+    window.addEventListener('kpims-wip-updated', handleWipUpdated);
+    window.addEventListener(ERP_CACHE_INVALIDATE_EVENT, handleCacheInvalidate);
     return () => {
       cancelled = true;
       if (warmTimer !== null) window.clearTimeout(warmTimer);
       window.removeEventListener('kpims-parts-imported', handlePartsImported);
+      window.removeEventListener('kpims-wip-updated', handleWipUpdated);
+      window.removeEventListener(ERP_CACHE_INVALIDATE_EVENT, handleCacheInvalidate);
     };
-  }, [loadAllData]);
+  }, [loadAllData, markSlicesDirty]);
 
   // Hydrate browser-persisted DB credentials to backend if needed & read sync preference
   useEffect(() => {
@@ -543,7 +695,7 @@ function AppContent() {
       }
       if (json.checkResult) setCloudSyncCheck(json.checkResult);
       setDismissedRemoteHash(null);
-      await loadAllData();
+      await loadAllData('all', { force: true });
       window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'CLOUD_PULL' } }));
       const warnText = json.localPgWarning ? ` (هشدار دیتابیس محلی: ${json.localPgWarning})` : '';
       setCloudSyncToast({ ok: !json.localPgWarning, text: `${json.message}${warnText}` });
@@ -648,7 +800,7 @@ function AppContent() {
         throw new Error(data?.error || 'خطا در ثبت قطعی سند در سرور');
       }
 
-      await loadAllData();
+      await loadAllData(['summary', 'transactions', 'coils'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
       return {
@@ -681,7 +833,7 @@ function AppContent() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'خطا در ثبت قطعه');
-      await loadAllData();
+      await loadAllData(['parts', 'summary'], { force: true });
       window.dispatchEvent(
         new CustomEvent('kpims-master-data-updated', {
           detail: {
@@ -708,7 +860,7 @@ function AppContent() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'خطا در ثبت ماشین');
-      await loadAllData();
+      await loadAllData(['machines'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'خطا در ثبت ماشین';
@@ -725,7 +877,7 @@ function AppContent() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'خطا در ثبت قالب');
-      await loadAllData();
+      await loadAllData(['dies'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'خطا در ثبت قالب';
@@ -738,7 +890,7 @@ function AppContent() {
       const res = await fetch(`/api/dies/${id}`, { method: 'DELETE' });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'خطا در حذف قالب');
-      await loadAllData();
+      await loadAllData(['dies'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'خطا در حذف قالب';
@@ -755,7 +907,7 @@ function AppContent() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'خطا در ثبت اپراتور');
-      await loadAllData();
+      await loadAllData(['operators'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'خطا در ثبت اپراتور';
@@ -770,7 +922,7 @@ function AppContent() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'خطا در حذف اپراتور');
-      await loadAllData();
+      await loadAllData(['operators'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'خطا در حذف اپراتور';
@@ -787,7 +939,7 @@ function AppContent() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'خطا در ثبت سالن');
-      await loadAllData();
+      await loadAllData(['halls'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'خطا در ثبت سالن';
@@ -804,7 +956,7 @@ function AppContent() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'خطا در ثبت مسیر تولید');
-      await loadAllData();
+      await loadAllData(['routings'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'خطا در ثبت مسیر تولید';
@@ -817,7 +969,7 @@ function AppContent() {
       const res = await fetch(`/api/routings/${routingId}`, { method: 'DELETE' });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'خطا در حذف مسیر');
-      await loadAllData();
+      await loadAllData(['routings'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'خطا در حذف مسیر';
@@ -832,7 +984,7 @@ function AppContent() {
       const res = await fetch('/api/demo-data/seed', { method: 'POST' });
       const data = await res.json();
       if (data.success) {
-        await loadAllData();
+        await loadAllData('all', { force: true });
       }
     } catch (err) {
       console.error(err);
@@ -847,7 +999,7 @@ function AppContent() {
       const res = await fetch('/api/demo-data/clean', { method: 'POST' });
       const data = await res.json();
       if (data.success) {
-        await loadAllData();
+        await loadAllData('all', { force: true });
       }
     } catch (err) {
       console.error(err);
@@ -1312,7 +1464,7 @@ function AppContent() {
             onDirectProduce={partId => {
               handleOpenVoucherWithType('PRODUCTION_OUTPUT', partId);
             }}
-            onRefresh={loadAllData}
+            onRefresh={refreshMasterDataSlices}
             onNavigateToInventoryCoils={() => handleDeepNavigate('inventory', 'COILS')}
             onNavigateToPlanning={() => handleDeepNavigate('planning', 'mrp')}
           />
@@ -1325,7 +1477,7 @@ function AppContent() {
           scope="module"
           moduleName="قراردادها و فروش (SD)"
           resetKey={`contracts:${router.route.contractsSubTab ?? 'quotas'}`}
-          onRetry={loadAllData}
+          onRetry={refreshPlanningSlices}
           onGoHome={() => handleDeepNavigate('dashboard')}
         >
           <SalesContractsModuleView
@@ -1336,7 +1488,7 @@ function AppContent() {
             onNavigateToInventoryLedger={contractCode => router.traceDocument(contractCode, 'INVENTORY_LEDGER')}
             onNavigateToTab={handleDeepNavigate}
             onNavigateSubModule={handleSubModuleNavigate}
-            onGlobalRefresh={loadAllData}
+            onGlobalRefresh={refreshPlanningSlices}
           />
         </FioriErrorBoundary>
       )}
@@ -1347,7 +1499,7 @@ function AppContent() {
           scope="module"
           moduleName="مدیریت انبار و کنترل کیفیت (MM/QM)"
           resetKey={`inventory:${activeInventorySubTab}`}
-          onRetry={loadAllData}
+          onRetry={refreshInventorySlices}
           onGoHome={() => handleDeepNavigate('dashboard')}
         >
           <InventoryModuleView
@@ -1368,7 +1520,7 @@ function AppContent() {
               setAiReceiptDraft(null);
               setAiIssueDraft(null);
             }}
-            onGlobalRefresh={loadAllData}
+            onGlobalRefresh={refreshInventorySlices}
             onNavigateToPlanning={() => handleDeepNavigate('planning', 'mrp')}
             onSubTabChange={subTab => {
               setActiveInventorySubTab(subTab);
@@ -1459,7 +1611,7 @@ function AppContent() {
                         router.closeMoDrawer();
                       }
                     }}
-                    onRefreshData={loadAllData}
+                    onRefreshData={refreshProductionSlices}
                   />
                 ) : (
                   <TransactionsVouchersView
@@ -1485,7 +1637,7 @@ function AppContent() {
               scope="module"
               moduleName="جریان ساخت و کار در جریان (WIP)"
               resetKey={`wip:${router.route.wipSubTab ?? 'unified'}`}
-              onRetry={loadAllData}
+              onRetry={refreshProductionSlices}
               onGoHome={() => handleDeepNavigate('dashboard')}
             >
               <ProductionWipModuleView
@@ -1497,7 +1649,7 @@ function AppContent() {
                 initialView={router.route.wipSubTab}
                 initialTraceQuery={router.route.docQuery || undefined}
                 onViewChange={subView => router.navigate({ tab: 'wip', wipSubTab: subView })}
-                onGlobalRefresh={loadAllData}
+                onGlobalRefresh={refreshProductionSlices}
               />
             </FioriErrorBoundary>
           )}
@@ -1508,7 +1660,7 @@ function AppContent() {
               scope="module"
               moduleName="برنامه‌ریزی تولید و نیازسنجی (MPS / MRP)"
               resetKey={`planning:${activePlanningSubTab}`}
-              onRetry={loadAllData}
+              onRetry={refreshPlanningSlices}
               onGoHome={() => handleDeepNavigate('dashboard')}
             >
               <ProductionPlanningModuleView
@@ -1521,7 +1673,7 @@ function AppContent() {
                   setActivePlanningSubTab(subTab);
                   router.navigate({ planningSubTab: subTab });
                 }}
-                onGlobalRefresh={loadAllData}
+                onGlobalRefresh={refreshPlanningSlices}
               />
             </FioriErrorBoundary>
           )}
@@ -1532,7 +1684,7 @@ function AppContent() {
               scope="module"
               moduleName="ماشین‌آلات، قالب‌ها و نت (PM)"
               resetKey={`machines:${activeMachineSubTab}`}
-              onRetry={loadAllData}
+              onRetry={refreshMasterDataSlices}
               onGoHome={() => handleDeepNavigate('dashboard')}
             >
               <MachinesView
@@ -1562,13 +1714,13 @@ function AppContent() {
               scope="module"
               moduleName="کلاف‌ها و مواد امانی ساپکو"
               resetKey="sapco"
-              onRetry={loadAllData}
+              onRetry={refreshSapcoSlices}
               onGoHome={() => handleDeepNavigate('dashboard')}
             >
               <SapcoMaterialsView
                 coils={coils}
                 parts={parts}
-                onRefresh={loadAllData}
+                onRefresh={refreshSapcoSlices}
                 loading={loading}
                 coilsError={coilsFetchError}
                 initialSearchQuery={router.route.docQuery || undefined}
@@ -1582,7 +1734,7 @@ function AppContent() {
               scope="module"
               moduleName="گزارش‌های مدیریتی و OEE"
               resetKey={`reports:${activeReportSubTab}`}
-              onRetry={loadAllData}
+              onRetry={refreshAllForce}
               onGoHome={() => handleDeepNavigate('dashboard')}
             >
               <ManagementReportsModuleView
@@ -1603,7 +1755,7 @@ function AppContent() {
               scope="module"
               moduleName="کاربران، دسترسی‌ها و تنظیمات سیستم"
               resetKey={`settings:${activeSettingsSubTab}`}
-              onRetry={loadAllData}
+              onRetry={refreshAllForce}
               onGoHome={() => handleDeepNavigate('dashboard')}
             >
               <UserManagementView
@@ -1624,7 +1776,7 @@ function AppContent() {
                 onCheckCloudUpdates={handleCheckCloudUpdates}
                 onCloudPush={handleCloudPush}
                 onCloudPull={handleCloudPull}
-                onRefreshData={loadAllData}
+                onRefreshData={refreshAllForce}
               />
             </FioriErrorBoundary>
           )}

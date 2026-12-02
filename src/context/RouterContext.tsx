@@ -5,6 +5,7 @@ import { ProductionWorkbenchSubTab } from '../components/production/ErpProductio
 import { PlanningSubTabKey } from '../components/planning/ProductionPlanningModuleView';
 import { DrawerTabKey } from '../components/workflow/OrderDetailsDrawer';
 import { MasterSubSection } from '../components/MasterDataHubView';
+import { getLastRouteHash, saveLastRouteHash } from '../utils/workbenchSessionStorage';
 
 export type ErpModalType = 'create-mo' | 'wip-check' | 'edit-mo' | 'timeline' | 'log-step' | null;
 export type WipSubTabKey = 'UNIFIED_DIRECTORY' | 'BOTTLENECK' | 'TRACEABILITY' | 'DASHBOARD' | 'ORDERS' | 'TRANSFERS' | 'STAGES';
@@ -210,7 +211,13 @@ const PLAN_SUBTAB_TO_SLUG: Record<PlanningSubTabKey, string> = {
 function parseUrlToRoute(): RouteState {
   if (typeof window === 'undefined') return DEFAULT_ROUTE;
 
-  const hash = window.location.hash || '';
+  let hash = window.location.hash || '';
+  if (!hash && (!window.location.pathname || window.location.pathname === '/')) {
+    const savedHash = getLastRouteHash();
+    if (savedHash) {
+      hash = savedHash;
+    }
+  }
   const hashPathAndSearch = hash.replace(/^#\/?/, '');
   const [hashPath = '', hashSearch = ''] = hashPathAndSearch.split('?');
 
@@ -578,6 +585,7 @@ export const ErpRouterProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (typeof window !== 'undefined' && !window.location.hash) {
       const initialHash = serializeRouteToHash(route);
       window.history.replaceState(null, '', initialHash);
+      saveLastRouteHash(initialHash);
     }
 
     return () => {
@@ -585,6 +593,12 @@ export const ErpRouterProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       window.removeEventListener('popstate', handleLocationChange);
     };
   }, []);
+
+  // Persist active workbench route to localStorage so reloads return to the exact same tab
+  useEffect(() => {
+    const currentHash = serializeRouteToHash(route);
+    saveLastRouteHash(currentHash);
+  }, [route]);
 
   const navigate = useCallback((params: RouteNavigateParams, options?: { replace?: boolean }) => {
     setActiveLocalLabel(null);

@@ -1,8 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Part, UserRoleProfile } from '../../../types/inventory';
 import { CloudSyncCheckResult } from '../../../types/dbSync';
 import { RouteNavigateParams, useErpRouter } from '../../../context/RouterContext';
 import { usePersistedOpen } from '../../../hooks/usePersistedCollapse';
+import {
+  getViewScrollPosition,
+  saveViewScrollPosition,
+} from '../../../utils/workbenchSessionStorage';
 import { TabKey } from '../../Sidebar';
 import { FioriShellBar } from './FioriShellBar';
 import { FioriSideNavigation } from './FioriSideNavigation';
@@ -72,7 +76,81 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
   );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  // Build deterministic view key for per-tab / per-subtab scroll restoration
+  const activeScrollViewKey = useMemo(() => {
+    const r = router.route;
+    if (r.tab === 'planning') return `planning:${r.planningSubTab}`;
+    if (r.tab === 'production') return `production:${r.productionViewMode}:${r.productionModuleTab}`;
+    if (r.tab === 'inventory') return `inventory:${r.inventorySubTab}`;
+    if (r.tab === 'machines') return `machines:${r.machineSubTab}`;
+    if (r.tab === 'wip') return `wip:${r.wipSubTab || 'UNIFIED_DIRECTORY'}`;
+    if (r.tab === 'master_data') return `master_data:${r.masterSubSection || 'PARTS'}`;
+    if (r.tab === 'reports') return `reports:${r.reportSubTab || 'plan_vs_actual'}`;
+    return r.tab;
+  }, [router.route]);
+
+  const isRestoringScrollRef = useRef(false);
+
+  // Persist scroll position continuously (throttled) per active view
+  useEffect(() => {
+    let saveTimer: number | null = null;
+    const handleScroll = () => {
+      if (isRestoringScrollRef.current) return;
+      if (saveTimer !== null) return;
+      saveTimer = window.setTimeout(() => {
+        saveTimer = null;
+        saveViewScrollPosition(activeScrollViewKey, window.scrollY);
+      }, 150);
+    };
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', handleScroll);
+      if (saveTimer !== null) {
+        window.clearTimeout(saveTimer);
+        saveViewScrollPosition(activeScrollViewKey, window.scrollY);
+      }
+    };
+  }, [activeScrollViewKey]);
+
+  // Restore saved scroll position when entering a view or reloading the app
+  useEffect(() => {
+    const savedY = getViewScrollPosition(activeScrollViewKey);
+    isRestoringScrollRef.current = true;
+    let userInteracted = false;
+    const markUserScroll = () => {
+      userInteracted = true;
+      isRestoringScrollRef.current = false;
+    };
+    window.addEventListener('wheel', markUserScroll, { passive: true, once: true });
+    window.addEventListener('touchstart', markUserScroll, { passive: true, once: true });
+
+    const applyScroll = () => {
+      if (userInteracted) return;
+      window.scrollTo({ top: savedY, behavior: 'auto' });
+    };
+
+    const rafId = window.requestAnimationFrame(() => {
+      applyScroll();
+    });
+    // Second pass after async tables/data hydrate (only if user hasn't scrolled)
+    const lateTimer = window.setTimeout(() => {
+      if (!userInteracted && savedY > 0 && Math.abs(window.scrollY - savedY) > 40) {
+        applyScroll();
+      }
+      isRestoringScrollRef.current = false;
+    }, 380);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(lateTimer);
+      window.removeEventListener('wheel', markUserScroll);
+      window.removeEventListener('touchstart', markUserScroll);
+      isRestoringScrollRef.current = false;
+    };
+  }, [activeScrollViewKey]);
+
   const handleNavigateRoute = (params: RouteNavigateParams) => {
+    saveViewScrollPosition(activeScrollViewKey, window.scrollY);
     router.navigate({
       moId: null,
       timelineMoId: null,
