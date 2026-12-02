@@ -96,6 +96,7 @@ export type TabKey =
 
 export type MachineSubTabKey =
   | 'machines'
+  | 'diagnostics'
   | 'maintenance'
   | 'oee'
   | 'utilization'

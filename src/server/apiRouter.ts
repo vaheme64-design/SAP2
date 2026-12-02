@@ -77,6 +77,11 @@ import {
   reviseRelationalPlanProposal,
 } from './relationalPlanProposalService';
 import {
+  getMachineCapabilityDiagnostics,
+  resolveMachineCapabilityDiscrepancy,
+  validateMoSchedulingCompatibility,
+} from './services/machineCapabilityValidationService';
+import {
   evaluateRelationalMachineEligibility,
   getRelationalMachineCapacity,
   createRelationalMachineAssignment,
@@ -3296,11 +3301,113 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
     return res.status(400).json({ success: false, error: 'اطلاعات ماشین (کد، عنوان، نوع فرایند) تکمیل نشده است.' });
   }
 
+  const syncMachineToPostgres = async (machineObj: Machine) => {
+    if (!isDatabaseUrlConfigured()) return;
+    try {
+      const prisma = getPrismaClient();
+      const code = String(machineObj.code || '').trim().toUpperCase();
+      if (!code) return;
+      const existingDbMachine = await prisma.machine.findFirst({
+        where: { OR: [{ code }, { id: machineObj.id }] },
+      });
+      const pt = String(machineObj.processType || '').toUpperCase();
+      const mappedMachineType =
+        pt === 'SHEARING'
+          ? 'SHEARING_MACHINE'
+          : pt === 'BENDING'
+            ? 'PRESS_BRAKE'
+            : pt === 'SPOT_WELD' || pt === 'CO2_WELD'
+              ? 'SPOT_WELDER'
+              : pt === 'INSPECTION'
+                ? 'INSPECTION_BENCH'
+                : Number(machineObj.tonnage || 0) >= 200
+                  ? 'HYDRAULIC_PRESS'
+                  : 'MECHANICAL_PRESS';
+      const rawStatus = String(machineObj.status || 'ACTIVE').toUpperCase();
+      const mappedStatus =
+        rawStatus === 'MAINTENANCE'
+          ? 'MAINTENANCE'
+          : rawStatus === 'DOWN' || rawStatus === 'BREAKDOWN'
+            ? 'BREAKDOWN'
+            : rawStatus === 'INACTIVE' || rawStatus === 'IDLE'
+              ? 'INACTIVE'
+              : 'ACTIVE';
+      const dbMachine = existingDbMachine
+        ? await prisma.machine.update({
+            where: { id: existingDbMachine.id },
+            data: {
+              name: machineObj.name,
+              machineType: mappedMachineType as any,
+              tonnageCapacity: Number(machineObj.tonnage) || 0,
+              hallLocation: machineObj.location || existingDbMachine.hallLocation || 'سالن تولید',
+              status: mappedStatus as any,
+              active: rawStatus !== 'INACTIVE',
+            },
+          })
+        : await prisma.machine.create({
+            data: {
+              id: machineObj.id,
+              code,
+              name: machineObj.name,
+              machineType: mappedMachineType as any,
+              tonnageCapacity: Number(machineObj.tonnage) || 0,
+              hallLocation: machineObj.location || 'سالن تولید',
+              status: mappedStatus as any,
+              active: rawStatus !== 'INACTIVE',
+            },
+          });
+
+      const selectedCaps = new Set<string>(
+        ((machineObj.capabilities && machineObj.capabilities.length > 0)
+          ? machineObj.capabilities
+          : [machineObj.processType]
+        ).map(c => String(c || '').trim().toUpperCase()).filter(Boolean)
+      );
+      selectedCaps.add(pt);
+
+      const allOps = await prisma.operation.findMany();
+      const matchingOps = allOps.filter(op =>
+        selectedCaps.has(String(op.processType || '').trim().toUpperCase())
+      );
+      for (const op of matchingOps) {
+        await prisma.machineCapability.upsert({
+          where: {
+            machineId_operationId: {
+              machineId: dbMachine.id,
+              operationId: op.id,
+            },
+          },
+          update: {},
+          create: {
+            machineId: dbMachine.id,
+            operationId: op.id,
+            maxTonnage: dbMachine.tonnageCapacity,
+            efficiencyFactor: 1,
+            isPreferred: String(op.processType || '').trim().toUpperCase() === pt,
+          },
+        });
+      }
+    } catch (err) {
+      console.warn('[POST /api/machines] Warning syncing machine capabilities to PostgreSQL:', err);
+    }
+  };
+
   const existingIndex = machinesStore.findIndex(m => m.id === payload.id || m.code === payload.code);
   if (existingIndex >= 0) {
-    machinesStore[existingIndex] = { ...machinesStore[existingIndex], ...payload };
+    const merged: Machine = {
+      ...machinesStore[existingIndex],
+      ...payload,
+      capabilities:
+        payload.capabilities && payload.capabilities.length > 0
+          ? payload.capabilities
+          : machinesStore[existingIndex].capabilities?.length
+            ? machinesStore[existingIndex].capabilities
+            : [payload.processType],
+    };
+    machinesStore[existingIndex] = merged;
+    await syncMachineToPostgres(merged);
     await persistInventoryAppState();
-    return res.json({ success: true, message: 'مشخصات ماشین به‌روز شد.', data: machinesStore[existingIndex] });
+    return res.json({ success: true, message: 'مشخصات ماشین و قابلیت‌های فنی در پایگاه داده به‌روز شد.', data: merged });
   } else {
     const newMachine: Machine = {
       id: payload.id || `MCH-${Date.now()}`,
@@ -3320,8 +3427,79 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
       createdAt: new Date().toISOString(),
     };
     machinesStore.unshift(newMachine);
+    await syncMachineToPostgres(newMachine);
     await persistInventoryAppState();
     return res.status(201).json({ success: true, message: 'ماشین جدید ثبت گردید.', data: newMachine });
+  }
+});
+
+/**
+ * 6.1. Machine Capability Diagnostic Audit & Resolver (Assigned Operations vs. Technical Capabilities)
+ */
+apiRouter.get('/machines/capability-diagnostics', async (_req: Request, res: Response) => {
+  try {
+    const report = await getMachineCapabilityDiagnostics(machinesStore, routingsStore);
+    return res.json({ success: true, data: report });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در تحلیل قابلیت‌های ماشین‌آلات',
+    });
+  }
+});
+
+apiRouter.post('/machines/capability-diagnostics/resolve', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const result = await resolveMachineCapabilityDiscrepancy(
+      {
+        machineId: typeof body.machineId === 'string' ? body.machineId.trim() : undefined,
+        operationId: typeof body.operationId === 'string' ? body.operationId.trim() : undefined,
+        sourceType: body.sourceType === 'ROUTING' || body.sourceType === 'MANUFACTURING_ORDER' ? body.sourceType : undefined,
+        sourceId: typeof body.sourceId === 'string' ? body.sourceId.trim() : undefined,
+        syncAll: Boolean(body.syncAll),
+      },
+      machinesStore,
+    );
+    if (result.updatedUiMachines.length > 0) {
+      await persistInventoryAppState();
+    }
+    const updatedReport = await getMachineCapabilityDiagnostics(machinesStore, routingsStore);
+    return res.json({
+      success: true,
+      message: result.message,
+      resolution: result,
+      data: updatedReport,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در رفع مغایرت قابلیت ماشین',
+    });
+  }
+});
+
+/**
+ * 6.2. Production Planning -> Shop Floor Execution Validation Layer (MO Scheduling Compatibility Check)
+ */
+apiRouter.post('/planning/validate-mo-compatibility', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const report = await validateMoSchedulingCompatibility({
+      partId: typeof body.partId === 'string' ? body.partId.trim() : undefined,
+      partCode: typeof body.partCode === 'string' ? body.partCode.trim() : undefined,
+      routingId: typeof body.routingId === 'string' ? body.routingId.trim() : undefined,
+      moId: typeof body.moId === 'string' ? body.moId.trim() : undefined,
+      stepOverrides: Array.isArray(body.stepOverrides) ? body.stepOverrides : undefined,
+      memoryMachines: machinesStore,
+      memoryRoutings: routingsStore,
+    });
+    return res.json({ success: true, data: report });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اعتبارسنجی سازگاری ماشین و عملیات',
+    });
   }
 });
 
@@ -5553,6 +5731,41 @@ async function refreshInMemoryStoresFromActivePostgres(): Promise<void> {
     (async () => {
       try {
         await syncWipReadCacheFromPostgres();
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbMachines = await prisma.machine.findMany({
+          include: { capabilities: { include: { operation: true } } },
+        });
+        if (dbMachines.length > 0) {
+          for (const dbM of dbMachines) {
+            const dbCaps = Array.from(
+              new Set(
+                (dbM.capabilities || [])
+                  .map((c: any) => String(c.operation?.processType || '').trim())
+                  .filter(Boolean)
+              )
+            ) as any[];
+            const idx = machinesStore.findIndex(
+              m => m.id === dbM.id || String(m.code || '').toUpperCase() === String(dbM.code || '').toUpperCase()
+            );
+            if (idx >= 0) {
+              const mergedCaps = Array.from(
+                new Set([...(machinesStore[idx].capabilities || []), ...dbCaps])
+              ) as any[];
+              machinesStore[idx] = {
+                ...machinesStore[idx],
+                id: dbM.id,
+                code: dbM.code,
+                name: dbM.name || machinesStore[idx].name,
+                capabilities: mergedCaps.length > 0 ? mergedCaps : [machinesStore[idx].processType],
+              };
+            }
+          }
+        }
       } catch {
         // optional
       }
@@ -14441,6 +14654,8 @@ apiRouter.post('/wip/manufacturing-orders', async (req: Request, res: Response) 
         notes: req.body?.notes,
         createdBy: req.body?.createdBy,
         createdByUserId: req.body?.createdByUserId,
+        stepMachineOverrides: Array.isArray(req.body?.stepMachineOverrides) ? req.body.stepMachineOverrides : undefined,
+        allowCompatibilityWarnings: Boolean(req.body?.allowCompatibilityWarnings),
       });
       return res.status(201).json({
         success: true,

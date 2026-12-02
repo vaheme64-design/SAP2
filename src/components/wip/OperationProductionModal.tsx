@@ -88,11 +88,29 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
     () =>
       selectedRelationalOrder?.operations?.find(
         (row: any) =>
-          row.stepNumber === operation?.stepNumber &&
-          row.operation?.processType === operation?.processType
+          row.id === operation?.id ||
+          (row.stepNumber === operation?.stepNumber &&
+            row.operation?.processType === operation?.processType)
+      ) ||
+      selectedRelationalOrder?.operations?.find(
+        (row: any) => row.stepNumber === operation?.stepNumber
       ),
-    [selectedRelationalOrder, operation?.stepNumber, operation?.processType]
+    [selectedRelationalOrder, operation?.id, operation?.stepNumber, operation?.processType]
   );
+
+  useEffect(() => {
+    if (!isOpen || !operation) return;
+    const defaultMachineId =
+      selectedRelationalOperation?.plannedMachineId ||
+      operation.machineId ||
+      postingContext?.machines?.find(
+        (m: any) => m.id === operation.machineId || m.code === operation.machineId || m.name === operation.machineName
+      )?.id ||
+      '';
+    if (defaultMachineId) {
+      setRelationalMachineId(defaultMachineId);
+    }
+  }, [isOpen, operation, selectedRelationalOperation, postingContext]);
 
   if (!isOpen || !operation) return null;
 
@@ -342,26 +360,28 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
               ))}
             </select>
           </div>
-          {selectedRelationalOperation && !selectedRelationalOperation.plannedMachineId && (
-            <div className="space-y-1">
-              <label className="font-semibold text-[var(--fiori-text-primary)] block">
-                ماشین واقعی عملیات <span className="text-[var(--fiori-negative)]">*</span>
-              </label>
-              <select
-                value={relationalMachineId}
-                onChange={e => setRelationalMachineId(e.target.value)}
-                disabled={contextLoading || isSubmitting}
-                className="fiori-input w-full p-2"
-              >
-                <option value="">انتخاب ماشین...</option>
-                {(postingContext?.machines || []).map((row: any) => (
-                  <option key={row.id} value={row.id}>
-                    {row.code} — {row.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+          <div className="space-y-1 sm:col-span-2">
+            <label className="font-semibold text-[var(--fiori-text-primary)] block">
+              ماشین / پرس مجری عملیات <span className="text-[var(--fiori-negative)]">*</span>
+            </label>
+            <select
+              value={relationalMachineId}
+              onChange={e => setRelationalMachineId(e.target.value)}
+              disabled={contextLoading || isSubmitting}
+              className="fiori-input w-full p-2"
+            >
+              <option value="">
+                {operation.machineName
+                  ? `${operation.machineName} (${operation.machineId || 'ماشین برنامه‌ریزی‌شده'})`
+                  : 'انتخاب ماشین / پرس...'}
+              </option>
+              {(postingContext?.machines || []).map((row: any) => (
+                <option key={row.id} value={row.id}>
+                  {row.code} — {row.name}
+                </option>
+              ))}
+            </select>
+          </div>
           {contextLoading && (
             <p className="text-[11px] text-[var(--fiori-text-secondary)] sm:col-span-2">
               در حال دریافت شیفت‌ها، کاربران و دستورهای ساخت...

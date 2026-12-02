@@ -663,8 +663,28 @@ export async function getRelationalPlanningReadModel() {
 
       const eligibleMachines: RelationalMachineCandidate[] = machines
         .map((machine: any) => {
-          const capability = machine.capabilities.find((item: any) => item.operationId === step.operationId);
-          const hasDieCompatibility = !step.dieId || machine.dieCompatibilities.some((item: any) => item.dieId === step.dieId);
+          const stepProcessType = step.operation?.processType ? String(step.operation.processType).toUpperCase() : '';
+          const capability =
+            machine.capabilities.find((item: any) => item.operationId === step.operationId) ||
+            (stepProcessType
+              ? machine.capabilities.find(
+                  (item: any) => String(item.operation?.processType || '').toUpperCase() === stepProcessType
+                )
+              : undefined) ||
+            (step.machineId && machine.id === step.machineId
+              ? {
+                  operationId: step.operationId,
+                  maxTonnage: machine.tonnageCapacity,
+                  minThicknessMm: null,
+                  maxThicknessMm: null,
+                  efficiencyFactor: 1,
+                }
+              : undefined);
+          const hasDieCompatibility =
+            !step.dieId ||
+            (step.machineId && machine.id === step.machineId) ||
+            machine.dieCompatibilities.length === 0 ||
+            machine.dieCompatibilities.some((item: any) => item.dieId === step.dieId);
           const tonnageFits = requiredTonnage <= 0
             ? true
             : n(machine.tonnageCapacity) >= requiredTonnage &&

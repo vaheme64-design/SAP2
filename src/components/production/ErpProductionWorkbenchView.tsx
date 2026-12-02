@@ -784,6 +784,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [logShiftGoodInput, setLogShiftGoodInput] = useState<string>('0');
   const [logInputMode, setLogInputMode] = useState<'SHIFT_PRODUCTION' | 'CUMULATIVE_TOTAL'>('SHIFT_PRODUCTION');
   const [logScrapInput, setLogScrapInput] = useState<string>('0');
+  const [logMachineCode, setLogMachineCode] = useState<string>('');
+  const [logShiftName, setLogShiftName] = useState<string>('شیفت صبح');
+  const [logIdempotencyKey, setLogIdempotencyKey] = useState<string>('');
   const [rollForwardToDay, setRollForwardToDay] = useState<number>(2);
   const [isPostingReceipt, setIsPostingReceipt] = useState<boolean>(false);
 
@@ -1545,6 +1548,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     setLogShiftGoodInput(String(currentRem)); // Default shift production to complete remaining target
     setLogInputMode('SHIFT_PRODUCTION');
     setLogScrapInput(String(op.scrapQty || 0));
+    setLogMachineCode(op.machineCode && op.machineCode !== '—' ? op.machineCode : (machines[0]?.code || ''));
+    setLogShiftName(op.shiftName || 'شیفت صبح');
+    setLogIdempotencyKey('');
     setRollForwardToDay(Math.min(6, op.scheduledDayIndex + 1));
   };
 
@@ -1586,33 +1592,88 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
       if (deltaGoodQty > 0 || deltaScrapQty > 0) {
         try {
-          let resolvedMachineId = opStep.machineCode && opStep.machineCode !== '—' ? opStep.machineCode : '';
+          const selectedMachineCode =
+            (logMachineCode && logMachineCode !== '—' ? logMachineCode : '') ||
+            (opStep.machineCode && opStep.machineCode !== '—' ? opStep.machineCode : '');
+          const selectedShiftTitle = logShiftName || opStep.shiftName || 'شیفت صبح';
+          let resolvedMachineId = selectedMachineCode;
           let resolvedShiftId = '';
+          let resolvedCreatedByUserId = '';
+          let resolvedRelationalMoId = partItem.moId;
+          let resolvedOperatorName = 'اپراتور تولید (میز کار PP)';
           try {
             const ctxRes = await fetch(
-              `/api/wip/posting-context?moId=${encodeURIComponent(partItem.moId)}`
+              `/api/wip/production-posting-context?wipMoId=${encodeURIComponent(partItem.moId)}`
             );
             const ctxJson = await ctxRes.json();
             if (ctxRes.ok && ctxJson?.success && ctxJson.data) {
               const ctxMachines: any[] = Array.isArray(ctxJson.data.machines) ? ctxJson.data.machines : [];
               const ctxShifts: any[] = Array.isArray(ctxJson.data.shifts) ? ctxJson.data.shifts : [];
+              const ctxUsers: any[] = Array.isArray(ctxJson.data.users) ? ctxJson.data.users : [];
+              const ctxOrders: any[] = Array.isArray(ctxJson.data.manufacturingOrders)
+                ? ctxJson.data.manufacturingOrders
+                : [];
+
+              const matchedOrder =
+                ctxOrders.find(m => m.id === partItem.moId || m.moNumber === partItem.orderCode) ||
+                ctxOrders[0];
+              if (matchedOrder?.id) {
+                resolvedRelationalMoId = matchedOrder.id;
+              } else if (ctxJson.data.identityLink?.manufacturingOrderId) {
+                resolvedRelationalMoId = ctxJson.data.identityLink.manufacturingOrderId;
+              }
+
+              const matchedOpInOrder = matchedOrder?.operations?.find(
+                (row: any) => row.id === opStep.opId || row.stepNumber === opStep.opNo
+              );
+
               const matchedMachine =
                 ctxMachines.find(
                   m =>
-                    m.id === opStep.machineCode ||
-                    m.code === opStep.machineCode ||
+                    m.id === selectedMachineCode ||
+                    m.code === selectedMachineCode ||
                     m.name === opStep.machineName
-                ) || ctxMachines[0];
+                ) ||
+                ctxMachines.find(m => m.id === matchedOpInOrder?.plannedMachineId) ||
+                ctxMachines[0];
               if (matchedMachine?.id) resolvedMachineId = matchedMachine.id;
 
+              const normalizedShiftKey = selectedShiftTitle.replace('شیفت', '').trim();
               const matchedShift =
-                ctxShifts.find(s => String(s.name || '').includes(opStep.shiftName)) ||
-                ctxShifts[0];
+                ctxShifts.find(
+                  s =>
+                    String(s.name || '').includes(selectedShiftTitle) ||
+                    (normalizedShiftKey && String(s.name || '').includes(normalizedShiftKey))
+                ) || ctxShifts[0];
               if (matchedShift?.id) resolvedShiftId = matchedShift.id;
+
+              const matchedUser = ctxUsers[0];
+              if (matchedUser?.id) {
+                resolvedCreatedByUserId = matchedUser.id;
+                if (matchedUser.fullName) resolvedOperatorName = matchedUser.fullName;
+              }
             }
           } catch {
-            // fallback handled by server if context lookup fails
+            // fallback handled below
           }
+
+          if (!resolvedShiftId) {
+            setToastNotice({
+              type: 'warning',
+              title: `خطا در دریافت اطلاعات شیفت برای مرحله ${opStep.opCode}`,
+              detail: 'شیفت فعالی در پایگاه داده برای ثبت تولید یافت نشد. لطفاً اتصال پایگاه داده یا تعریف شیفت‌ها را بررسی کنید.',
+            });
+            setIsPostingReceipt(false);
+            return;
+          }
+
+          const submissionIdempotencyKey =
+            logIdempotencyKey && logIdempotencyKey.length >= 8
+              ? logIdempotencyKey
+              : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                ? `PP-OP-${crypto.randomUUID()}`
+                : `PP-OP-${partItem.moId.slice(0, 8)}-${opStep.opNo}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          setLogIdempotencyKey(submissionIdempotencyKey);
 
           const prodRes = await fetch('/api/wip/operations/production', {
             method: 'POST',
@@ -1620,13 +1681,17 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             body: JSON.stringify({
               moId: partItem.moId,
               operationId: opStep.opId,
+              relationalManufacturingOrderId: resolvedRelationalMoId,
+              relationalMachineId: resolvedMachineId || undefined,
+              machineId: resolvedMachineId || undefined,
+              shiftId: resolvedShiftId,
+              createdByUserId: resolvedCreatedByUserId || undefined,
+              idempotencyKey: submissionIdempotencyKey,
               goodQty: deltaGoodQty,
               scrapQty: deltaScrapQty,
               reworkQty: 0,
               rejectedQty: 0,
-              operatorName: 'اپراتور تولید (میز کار PP)',
-              machineId: resolvedMachineId || undefined,
-              shiftId: resolvedShiftId || undefined,
+              operatorName: resolvedOperatorName,
               scrapReason: deltaScrapQty > 0 ? 'ضایعات ثبت‌شده در برنامه مراحل تولید / برگه کار روزانه' : undefined,
               notes: `ثبت عملکرد مرحله ${opStep.opCode} از میز کار برنامه‌ریزی و کنترل تولید`,
             }),
@@ -1643,6 +1708,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             setIsPostingReceipt(false);
             return;
           }
+          setLogIdempotencyKey('');
         } catch (err: any) {
           setToastNotice({
             type: 'warning',
@@ -4805,18 +4871,43 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                     </strong>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3 bg-[#f7f7f7] p-2.5 rounded-sm border border-[#d9d9d9]">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-[#f7f7f7] p-2.5 rounded-sm border border-[#d9d9d9]">
                     <div>
-                      <span className="text-[#666666] block text-[10px]">دستگاه و قالب:</span>
-                      <strong className="text-[#333333] text-xs">
-                        {opStep.machineName} ({opStep.dieCode})
-                      </strong>
+                      <label className="text-[#333333] font-bold block text-[11px] mb-1">
+                        ماشین / پرس مجری عملیات ({opStep.dieCode}):
+                      </label>
+                      <select
+                        value={logMachineCode}
+                        onChange={e => setLogMachineCode(e.target.value)}
+                        className="w-full px-2 py-1.5 bg-white border border-[#bfbfbf] rounded-sm text-xs font-bold text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                      >
+                        {opStep.machineCode &&
+                          opStep.machineCode !== '—' &&
+                          !machines.some(m => m.code === opStep.machineCode || m.id === opStep.machineCode) && (
+                            <option value={opStep.machineCode}>
+                              {opStep.machineCode} — {opStep.machineName}
+                            </option>
+                          )}
+                        {machines.map(m => (
+                          <option key={m.id} value={m.code}>
+                            {m.code} — {m.name}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                     <div>
-                      <span className="text-[#666666] block text-[10px]">سالن و شیفت:</span>
-                      <strong className="text-[#333333] text-xs">
-                        {opStep.stationHall} • {opStep.shiftName}
-                      </strong>
+                      <label className="text-[#333333] font-bold block text-[11px] mb-1">
+                        شیفت کاری ({opStep.stationHall}):
+                      </label>
+                      <select
+                        value={logShiftName}
+                        onChange={e => setLogShiftName(e.target.value)}
+                        className="w-full px-2 py-1.5 bg-white border border-[#bfbfbf] rounded-sm text-xs font-bold text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                      >
+                        <option value="شیفت صبح">شیفت صبح</option>
+                        <option value="شیفت عصر">شیفت عصر</option>
+                        <option value="شیفت شب">شیفت شب</option>
+                      </select>
                     </div>
                   </div>
 

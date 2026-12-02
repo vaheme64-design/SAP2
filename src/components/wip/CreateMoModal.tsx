@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
-import { FilePlus, Plus } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { AlertTriangle, CheckCircle2, FilePlus, Plus, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
 import { Part, Routing } from '../../types/inventory';
-import { formatNumber } from '../../utils/formatters';
+import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { QuickEntryModals, QuickCreateEntityType } from '../common/QuickEntryModals';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
@@ -60,6 +60,30 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [stepMachineOverrides, setStepMachineOverrides] = useState<Record<number, string>>({});
+  const [compatLoading, setCompatLoading] = useState(false);
+  const [compatSyncing, setCompatSyncing] = useState(false);
+  const [compatReport, setCompatReport] = useState<{
+    valid: boolean;
+    hasBlockingErrors: boolean;
+    hasWarnings: boolean;
+    summary: { totalSteps: number; okSteps: number; warningSteps: number; errorSteps: number; autoFixableSteps: number };
+    steps: Array<{
+      stepNumber: number;
+      stepCode: string;
+      stepName: string;
+      inferredProcessType: string;
+      plannedMachineId: string | null;
+      plannedMachineCode: string | null;
+      plannedMachineName: string | null;
+      machineStatus: string | null;
+      requiredTonnage: number;
+      severity: 'OK' | 'WARNING' | 'ERROR';
+      autoFixable: boolean;
+      reasons: string[];
+      suggestedMachines: Array<{ id: string; code: string; name: string; tonnageCapacity: number }>;
+    }>;
+  } | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -68,6 +92,8 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
     setSourceStockBalanceId('');
     setSourceWeightKg('');
     setInitialInputQuantity('0');
+    setStepMachineOverrides({});
+    setCompatReport(null);
     setErrorMsg(null);
     fetch('/api/wip/material-sources')
       .then(r => r.json())
@@ -87,13 +113,77 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
     };
   }, [isOpen]);
 
-  if (!isOpen) return null;
-
   const selectedPart = localParts.find(p => p.id === selectedPartId);
   const selectedSource = materialSources.find(s => s.id === sourceStockBalanceId);
   const matchingRouting = selectedPart
     ? routings.find(r => r.partId === selectedPart.id || r.partCode === selectedPart.code)
     : undefined;
+
+  const runCompatibilityCheck = useCallback(
+    async (partObj: Part | undefined, routingId: string | undefined, overrides: Record<number, string>) => {
+      if (!partObj) {
+        setCompatReport(null);
+        return;
+      }
+      setCompatLoading(true);
+      try {
+        const res = await fetch('/api/planning/validate-mo-compatibility', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            partId: partObj.id,
+            partCode: partObj.code,
+            routingId,
+            stepOverrides: Object.entries(overrides).map(([stepNum, machineId]) => ({
+              stepNumber: Number(stepNum),
+              machineId: machineId || null,
+            })),
+          }),
+        });
+        const json = await res.json();
+        if (res.ok && json?.success && json.data) {
+          setCompatReport(json.data);
+        }
+      } catch {
+        // non-fatal network failure
+      } finally {
+        setCompatLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (!selectedPart) {
+      setCompatReport(null);
+      return;
+    }
+    void runCompatibilityCheck(selectedPart, matchingRouting?.id, stepMachineOverrides);
+  }, [isOpen, selectedPart, matchingRouting?.id, stepMachineOverrides, runCompatibilityCheck]);
+
+  const handleSyncCapabilitiesForPart = async () => {
+    setCompatSyncing(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/machines/capability-diagnostics/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ syncAll: true }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'خطا در همگام‌سازی قابلیت ماشین‌آلات');
+      }
+      await runCompatibilityCheck(selectedPart, matchingRouting?.id, stepMachineOverrides);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'خطا در همگام‌سازی قابلیت‌ها');
+    } finally {
+      setCompatSyncing(false);
+    }
+  };
+
+  if (!isOpen) return null;
 
   const handleSourceChange = (nextId: string) => {
     setSourceStockBalanceId(nextId);
@@ -155,6 +245,10 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
     setErrorMsg(null);
 
     try {
+      const overrideEntries = Object.entries(stepMachineOverrides)
+        .filter(([, mId]) => Boolean(mId))
+        .map(([stepNumber, machineId]) => ({ stepNumber: Number(stepNumber), machineId }));
+
       const res = await onSubmit({
         partId: selectedPartId,
         targetQuantity: targetQty,
@@ -165,6 +259,7 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
             ? Number(sourceWeightKg)
             : undefined,
         routingId: matchingRouting?.id,
+        stepMachineOverrides: overrideEntries.length > 0 ? overrideEntries : undefined,
         startDate,
         dueDate,
         notes: notes.trim(),
@@ -206,11 +301,17 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
             <button
               type="submit"
               form="create-mo-form"
-              disabled={isSubmitting}
+              disabled={isSubmitting || compatLoading || Boolean(compatReport?.hasBlockingErrors)}
               className="sap-btn-emphasized inline-flex items-center gap-1.5 px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
             >
               <FilePlus className={`w-3.5 h-3.5 ${isSubmitting ? 'animate-spin' : ''}`} />
-              <span>{isSubmitting ? 'در حال ثبت...' : 'ایجاد دستور ساخت و تولید عملیات'}</span>
+              <span>
+                {isSubmitting
+                  ? 'در حال ثبت...'
+                  : compatReport?.hasBlockingErrors
+                    ? 'ابتدا مغایرت ماشین را رفع کنید'
+                    : 'ایجاد دستور ساخت و تولید عملیات'}
+              </span>
             </button>
           </>
         }
@@ -253,20 +354,145 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
             </div>
 
             {selectedPart && (
-              <div className="p-3 bg-[var(--fiori-bg-subtle)] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] space-y-1.5">
-                <div className="flex items-center justify-between text-[var(--fiori-text-primary)]">
-                  <span className="text-[var(--fiori-text-secondary)]">مسیر فرآیند مصوب:</span>
-                  <span className="font-semibold text-[var(--fiori-brand)] font-mono">
-                    {matchingRouting
-                      ? `نسخه ${matchingRouting.version} (${matchingRouting.operations.length} مرحله عملیاتی)`
-                      : 'مسیر استاندارد پیش‌فرض'}
-                  </span>
+              <div className="space-y-2.5">
+                <div className="p-3 bg-[var(--fiori-bg-subtle)] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] space-y-1.5">
+                  <div className="flex items-center justify-between text-[var(--fiori-text-primary)]">
+                    <span className="text-[var(--fiori-text-secondary)]">مسیر فرآیند مصوب:</span>
+                    <span className="font-semibold text-[var(--fiori-brand)] font-mono">
+                      {matchingRouting
+                        ? `نسخه ${matchingRouting.version} (${matchingRouting.operations.length} مرحله عملیاتی)`
+                        : 'مسیر استاندارد پیش‌فرض'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--fiori-text-secondary)]">
+                    <span>گرید فولاد / ضخامت:</span>
+                    <span className="font-mono fiori-ltr-code text-[var(--fiori-text-primary)]">
+                      {selectedPart.materialGrade || 'ST14'} / {selectedPart.thicknessMm || 1.2}mm
+                    </span>
+                  </div>
                 </div>
-                <div className="flex items-center justify-between text-[11px] text-[var(--fiori-text-secondary)]">
-                  <span>گرید فولاد / ضخامت:</span>
-                  <span className="font-mono fiori-ltr-code text-[var(--fiori-text-primary)]">
-                    {selectedPart.materialGrade || 'ST14'} / {selectedPart.thicknessMm || 1.2}mm
-                  </span>
+
+                {/* Planning -> Shop Floor Execution Machine-Operation Compatibility Validation Layer */}
+                <div className="border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-hidden bg-[var(--fiori-bg-surface)]">
+                  <div className="px-3 py-2 bg-[var(--fiori-bg-subtle)] border-b border-[var(--fiori-border-default)] flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 font-semibold text-[11px]">
+                      {compatLoading ? (
+                        <span className="text-[var(--fiori-text-secondary)]">
+                          در حال کنترل سازگاری ماشین‌آلات با عملیات‌های مسیر...
+                        </span>
+                      ) : compatReport?.hasBlockingErrors ? (
+                        <>
+                          <ShieldAlert className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
+                          <span className="text-[#DC2626]">
+                            کنترل سازگاری برنامه‌ریزی ← اجرا: {toPersianDigits(compatReport.summary.errorSteps)} مغایرت مسدودکننده
+                          </span>
+                        </>
+                      ) : compatReport?.hasWarnings ? (
+                        <>
+                          <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                          <span className="text-[#D97706]">
+                            کنترل سازگاری برنامه‌ریزی ← اجرا: {toPersianDigits(compatReport.summary.warningSteps)} هشدار همگام‌سازی
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck className="w-3.5 h-3.5 text-[#16A34A] shrink-0" />
+                          <span className="text-[#16A34A]">
+                            تمام مراحل مسیر ({toPersianDigits(compatReport?.summary.totalSteps ?? 0)} عملیات) با قابلیت ماشین‌آلات سازگار است
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {compatReport && compatReport.summary.autoFixableSteps > 0 && (
+                      <button
+                        type="button"
+                        disabled={compatSyncing}
+                        onClick={handleSyncCapabilitiesForPart}
+                        className="sap-btn-standard inline-flex items-center gap-1 px-2 py-0.5 text-[11px] cursor-pointer"
+                      >
+                        <Wrench className={`w-3 h-3 ${compatSyncing ? 'animate-spin' : ''}`} />
+                        <span>{compatSyncing ? 'در حال همگام‌سازی...' : 'همگام‌سازی خودکار قابلیت‌ها'}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {compatReport && compatReport.steps.length > 0 && (
+                    <div className="max-h-48 overflow-y-auto divide-y divide-[var(--fiori-border-subtle)]">
+                      {compatReport.steps.map(step => (
+                        <div
+                          key={step.stepNumber}
+                          className={`px-3 py-2 text-[11px] flex flex-col gap-1 ${
+                            step.severity === 'ERROR'
+                              ? 'bg-[#fef2f2]/70'
+                              : step.severity === 'WARNING'
+                                ? 'bg-[#fffbeb]/60'
+                                : ''
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5">
+                              {step.severity === 'OK' ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A] shrink-0" />
+                              ) : (
+                                <AlertTriangle
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    step.severity === 'ERROR' ? 'text-[#DC2626]' : 'text-[#D97706]'
+                                  }`}
+                                />
+                              )}
+                              <span className="font-mono font-bold text-[var(--fiori-text-primary)]">
+                                {step.stepCode}
+                              </span>
+                              <span className="text-[var(--fiori-text-secondary)]">{step.stepName}</span>
+                              <span className="text-[var(--fiori-text-muted)] font-mono">
+                                ({step.inferredProcessType})
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              {step.severity !== 'OK' && step.suggestedMachines.length > 0 ? (
+                                <select
+                                  value={stepMachineOverrides[step.stepNumber] ?? step.plannedMachineId ?? ''}
+                                  onChange={e =>
+                                    setStepMachineOverrides(prev => ({
+                                      ...prev,
+                                      [step.stepNumber]: e.target.value,
+                                    }))
+                                  }
+                                  className="fiori-input px-2 py-0.5 text-[11px]"
+                                >
+                                  {step.plannedMachineId && (
+                                    <option value={step.plannedMachineId}>
+                                      فعلی: {step.plannedMachineCode} — {step.plannedMachineName}
+                                    </option>
+                                  )}
+                                  {step.suggestedMachines.map(sm => (
+                                    <option key={sm.id} value={sm.id}>
+                                      جایگزین سازگار: {sm.code} — {sm.name} ({sm.tonnageCapacity}t)
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <span className="font-mono text-[var(--fiori-text-primary)]">
+                                  {step.plannedMachineCode || 'تعیین در اجرا'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {step.reasons.length > 0 && (
+                            <div
+                              className={`text-[10px] leading-relaxed ${
+                                step.severity === 'ERROR' ? 'text-[#DC2626]' : 'text-[#B45309]'
+                              }`}
+                            >
+                              {step.reasons.join(' — ')}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

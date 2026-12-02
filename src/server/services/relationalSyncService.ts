@@ -571,11 +571,12 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
-  // 7. Machines
+  // 7. Machines & Machine Capabilities
   const machines: any[] = Array.isArray(inventoryPayload.machines) ? inventoryPayload.machines : [];
   const existingMachines = await prisma.machine.findMany();
   const machineByCodeUpper = new Map(existingMachines.map(m => [m.code.trim().toUpperCase(), m]));
   const machineById = new Map(existingMachines.map(m => [m.id, m]));
+  const allDbOperationsForCapabilities = await prisma.operation.findMany();
 
   for (const m of machines) {
     const code = String(m.code || m.id || '').trim().toUpperCase();
@@ -596,6 +597,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
         status: mapMachineStatus(m.status ?? existingMachine?.status),
         active: m.active !== undefined ? Boolean(m.active) : true,
       };
+      let savedDbMachine = existingMachine;
       if (!existingMachine) {
         const created = await prisma.machine.create({
           data: {
@@ -606,6 +608,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
         });
         machineByCodeUpper.set(code, created);
         machineById.set(created.id, created);
+        savedDbMachine = created;
       } else {
         const updated = await prisma.machine.update({
           where: { id: existingMachine.id },
@@ -613,6 +616,43 @@ export async function syncSnapshotBundleToRelationalPostgres(
         });
         machineByCodeUpper.set(code, updated);
         machineById.set(updated.id, updated);
+        savedDbMachine = updated;
+      }
+
+      if (savedDbMachine) {
+        const rawCapProcessTypes = new Set<string>();
+        if (Array.isArray(m.capabilities)) {
+          for (const cap of m.capabilities) {
+            const pt = String(cap || '').trim().toUpperCase();
+            if (pt) rawCapProcessTypes.add(pt);
+          }
+        }
+        if (m.processType) {
+          rawCapProcessTypes.add(String(m.processType).trim().toUpperCase());
+        }
+        if (rawCapProcessTypes.size > 0) {
+          const matchingOps = allDbOperationsForCapabilities.filter(op =>
+            rawCapProcessTypes.has(String(op.processType || '').trim().toUpperCase())
+          );
+          for (const op of matchingOps) {
+            await prisma.machineCapability.upsert({
+              where: {
+                machineId_operationId: {
+                  machineId: savedDbMachine.id,
+                  operationId: op.id,
+                },
+              },
+              update: {},
+              create: {
+                machineId: savedDbMachine.id,
+                operationId: op.id,
+                maxTonnage: savedDbMachine.tonnageCapacity,
+                efficiencyFactor: toDec(1),
+                isPreferred: String(m.processType || '').trim().toUpperCase() === String(op.processType || '').trim().toUpperCase(),
+              },
+            });
+          }
+        }
       }
       summary.machinesSynced += 1;
     } catch (err) {

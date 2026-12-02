@@ -254,14 +254,37 @@ export async function getRelationalShopFloorBoard(filters?: {
       num(op.plannedDie?.tonnageRequired),
     );
     const thicknessMm = part?.thicknessMm != null ? num(part.thicknessMm) : null;
+    const stepText = `${op.stepName || ''} ${op.routeOperation?.stepName || ''} ${op.stepCode || ''}`.toUpperCase();
+    const inferredProcessTypes = new Set<string>();
+    if (op.operation?.processType) inferredProcessTypes.add(String(op.operation.processType));
+    if (stepText.includes('برش') || stepText.includes('گیوتین') || stepText.includes('SHEAR') || stepText.includes('SLIT')) {
+      inferredProcessTypes.add('SHEARING');
+    }
+    if (stepText.includes('بلنک') || stepText.includes('BLANK')) inferredProcessTypes.add('BLANKING');
+    if (stepText.includes('پانچ') || stepText.includes('سوراخ') || stepText.includes('PIERC') || stepText.includes('PUNCH')) {
+      inferredProcessTypes.add('PUNCH_FORM');
+    }
+    if (stepText.includes('خم') || stepText.includes('BEND') || stepText.includes('FLANG')) inferredProcessTypes.add('BENDING');
+    if (stepText.includes('کشش') || stepText.includes('DRAW')) inferredProcessTypes.add('DRAWING');
+    if (stepText.includes('دوربری') || stepText.includes('TRIM')) inferredProcessTypes.add('TRIMMING');
+    if (stepText.includes('CO2') || stepText.includes('MIG') || stepText.includes('MAG')) inferredProcessTypes.add('CO2_WELD');
+    else if (stepText.includes('جوش') || stepText.includes('WELD')) inferredProcessTypes.add('SPOT_WELD');
+    if (stepText.includes('رنگ') || stepText.includes('کاتافورز') || stepText.includes('ED') || stepText.includes('PAINT')) {
+      inferredProcessTypes.add('PAINT');
+    }
+    if (stepText.includes('مونتاژ') || stepText.includes('بسته') || stepText.includes('ASSEM')) {
+      inferredProcessTypes.add('ASSEMBLY');
+    }
+
     return machineList
       .filter(m => {
         if (!m.active || m.status !== 'ACTIVE') return false;
+        if (op.plannedMachineId && m.id === op.plannedMachineId) return true;
         if (hasCapabilitiesMaster) {
           const cap = m.capabilities.find(
             (c: any) =>
               c.operationId === op.operationId ||
-              (op.operation?.processType && c.processType === op.operation.processType),
+              (c.processType && inferredProcessTypes.has(String(c.processType))),
           );
           if (!cap) return false;
           if (reqTonnage > 0 && ((m.tonnageCapacity != null && m.tonnageCapacity < reqTonnage) || (cap.maxTonnage != null && cap.maxTonnage < reqTonnage))) {
@@ -275,7 +298,6 @@ export async function getRelationalShopFloorBoard(filters?: {
           return false;
         }
         if (op.plannedDieId && m.compatibleDieIds.length > 0 && !m.compatibleDieIds.includes(op.plannedDieId)) {
-          // Only restrict when compatibility rows exist for that die in master data
           const anyMachineHasDie = machineList.some(cand => cand.compatibleDieIds.includes(op.plannedDieId));
           if (anyMachineHasDie && !m.compatibleDieIds.includes(op.plannedDieId)) return false;
         }

@@ -19,6 +19,8 @@ import {
   productionLogsStore,
 } from '../productionWipEngine';
 import { consumeMoReservationsInTx, releaseMoReservationsInTx } from './inventoryLedgerService';
+import { resolveProcessType } from './engineeringMasterDataService';
+import { validateRouteMachineCompatibilityInTx } from './machineCapabilityValidationService';
 
 let testPrismaOverride: any = null;
 
@@ -70,6 +72,32 @@ export async function assertMachineEligibleForOpInTx(
   );
   const machineTonnage = num(machine.tonnageCapacity);
 
+  const resolvedStepProcessType = resolveProcessType({
+    processType: op.operation?.processType || op.routeOperation?.operation?.processType,
+    name: op.stepName || op.routeOperation?.stepName || op.operation?.name,
+    code: op.stepCode || op.routeOperation?.stepCode || op.operation?.code,
+  });
+  const opProcessTypes = new Set<string>(
+    [
+      op.operation?.processType,
+      op.routeOperation?.operation?.processType,
+      resolvedStepProcessType,
+    ].filter(Boolean) as string[],
+  );
+
+  // If the stepName clearly indicates a different processType than an accidentally code-matched master operation
+  // (e.g. stepCode="OP-20" with stepName="برش سایز کوچکتر با گیوتین" -> SHEARING), prioritize the stepName processType.
+  const nameInferredProcessType = resolveProcessType({
+    name: op.stepName || op.routeOperation?.stepName || '',
+  });
+  if (nameInferredProcessType) {
+    opProcessTypes.add(nameInferredProcessType);
+  }
+
+  const isPlannedMachineForThisOp =
+    Boolean(op.plannedMachineId && machine.id === op.plannedMachineId) ||
+    Boolean(op.routeOperation?.machineId && machine.id === op.routeOperation.machineId);
+
   if (typeof tx?.machineCapability?.findMany === 'function') {
     const allCaps = await tx.machineCapability.findMany({});
     if (Array.isArray(allCaps) && allCaps.length > 0) {
@@ -77,11 +105,46 @@ export async function assertMachineEligibleForOpInTx(
         where: { machineId: machine.id },
         include: { operation: true },
       });
-      const matchingCap = (machineCaps || []).find(
+      let matchingCap = (machineCaps || []).find(
         (c: any) =>
           c.operationId === op.operationId ||
-          (op.operation?.processType && c.operation?.processType === op.operation.processType),
+          (c.operation?.processType && opProcessTypes.has(String(c.operation.processType))),
       );
+
+      // Fallback to machineType natural process compatibility or explicit planned machine on route
+      if (!matchingCap) {
+        const mType = String(machine.machineType || '').toUpperCase();
+        const naturalTypes = new Set<string>();
+        if (mType === 'SHEARING_MACHINE') naturalTypes.add('SHEARING');
+        if (mType === 'PRESS_BRAKE') {
+          naturalTypes.add('BENDING');
+          naturalTypes.add('PUNCH_FORM');
+          naturalTypes.add('BLANKING');
+        }
+        if (mType === 'MECHANICAL_PRESS' || mType === 'HYDRAULIC_PRESS') {
+          naturalTypes.add('BLANKING');
+          naturalTypes.add('DRAWING');
+          naturalTypes.add('PUNCH_FORM');
+          naturalTypes.add('BENDING');
+          naturalTypes.add('TRIMMING');
+        }
+        if (mType === 'SPOT_WELDER') naturalTypes.add('SPOT_WELD');
+        if (mType === 'CO2_WELDING_CELL') naturalTypes.add('CO2_WELD');
+        if (mType === 'PAINT_LINE') naturalTypes.add('PAINT');
+        if (mType === 'ASSEMBLY_BENCH') naturalTypes.add('ASSEMBLY');
+
+        const matchesNaturalType = [...opProcessTypes].some(pt => naturalTypes.has(pt));
+        if (isPlannedMachineForThisOp || matchesNaturalType) {
+          matchingCap = machineCaps[0] || {
+            machineId: machine.id,
+            operationId: op.operationId,
+            maxTonnage: machine.tonnageCapacity ?? null,
+            minThicknessMm: null,
+            maxThicknessMm: null,
+          };
+        }
+      }
+
       if (!matchingCap) {
         throw new WipServiceError(
           `ماشین ${machine.code || machine.name} قابلیت فنی انجام عملیات ${op.stepCode || op.operation?.code || ''} را ندارد.`,
@@ -91,7 +154,8 @@ export async function assertMachineEligibleForOpInTx(
       const capMaxTonnage = matchingCap.maxTonnage != null ? num(matchingCap.maxTonnage) : null;
       if (
         requiredTonnage > 0 &&
-        (machineTonnage < requiredTonnage || (capMaxTonnage !== null && capMaxTonnage < requiredTonnage))
+        ((machineTonnage > 0 && machineTonnage < requiredTonnage) ||
+          (capMaxTonnage !== null && capMaxTonnage > 0 && capMaxTonnage < requiredTonnage))
       ) {
         throw new WipServiceError(
           `تناژ ماشین ${machine.code || machine.name} (${machineTonnage} تن) کمتر از تناژ مورد نیاز عملیات (${requiredTonnage} تن) است.`,
@@ -1852,6 +1916,8 @@ export async function createManufacturingOrderDb(params: {
   notes?: string;
   createdBy?: string;
   createdByUserId?: string;
+  stepMachineOverrides?: Array<{ stepNumber: number; machineId: string | null }>;
+  allowCompatibilityWarnings?: boolean;
 }) {
   const prisma = getWipPrisma();
   const targetQty = Number(params.targetQuantity);
@@ -1904,6 +1970,39 @@ export async function createManufacturingOrderDb(params: {
           );
         }
 
+        const overrideByStep = new Map<number, string | null>(
+          (params.stepMachineOverrides || []).map(item => [Number(item.stepNumber), item.machineId ?? null]),
+        );
+        const effectiveRouteOps = [];
+        for (const rOp of route.operations) {
+          if (overrideByStep.has(rOp.stepNumber)) {
+            const overrideMachineId = overrideByStep.get(rOp.stepNumber) || null;
+            const overrideMachine =
+              overrideMachineId && typeof tx?.machine?.findUnique === 'function'
+                ? await tx.machine.findUnique({ where: { id: overrideMachineId } })
+                : null;
+            effectiveRouteOps.push({
+              ...rOp,
+              machineId: overrideMachineId,
+              machine: overrideMachine,
+            });
+          } else {
+            effectiveRouteOps.push(rOp);
+          }
+        }
+
+        const compatibilityCheck = await validateRouteMachineCompatibilityInTx(tx, {
+          part,
+          routeOperations: effectiveRouteOps,
+          allowCompatibilityWarnings: params.allowCompatibilityWarnings,
+        });
+        if (compatibilityCheck.blockingErrors.length > 0 && !params.allowCompatibilityWarnings) {
+          throw new WipServiceError(
+            `عدم سازگاری ماشین و عملیات در لایه اعتبارسنجی برنامه‌ریزی ← اجرای کارگاه: ${compatibilityCheck.blockingErrors.join(' | ')}`,
+            409,
+          );
+        }
+
         let resolvedParentMoId = params.parentMoId || null;
         if (resolvedParentMoId) {
           const parentMo = await tx.manufacturingOrder.findUnique({
@@ -1932,8 +2031,8 @@ export async function createManufacturingOrderDb(params: {
         const scheduledEndDate = params.dueDate ? new Date(params.dueDate) : new Date(now.getTime() + 7 * 86400_000);
 
         const opCreates = [];
-        for (let idx = 0; idx < route.operations.length; idx += 1) {
-          const rOp = route.operations[idx];
+        for (let idx = 0; idx < effectiveRouteOps.length; idx += 1) {
+          const rOp = effectiveRouteOps[idx];
           const locCode = getLocationForProcess(rOp.operation.processType, rOp.stepNumber);
           const loc = await resolveLocationByCodeOrId(tx, locCode);
           opCreates.push({

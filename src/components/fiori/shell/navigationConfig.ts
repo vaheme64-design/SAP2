@@ -778,6 +778,14 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
             isActive: route => route.tab === 'machines' && route.machineSubTab === 'machines',
           },
           {
+            id: 'mch-diagnostics',
+            label: 'عیب‌یابی قابلیت و تخصیص',
+            keywords: 'عیب یابی قابلیت فنی ماشین عملیات مغایرت capability error',
+            icon: Activity,
+            routeParams: { tab: 'machines', machineSubTab: 'diagnostics' },
+            isActive: route => route.tab === 'machines' && route.machineSubTab === 'diagnostics',
+          },
+          {
             id: 'mch-maintenance',
             label: 'نگهداری و تعمیرات (PM)',
             keywords: 'تعمیرات نگهداری نت tpm pm خرابی پیشگیرانه',

@@ -282,6 +282,7 @@ function parseUrlToRoute(): RouteState {
   const rawMachineSubTab = searchParams.get('mchTab') || searchParams.get('subTab');
   const validMachineSubTabs: MachineSubTabKey[] = [
     'machines',
+    'diagnostics',
     'maintenance',
     'oee',
     'utilization',
@@ -503,6 +504,7 @@ const PLAN_SUB_LABELS: Record<string, string> = {
 
 const MACHINE_SUB_LABELS: Record<string, string> = {
   machines: 'فهرست ماشین‌آلات و پرس‌ها',
+  diagnostics: 'عیب‌یابی قابلیت و تخصیص عملیات',
   maintenance: 'نگهداری و تعمیرات (PM/CM)',
   oee: 'بهره‌وری تجهیزات (OEE)',
   utilization: 'تحلیل بار و ظرفیت ماشین‌ها',

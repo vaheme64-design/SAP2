@@ -405,13 +405,29 @@ export async function reviseRelationalPlanProposal(id: string, changes: any[], n
             const machine = await tx.machine.findUnique({
               where: { id: nextMachineId },
               include: {
-                capabilities: { where: { operationId: original.operationId } },
+                capabilities: { include: { operation: true } },
                 dieCompatibilities: original.dieId ? { where: { dieId: original.dieId } } : true,
               },
             });
             if (machine) {
-              const cap = machine.capabilities?.[0];
               const routeOp = line.route?.operations?.find((o: any) => o.id === original.routeOperationId);
+              const targetProcessType = String(routeOp?.operation?.processType || '').toUpperCase();
+              const cap =
+                machine.capabilities?.find((c: any) => c.operationId === original.operationId) ||
+                (targetProcessType
+                  ? machine.capabilities?.find(
+                      (c: any) => String(c.operation?.processType || '').toUpperCase() === targetProcessType
+                    )
+                  : undefined) ||
+                (routeOp?.machineId === machine.id || original.machineId === machine.id
+                  ? {
+                      operationId: original.operationId,
+                      maxTonnage: machine.tonnageCapacity,
+                      minThicknessMm: null,
+                      maxThicknessMm: null,
+                      efficiencyFactor: 1,
+                    }
+                  : undefined);
               const reqTonnage = numeric(routeOp?.die?.tonnageRequired ?? original.requiredTonnage ?? 0);
               const thickness = line.part?.thicknessMm == null ? null : numeric(line.part.thicknessMm);
               if (!machine.active || machine.status !== 'ACTIVE' || !cap) {
@@ -424,7 +440,13 @@ export async function reviseRelationalPlanProposal(id: string, changes: any[], n
                   (cap.maxThicknessMm != null && (thickness == null || thickness > numeric(cap.maxThicknessMm)))) {
                 throw new Error(`محدوده ضخامت ورق با ماشین انتخاب‌شده برای عملیات ${original.stepCode} سازگار نیست.`);
               }
-              if (original.dieId && !machine.dieCompatibilities.some((d: any) => d.dieId === original.dieId)) {
+              if (
+                original.dieId &&
+                routeOp?.machineId !== machine.id &&
+                Array.isArray(machine.dieCompatibilities) &&
+                machine.dieCompatibilities.length > 0 &&
+                !machine.dieCompatibilities.some((d: any) => d.dieId === original.dieId)
+              ) {
                 throw new Error(`قالب عملیات ${original.stepCode} با ماشین انتخاب‌شده سازگار نیست.`);
               }
               machineCode = machine.code;
@@ -626,11 +648,27 @@ export async function releaseRelationalPlanProposal(id: string, releasedBy: stri
         const machine = await tx.machine.findUnique({
           where: { id: assignment.machineId },
           include: {
-            capabilities: { where: { operationId: assignment.operationId } },
+            capabilities: { include: { operation: true } },
             dieCompatibilities: assignment.dieId ? { where: { dieId: assignment.dieId } } : true,
           },
         });
-        const capability = machine?.capabilities?.[0];
+        const targetProcessType = String(routeOperation?.operation?.processType || '').toUpperCase();
+        const capability =
+          machine?.capabilities?.find((c: any) => c.operationId === assignment.operationId) ||
+          (targetProcessType
+            ? machine?.capabilities?.find(
+                (c: any) => String(c.operation?.processType || '').toUpperCase() === targetProcessType
+              )
+            : undefined) ||
+          (routeOperation?.machineId === machine?.id
+            ? {
+                operationId: assignment.operationId,
+                maxTonnage: machine?.tonnageCapacity,
+                minThicknessMm: null,
+                maxThicknessMm: null,
+                efficiencyFactor: 1,
+              }
+            : undefined);
         const requiredTonnage = numeric(routeOperation?.die?.tonnageRequired ?? 0);
         const thickness = line.part.thicknessMm == null ? null : numeric(line.part.thicknessMm);
         if (!machine || !machine.active || machine.status !== 'ACTIVE' || !capability) {
@@ -644,7 +682,13 @@ export async function releaseRelationalPlanProposal(id: string, releasedBy: stri
           (capability.maxThicknessMm != null && (thickness == null || thickness > numeric(capability.maxThicknessMm)))) {
           throw new Error(`محدوده ضخامت ورق با ماشین انتخاب‌شده برای عملیات ${assignment.stepCode} سازگار نیست.`);
         }
-        if (assignment.dieId && !machine.dieCompatibilities.some((item: any) => item.dieId === assignment.dieId)) {
+        if (
+          assignment.dieId &&
+          routeOperation?.machineId !== machine.id &&
+          Array.isArray(machine.dieCompatibilities) &&
+          machine.dieCompatibilities.length > 0 &&
+          !machine.dieCompatibilities.some((item: any) => item.dieId === assignment.dieId)
+        ) {
           throw new Error(`سازگاری قالب با ماشین برای عملیات ${assignment.stepCode} تایید نشد.`);
         }
       }

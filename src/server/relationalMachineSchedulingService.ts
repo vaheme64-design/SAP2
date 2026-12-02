@@ -589,10 +589,26 @@ export async function getRelationalMachineCapacity(filters?: {
       const die = op.plannedDie || op.routeOperation?.die;
       const requiredTonnage = n(die?.tonnageRequired);
       const thickness = mo?.part?.thicknessMm == null ? null : n(mo.part.thicknessMm);
+      const opProcessType = String(op.operation?.processType || '').toUpperCase();
       const eligibleMachineIds = machines
         .filter((m: any) => {
           if (m.status !== 'ACTIVE') return false;
-          const cap = (m.capabilities || []).find((c: any) => c.operationId === op.operationId);
+          const cap =
+            (m.capabilities || []).find((c: any) => c.operationId === op.operationId) ||
+            (opProcessType
+              ? (m.capabilities || []).find(
+                  (c: any) => String(c.operation?.processType || '').toUpperCase() === opProcessType
+                )
+              : undefined) ||
+            (op.plannedMachineId && m.id === op.plannedMachineId
+              ? {
+                  operationId: op.operationId,
+                  maxTonnage: m.tonnageCapacity,
+                  minThicknessMm: null,
+                  maxThicknessMm: null,
+                  efficiencyFactor: 1,
+                }
+              : undefined);
           if (!cap) return false;
           if (requiredTonnage > 0 && (n(m.tonnageCapacity) < requiredTonnage || (cap.maxTonnage != null && n(cap.maxTonnage) < requiredTonnage))) {
             return false;
@@ -603,7 +619,12 @@ export async function getRelationalMachineCapacity(filters?: {
           ) {
             return false;
           }
-          if (die?.id && !(m.dieCompatibilities || []).some((dc: any) => dc.dieId === die.id)) {
+          if (
+            die?.id &&
+            m.id !== op.plannedMachineId &&
+            (m.dieCompatibilities || []).length > 0 &&
+            !(m.dieCompatibilities || []).some((dc: any) => dc.dieId === die.id)
+          ) {
             return false;
           }
           return true;
@@ -737,19 +758,37 @@ export async function getRelationalMachineCapacity(filters?: {
 function validateMachineOperationCompatibility(params: {
   machine: any;
   operationId: string;
+  processType?: string | null;
+  plannedMachineId?: string | null;
   stepCode: string;
   requiredTonnage: number;
   thicknessMm: number | null;
   dieId: string | null;
 }) {
-  const { machine, operationId, stepCode, requiredTonnage, thicknessMm, dieId } = params;
+  const { machine, operationId, processType, plannedMachineId, stepCode, requiredTonnage, thicknessMm, dieId } = params;
   if (!machine || !machine.active || machine.status !== 'ACTIVE') {
     throw Object.assign(
       new Error(`ماشین انتخاب‌شده برای عملیات ${stepCode} فعال یا آماده به کار نیست.`),
       { statusCode: 400 },
     );
   }
-  const cap = (machine.capabilities || []).find((c: any) => c.operationId === operationId);
+  const targetPt = String(processType || '').toUpperCase();
+  const cap =
+    (machine.capabilities || []).find((c: any) => c.operationId === operationId) ||
+    (targetPt
+      ? (machine.capabilities || []).find(
+          (c: any) => String(c.operation?.processType || '').toUpperCase() === targetPt
+        )
+      : undefined) ||
+    (plannedMachineId && machine.id === plannedMachineId
+      ? {
+          operationId,
+          maxTonnage: machine.tonnageCapacity,
+          minThicknessMm: null,
+          maxThicknessMm: null,
+          efficiencyFactor: 1,
+        }
+      : undefined);
   if (!cap) {
     throw Object.assign(
       new Error(`ماشین ${machine.code} قابلیت فنی انجام عملیات ${stepCode} را ندارد.`),
@@ -774,7 +813,12 @@ function validateMachineOperationCompatibility(params: {
       { statusCode: 400 },
     );
   }
-  if (dieId && !(machine.dieCompatibilities || []).some((dc: any) => dc.dieId === dieId)) {
+  if (
+    dieId &&
+    machine.id !== plannedMachineId &&
+    (machine.dieCompatibilities || []).length > 0 &&
+    !(machine.dieCompatibilities || []).some((dc: any) => dc.dieId === dieId)
+  ) {
     throw Object.assign(
       new Error(`قالب عملیات ${stepCode} با ماشین ${machine.code} سازگار نیست.`),
       { statusCode: 400 },
@@ -810,14 +854,15 @@ export async function createRelationalMachineAssignment(payload: {
       tx.productionOperation.findUnique({
         where: { id: payload.productionOperationId },
         include: {
+          operation: true,
           plannedDie: true,
-          routeOperation: { include: { die: true } },
+          routeOperation: { include: { die: true, operation: true } },
           manufacturingOrder: { include: { part: true } },
         },
       }),
       tx.machine.findUnique({
         where: { id: payload.machineId },
-        include: { capabilities: true, dieCompatibilities: true },
+        include: { capabilities: { include: { operation: true } }, dieCompatibilities: true },
       }),
       tx.shift.findUnique({ where: { id: payload.shiftId } }),
     ]);
@@ -836,6 +881,8 @@ export async function createRelationalMachineAssignment(payload: {
     const cap = validateMachineOperationCompatibility({
       machine,
       operationId: op.operationId,
+      processType: op.operation?.processType || op.routeOperation?.operation?.processType || null,
+      plannedMachineId: op.plannedMachineId || op.routeOperation?.machineId || null,
       stepCode: op.stepCode || `STEP-${op.stepNumber}`,
       requiredTonnage: n(die?.tonnageRequired),
       thicknessMm: op.manufacturingOrder?.part?.thicknessMm == null ? null : n(op.manufacturingOrder.part.thicknessMm),

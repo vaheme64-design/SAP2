@@ -700,26 +700,65 @@ export async function upsertRoutingInDb(
       const rawStepName = String(step.stepName || step.operationName || `عملیات مرحله ${stepNumber}`).trim();
       const processType = resolveProcessType({
         processType: step.processType,
-        code: rawStepCode,
         name: rawStepName,
+        code: rawStepCode,
         stationType: step.workstation,
       });
 
-      // Find or create Operation in `operations` table to guarantee FK integrity
-      let dbOp = await tx.operation.findFirst({
+      // Find or create Operation in `operations` table without hijacking a master operation of a DIFFERENT processType/name
+      // (e.g. when stepNumber=20 has stepCode="OP-20" and stepName="برش سایز کوچکتر با گیوتین", do NOT link to master OP-20 "خالی‌بری و بلنکینگ"!).
+      const candidateOps = await tx.operation.findMany({
         where: {
           OR: [
             ...(rawOpId ? [{ id: rawOpId }, { code: rawOpId }] : []),
+            ...(rawStepName ? [{ name: rawStepName }] : []),
             ...(rawStepCode ? [{ code: rawStepCode }] : []),
           ],
         },
       });
 
+      let dbOp =
+        // 1. Exact name + processType match
+        candidateOps.find(o => o.name.trim() === rawStepName && o.processType === processType) ||
+        // 2. Exact name match
+        candidateOps.find(o => o.name.trim() === rawStepName) ||
+        // 3. Explicit operationId match with matching processType
+        (rawOpId ? candidateOps.find(o => o.id === rawOpId && o.processType === processType) : undefined) ||
+        // 4. Code match ONLY if processType matches AND the existing operation is not a different named master op
+        candidateOps.find(
+          o =>
+            (o.code === rawStepCode || o.code === rawOpId) &&
+            o.processType === processType &&
+            (!rawStepName || o.name.trim() === rawStepName),
+        ) ||
+        // 5. Any master operation with the same processType if code matched a wrong processType
+        ( await tx.operation.findFirst({
+          where: { processType, name: rawStepName },
+        })) ||
+        null;
+
       if (!dbOp) {
-        const opCodeToCreate = rawStepCode || `OP-${processType}-${stepNumber}`;
-        dbOp = await tx.operation.create({
-          data: {
-            id: rawOpId && !rawOpId.includes(' ') ? rawOpId : `OP-MST-${part.partNumber}-${stepNumber}`,
+        const codeTakenByOther = candidateOps.some(o => o.code === rawStepCode);
+        const opCodeToCreate = !codeTakenByOther && rawStepCode
+          ? rawStepCode
+          : `OP-${part.partNumber}-${stepNumber}`;
+        const opIdToCreate =
+          rawOpId && !rawOpId.includes(' ') && !candidateOps.some(o => o.id === rawOpId)
+            ? rawOpId
+            : `OP-MST-${part.partNumber}-${stepNumber}`;
+        dbOp = await tx.operation.upsert({
+          where: { code: opCodeToCreate },
+          update: {
+            name: rawStepName,
+            processType,
+            stationType: step.workstation || inferStationTypeFromProcessType(processType),
+            defaultCycleTimeSec: Math.round(Number(step.standardCycleTimeSec ?? step.cycleTimeSec ?? 30)),
+            defaultSetupTimeMin: Math.round(Number(step.setupTimeMin ?? 30)),
+            category: inferCategoryFromProcessType(processType),
+            active: true,
+          },
+          create: {
+            id: opIdToCreate,
             code: opCodeToCreate,
             name: rawStepName,
             processType,
@@ -740,7 +779,27 @@ export async function upsertRoutingInDb(
             OR: [{ id: String(step.machineId) }, { code: String(step.machineId) }],
           },
         });
-        if (m) resolvedMachineId = m.id;
+        if (m) {
+          resolvedMachineId = m.id;
+          // Ensure machine_capabilities includes this operation so starting the op on its planned machine never fails
+          if (typeof (tx as any).machineCapability?.upsert === 'function') {
+            await (tx as any).machineCapability.upsert({
+              where: {
+                machineId_operationId: {
+                  machineId: m.id,
+                  operationId: dbOp.id,
+                },
+              },
+              update: {},
+              create: {
+                machineId: m.id,
+                operationId: dbOp.id,
+                maxTonnage: m.tonnageCapacity ?? null,
+                isPreferred: true,
+              },
+            }).catch(() => {});
+          }
+        }
       }
 
       // Optional die FK resolution

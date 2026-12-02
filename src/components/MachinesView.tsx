@@ -39,6 +39,7 @@ import { toPersianDigits, formatNumber } from '../utils/formatters';
 import { OeeModuleView } from './reports/OeeModuleView';
 import { MachineUtilizationView } from './reports/MachineUtilizationView';
 import { PlantMaintenanceModuleView } from './maintenance/PlantMaintenanceModuleView';
+import { MachineCapabilityDiagnosticsView } from './machines/MachineCapabilityDiagnosticsView';
 import { MasterDataSkeleton } from './ui/Skeleton';
 import { StandardTable, StandardTableHeader, StandardTableRow, StandardTableCell, StandardTableHeadCell } from './common/StandardTable';
 import { SearchableSelect } from './common/SearchableSelect';
@@ -60,8 +61,8 @@ interface MachinesViewProps {
   onSaveOperator?: (op: Partial<Operator>) => Promise<{ success: boolean; message?: string; error?: string }>;
   onDeleteOperator?: (id: string) => Promise<{ success: boolean; message?: string; error?: string }>;
   onSaveHall?: (hall: Partial<FactoryHall>) => Promise<{ success: boolean; message?: string; error?: string }>;
-  initialSubTab?: 'machines' | 'maintenance' | 'oee' | 'utilization' | 'dies' | 'halls' | 'operators';
-  onSubTabChange?: (tab: 'machines' | 'maintenance' | 'oee' | 'utilization' | 'dies' | 'halls' | 'operators') => void;
+  initialSubTab?: 'machines' | 'diagnostics' | 'maintenance' | 'oee' | 'utilization' | 'dies' | 'halls' | 'operators';
+  onSubTabChange?: (tab: 'machines' | 'diagnostics' | 'maintenance' | 'oee' | 'utilization' | 'dies' | 'halls' | 'operators') => void;
 }
 
 export const MachinesView: React.FC<MachinesViewProps> = ({
@@ -81,7 +82,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
 }) => {
   const { requestConfirm, showUndoToast, recordAudit } = useEnterpriseUx();
   const { traceDocument } = useErpRouter();
-  type SubTab = 'machines' | 'maintenance' | 'oee' | 'utilization' | 'dies' | 'halls' | 'operators';
+  type SubTab = 'machines' | 'diagnostics' | 'maintenance' | 'oee' | 'utilization' | 'dies' | 'halls' | 'operators';
   const [activeSubTab, setActiveSubTab] = useState<SubTab>(initialSubTab);
 
   useEffect(() => {
@@ -597,14 +598,24 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
               label="آموزش این بخش و سناریوها"
             />
             {activeSubTab === 'machines' && (
-              <button
-                type="button"
-                onClick={handleOpenNewMachine}
-                className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>ثبت پرس / دستگاه جدید</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleSelectSubTab('diagnostics')}
+                  className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                  <span>عیب‌یابی قابلیت و تخصیص</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenNewMachine}
+                  className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>ثبت پرس / دستگاه جدید</span>
+                </button>
+              </>
             )}
             {activeSubTab === 'dies' && (
               <button
@@ -635,15 +646,24 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
           onChange={id => handleSelectSubTab(id as SubTab)}
           tabs={[
             { id: 'machines', label: '۱. پرس‌ها و ماشین‌آلات', count: machines.length },
-            { id: 'maintenance', label: '۲. نگهداری و تعمیرات (TPM)' },
-            { id: 'oee', label: '۳. داشبورد OEE' },
-            { id: 'utilization', label: '۴. بهره ماشین' },
-            { id: 'dies', label: '۵. قالب‌های پرس', count: dies.length },
-            { id: 'halls', label: '۶. سالن‌های کارخانه', count: halls.length },
-            { id: 'operators', label: '۷. اپراتورها و پرسنل', count: operators.length },
+            { id: 'diagnostics', label: '۲. عیب‌یابی قابلیت و تخصیص' },
+            { id: 'maintenance', label: '۳. نگهداری و تعمیرات (TPM)' },
+            { id: 'oee', label: '۴. داشبورد OEE' },
+            { id: 'utilization', label: '۵. بهره ماشین' },
+            { id: 'dies', label: '۶. قالب‌های پرس', count: dies.length },
+            { id: 'halls', label: '۷. سالن‌های کارخانه', count: halls.length },
+            { id: 'operators', label: '۸. اپراتورها و پرسنل', count: operators.length },
           ]}
         />
       </div>
+
+      {/* TAB CAPABILITY DIAGNOSTICS */}
+      {activeSubTab === 'diagnostics' && (
+        <MachineCapabilityDiagnosticsView
+          machines={machines}
+          onEditMachine={m => handleEditMachine(m)}
+        />
+      )}
 
       {/* TAB MAINTENANCE & TPM MODULE */}
       {activeSubTab === 'maintenance' && (

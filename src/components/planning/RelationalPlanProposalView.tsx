@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { RefreshCw, Wand2, CheckCircle2, Send, Save, ExternalLink } from 'lucide-react';
+import { RefreshCw, Wand2, CheckCircle2, Send, Save, ExternalLink, ShieldAlert, ShieldCheck, AlertTriangle, Wrench } from 'lucide-react';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
 import { useErpRouter } from '../../context/RouterContext';
@@ -77,6 +77,22 @@ export const RelationalPlanProposalView: React.FC<{ onReleased?: () => Promise<v
   const [opDateChoices, setOpDateChoices] = useState<Record<string, { start: string; end: string }>>({});
   const [lineEdits, setLineEdits] = useState<Record<string, { plannedQty: number; startDate: string; endDate: string }>>({});
   const [revisionNote, setRevisionNote] = useState('اصلاح دستی تیراژ، تاریخ یا تخصیص ماشین و شیفت');
+  const [proposalCompatChecking, setProposalCompatChecking] = useState(false);
+  const [proposalCompatSyncing, setProposalCompatSyncing] = useState(false);
+  const [proposalCompatResult, setProposalCompatResult] = useState<{
+    checkedProposalId: string;
+    totalSteps: number;
+    errorCount: number;
+    warningCount: number;
+    autoFixableCount: number;
+    issues: Array<{
+      partCode: string;
+      stepCode: string;
+      machineCode: string;
+      severity: 'ERROR' | 'WARNING';
+      reason: string;
+    }>;
+  } | null>(null);
 
   const hydrateDetailChoices = useCallback((selected: any) => {
     const mChoices: Record<string, string> = {};
@@ -151,6 +167,106 @@ export const RelationalPlanProposalView: React.FC<{ onReleased?: () => Promise<v
     const reqs = detail?.inputSnapshot?.requirements || [];
     return new Map<string, any>(reqs.map((r: any) => [r.partId, r]));
   }, [detail]);
+
+  const validateProposalCompatibility = useCallback(async (targetDetail: any) => {
+    if (!targetDetail?.id || !Array.isArray(targetDetail.lines) || targetDetail.lines.length === 0) {
+      setProposalCompatResult(null);
+      return;
+    }
+    setProposalCompatChecking(true);
+    try {
+      let totalSteps = 0;
+      let errorCount = 0;
+      let warningCount = 0;
+      let autoFixableCount = 0;
+      const issues: Array<{
+        partCode: string;
+        stepCode: string;
+        machineCode: string;
+        severity: 'ERROR' | 'WARNING';
+        reason: string;
+      }> = [];
+
+      for (const line of targetDetail.lines) {
+        const stepOverrides = (line.operationAssignments || []).map((oa: any) => ({
+          stepNumber: oa.stepNumber,
+          machineId: oa.machineId || null,
+        }));
+        const res = await fetch('/api/planning/validate-mo-compatibility', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            partId: line.partId,
+            partCode: line.part?.partNumber,
+            routingId: line.routeId,
+            stepOverrides,
+          }),
+        });
+        const json = await res.json();
+        if (res.ok && json?.success && json.data) {
+          totalSteps += Number(json.data.summary?.totalSteps || 0);
+          errorCount += Number(json.data.summary?.errorSteps || 0);
+          warningCount += Number(json.data.summary?.warningSteps || 0);
+          autoFixableCount += Number(json.data.summary?.autoFixableSteps || 0);
+          for (const st of json.data.steps || []) {
+            if (st.severity === 'ERROR' || st.severity === 'WARNING') {
+              issues.push({
+                partCode: line.part?.partNumber || '—',
+                stepCode: st.stepCode,
+                machineCode: st.plannedMachineCode || 'تعیین‌نشده',
+                severity: st.severity,
+                reason: (st.reasons || []).join(' — '),
+              });
+            }
+          }
+        }
+      }
+
+      setProposalCompatResult({
+        checkedProposalId: targetDetail.id,
+        totalSteps,
+        errorCount,
+        warningCount,
+        autoFixableCount,
+        issues,
+      });
+    } catch {
+      // non-fatal
+    } finally {
+      setProposalCompatChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (detail?.id) {
+      void validateProposalCompatibility(detail);
+    } else {
+      setProposalCompatResult(null);
+    }
+  }, [detail?.id, detail?.version, validateProposalCompatibility]);
+
+  const syncCapabilitiesAndRevalidate = async () => {
+    setProposalCompatSyncing(true);
+    try {
+      const res = await fetch('/api/machines/capability-diagnostics/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ syncAll: true }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'خطا در همگام‌سازی قابلیت ماشین‌آلات');
+      }
+      setMessage({ type: 'success', text: json.message || 'قابلیت‌های ماشین‌آلات همگام‌سازی شدند.' });
+      if (detail) {
+        await validateProposalCompatibility(detail);
+      }
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err?.message || 'خطا در همگام‌سازی قابلیت ماشین‌آلات' });
+    } finally {
+      setProposalCompatSyncing(false);
+    }
+  };
 
   const selectProposal = async (id: string) => {
     if (selectedId && selectedId !== id) {
@@ -545,6 +661,80 @@ export const RelationalPlanProposalView: React.FC<{ onReleased?: () => Promise<v
                         </div>
                       </div>
                     ))}
+                  </div>
+
+                  {/* Production Planning -> Shop Floor Execution Compatibility Gate */}
+                  <div className="mt-3 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-subtle)] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold">
+                        {proposalCompatChecking ? (
+                          <span className="text-[var(--fiori-text-secondary)]">
+                            در حال اعتبارسنجی سازگاری ماشین‌آلات با عملیات‌های برنامه (برنامه‌ریزی ← اجرای کارگاه)...
+                          </span>
+                        ) : proposalCompatResult && proposalCompatResult.errorCount > 0 ? (
+                          <>
+                            <ShieldAlert className="w-4 h-4 text-[#DC2626] shrink-0" />
+                            <span className="text-[#DC2626]">
+                              لایه کنترل برنامه‌ریزی ← اجرا: {toPersianDigits(proposalCompatResult.errorCount)} مغایرت قابلیت ماشین شناسایی شد
+                            </span>
+                          </>
+                        ) : proposalCompatResult && proposalCompatResult.warningCount > 0 ? (
+                          <>
+                            <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0" />
+                            <span className="text-[#D97706]">
+                              لایه کنترل برنامه‌ریزی ← اجرا: {toPersianDigits(proposalCompatResult.warningCount)} هشدار تخصیص/همگام‌سازی
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <ShieldCheck className="w-4 h-4 text-[#16A34A] shrink-0" />
+                            <span className="text-[#16A34A]">
+                              لایه کنترل برنامه‌ریزی ← اجرا تأیید شد ({toPersianDigits(proposalCompatResult?.totalSteps ?? 0)} عملیات سازگار با قابلیت فنی ماشین‌ها)
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {proposalCompatResult && proposalCompatResult.autoFixableCount > 0 && (
+                          <button
+                            type="button"
+                            disabled={proposalCompatSyncing}
+                            onClick={syncCapabilitiesAndRevalidate}
+                            className="sap-btn-emphasized inline-flex items-center gap-1 px-2.5 py-1 text-[11px] cursor-pointer"
+                          >
+                            <Wrench className={`w-3 h-3 ${proposalCompatSyncing ? 'animate-spin' : ''}`} />
+                            <span>{proposalCompatSyncing ? 'در حال همگام‌سازی...' : 'همگام‌سازی قابلیت ماشین‌ها'}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => navigate({ tab: 'machines', machineSubTab: 'diagnostics' })}
+                          className="sap-btn-standard inline-flex items-center gap-1 px-2.5 py-1 text-[11px] cursor-pointer"
+                        >
+                          <span>باز کردن عیب‌یابی ماشین‌آلات</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {proposalCompatResult && proposalCompatResult.issues.length > 0 && (
+                      <div className="mt-2 pt-2 border-t border-[var(--fiori-border-default)] space-y-1 text-[11px]">
+                        {proposalCompatResult.issues.slice(0, 6).map((iss, idx) => (
+                          <div
+                            key={`${iss.partCode}-${iss.stepCode}-${idx}`}
+                            className={iss.severity === 'ERROR' ? 'text-[#DC2626]' : 'text-[#B45309]'}
+                          >
+                            <span className="font-mono font-bold">{iss.partCode}</span>
+                            <span className="mx-1">·</span>
+                            <span className="font-mono font-bold">{iss.stepCode}</span>
+                            <span className="mx-1">·</span>
+                            <span className="font-mono">{iss.machineCode}</span>
+                            <span className="mx-1">:</span>
+                            <span>{iss.reason}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </section>
 
