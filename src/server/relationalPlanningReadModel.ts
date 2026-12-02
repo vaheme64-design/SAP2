@@ -1,4 +1,5 @@
 import { getPrismaClient } from './db/prisma';
+import { getOrComputeCached } from './services/apiReadCache';
 
 export interface RelationalMachineCandidate {
   id: string;
@@ -127,6 +128,14 @@ function estimateOperationHours(
 }
 
 export async function getRelationalPlanningReadModel() {
+  return getOrComputeCached(
+    'planning:relational-read-model',
+    45_000,
+    computeRelationalPlanningReadModel,
+  );
+}
+
+async function computeRelationalPlanningReadModel() {
   const prisma = getPrismaClient() as any;
   const now = new Date();
   const todayUtc = new Date(`${toDateKey(now)}T00:00:00.000Z`);

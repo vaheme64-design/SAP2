@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { FioriAppShell } from './components/fiori/shell';
 import { FioriErrorBoundary } from './components/fiori/ui';
 import { TabKey, SubModuleNavParams, MachineSubTabKey } from './components/Sidebar';
@@ -159,18 +159,54 @@ function AppContent() {
   const [dismissedRemoteHash, setDismissedRemoteHash] = useState<string | null>(null);
   const [cloudSyncToast, setCloudSyncToast] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Hydrate instantly from last local snapshot so first paint is immediate while fresh server data loads
+  const initialSnap = useMemo(() => {
+    try {
+      const cached = localStorage.getItem('kpims_offline_erp_snapshot');
+      if (!cached) return null;
+      const parsed = JSON.parse(cached);
+      const dedup = <T extends { id?: string }>(arr: unknown): T[] => {
+        if (!Array.isArray(arr)) return [];
+        const map = new Map<string, T>();
+        for (const x of arr as T[]) {
+          const k = (x?.id || '').trim();
+          if (k) map.set(k, x);
+        }
+        return Array.from(map.values());
+      };
+      return {
+        summary: parsed.summary || null,
+        transactions: dedup<InventoryTransaction>(parsed.transactions),
+        parts: dedup<Part>(parsed.parts),
+        machines: dedup<Machine>(parsed.machines),
+        routings: dedup<Routing>(parsed.routings),
+        dies: dedup<DieMold>(parsed.dies),
+        operators: dedup<Operator>(parsed.operators),
+        halls: dedup<FactoryHall>(parsed.halls),
+        plans: dedup<ProductionPlan>(parsed.plans),
+        coils: dedup<SapcoCoilReceipt>(parsed.coils),
+      };
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const hasHydratedDataRef = useRef<boolean>(
+    Boolean(initialSnap && (initialSnap.parts.length > 0 || initialSnap.machines.length > 0)),
+  );
+
   // Core Data
-  const [parts, setParts] = useState<Part[]>([]);
-  const [machines, setMachines] = useState<Machine[]>([]);
-  const [routings, setRoutings] = useState<Routing[]>([]);
-  const [transactions, setTransactions] = useState<InventoryTransaction[]>([]);
-  const [dies, setDies] = useState<DieMold[]>([]);
-  const [operators, setOperators] = useState<Operator[]>([]);
-  const [halls, setHalls] = useState<FactoryHall[]>([]);
-  const [plans, setPlans] = useState<ProductionPlan[]>([]);
-  const [coils, setCoils] = useState<SapcoCoilReceipt[]>([]);
+  const [parts, setParts] = useState<Part[]>(() => initialSnap?.parts ?? []);
+  const [machines, setMachines] = useState<Machine[]>(() => initialSnap?.machines ?? []);
+  const [routings, setRoutings] = useState<Routing[]>(() => initialSnap?.routings ?? []);
+  const [transactions, setTransactions] = useState<InventoryTransaction[]>(() => initialSnap?.transactions ?? []);
+  const [dies, setDies] = useState<DieMold[]>(() => initialSnap?.dies ?? []);
+  const [operators, setOperators] = useState<Operator[]>(() => initialSnap?.operators ?? []);
+  const [halls, setHalls] = useState<FactoryHall[]>(() => initialSnap?.halls ?? []);
+  const [plans, setPlans] = useState<ProductionPlan[]>(() => initialSnap?.plans ?? []);
+  const [coils, setCoils] = useState<SapcoCoilReceipt[]>(() => initialSnap?.coils ?? []);
   const [coilsFetchError, setCoilsFetchError] = useState<string | null>(null);
-  const [summary, setSummary] = useState<any>(null);
+  const [summary, setSummary] = useState<any>(() => initialSnap?.summary ?? null);
 
   // Active real factory user & customizable access level (persisted in localStorage, no password required)
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -210,7 +246,9 @@ function AppContent() {
 
   // Fetch all data from server with Offline Factory Floor Cache fallback
   const loadAllData = useCallback(async () => {
-    setLoading(true);
+    if (!hasHydratedDataRef.current) {
+      setLoading(true);
+    }
     try {
       const [
         sumRes,
@@ -305,6 +343,7 @@ function AppContent() {
       } catch {
         // ignore quota errors
       }
+      hasHydratedDataRef.current = true;
     } catch (err) {
       console.warn('Network unavailable — loading factory data from offline snapshot:', err);
       try {
@@ -339,12 +378,33 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
-    loadAllData();
+    let cancelled = false;
+    let warmTimer: number | null = null;
+    loadAllData().then(() => {
+      if (cancelled) return;
+      // Gently warm the hottest module endpoints in background so first tab clicks are instant
+      warmTimer = window.setTimeout(() => {
+        if (cancelled || document.hidden) return;
+        const warmUrls = [
+          '/api/wip/manufacturing-orders',
+          '/api/wip/dashboard',
+          '/api/wip/transfers',
+          '/api/planning/dashboard-metrics',
+          '/api/planning/net-requirements',
+          '/api/inventory/documents',
+        ];
+        void Promise.allSettled(warmUrls.map((u) => fetch(u).catch(() => null)));
+      }, 1200);
+    });
     const handlePartsImported = () => {
       loadAllData();
     };
     window.addEventListener('kpims-parts-imported', handlePartsImported);
-    return () => window.removeEventListener('kpims-parts-imported', handlePartsImported);
+    return () => {
+      cancelled = true;
+      if (warmTimer !== null) window.clearTimeout(warmTimer);
+      window.removeEventListener('kpims-parts-imported', handlePartsImported);
+    };
   }, [loadAllData]);
 
   // Hydrate browser-persisted DB credentials to backend if needed & read sync preference

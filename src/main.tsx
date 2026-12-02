@@ -4,25 +4,177 @@ import App from './App.tsx';
 import { FioriErrorBoundary } from './components/fiori/ui';
 import './index.css';
 
-// Propagate active operator RBAC context to backend /api/* endpoints automatically
+interface ClientCachedApiEntry {
+  status: number;
+  statusText: string;
+  contentType: string;
+  bodyText: string;
+  expiresAt: number;
+}
+
+const CLIENT_API_CACHE_TTL_MS = 20_000;
+const CLIENT_API_CACHE_MAX_ENTRIES = 180;
+const CLIENT_NEVER_CACHE_PREFIXES = [
+  '/api/db/',
+  '/api/health',
+  '/api/test-erp-flow',
+  '/api/auth/',
+  '/api/export',
+  '/api/backup',
+];
+const CLIENT_READ_ONLY_POST_PATHS = new Set<string>([
+  '/api/planning/validate-mo-compatibility',
+]);
+
+// Propagate active operator RBAC context & provide mutation-aware instant read caching for /api/*
 if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
   try {
     const nativeFetch = window.fetch.bind(window);
-    const wrappedFetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    const apiCache = new Map<string, ClientCachedApiEntry>();
+    const inFlightGets = new Map<string, { epoch: number; promise: Promise<ClientCachedApiEntry | null> }>();
+    let clientCacheEpoch = 1;
+
+    const clearClientApiCache = () => {
+      clientCacheEpoch += 1;
+      apiCache.clear();
+      inFlightGets.clear();
+    };
+
+    (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache = clearClientApiCache;
+
+    // Immediately drop client cache when any module announces a data update
+    window.addEventListener('kpims-wip-updated', clearClientApiCache);
+    window.addEventListener('kpims-master-data-updated', clearClientApiCache);
+    window.addEventListener('kpims-parts-imported', clearClientApiCache);
+
+    const buildResponse = (entry: ClientCachedApiEntry, cacheStatus: string) =>
+      new Response(entry.bodyText, {
+        status: entry.status,
+        statusText: entry.statusText,
+        headers: {
+          'Content-Type': entry.contentType || 'application/json; charset=utf-8',
+          'X-KPIMS-Client-Cache': cacheStatus,
+        },
+      });
+
+    const shouldBypassClientCache = (urlStr: string, headers: Headers): boolean => {
+      const pathOnly = urlStr.split('?')[0] || urlStr;
+      if (CLIENT_NEVER_CACHE_PREFIXES.some((prefix) => pathOnly.startsWith(prefix))) {
+        return true;
+      }
+      if (/[?&](fresh|nocache)=(1|true)/i.test(urlStr) || /[?&]force=true/i.test(urlStr)) {
+        return true;
+      }
+      const noCacheHdr = (headers.get('x-kpims-nocache') || '').trim().toLowerCase();
+      if (noCacheHdr === '1' || noCacheHdr === 'true') {
+        return true;
+      }
+      const cc = (headers.get('cache-control') || '').toLowerCase();
+      if (cc.includes('no-cache') || cc.includes('no-store')) {
+        return true;
+      }
+      return false;
+    };
+
+    const wrappedFetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (urlStr.startsWith('/api/')) {
-        const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
-        if (!headers.has('x-kpims-role')) {
-          const activeRole = localStorage.getItem('kpims_active_role') || 'ADMIN';
-          headers.set('x-kpims-role', activeRole);
+      if (!urlStr.startsWith('/api/')) {
+        return nativeFetch(input, init);
+      }
+
+      const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+      if (!headers.has('x-kpims-role')) {
+        const activeRole = localStorage.getItem('kpims_active_role') || 'ADMIN';
+        headers.set('x-kpims-role', activeRole);
+      }
+      if (!headers.has('x-kpims-uid')) {
+        const activeUid = localStorage.getItem('kpims_active_uid') || 'USR-PROD-01';
+        headers.set('x-kpims-uid', activeUid);
+      }
+
+      const method = (init?.method || (input instanceof Request ? input.method : 'GET') || 'GET').toUpperCase();
+      const pathOnly = urlStr.split('?')[0] || urlStr;
+
+      // Any mutating API call invalidates client read cache both before and after completion
+      if (method !== 'GET' && method !== 'HEAD') {
+        const isReadOnlyPost = method === 'POST' && CLIENT_READ_ONLY_POST_PATHS.has(pathOnly);
+        if (!isReadOnlyPost) {
+          clearClientApiCache();
         }
-        if (!headers.has('x-kpims-uid')) {
-          const activeUid = localStorage.getItem('kpims_active_uid') || 'USR-PROD-01';
-          headers.set('x-kpims-uid', activeUid);
-        }
+        return nativeFetch(input, { ...init, headers }).then((res) => {
+          if (!isReadOnlyPost) {
+            clearClientApiCache();
+          }
+          return res;
+        });
+      }
+
+      if (method === 'HEAD' || shouldBypassClientCache(urlStr, headers)) {
         return nativeFetch(input, { ...init, headers });
       }
-      return nativeFetch(input, init);
+
+      // Fast path: serve unexpired response directly from memory (<1ms)
+      const now = Date.now();
+      const cached = apiCache.get(urlStr);
+      if (cached && cached.expiresAt > now) {
+        return Promise.resolve(buildResponse(cached, 'HIT'));
+      }
+
+      // Coalesce concurrent identical GET requests (e.g. multiple components mounting at once)
+      const startEpoch = clientCacheEpoch;
+      const existing = inFlightGets.get(urlStr);
+      if (existing && existing.epoch === startEpoch) {
+        return existing.promise.then((entry) => {
+          if (entry && clientCacheEpoch === startEpoch) {
+            return buildResponse(entry, 'COALESCED');
+          }
+          return nativeFetch(input, { ...init, headers });
+        });
+      }
+
+      let rawFallbackResponse: Response | null = null;
+      const fetchPromise = nativeFetch(input, { ...init, headers })
+        .then(async (res) => {
+          const contentType = res.headers.get('content-type') || '';
+          if (res.ok && contentType.includes('application/json')) {
+            const bodyText = await res.text();
+            const entry: ClientCachedApiEntry = {
+              status: res.status,
+              statusText: res.statusText,
+              contentType,
+              bodyText,
+              expiresAt: Date.now() + CLIENT_API_CACHE_TTL_MS,
+            };
+            if (clientCacheEpoch === startEpoch) {
+              if (apiCache.size >= CLIENT_API_CACHE_MAX_ENTRIES) {
+                const oldestKey = apiCache.keys().next().value;
+                if (oldestKey !== undefined) apiCache.delete(oldestKey);
+              }
+              apiCache.set(urlStr, entry);
+            }
+            return entry;
+          }
+          rawFallbackResponse = res;
+          return null;
+        })
+        .finally(() => {
+          const cur = inFlightGets.get(urlStr);
+          if (cur && cur.promise === fetchPromise) {
+            inFlightGets.delete(urlStr);
+          }
+        });
+
+      inFlightGets.set(urlStr, { epoch: startEpoch, promise: fetchPromise });
+
+      return fetchPromise.then((entry) => {
+        if (entry) {
+          return buildResponse(entry, 'MISS');
+        }
+        if (rawFallbackResponse) {
+          return rawFallbackResponse;
+        }
+        return nativeFetch(input, { ...init, headers });
+      });
     };
 
     const ownDesc = Object.getOwnPropertyDescriptor(window, 'fetch');
@@ -52,5 +204,3 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </FioriErrorBoundary>
 );
-
-

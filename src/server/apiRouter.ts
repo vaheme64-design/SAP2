@@ -81,6 +81,7 @@ import {
   resolveMachineCapabilityDiscrepancy,
   validateMoSchedulingCompatibility,
 } from './services/machineCapabilityValidationService';
+import { apiReadCacheMiddleware } from './services/apiReadCache';
 import {
   evaluateRelationalMachineEligibility,
   getRelationalMachineCapacity,
@@ -2680,14 +2681,24 @@ function syncErpRuntimeStores() {
   }
 }
 
-// Middleware to keep all ERP modules (Master Data, Inventory, MRP, APS, Reports) in real-time sync
+// Initial sync at startup; subsequent syncs only run on mutating requests (not read-only GETs)
+let runtimeStoresInitialized = false;
 apiRouter.use((req, res, next) => {
-  syncErpRuntimeStores();
-  res.on('finish', () => {
+  if (!runtimeStoresInitialized) {
+    runtimeStoresInitialized = true;
     syncErpRuntimeStores();
-  });
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    syncErpRuntimeStores();
+    res.on('finish', () => {
+      syncErpRuntimeStores();
+    });
+  }
   next();
 });
+
+// Mutation-aware read-through cache + in-flight request coalescing for GET endpoints
+apiRouter.use(apiReadCacheMiddleware);
 
 /**
  * Health check & ERP integration interface info

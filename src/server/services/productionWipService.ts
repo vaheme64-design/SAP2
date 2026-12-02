@@ -21,6 +21,7 @@ import {
 import { consumeMoReservationsInTx, releaseMoReservationsInTx } from './inventoryLedgerService';
 import { resolveProcessType } from './engineeringMasterDataService';
 import { validateRouteMachineCompatibilityInTx } from './machineCapabilityValidationService';
+import { getOrComputeCached } from './apiReadCache';
 
 let testPrismaOverride: any = null;
 
@@ -856,12 +857,22 @@ function computeMoReconciliationFromRow(moRow: any, pendingTransfers: any[]): Mo
   };
 }
 
+async function fetchAllManufacturingOrderRows(prisma: any): Promise<any[]> {
+  return getOrComputeCached(
+    'wip:all-manufacturing-orders',
+    45_000,
+    () =>
+      prisma.manufacturingOrder.findMany({
+        include: MO_INCLUDE,
+        orderBy: [{ createdAt: 'desc' }],
+      }),
+    Boolean(testPrismaOverride),
+  );
+}
+
 export async function listManufacturingOrdersDb(): Promise<Array<WipManufacturingOrderDto & { version: number }>> {
   const prisma = getWipPrisma();
-  const rows = await prisma.manufacturingOrder.findMany({
-    include: MO_INCLUDE,
-    orderBy: [{ createdAt: 'desc' }],
-  });
+  const rows = await fetchAllManufacturingOrderRows(prisma);
   return rows.map(mapRelationalMoToWipDto);
 }
 
@@ -945,7 +956,7 @@ export async function calculateMoReconciliationDb(moIdOrNumber: string): Promise
 export async function getWipDashboardMetricsDb(): Promise<WipDashboardMetrics> {
   const prisma = getWipPrisma();
   const [moRows, pendingTransfers] = await Promise.all([
-    prisma.manufacturingOrder.findMany({ include: MO_INCLUDE }),
+    fetchAllManufacturingOrderRows(prisma),
     prisma.productionTransfer.findMany({ where: { status: 'DISPATCHED' } }),
   ]);
 
