@@ -1,6 +1,6 @@
 import { ProcessType, RouteStatus, PartCategory, type PrismaClient } from '@prisma/client';
 import { getPrismaClient, isDatabaseUrlConfigured } from '../db/prisma';
-import type { OperationDefinition, OperationStep, Part, Routing } from '../../types/inventory';
+import type { DieMold, Machine, OperationDefinition, OperationStep, Part, Routing } from '../../types/inventory';
 import type {
   AdvancedBomDefinition,
   BomComponentItem,
@@ -457,6 +457,7 @@ export function mapDbPartRouteToRouting(route: any): PersistedRouting {
       machineName: machine?.name ? String(machine.name) : undefined,
       dieMoldId: ro.dieId ? String(ro.dieId) : undefined,
       dieMoldName: die?.name ? String(die.name) : undefined,
+      requiredTonnage: die?.tonnageRequired ? Number(die.tonnageRequired) : undefined,
       setupTimeMin,
       standardCycleTimeSec,
       cycleTimeSec: standardCycleTimeSec,
@@ -561,7 +562,8 @@ export async function upsertRoutingInDb(
   payload: Partial<PersistedRouting> & { operations?: Array<Record<string, any>> },
   existingId?: string,
   fallbackParts?: Part[],
-  prismaClient?: PrismaClient
+  prismaClient?: PrismaClient,
+  fallbackCatalogs?: { machines?: Machine[]; dies?: DieMold[] }
 ): Promise<PersistedRouting> {
   const prisma = prismaClient || getActivePrisma();
   const rawSteps = Array.isArray(payload.operations) ? payload.operations : [];
@@ -771,14 +773,74 @@ export async function upsertRoutingInDb(
         });
       }
 
-      // Optional machine FK resolution
+      // Optional machine FK resolution (with automatic sync from master catalog if not yet in PostgreSQL)
       let resolvedMachineId: string | null = null;
-      if (step.machineId) {
-        const m = await tx.machine.findFirst({
+      const rawMachineKey = String(step.machineId || '').trim();
+      if (rawMachineKey) {
+        let m = await tx.machine.findFirst({
           where: {
-            OR: [{ id: String(step.machineId) }, { code: String(step.machineId) }],
+            OR: [
+              { id: rawMachineKey },
+              { code: rawMachineKey },
+              { code: rawMachineKey.toUpperCase() },
+            ],
           },
         });
+        if (!m && fallbackCatalogs?.machines?.length) {
+          const fallbackMachine = fallbackCatalogs.machines.find(
+            fm =>
+              fm.id === rawMachineKey ||
+              fm.code === rawMachineKey ||
+              String(fm.code || '').toUpperCase() === rawMachineKey.toUpperCase()
+          );
+          if (fallbackMachine) {
+            const codeUpper = String(fallbackMachine.code || fallbackMachine.id).trim().toUpperCase();
+            m = await tx.machine.findFirst({
+              where: { OR: [{ id: fallbackMachine.id }, { code: codeUpper }] },
+            });
+            if (!m) {
+              const ptUpper = String(fallbackMachine.processType || '').toUpperCase();
+              const tonnageVal = Number(fallbackMachine.tonnage || 0);
+              const mappedMachineType =
+                ptUpper === 'SHEARING'
+                  ? 'SHEARING_MACHINE'
+                  : ptUpper === 'SPOT_WELD'
+                    ? 'SPOT_WELDER'
+                    : ptUpper === 'CO2_WELD'
+                      ? 'CO2_WELDER'
+                      : ptUpper === 'PAINTING'
+                        ? 'PAINT_LINE'
+                        : ptUpper === 'ASSEMBLY'
+                          ? 'ASSEMBLY_STATION'
+                          : ptUpper === 'BENDING' && tonnageVal <= 0
+                            ? 'PRESS_BRAKE'
+                            : tonnageVal >= 200
+                              ? 'HYDRAULIC_PRESS'
+                              : 'MECHANICAL_PRESS';
+              const rawStatus = String(fallbackMachine.status || 'ACTIVE').toUpperCase();
+              const mappedStatus =
+                rawStatus === 'MAINTENANCE'
+                  ? 'MAINTENANCE'
+                  : rawStatus === 'DOWN' || rawStatus === 'BREAKDOWN'
+                    ? 'BREAKDOWN'
+                    : rawStatus === 'INACTIVE' || rawStatus === 'IDLE'
+                      ? 'INACTIVE'
+                      : 'ACTIVE';
+              m = await tx.machine.create({
+                data: {
+                  id: fallbackMachine.id,
+                  code: codeUpper,
+                  name: fallbackMachine.name || codeUpper,
+                  machineType: mappedMachineType as any,
+                  tonnageCapacity: tonnageVal,
+                  hallLocation: fallbackMachine.location || 'سالن تولید',
+                  status: mappedStatus as any,
+                  active: rawStatus !== 'INACTIVE',
+                },
+              });
+            }
+          }
+        }
         if (m) {
           resolvedMachineId = m.id;
           // Ensure machine_capabilities includes this operation so starting the op on its planned machine never fails
@@ -802,15 +864,84 @@ export async function upsertRoutingInDb(
         }
       }
 
-      // Optional die FK resolution
+      // Optional die FK resolution (with automatic sync from master catalog if not yet in PostgreSQL)
       let resolvedDieId: string | null = null;
-      const rawDieId = step.dieMoldId || step.dieId;
-      if (rawDieId) {
-        const d = await tx.die.findFirst({
+      const rawDieKey = String(step.dieMoldId || step.dieId || '').trim();
+      if (rawDieKey) {
+        let d = await tx.die.findFirst({
           where: {
-            OR: [{ id: String(rawDieId) }, { code: String(rawDieId) }],
+            OR: [
+              { id: rawDieKey },
+              { code: rawDieKey },
+              { code: rawDieKey.toUpperCase() },
+            ],
           },
         });
+        if (!d && fallbackCatalogs?.dies?.length) {
+          const fallbackDie = fallbackCatalogs.dies.find(
+            fd =>
+              fd.id === rawDieKey ||
+              fd.code === rawDieKey ||
+              String(fd.code || '').toUpperCase() === rawDieKey.toUpperCase()
+          );
+          if (fallbackDie) {
+            const dieCodeUpper = String(fallbackDie.code || fallbackDie.id).trim().toUpperCase();
+            d = await tx.die.findFirst({
+              where: { OR: [{ id: fallbackDie.id }, { code: dieCodeUpper }] },
+            });
+            if (!d) {
+              let diePartId = part.id;
+              if (fallbackDie.partId || fallbackDie.partCode) {
+                const matchedPart = await tx.part.findFirst({
+                  where: {
+                    OR: [
+                      ...(fallbackDie.partId ? [{ id: fallbackDie.partId }] : []),
+                      ...(fallbackDie.partCode ? [{ partNumber: fallbackDie.partCode }] : []),
+                    ],
+                  },
+                });
+                if (matchedPart) diePartId = matchedPart.id;
+              }
+              const diePt = String(fallbackDie.processType || processType || '').toUpperCase();
+              const mappedDieType =
+                diePt === 'BLANKING' || diePt === 'SHEARING'
+                  ? 'BLANKING_DIE'
+                  : diePt === 'DRAWING'
+                    ? 'DRAWING_DIE'
+                    : diePt === 'TRIMMING'
+                      ? 'TRIMMING_DIE'
+                      : diePt === 'PIERCING' || diePt === 'PUNCH'
+                        ? 'PIERCING_DIE'
+                        : 'FORMING_DIE';
+              const rawDieStatus = String(fallbackDie.status || 'READY').toUpperCase();
+              const mappedDieStatus =
+                rawDieStatus === 'IN_USE' || rawDieStatus === 'ON_MACHINE'
+                  ? 'ON_MACHINE'
+                  : rawDieStatus === 'UNDER_MAINTENANCE' || rawDieStatus === 'REPAIR' || rawDieStatus === 'MAINTENANCE'
+                    ? 'MAINTENANCE'
+                    : rawDieStatus === 'CALIBRATION'
+                      ? 'CALIBRATION'
+                      : rawDieStatus === 'SCRAPPED' || rawDieStatus === 'RETIRED'
+                        ? 'RETIRED'
+                        : 'READY';
+              d = await tx.die.create({
+                data: {
+                  id: fallbackDie.id,
+                  code: dieCodeUpper,
+                  name: fallbackDie.name || dieCodeUpper,
+                  partId: diePartId,
+                  dieType: mappedDieType as any,
+                  tonnageRequired: Number(fallbackDie.requiredTonnage) || Number(step.requiredTonnage) || 100,
+                  totalStrokeTarget: Number(fallbackDie.strokeLifeTarget) || 250000,
+                  currentStrokes: Number(fallbackDie.currentStrokes) || 0,
+                  status: mappedDieStatus as any,
+                  storageLocation: fallbackDie.location || 'انبار قالب‌ها',
+                  active: true,
+                },
+              });
+            }
+          }
+        }
         if (d) resolvedDieId = d.id;
       }
 

@@ -2043,32 +2043,30 @@ function normalizeMachineProcessType(
     'SHEARING',
     'BLANKING',
     'DRAWING',
-    'FORMING',
+    'PUNCH_FORM',
     'BENDING',
-    'PIERCING',
     'TRIMMING',
     'SPOT_WELD',
     'CO2_WELD',
-    'ASSEMBLY',
     'PAINT',
-    'PACKAGING',
-    'INSPECTION',
+    'ASSEMBLY',
   ];
   if (known.includes(norm as ProcessType)) return norm as ProcessType;
 
+  if (norm === 'FORMING' || norm === 'PIERCING' || norm === 'STAMPING' || norm.includes('فرم') || norm.includes('پانچ') || norm.includes('سوراخ')) {
+    return 'PUNCH_FORM';
+  }
   if (norm.includes('برش') || norm.includes('گیوتین')) return 'SHEARING';
-  if (norm.includes('بلنک') || norm.includes('پانچ اولیه')) return 'BLANKING';
+  if (norm.includes('بلنک')) return 'BLANKING';
   if (norm.includes('کشش')) return 'DRAWING';
-  if (norm.includes('فرم')) return 'FORMING';
   if (norm.includes('خم')) return 'BENDING';
-  if (norm.includes('پانچ') || norm.includes('سوراخ')) return 'PIERCING';
   if (norm.includes('لبه‌زنی') || norm.includes('لبه زنی') || norm.includes('تریم')) return 'TRIMMING';
   if (norm.includes('نقطه') || norm.includes('پرس جوش') || norm.includes('پرس‌جوش')) return 'SPOT_WELD';
   if (norm.includes('CO2') || norm.includes('جوش')) return 'CO2_WELD';
   if (norm.includes('رنگ')) return 'PAINT';
-  if (norm.includes('مونتاژ')) return 'ASSEMBLY';
-  if (norm.includes('بسته')) return 'PACKAGING';
-  if (norm.includes('کنترل') || norm.includes('بازرسی')) return 'INSPECTION';
+  if (norm === 'PACKAGING' || norm === 'INSPECTION' || norm.includes('مونتاژ') || norm.includes('بسته') || norm.includes('کنترل') || norm.includes('بازرسی')) {
+    return 'ASSEMBLY';
+  }
 
   switch (productionLine) {
     case 'SHEARING':
@@ -2080,11 +2078,10 @@ function normalizeMachineProcessType(
     case 'PAINT':
       return 'PAINT';
     case 'ASSEMBLY':
-      return 'ASSEMBLY';
     case 'PACKAGING':
-      return 'PACKAGING';
+      return 'ASSEMBLY';
     default:
-      return 'FORMING';
+      return 'PUNCH_FORM';
   }
 }
 
@@ -2095,7 +2092,7 @@ function normalizeMachineStatus(rawStatus: any): MachineStatus {
     .replace(/ك/g, 'ک')
     .toUpperCase();
   if (norm === 'MAINTENANCE' || norm.includes('تعمیر') || norm.includes('نت')) return 'MAINTENANCE';
-  if (norm === 'DOWN' || norm === 'BREAKDOWN' || norm.includes('خراب') || norm.includes('متوقف') || norm.includes('از کار')) return 'DOWN';
+  if (norm === 'DOWN' || norm === 'BREAKDOWN' || norm.includes('خراب') || norm.includes('متوقف') || norm.includes('از کار')) return 'BREAKDOWN';
   if (norm === 'IDLE' || norm === 'INACTIVE' || norm.includes('بیکار') || norm.includes('غیرفعال')) return 'IDLE';
   return 'ACTIVE';
 }

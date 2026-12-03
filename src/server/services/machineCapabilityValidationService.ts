@@ -864,9 +864,18 @@ export async function validateMoSchedulingCompatibility(params: {
       const effectivePt = String(
         resolveProcessType({ name: op.stepName, code: op.stepCode, processType: op.processType }) || op.processType,
       ).toUpperCase();
+      const reqTon = num(op.requiredTonnage);
       const suggestedMachines = memoryMachines
-        .filter(m => m.status === 'ACTIVE' && (m.capabilities || [m.processType]).map(c => String(c).toUpperCase()).includes(effectivePt))
-        .slice(0, 5)
+        .filter(m => {
+          if (m.status !== 'ACTIVE') return false;
+          const mTon = num(m.tonnage);
+          if (reqTon > 0 && mTon > 0 && mTon < reqTon) return false;
+          const caps = (m.capabilities && m.capabilities.length > 0 ? m.capabilities : [m.processType]).map(c =>
+            String(c || '').toUpperCase()
+          );
+          return caps.includes(effectivePt);
+        })
+        .sort((a, b) => num(a.tonnage) - num(b.tonnage) || a.code.localeCompare(b.code))
         .map(m => ({
           id: m.id,
           code: m.code,
@@ -1083,13 +1092,18 @@ export async function validateMoSchedulingCompatibility(params: {
           return false;
         }
         const caps = m.capabilities || [];
+        const uiMatch = uiMachineById.get(m.id) || uiMachineByCode.get(String(m.code || '').toUpperCase());
+        const uiCaps = uiMatch
+          ? new Set([...(uiMatch.capabilities || []), uiMatch.processType].filter(Boolean).map(c => String(c).toUpperCase()))
+          : null;
         const hasCap =
           caps.some((c: any) => c.operationId === step.operationId) ||
           caps.some((c: any) => String(c.operation?.processType || '').toUpperCase() === inferredPt) ||
-          getNaturalProcessTypesForMachineType(m.machineType).has(inferredPt);
+          getNaturalProcessTypesForMachineType(m.machineType).has(inferredPt) ||
+          Boolean(uiCaps && uiCaps.has(inferredPt));
         return hasCap;
       })
-      .slice(0, 5)
+      .sort((a: any, b: any) => num(a.tonnageCapacity) - num(b.tonnageCapacity) || String(a.code || '').localeCompare(String(b.code || '')))
       .map((m: any) => ({
         id: m.id,
         code: m.code,

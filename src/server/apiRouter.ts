@@ -3620,7 +3620,13 @@ const handleUpsertRouting = async (req: Request, res: Response, explicitId?: str
         ? Boolean(await getRoutingByIdFromDb(targetId))
         : false;
 
-      const persisted = await upsertRoutingInDb(payload as any, explicitId, partsStore);
+      const persisted = await upsertRoutingInDb(
+        payload as any,
+        explicitId,
+        partsStore,
+        undefined,
+        { machines: machinesStore, dies: diesStore }
+      );
 
       const idx = routingsStore.findIndex(r => r.id === persisted.id || (r.partId === persisted.partId && r.version === persisted.version));
       if (idx >= 0) {
@@ -3629,6 +3635,7 @@ const handleUpsertRouting = async (req: Request, res: Response, explicitId?: str
         routingsStore.unshift(persisted);
       }
       await persistInventoryAppState().catch(() => {});
+      invalidateAllApiReadCache();
 
       return res.status(existedBefore ? 200 : 201).json({
         success: true,
@@ -3708,6 +3715,7 @@ const handleDeleteRouting = async (req: Request, res: Response, rawId?: string) 
       const deleted = await deleteRoutingInDb(id);
       routingsStore = routingsStore.filter(r => r.id !== deleted.deletedId);
       await persistInventoryAppState().catch(() => {});
+      invalidateAllApiReadCache();
       return res.json({
         success: true,
         message: 'مسیر تولید از پایگاه داده PostgreSQL حذف گردید.',
@@ -4596,30 +4604,58 @@ apiRouter.post('/dies', async (req: Request, res: Response) => {
       const existingDbDie = await prisma.die.findFirst({
         where: { OR: [{ code }, { id: dieObj.id }] },
       });
-      const dbPart = dieObj.partCode
-        ? await prisma.part.findFirst({ where: { OR: [{ partNumber: dieObj.partCode }, { id: dieObj.partId }] } })
-        : null;
+      let dbPart =
+        dieObj.partId || dieObj.partCode
+          ? await prisma.part.findFirst({
+              where: {
+                OR: [
+                  ...(dieObj.partId ? [{ id: dieObj.partId }] : []),
+                  ...(dieObj.partCode ? [{ partNumber: dieObj.partCode }] : []),
+                ],
+              },
+            })
+          : null;
+      if (!dbPart) {
+        dbPart = await prisma.part.findFirst();
+      }
+      if (!dbPart) return;
+
+      const diePt = String(dieObj.processType || '').toUpperCase();
+      const mappedDieType =
+        diePt === 'BLANKING' || diePt === 'SHEARING'
+          ? 'BLANKING_DIE'
+          : diePt === 'DRAWING'
+            ? 'DRAWING_DIE'
+            : diePt === 'TRIMMING'
+              ? 'TRIMMING_DIE'
+              : diePt === 'PIERCING' || diePt === 'PUNCH'
+                ? 'PIERCING_DIE'
+                : 'FORMING_DIE';
+
       const rawDieStatus = String(dieObj.status || 'READY').toUpperCase();
       const mappedStatus =
-        rawDieStatus === 'IN_USE'
-          ? 'IN_USE'
-          : rawDieStatus === 'UNDER_MAINTENANCE' || rawDieStatus === 'REPAIR' || rawDieStatus === 'CALIBRATION'
+        rawDieStatus === 'IN_USE' || rawDieStatus === 'ON_MACHINE'
+          ? 'ON_MACHINE'
+          : rawDieStatus === 'UNDER_MAINTENANCE' || rawDieStatus === 'REPAIR' || rawDieStatus === 'MAINTENANCE'
             ? 'MAINTENANCE'
-            : rawDieStatus === 'SCRAPPED' || rawDieStatus === 'RETIRED'
-              ? 'RETIRED'
-              : 'AVAILABLE';
+            : rawDieStatus === 'CALIBRATION'
+              ? 'CALIBRATION'
+              : rawDieStatus === 'SCRAPPED' || rawDieStatus === 'RETIRED'
+                ? 'RETIRED'
+                : 'READY';
       const dbDie = existingDbDie
         ? await prisma.die.update({
             where: { id: existingDbDie.id },
             data: {
               name: dieObj.name,
-              partId: dbPart?.id ?? existingDbDie.partId,
-              tonnageRequired: Number(dieObj.requiredTonnage) || 0,
-              maxStrokes: Number(dieObj.strokeLifeTarget) || 250000,
+              partId: dbPart.id,
+              dieType: mappedDieType as any,
+              tonnageRequired: Number(dieObj.requiredTonnage) || 100,
+              totalStrokeTarget: Number(dieObj.strokeLifeTarget) || 250000,
               currentStrokes: Number(dieObj.currentStrokes) || 0,
               storageLocation: dieObj.location || existingDbDie.storageLocation || 'انبار قالب‌ها',
               status: mappedStatus as any,
-              notes: dieObj.notes || null,
+              active: true,
             },
           })
         : await prisma.die.create({
@@ -4627,14 +4663,15 @@ apiRouter.post('/dies', async (req: Request, res: Response) => {
               id: dieObj.id,
               code,
               name: dieObj.name,
-              ...(dbPart?.id ? { partId: dbPart.id } : {}),
-              tonnageRequired: Number(dieObj.requiredTonnage) || 0,
-              maxStrokes: Number(dieObj.strokeLifeTarget) || 250000,
+              partId: dbPart.id,
+              dieType: mappedDieType as any,
+              tonnageRequired: Number(dieObj.requiredTonnage) || 100,
+              totalStrokeTarget: Number(dieObj.strokeLifeTarget) || 250000,
               currentStrokes: Number(dieObj.currentStrokes) || 0,
               storageLocation: dieObj.location || 'انبار قالب‌ها',
               status: mappedStatus as any,
-              notes: dieObj.notes || null,
-            } as any,
+              active: true,
+            },
           });
 
       // Sync explicit expert exclusions into MachineDieCompatibility using setupDifficulty = 'EXCLUDED'
@@ -13743,10 +13780,10 @@ apiRouter.get('/inventory/import/templates/:type', (req: Request, res: Response)
         { key: 'code', titlePersian: 'کد ماشین', required: true, example: 'PRS-160T-01' },
         { key: 'name', titlePersian: 'نام ماشین', required: true, example: 'پرس ضربه‌ای ۱۶۰ تن شماره ۱' },
         { key: 'productionLine', titlePersian: 'خط تولید (SHEARING / PRESS / SPOT_WELD / CO2_WELD / PAINT / ASSEMBLY / PACKAGING)', required: false, example: 'PRESS' },
-        { key: 'processType', titlePersian: 'فرآیند اصلی (اختیاری - مثلاً FORMING / SHEARING / SPOT_WELD)', required: false, example: 'FORMING' },
+        { key: 'processType', titlePersian: 'فرآیند اصلی (اختیاری - مثلاً PUNCH_FORM / SHEARING / SPOT_WELD)', required: false, example: 'PUNCH_FORM' },
         { key: 'tonnage', titlePersian: 'تناژ (تن)', required: false, example: '160' },
         { key: 'location', titlePersian: 'سالن استقرار', required: false, example: 'سالن پرسکاری' },
-        { key: 'status', titlePersian: 'وضعیت (ACTIVE / MAINTENANCE / DOWN / IDLE)', required: false, example: 'ACTIVE' },
+        { key: 'status', titlePersian: 'وضعیت (ACTIVE / MAINTENANCE / BREAKDOWN / IDLE)', required: false, example: 'ACTIVE' },
         { key: 'bolsterSize', titlePersian: 'ابعاد میز (اختیاری)', required: false, example: '1200x800 mm' },
         { key: 'strokeLengthMm', titlePersian: 'کورس ضربه (mm)', required: false, example: '160' },
         { key: 'strokesPerMinute', titlePersian: 'سرعت ضربه (SPM)', required: false, example: '45' },
@@ -13760,7 +13797,7 @@ apiRouter.get('/inventory/import/templates/:type', (req: Request, res: Response)
           code: 'PRS-160T-01',
           name: 'پرس ضربه‌ای ۱۶۰ تن شماره ۱',
           productionLine: 'PRESS',
-          processType: 'FORMING',
+          processType: 'PUNCH_FORM',
           tonnage: '160',
           location: 'سالن پرسکاری',
           status: 'ACTIVE',

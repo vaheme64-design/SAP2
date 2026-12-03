@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { AlertTriangle, CheckCircle2, FilePlus, Plus, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
-import { Part, Routing } from '../../types/inventory';
+import { Machine, Part, Routing } from '../../types/inventory';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { QuickEntryModals, QuickCreateEntityType } from '../common/QuickEntryModals';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
@@ -64,6 +64,7 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [stepMachineOverrides, setStepMachineOverrides] = useState<Record<number, string>>({});
+  const [allMachines, setAllMachines] = useState<Machine[]>([]);
   const [compatLoading, setCompatLoading] = useState(false);
   const [compatSyncing, setCompatSyncing] = useState(false);
   const [compatReport, setCompatReport] = useState<{
@@ -102,15 +103,19 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
       const matched = localParts.find(p => p.id === initialPartId || p.code === initialPartId);
       setSelectedPartId(matched ? matched.id : '');
     }
-    fetch('/api/wip/material-sources')
-      .then(r => r.json())
-      .then(json => {
-        if (!cancelled && json?.success && Array.isArray(json.data)) {
-          setMaterialSources(json.data);
+    Promise.all([
+      fetch('/api/wip/material-sources')
+        .then(r => r.json())
+        .catch(() => null),
+      fetch('/api/machines')
+        .then(r => r.json())
+        .catch(() => null),
+    ])
+      .then(([srcJson, mchJson]) => {
+        if (!cancelled) {
+          setMaterialSources(srcJson?.success && Array.isArray(srcJson.data) ? srcJson.data : []);
+          setAllMachines(mchJson?.success && Array.isArray(mchJson.data) ? mchJson.data : []);
         }
-      })
-      .catch(() => {
-        if (!cancelled) setMaterialSources([]);
       })
       .finally(() => {
         if (!cancelled) setSourcesLoading(false);
@@ -348,7 +353,10 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
               </div>
               <SearchableSelect
                 value={selectedPartId}
-                onChange={val => setSelectedPartId(val)}
+                onChange={val => {
+                  setSelectedPartId(val);
+                  setStepMachineOverrides({});
+                }}
                 placeholder="جستجو و انتخاب قطعه از فهرست قطعات فعال..."
                 searchPlaceholder="تایپ نام قطعه، کد قطعه یا مدل خودرو..."
                 allowClear
@@ -460,34 +468,93 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
                               </span>
                             </div>
 
-                            <div className="flex items-center gap-1.5">
-                              {step.severity !== 'OK' && step.suggestedMachines.length > 0 ? (
-                                <select
-                                  value={stepMachineOverrides[step.stepNumber] ?? step.plannedMachineId ?? ''}
-                                  onChange={e =>
-                                    setStepMachineOverrides(prev => ({
-                                      ...prev,
-                                      [step.stepNumber]: e.target.value,
-                                    }))
+                            <div className="w-full sm:w-72 shrink-0">
+                              <SearchableSelect
+                                value={stepMachineOverrides[step.stepNumber] ?? step.plannedMachineId ?? ''}
+                                onChange={val =>
+                                  setStepMachineOverrides(prev => ({
+                                    ...prev,
+                                    [step.stepNumber]: val,
+                                  }))
+                                }
+                                allowClear
+                                placeholder="جستجو و انتخاب دستگاه (خالی = تعیین در اجرا)"
+                                searchPlaceholder="جستجوی کد، نام، تناژ یا سالن دستگاه..."
+                                options={(() => {
+                                  const suggestedIds = new Set(step.suggestedMachines.map(sm => sm.id));
+                                  const suggestedCodes = new Set(
+                                    step.suggestedMachines.map(sm => String(sm.code || '').toUpperCase())
+                                  );
+                                  const stepPt = String(step.inferredProcessType || '').toUpperCase();
+                                  const reqTon = Number(step.requiredTonnage) || 0;
+
+                                  const relatedOptions = step.suggestedMachines.map(sm => {
+                                    const full = allMachines.find(
+                                      m => m.id === sm.id || String(m.code || '').toUpperCase() === String(sm.code || '').toUpperCase()
+                                    );
+                                    return {
+                                      value: sm.id,
+                                      label: `${sm.code} — ${sm.name}`,
+                                      sublabel: `${sm.tonnageCapacity ? `${toPersianDigits(sm.tonnageCapacity)} تن` : full?.processType || stepPt}${full?.location ? ` • ${full.location}` : ''}`,
+                                      badge: 'مرتبط / سازگار',
+                                      badgeColor: 'bg-[#eef8f2] text-[#107e3e] border border-[#b5e0c6]',
+                                    };
+                                  });
+
+                                  // Include any additional compatible active machines from /api/machines not yet in suggestedMachines
+                                  const extraRelated: typeof relatedOptions = [];
+                                  const otherOptions: typeof relatedOptions = [];
+
+                                  for (const m of allMachines) {
+                                    const mCodeUpper = String(m.code || '').toUpperCase();
+                                    if (suggestedIds.has(m.id) || suggestedCodes.has(mCodeUpper)) continue;
+                                    const caps = (m.capabilities && m.capabilities.length > 0 ? m.capabilities : [m.processType]).map(c =>
+                                      String(c || '').toUpperCase()
+                                    );
+                                    const capMatch = Boolean(stepPt && caps.includes(stepPt));
+                                    const tonMatch = !reqTon || !m.tonnage || m.tonnage >= reqTon;
+                                    const opt = {
+                                      value: m.id,
+                                      label: `${m.code} — ${m.name}`,
+                                      sublabel: `${m.tonnage ? `${toPersianDigits(m.tonnage)} تن` : m.processType}${m.location ? ` • ${m.location}` : ''}`,
+                                      badge:
+                                        m.status === 'ACTIVE' && capMatch && tonMatch
+                                          ? 'مرتبط / سازگار'
+                                          : m.status !== 'ACTIVE'
+                                            ? m.status
+                                            : 'سایر دستگاه‌ها',
+                                      badgeColor:
+                                        m.status === 'ACTIVE' && capMatch && tonMatch
+                                          ? 'bg-[#eef8f2] text-[#107e3e] border border-[#b5e0c6]'
+                                          : 'bg-[#f3f4f6] text-[#4b5563] border border-[#d1d5db]',
+                                    };
+                                    if (m.status === 'ACTIVE' && capMatch && tonMatch) {
+                                      extraRelated.push(opt);
+                                    } else {
+                                      otherOptions.push(opt);
+                                    }
                                   }
-                                  className="fiori-input px-2 py-0.5 text-[11px]"
-                                >
-                                  {step.plannedMachineId && (
-                                    <option value={step.plannedMachineId}>
-                                      فعلی: {step.plannedMachineCode} — {step.plannedMachineName}
-                                    </option>
-                                  )}
-                                  {step.suggestedMachines.map(sm => (
-                                    <option key={sm.id} value={sm.id}>
-                                      جایگزین سازگار: {sm.code} — {sm.name} ({sm.tonnageCapacity}t)
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : (
-                                <span className="font-mono text-[var(--fiori-text-primary)]">
-                                  {step.plannedMachineCode || 'تعیین در اجرا'}
-                                </span>
-                              )}
+
+                                  // If current plannedMachineId isn't in either list, ensure it remains selectable/visible
+                                  const combined = [...relatedOptions, ...extraRelated, ...otherOptions];
+                                  if (
+                                    step.plannedMachineId &&
+                                    !combined.some(o => o.value === step.plannedMachineId)
+                                  ) {
+                                    combined.unshift({
+                                      value: step.plannedMachineId,
+                                      label: `${step.plannedMachineCode || ''} — ${step.plannedMachineName || ''}`,
+                                      sublabel: 'ماشین فعلی مسیر تولید',
+                                      badge: step.severity === 'ERROR' ? 'مغایرت فعلی' : 'فعلی',
+                                      badgeColor:
+                                        step.severity === 'ERROR'
+                                          ? 'bg-[#fef2f2] text-[#dc2626] border border-[#fecaca]'
+                                          : 'bg-[#eff6ff] text-[#1d4ed8] border border-[#bfdbfe]',
+                                    });
+                                  }
+                                  return combined;
+                                })()}
+                              />
                             </div>
                           </div>
 

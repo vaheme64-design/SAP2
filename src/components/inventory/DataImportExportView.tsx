@@ -485,7 +485,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
         m.code,
         m.name,
         m.productionLine || 'PRESS',
-        m.processType || 'FORMING',
+        m.processType || 'PUNCH_FORM',
         m.tonnage ?? 0,
         m.location || '',
         m.status || 'ACTIVE',

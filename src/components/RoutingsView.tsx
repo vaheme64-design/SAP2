@@ -301,19 +301,23 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
         status: 'ACTIVE',
       };
 
+      let createdMachineId = generatedCode;
       if (onSaveMachine) {
-        await onSaveMachine(newMch);
+        const res = await onSaveMachine(newMch);
+        if ((res as any)?.data?.id) createdMachineId = (res as any).data.id;
       } else {
-        await fetch('/api/machines', {
+        const resp = await fetch('/api/machines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(newMch),
         });
+        const json = await resp.json().catch(() => null);
+        if (json?.data?.id) createdMachineId = json.data.id;
       }
 
       setStepData(prev => ({
         ...prev,
-        machineId: generatedCode,
+        machineId: createdMachineId,
         machineName: quickMachineName.trim(),
         requiredTonnage: quickMachineTonnage,
       }));
@@ -349,19 +353,23 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
         location: 'انبار قالب‌ها — ردیف A',
       };
 
+      let createdDieId = generatedCode;
       if (onSaveDie) {
-        await onSaveDie(newDie);
+        const res = await onSaveDie(newDie);
+        if ((res as any)?.data?.id) createdDieId = (res as any).data.id;
       } else {
-        await fetch('/api/dies', {
+        const resp = await fetch('/api/dies', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(newDie),
         });
+        const json = await resp.json().catch(() => null);
+        if (json?.data?.id) createdDieId = json.data.id;
       }
 
       setStepData(prev => ({
         ...prev,
-        dieMoldId: generatedCode,
+        dieMoldId: createdDieId,
         dieMoldName: quickDieName.trim(),
         requiredTonnage: quickDieTonnage,
       }));
@@ -464,19 +472,23 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
 
     setLoading(true);
     try {
-      const machine = machines.find(m => m.id === stepData.machineId);
-      const die = dies.find(d => d.id === stepData.dieMoldId);
+      const machine = machines.find(
+        m => m.id === stepData.machineId || m.code === stepData.machineId
+      );
+      const die = dies.find(
+        d => d.id === stepData.dieMoldId || d.code === stepData.dieMoldId
+      );
 
       const normalizedStep: OperationStep = {
         stepNumber: Number(stepData.stepNumber) || 10,
         stepCode: stepData.stepCode || `OP${stepData.stepNumber}`,
         stepName: stepData.stepName,
         processType: stepData.processType as ProcessType,
-        machineId: stepData.machineId,
-        machineName: machine ? machine.name : undefined,
-        dieMoldId: stepData.dieMoldId,
-        dieMoldName: die ? die.name : undefined,
-        requiredTonnage: Number(stepData.requiredTonnage) || 0,
+        machineId: machine ? machine.id : stepData.machineId || undefined,
+        machineName: machine ? machine.name : stepData.machineName,
+        dieMoldId: die ? die.id : stepData.dieMoldId || undefined,
+        dieMoldName: die ? die.name : stepData.dieMoldName,
+        requiredTonnage: Number(stepData.requiredTonnage) || Number(die?.requiredTonnage) || 0,
         setupTimeMin: Number(stepData.setupTimeMin) || 0,
         standardCycleTimeSec: Number(stepData.standardCycleTimeSec) || 10,
         scrapNormPercent: Number(stepData.scrapNormPercent) || 1,
@@ -1495,18 +1507,56 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                   <span>+ پرس جدید</span>
                 </button>
               </div>
-              <select
-                value={stepData.machineId || ''}
-                onChange={e => setStepData({ ...stepData, machineId: e.target.value })}
-                className="fiori-input w-full px-3 py-1.5"
-              >
-                <option value="">-- بدون انتساب / دستی --</option>
-                {machines.map(m => (
-                  <option key={m.id} value={m.id}>
-                    [{m.code}] {m.name} ({m.tonnage}T)
-                  </option>
-                ))}
-              </select>
+              <SearchableSelect
+                value={
+                  machines.find(
+                    m => m.id === stepData.machineId || m.code === stepData.machineId
+                  )?.id ||
+                  stepData.machineId ||
+                  ''
+                }
+                onChange={val => {
+                  const selectedMachine = machines.find(m => m.id === val || m.code === val);
+                  setStepData({
+                    ...stepData,
+                    machineId: val,
+                    machineName: selectedMachine?.name,
+                  });
+                }}
+                allowClear
+                placeholder="-- بدون انتساب / انتخاب دستگاه --"
+                searchPlaceholder="جستجوی کد، نام، تناژ یا سالن دستگاه..."
+                options={(() => {
+                  const pt = String(stepData.processType || '').toUpperCase();
+                  const reqTon = Number(stepData.requiredTonnage) || 0;
+                  const isRelated = (m: Machine) => {
+                    const caps = (m.capabilities && m.capabilities.length > 0 ? m.capabilities : [m.processType]).map(c =>
+                      String(c || '').toUpperCase()
+                    );
+                    const capOk = !pt || caps.includes(pt);
+                    const tonOk = !reqTon || !m.tonnage || m.tonnage >= reqTon;
+                    return m.status === 'ACTIVE' && capOk && tonOk;
+                  };
+                  const related = machines.filter(isRelated);
+                  const others = machines.filter(m => !isRelated(m));
+                  return [
+                    ...related.map(m => ({
+                      value: m.id,
+                      label: `[${m.code}] ${m.name}`,
+                      sublabel: `${m.tonnage ? `${toPersianDigits(m.tonnage)} تن` : m.processType}${m.location ? ` • ${m.location}` : ''}`,
+                      badge: 'مرتبط / سازگار',
+                      badgeColor: 'bg-[#eef8f2] text-[#107e3e] border border-[#b5e0c6]',
+                    })),
+                    ...others.map(m => ({
+                      value: m.id,
+                      label: `[${m.code}] ${m.name}`,
+                      sublabel: `${m.tonnage ? `${toPersianDigits(m.tonnage)} تن` : m.processType}${m.location ? ` • ${m.location}` : ''}`,
+                      badge: m.status !== 'ACTIVE' ? m.status : 'سایر دستگاه‌ها',
+                      badgeColor: 'bg-[#f3f4f6] text-[#4b5563] border border-[#d1d5db]',
+                    })),
+                  ];
+                })()}
+              />
             </div>
           </div>
 
@@ -1524,27 +1574,49 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                   <span>+ قالب جدید</span>
                 </button>
               </div>
-              <select
-                value={stepData.dieMoldId || ''}
-                onChange={e => {
-                  const dId = e.target.value;
+              <SearchableSelect
+                value={
+                  dies.find(
+                    d => d.id === stepData.dieMoldId || d.code === stepData.dieMoldId
+                  )?.id ||
+                  stepData.dieMoldId ||
+                  ''
+                }
+                onChange={dId => {
                   const selectedDie = dies.find(d => d.id === dId || d.code === dId);
                   setStepData({
                     ...stepData,
                     dieMoldId: dId,
+                    dieMoldName: selectedDie?.name,
                     requiredTonnage: selectedDie?.requiredTonnage || stepData.requiredTonnage,
                   });
                 }}
-                className="fiori-input w-full px-3 py-1.5"
-              >
-                <option value="">-- بدون قالب اختصاصی --</option>
-                {(showAllDies || correlatedDies.length === 0 ? dies : correlatedDies).map(d => (
-                  <option key={d.id} value={d.id}>
-                    [{d.code}] {d.name} ({d.requiredTonnage}T)
-                    {d.partCode ? ` • قطعه: ${d.partCode}` : ''}
-                  </option>
-                ))}
-              </select>
+                allowClear
+                placeholder="-- بدون قالب اختصاصی --"
+                searchPlaceholder="جستجوی کد قالب، نام قالب یا کد قطعه..."
+                options={(() => {
+                  const correlatedIds = new Set(correlatedDies.map(d => d.id));
+                  const pool = showAllDies || correlatedDies.length === 0 ? dies : correlatedDies;
+                  const first = pool.filter(d => correlatedIds.has(d.id));
+                  const rest = pool.filter(d => !correlatedIds.has(d.id));
+                  return [
+                    ...first.map(d => ({
+                      value: d.id,
+                      label: `[${d.code}] ${d.name}`,
+                      sublabel: `${d.requiredTonnage ? `${toPersianDigits(d.requiredTonnage)} تن` : '—'}${d.partCode ? ` • قطعه: ${d.partCode}` : ''}`,
+                      badge: 'مرتبط با قطعه',
+                      badgeColor: 'bg-[#eef8f2] text-[#107e3e] border border-[#b5e0c6]',
+                    })),
+                    ...rest.map(d => ({
+                      value: d.id,
+                      label: `[${d.code}] ${d.name}`,
+                      sublabel: `${d.requiredTonnage ? `${toPersianDigits(d.requiredTonnage)} تن` : '—'}${d.partCode ? ` • قطعه: ${d.partCode}` : ''}`,
+                      badge: 'سایر قالب‌ها',
+                      badgeColor: 'bg-[#f3f4f6] text-[#4b5563] border border-[#d1d5db]',
+                    })),
+                  ];
+                })()}
+              />
 
               <div className="flex items-center justify-between mt-1 text-[10px]">
                 <span className="text-[var(--fiori-text-secondary)] tabular-nums">

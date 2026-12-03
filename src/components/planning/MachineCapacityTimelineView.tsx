@@ -31,6 +31,7 @@ import {
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { SearchableSelect } from '../common/SearchableSelect';
 
 interface MachineCapacityTimelineViewProps {
   suggestions?: ProductionPlanSuggestion[];
@@ -595,18 +596,25 @@ export const MachineCapacityTimelineView: React.FC<MachineCapacityTimelineViewPr
                   </option>
                 ))}
               </select>
-              <select
-                value={selectedMachineId}
-                onChange={e => setSelectedMachineId(e.target.value)}
-                className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1 text-xs text-[var(--fiori-text-primary)]"
-              >
-                <option value="ALL">همه ماشین‌آلات</option>
-                {machines.map(m => (
-                  <option key={m.id} value={m.id}>
-                    {m.code} — {m.name}
-                  </option>
-                ))}
-              </select>
+              <div className="w-64">
+                <SearchableSelect
+                  value={selectedMachineId === 'ALL' ? '' : selectedMachineId}
+                  onChange={val => setSelectedMachineId(val || 'ALL')}
+                  allowClear
+                  placeholder="همه ماشین‌آلات (جستجو...)"
+                  searchPlaceholder="جستجوی کد، نام، تناژ یا سالن دستگاه..."
+                  options={machines.map(m => ({
+                    value: m.id,
+                    label: `${m.code} — ${m.name}`,
+                    sublabel: `${m.tonnageCapacity ? `${formatNumber(m.tonnageCapacity)} تن` : m.machineType} • ${m.hallLocation}`,
+                    badge: `اشغال ${toPersianDigits(m.utilizationPercent)}٪`,
+                    badgeColor:
+                      m.utilizationPercent >= 90
+                        ? 'bg-[#fef2f2] text-[#dc2626] border border-[#fecaca]'
+                        : 'bg-[#eef8f2] text-[#107e3e] border border-[#b5e0c6]',
+                  }))}
+                />
+              </div>
               <div className="w-44">
                 <JalaliDatePicker
                   value={selectedDateFilter}
@@ -982,24 +990,54 @@ export const MachineCapacityTimelineView: React.FC<MachineCapacityTimelineViewPr
             )}
 
             <div className="space-y-3 text-xs">
-              <label className="block space-y-1">
-                <span className="font-semibold text-[var(--fiori-text-primary)]">ماشین واجد شرایط</span>
-                <select
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--fiori-text-primary)]">
+                    انتخاب ماشین (ماشین‌های مرتبط در ابتدا نمایش داده می‌شوند)
+                  </span>
+                  <span className="text-[10px] text-[var(--fiori-text-secondary)] tabular-nums">
+                    {assignDraft.eligibleMachineIds.length > 0
+                      ? `${toPersianDigits(assignDraft.eligibleMachineIds.length)} مرتبط از ${toPersianDigits(machines.length)} دستگاه`
+                      : `کل ${toPersianDigits(machines.length)} دستگاه`}
+                  </span>
+                </div>
+                <SearchableSelect
                   value={assignDraft.machineId}
-                  onChange={e =>
-                    setAssignDraft(prev => (prev ? { ...prev, machineId: e.target.value, conflictWarning: null } : null))
+                  onChange={val =>
+                    setAssignDraft(prev => (prev ? { ...prev, machineId: val, conflictWarning: null } : null))
                   }
-                  className="w-full rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-[var(--fiori-bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fiori-text-primary)]"
-                >
-                  {machines
-                    .filter(m => assignDraft.eligibleMachineIds.length === 0 || assignDraft.eligibleMachineIds.includes(m.id))
-                    .map(m => (
-                      <option key={m.id} value={m.id}>
-                        {m.code} — {m.name} ({m.tonnageCapacity ? `${formatNumber(m.tonnageCapacity)} تن` : m.machineType} · اشغال {toPersianDigits(m.utilizationPercent)}٪)
-                      </option>
-                    ))}
-                </select>
-              </label>
+                  placeholder="جستجو و انتخاب ماشین..."
+                  searchPlaceholder="جستجوی کد، نام، تناژ یا سالن دستگاه..."
+                  options={(() => {
+                    const eligibleSet = new Set(assignDraft.eligibleMachineIds);
+                    const hasEligibleList = eligibleSet.size > 0;
+                    const related = machines
+                      .filter(m => !hasEligibleList || eligibleSet.has(m.id))
+                      .sort((a, b) => a.utilizationPercent - b.utilizationPercent || a.code.localeCompare(b.code));
+                    const others = hasEligibleList
+                      ? machines
+                          .filter(m => !eligibleSet.has(m.id))
+                          .sort((a, b) => a.utilizationPercent - b.utilizationPercent || a.code.localeCompare(b.code))
+                      : [];
+                    return [
+                      ...related.map(m => ({
+                        value: m.id,
+                        label: `${m.code} — ${m.name}`,
+                        sublabel: `${m.tonnageCapacity ? `${formatNumber(m.tonnageCapacity)} تن` : m.machineType} • ${m.hallLocation} • اشغال ${toPersianDigits(m.utilizationPercent)}٪`,
+                        badge: hasEligibleList ? 'مرتبط / واجد شرایط' : `اشغال ${toPersianDigits(m.utilizationPercent)}٪`,
+                        badgeColor: 'bg-[#eef8f2] text-[#107e3e] border border-[#b5e0c6]',
+                      })),
+                      ...others.map(m => ({
+                        value: m.id,
+                        label: `${m.code} — ${m.name}`,
+                        sublabel: `${m.tonnageCapacity ? `${formatNumber(m.tonnageCapacity)} تن` : m.machineType} • ${m.hallLocation} • اشغال ${toPersianDigits(m.utilizationPercent)}٪`,
+                        badge: 'سایر دستگاه‌ها',
+                        badgeColor: 'bg-[#f3f4f6] text-[#4b5563] border border-[#d1d5db]',
+                      })),
+                    ];
+                  })()}
+                />
+              </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block space-y-1">
