@@ -15037,10 +15037,26 @@ apiRouter.get('/wip/manufacturing-orders/:id', async (req: Request, res: Respons
 apiRouter.post('/wip/manufacturing-orders', async (req: Request, res: Response) => {
   try {
     if (isDatabaseUrlConfigured()) {
+      const rawPartId = typeof req.body?.partId === 'string' ? req.body.partId.trim() : undefined;
+      const rawPartCode = typeof req.body?.partCode === 'string' ? req.body.partCode.trim() : undefined;
+      const rawRoutingId = typeof req.body?.routingId === 'string' ? req.body.routingId.trim() : undefined;
+      const catalogPart = partsStore.find(
+        p =>
+          (rawPartId && (p.id === rawPartId || p.code === rawPartId)) ||
+          (rawPartCode && (p.code === rawPartCode || p.id === rawPartCode))
+      );
+      const catalogRoute = routingsStore.find(
+        r =>
+          (rawRoutingId && r.id === rawRoutingId) ||
+          (rawPartId && (r.partId === rawPartId || r.partCode === rawPartId)) ||
+          (rawPartCode && (r.partCode === rawPartCode || r.partId === rawPartCode))
+      );
+
       const created = await createManufacturingOrderDb({
-        partId: req.body?.partId,
-        partCode: req.body?.partCode,
-        routingId: req.body?.routingId,
+        partId: rawPartId || catalogPart?.id || catalogRoute?.partId,
+        partCode: rawPartCode || catalogPart?.code || catalogRoute?.partCode,
+        partName: req.body?.partName || catalogPart?.name || catalogRoute?.partName,
+        routingId: rawRoutingId || catalogRoute?.id,
         parentMoId: req.body?.parentMoId,
         parentMoNumber: req.body?.parentMoNumber,
         bomId: req.body?.bomId,
@@ -15060,7 +15076,10 @@ apiRouter.post('/wip/manufacturing-orders', async (req: Request, res: Response) 
         stepMachineOverrides: Array.isArray(req.body?.stepMachineOverrides) ? req.body.stepMachineOverrides : undefined,
         stepScheduleOverrides: Array.isArray(req.body?.stepScheduleOverrides) ? req.body.stepScheduleOverrides : undefined,
         allowCompatibilityWarnings: Boolean(req.body?.allowCompatibilityWarnings),
+        fallbackParts: partsStore,
+        fallbackMachines: machinesStore,
       });
+      invalidateAllApiReadCache();
       return res.status(201).json({
         success: true,
         message: `دستور تولید ${created.moNumber} با موفقیت در پایگاه داده ایجاد شد.`,

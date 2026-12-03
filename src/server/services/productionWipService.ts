@@ -1962,6 +1962,7 @@ async function performBackedMaterialLoadInTx(
 export async function createManufacturingOrderDb(params: {
   partId?: string;
   partCode?: string;
+  partName?: string;
   routingId?: string;
   parentMoId?: string;
   parentMoNumber?: string;
@@ -1980,6 +1981,8 @@ export async function createManufacturingOrderDb(params: {
   stepMachineOverrides?: Array<{ stepNumber: number; machineId: string | null }>;
   stepScheduleOverrides?: Array<{ stepNumber: number; startDate?: string; endDate?: string }>;
   allowCompatibilityWarnings?: boolean;
+  fallbackParts?: any[];
+  fallbackMachines?: any[];
 }) {
   const prisma = getWipPrisma();
   const targetQty = Number(params.targetQuantity);
@@ -2000,31 +2003,113 @@ export async function createManufacturingOrderDb(params: {
   try {
     const createdMo = await prisma.$transaction(
       async (tx: any) => {
-        const part = await tx.part.findFirst({
-          where: {
-            OR: [
-              ...(params.partId ? [{ id: params.partId }] : []),
-              ...(params.partCode ? [{ partNumber: params.partCode }] : []),
-            ],
-          },
-          include: { unit: true },
-        });
+        const rawPartId = String(params.partId || '').trim();
+        const rawPartCode = String(params.partCode || '').trim();
+        const rawPartName = String(params.partName || '').trim();
+        const orClauses: any[] = [];
+        if (rawPartId) {
+          orClauses.push({ id: rawPartId }, { partNumber: rawPartId });
+        }
+        if (rawPartCode) {
+          orClauses.push({ partNumber: rawPartCode }, { id: rawPartCode });
+        }
+        if (rawPartName) {
+          orClauses.push({ name: rawPartName });
+        }
+
+        let part =
+          orClauses.length > 0
+            ? await tx.part.findFirst({
+                where: { OR: orClauses },
+                include: { unit: true },
+              })
+            : null;
+
+        // Fallback 1: Resolve part via the selected routingId in part_routes
+        if (!part && params.routingId && typeof tx?.partRoute?.findFirst === 'function') {
+          const routeWithPart = await tx.partRoute.findFirst({
+            where: { id: String(params.routingId).trim() },
+            include: { part: { include: { unit: true } } },
+          });
+          if (routeWithPart?.part) {
+            part = routeWithPart.part;
+          }
+        }
+
+        // Fallback 2: Auto-sync part from in-memory catalog if not yet persisted in PostgreSQL parts table
+        if (!part && Array.isArray(params.fallbackParts) && params.fallbackParts.length > 0) {
+          const matchedCatalogPart = params.fallbackParts.find(
+            (p: any) =>
+              (rawPartId && (p.id === rawPartId || p.code === rawPartId)) ||
+              (rawPartCode && (p.code === rawPartCode || p.id === rawPartCode)) ||
+              (rawPartName && p.name === rawPartName),
+          );
+          if (matchedCatalogPart && typeof tx?.unitOfMeasure?.findFirst === 'function') {
+            let uom = await tx.unitOfMeasure.findFirst({
+              where: { code: String(matchedCatalogPart.unit || 'PCS').toUpperCase() },
+            });
+            if (!uom) {
+              uom = await tx.unitOfMeasure.findFirst();
+            }
+            if (uom) {
+              part = await tx.part.create({
+                data: {
+                  id: matchedCatalogPart.id,
+                  partNumber: String(matchedCatalogPart.code || matchedCatalogPart.id),
+                  name: String(matchedCatalogPart.name || matchedCatalogPart.code),
+                  category: 'FINISHED_GOOD',
+                  unitId: uom.id,
+                  carModel: matchedCatalogPart.carModel || null,
+                  weightNetKg: Number(matchedCatalogPart.weightPerUnitKg ?? 1),
+                  weightGrossKg: Number(matchedCatalogPart.weightPerUnitKg ?? 1),
+                  minSafetyStock: Number(matchedCatalogPart.minStock ?? 0),
+                  active: true,
+                },
+                include: { unit: true },
+              });
+            }
+          }
+        }
+
         if (!part) {
           throw new WipServiceError('قطعه انتخاب‌شده در پایگاه داده یافت نشد.', 404);
         }
 
-        const route = await tx.partRoute.findFirst({
-          where: params.routingId
-            ? { id: params.routingId, partId: part.id }
-            : { partId: part.id, status: 'ACTIVE' },
-          include: {
-            operations: {
-              include: { operation: true, machine: true, die: true },
-              orderBy: { stepNumber: 'asc' },
+        let route = params.routingId
+          ? await tx.partRoute.findFirst({
+              where: { id: params.routingId },
+              include: {
+                operations: {
+                  include: { operation: true, machine: true, die: true },
+                  orderBy: { stepNumber: 'asc' },
+                },
+              },
+            })
+          : null;
+        if (!route || !route.operations?.length) {
+          route = await tx.partRoute.findFirst({
+            where: { partId: part.id, status: 'ACTIVE' },
+            include: {
+              operations: {
+                include: { operation: true, machine: true, die: true },
+                orderBy: { stepNumber: 'asc' },
+              },
             },
-          },
-          orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
-        });
+            orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+          });
+        }
+        if (!route || !route.operations?.length) {
+          route = await tx.partRoute.findFirst({
+            where: { partId: part.id },
+            include: {
+              operations: {
+                include: { operation: true, machine: true, die: true },
+                orderBy: { stepNumber: 'asc' },
+              },
+            },
+            orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+          });
+        }
         if (!route || !route.operations.length) {
           throw new WipServiceError(
             `مسیر تولید فعال با عملیات مشخص برای قطعه «${part.partNumber}» در پایگاه داده یافت نشد.`,
@@ -2038,14 +2123,86 @@ export async function createManufacturingOrderDb(params: {
         const effectiveRouteOps = [];
         for (const rOp of route.operations) {
           if (overrideByStep.has(rOp.stepNumber)) {
-            const overrideMachineId = overrideByStep.get(rOp.stepNumber) || null;
-            const overrideMachine =
-              overrideMachineId && typeof tx?.machine?.findUnique === 'function'
-                ? await tx.machine.findUnique({ where: { id: overrideMachineId } })
-                : null;
+            const rawOverrideKey = String(overrideByStep.get(rOp.stepNumber) || '').trim();
+            let overrideMachine = null;
+            if (rawOverrideKey) {
+              if (typeof tx?.machine?.findFirst === 'function') {
+                overrideMachine = await tx.machine.findFirst({
+                  where: {
+                    OR: [
+                      { id: rawOverrideKey },
+                      { code: rawOverrideKey },
+                      { code: rawOverrideKey.toUpperCase() },
+                    ],
+                  },
+                });
+              } else if (typeof tx?.machine?.findUnique === 'function') {
+                overrideMachine = await tx.machine.findUnique({ where: { id: rawOverrideKey } });
+              }
+              if (!overrideMachine && Array.isArray(params.fallbackMachines) && typeof tx?.machine?.create === 'function') {
+                const fm = params.fallbackMachines.find(
+                  (m: any) =>
+                    m.id === rawOverrideKey ||
+                    m.code === rawOverrideKey ||
+                    String(m.code || '').toUpperCase() === rawOverrideKey.toUpperCase(),
+                );
+                if (fm) {
+                  const codeUpper = String(fm.code || fm.id).trim().toUpperCase();
+                  const ptUpper = String(fm.processType || '').toUpperCase();
+                  const tonnageVal = Number(fm.tonnage || 0);
+                  const mappedMachineType =
+                    ptUpper === 'SHEARING'
+                      ? 'SHEARING_MACHINE'
+                      : ptUpper === 'SPOT_WELD'
+                        ? 'SPOT_WELDER'
+                        : ptUpper === 'CO2_WELD'
+                          ? 'CO2_WELDER'
+                          : ptUpper === 'PAINTING' || ptUpper === 'PAINT'
+                            ? 'PAINT_LINE'
+                            : ptUpper === 'ASSEMBLY'
+                              ? 'ASSEMBLY_STATION'
+                              : ptUpper === 'BENDING' && tonnageVal <= 0
+                                ? 'PRESS_BRAKE'
+                                : tonnageVal >= 200
+                                  ? 'HYDRAULIC_PRESS'
+                                  : 'MECHANICAL_PRESS';
+                  overrideMachine = await tx.machine.create({
+                    data: {
+                      id: fm.id,
+                      code: codeUpper,
+                      name: fm.name || codeUpper,
+                      machineType: mappedMachineType as any,
+                      tonnageCapacity: tonnageVal,
+                      hallLocation: fm.location || 'سالن تولید',
+                      status: 'ACTIVE',
+                      active: true,
+                    },
+                  });
+                }
+              }
+              if (overrideMachine && rOp.operationId && typeof tx?.machineCapability?.upsert === 'function') {
+                await tx.machineCapability
+                  .upsert({
+                    where: {
+                      machineId_operationId: {
+                        machineId: overrideMachine.id,
+                        operationId: rOp.operationId,
+                      },
+                    },
+                    update: {},
+                    create: {
+                      machineId: overrideMachine.id,
+                      operationId: rOp.operationId,
+                      maxTonnage: overrideMachine.tonnageCapacity ?? null,
+                      isPreferred: true,
+                    },
+                  })
+                  .catch(() => {});
+              }
+            }
             effectiveRouteOps.push({
               ...rOp,
-              machineId: overrideMachineId,
+              machineId: overrideMachine ? overrideMachine.id : rawOverrideKey || null,
               machine: overrideMachine,
             });
           } else {

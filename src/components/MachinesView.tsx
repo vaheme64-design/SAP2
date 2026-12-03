@@ -614,8 +614,15 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
   };
 
   // DIE MODAL HANDLERS
+  const [diePressSearch, setDiePressSearch] = useState('');
+  const [diePressFilter, setDiePressFilter] = useState<
+    'ALL_PRESSES' | 'ELIGIBLE_ONLY' | 'EXCLUDED_ONLY' | 'INSUFFICIENT_ONLY'
+  >('ALL_PRESSES');
+
   const handleOpenNewDie = () => {
     setEditingDie(null);
+    setDiePressSearch('');
+    setDiePressFilter('ALL_PRESSES');
     const defaultTon = 100;
     const eligiblePresses = machines.filter(
       m => isPressMachineLike(m) && (Number(m.tonnage || 0) >= defaultTon || Number(m.tonnage || 0) === 0),
@@ -642,6 +649,8 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
 
   const handleEditDie = (die: DieMold) => {
     setEditingDie(die);
+    setDiePressSearch('');
+    setDiePressFilter('ALL_PRESSES');
     const legacyMachineId = (die as any).machineId;
     const codes = Array.isArray(die.compatibleMachineCodes) && die.compatibleMachineCodes.length > 0
       ? die.compatibleMachineCodes
@@ -1897,14 +1906,40 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
                 const reqTon = Number(dieFormData.requiredTonnage || 0);
                 const excludedCodes = dieFormData.excludedMachineCodes || [];
                 const excludedIds = dieFormData.excludedMachineIds || [];
-                const eligibleCount = pressMachines.filter(
-                  m =>
-                    evaluateDiePressEligibility(m, {
-                      requiredTonnage: reqTon,
-                      excludedMachineCodes: excludedCodes,
-                      excludedMachineIds: excludedIds,
-                    }).eligible,
-                ).length;
+
+                const evaluatedPresses = pressMachines.map(m => ({
+                  machine: m,
+                  evalRes: evaluateDiePressEligibility(m, {
+                    requiredTonnage: reqTon,
+                    excludedMachineCodes: excludedCodes,
+                    excludedMachineIds: excludedIds,
+                  }),
+                }));
+
+                const eligibleCount = evaluatedPresses.filter(x => x.evalRes.eligible).length;
+                const excludedCount = evaluatedPresses.filter(x => x.evalRes.excludedByExpert).length;
+                const insufficientCount = evaluatedPresses.filter(x => x.evalRes.insufficientTonnage).length;
+
+                const normalizeText = (s: string) =>
+                  String(s || '')
+                    .replace(/[۰-۹]/g, ch => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(ch)))
+                    .replace(/[٠-٩]/g, ch => String('٠١٢٣٤٥٦٧٨٩'.indexOf(ch)))
+                    .replace(/ي/g, 'ی')
+                    .replace(/ك/g, 'ک')
+                    .toLowerCase()
+                    .trim();
+
+                const searchQ = normalizeText(diePressSearch);
+                const visiblePresses = evaluatedPresses.filter(({ machine: m, evalRes }) => {
+                  if (diePressFilter === 'ELIGIBLE_ONLY' && !evalRes.eligible) return false;
+                  if (diePressFilter === 'EXCLUDED_ONLY' && !evalRes.excludedByExpert) return false;
+                  if (diePressFilter === 'INSUFFICIENT_ONLY' && !evalRes.insufficientTonnage) return false;
+                  if (!searchQ) return true;
+                  const hay = normalizeText(
+                    `${m.code || ''} ${m.name || ''} ${m.tonnage || 0} ${m.location || ''}`
+                  );
+                  return hay.includes(searchQ);
+                });
 
                 const toggleExpertExclusion = (m: Machine) => {
                   const isExcluded = excludedCodes.includes(m.code) || excludedIds.includes(m.id);
@@ -1921,6 +1956,18 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
                   });
                 };
 
+                const excludeAllVisibleEligible = () => {
+                  const toExclude = visiblePresses
+                    .filter(x => !x.evalRes.insufficientTonnage && !x.evalRes.excludedByExpert)
+                    .map(x => x.machine);
+                  if (toExclude.length === 0) return;
+                  setDieFormData({
+                    ...dieFormData,
+                    excludedMachineCodes: Array.from(new Set([...excludedCodes, ...toExclude.map(m => m.code)])),
+                    excludedMachineIds: Array.from(new Set([...excludedIds, ...toExclude.map(m => m.id)])),
+                  });
+                };
+
                 return (
                   <div className="p-3 bg-[var(--fiori-bg-subtle)] rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)] space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
@@ -1929,7 +1976,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
                           قانون خودکار تناژ پرس و استثنای کارشناس (Press Tonnage & Expert Exclusions)
                         </label>
                         <span className="text-[10px] text-[var(--fiori-text-secondary)] block mt-0.5 leading-relaxed">
-                          تمام پرس‌های با تناژ ≥ {toPersianDigits(reqTon)} تن به‌صورت خودکار به‌عنوان پرس مجاز و جایگزین شناخته می‌شوند. فقط در صورتی که این قالب به دلایل ابعادی/کورس روی پرس خاصی بسته نمی‌شود، دکمه «مستثنی کردن» را بزنید.
+                          فقط دستگاه‌های خط پرسکاری ({toPersianDigits(pressMachines.length)} پرس) در این فهرست نمایش داده می‌شوند. تمام پرس‌های با تناژ ≥ {toPersianDigits(reqTon)} تن به‌صورت خودکار مجاز هستند؛ با جستجو و فیلتر زیر می‌توانید پرس‌های مورد نظر را سریع مستثنی کنید.
                         </span>
                       </div>
                       {excludedCodes.length > 0 && (
@@ -1949,69 +1996,132 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
                       )}
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto pt-1">
-                      {pressMachines.map(m => {
-                        const evalRes = evaluateDiePressEligibility(m, {
-                          requiredTonnage: reqTon,
-                          excludedMachineCodes: excludedCodes,
-                          excludedMachineIds: excludedIds,
-                        });
-                        return (
-                          <div
-                            key={m.id}
-                            className={`flex flex-col justify-between gap-1.5 p-2.5 rounded-[var(--fiori-radius-sm)] border transition-colors ${
-                              evalRes.excludedByExpert
-                                ? 'bg-[var(--fiori-negative-bg)] border-[var(--fiori-negative-border)]'
-                                : evalRes.insufficientTonnage
-                                ? 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-subtle)] opacity-65'
-                                : 'bg-[var(--fiori-positive-bg)] border-[var(--fiori-positive-border)]'
+                    {/* Search & Status Filter Toolbar */}
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 pt-1">
+                      <div className="relative flex-1">
+                        <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={diePressSearch}
+                          onChange={e => setDiePressSearch(e.target.value)}
+                          placeholder="جستجوی کد پرس، نام، تناژ (مثلاً 80 یا 160 یا PR-IM)..."
+                          className="fiori-input w-full pr-8 pl-7 py-1.5 text-[11px]"
+                        />
+                        {diePressSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setDiePressSearch('')}
+                            className="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--fiori-text-muted)] hover:text-[var(--fiori-text-primary)] cursor-pointer"
+                            title="پاک کردن جستجو"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        {[
+                          { id: 'ALL_PRESSES', label: `همه پرس‌ها (${toPersianDigits(pressMachines.length)})` },
+                          { id: 'ELIGIBLE_ONLY', label: `مجازها (${toPersianDigits(eligibleCount)})` },
+                          { id: 'EXCLUDED_ONLY', label: `مستثنی‌ها (${toPersianDigits(excludedCount)})` },
+                          { id: 'INSUFFICIENT_ONLY', label: `تناژ ناکافی (${toPersianDigits(insufficientCount)})` },
+                        ].map(tab => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setDiePressFilter(tab.id as any)}
+                            className={`px-2 py-1 rounded-[var(--fiori-radius-sm)] text-[10px] font-semibold border transition cursor-pointer ${
+                              diePressFilter === tab.id
+                                ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
+                                : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-secondary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-subtle)]'
                             }`}
                           >
-                            <div>
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="fiori-ltr-code text-[11px] font-bold text-[var(--fiori-text-primary)]">{m.code}</span>
-                                <span className="text-[10px] px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] font-bold tabular-nums border border-[var(--fiori-border-subtle)]">
-                                  {toPersianDigits(m.tonnage || 0)} تن
-                                </span>
-                              </div>
-                              <p className="text-[10px] text-[var(--fiori-text-secondary)] truncate mt-0.5">{m.name}</p>
-                            </div>
+                            {tab.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
 
-                            <div className="flex items-center justify-between gap-1 pt-1 border-t border-[var(--fiori-border-subtle)]">
-                              <span
-                                className={`text-[10px] font-bold ${
-                                  evalRes.excludedByExpert
-                                    ? 'text-[var(--fiori-negative)]'
-                                    : evalRes.insufficientTonnage
-                                    ? 'text-[var(--fiori-text-muted)]'
-                                    : 'text-[var(--fiori-positive)]'
-                                }`}
-                              >
-                                {evalRes.excludedByExpert
-                                  ? 'مستثنی (غیرمجاز)'
+                    {diePressSearch.trim() !== '' &&
+                      visiblePresses.some(x => !x.evalRes.insufficientTonnage && !x.evalRes.excludedByExpert) && (
+                        <div className="flex items-center justify-between bg-[var(--fiori-bg-surface)] px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)] text-[10px]">
+                          <span className="text-[var(--fiori-text-secondary)]">
+                            {toPersianDigits(visiblePresses.length)} پرس منطبق با جستجوی «{diePressSearch}»
+                          </span>
+                          <button
+                            type="button"
+                            onClick={excludeAllVisibleEligible}
+                            className="text-[var(--fiori-negative)] hover:underline font-bold cursor-pointer"
+                          >
+                            مستثنی کردن همه نتایج مجاز این جستجو
+                          </button>
+                        </div>
+                      )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pt-1">
+                      {visiblePresses.length === 0 ? (
+                        <div className="col-span-2 py-6 text-center text-[11px] text-[var(--fiori-text-secondary)] bg-[var(--fiori-bg-surface)] rounded-[var(--fiori-radius-sm)] border border-dashed border-[var(--fiori-border-default)]">
+                          پرسی با فیلتر یا عبارت جستجوی فعلی یافت نشد.
+                        </div>
+                      ) : (
+                        visiblePresses.map(({ machine: m, evalRes }) => {
+                          return (
+                            <div
+                              key={m.id}
+                              className={`flex flex-col justify-between gap-1.5 p-2.5 rounded-[var(--fiori-radius-sm)] border transition-colors ${
+                                evalRes.excludedByExpert
+                                  ? 'bg-[var(--fiori-negative-bg)] border-[var(--fiori-negative-border)]'
                                   : evalRes.insufficientTonnage
-                                  ? 'تناژ ناکافی'
-                                  : evalRes.isExactTonnageMatch
-                                  ? 'مجاز (تطابق دقیق)'
-                                  : 'مجاز خودکار (جایگزین)'}
-                              </span>
-                              {!evalRes.insufficientTonnage && (
-                                <button
-                                  type="button"
-                                  onClick={() => toggleExpertExclusion(m)}
-                                  className={`px-2 py-0.5 rounded-[var(--fiori-radius-sm)] text-[10px] font-bold border transition cursor-pointer ${
+                                  ? 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-subtle)] opacity-65'
+                                  : 'bg-[var(--fiori-positive-bg)] border-[var(--fiori-positive-border)]'
+                              }`}
+                            >
+                              <div>
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="fiori-ltr-code text-[11px] font-bold text-[var(--fiori-text-primary)]">{m.code}</span>
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] font-bold tabular-nums border border-[var(--fiori-border-subtle)]">
+                                    {toPersianDigits(m.tonnage || 0)} تن
+                                  </span>
+                                </div>
+                                <p className="text-[10px] text-[var(--fiori-text-secondary)] truncate mt-0.5">{m.name}</p>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-1 pt-1 border-t border-[var(--fiori-border-subtle)]">
+                                <span
+                                  className={`text-[10px] font-bold ${
                                     evalRes.excludedByExpert
-                                      ? 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-positive)] border-[var(--fiori-positive-border)] hover:bg-[var(--fiori-positive-bg)]'
-                                      : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-negative)] border-[var(--fiori-negative-border)] hover:bg-[var(--fiori-negative-bg)]'
+                                      ? 'text-[var(--fiori-negative)]'
+                                      : evalRes.insufficientTonnage
+                                      ? 'text-[var(--fiori-text-muted)]'
+                                      : 'text-[var(--fiori-positive)]'
                                   }`}
                                 >
-                                  {evalRes.excludedByExpert ? 'بازگردانی به مجاز' : 'مستثنی کردن'}
-                                </button>
-                              )}
+                                  {evalRes.excludedByExpert
+                                    ? 'مستثنی (غیرمجاز)'
+                                    : evalRes.insufficientTonnage
+                                    ? 'تناژ ناکافی'
+                                    : evalRes.isExactTonnageMatch
+                                    ? 'مجاز (تطابق دقیق)'
+                                    : 'مجاز خودکار (جایگزین)'}
+                                </span>
+                                {!evalRes.insufficientTonnage && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleExpertExclusion(m)}
+                                    className={`px-2 py-0.5 rounded-[var(--fiori-radius-sm)] text-[10px] font-bold border transition cursor-pointer ${
+                                      evalRes.excludedByExpert
+                                        ? 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-positive)] border-[var(--fiori-positive-border)] hover:bg-[var(--fiori-positive-bg)]'
+                                        : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-negative)] border-[var(--fiori-negative-border)] hover:bg-[var(--fiori-negative-bg)]'
+                                    }`}
+                                  >
+                                    {evalRes.excludedByExpert ? 'بازگردانی به مجاز' : 'مستثنی کردن'}
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })
+                      )}
                     </div>
 
                     <div className="text-[10px] text-[var(--fiori-text-primary)] font-medium flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--fiori-border-subtle)] tabular-nums">

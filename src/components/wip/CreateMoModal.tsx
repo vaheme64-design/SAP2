@@ -110,11 +110,22 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
       fetch('/api/machines')
         .then(r => r.json())
         .catch(() => null),
+      fetch('/api/parts')
+        .then(r => r.json())
+        .catch(() => null),
     ])
-      .then(([srcJson, mchJson]) => {
+      .then(([srcJson, mchJson, prtJson]) => {
         if (!cancelled) {
           setMaterialSources(srcJson?.success && Array.isArray(srcJson.data) ? srcJson.data : []);
           setAllMachines(mchJson?.success && Array.isArray(mchJson.data) ? mchJson.data : []);
+          if (prtJson?.success && Array.isArray(prtJson.data) && prtJson.data.length > 0) {
+            setLocalParts(prtJson.data);
+            setSelectedPartId(prev => {
+              if (!prev) return prev;
+              const match = prtJson.data.find((p: Part) => p.id === prev || p.code === prev);
+              return match ? match.id : prev;
+            });
+          }
         }
       })
       .finally(() => {
@@ -125,7 +136,7 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
     };
   }, [isOpen, initialPartId]);
 
-  const selectedPart = localParts.find(p => p.id === selectedPartId);
+  const selectedPart = localParts.find(p => p.id === selectedPartId || p.code === selectedPartId);
   const selectedSource = materialSources.find(s => s.id === sourceStockBalanceId);
   const matchingRouting = selectedPart
     ? routings.find(r => r.partId === selectedPart.id || r.partCode === selectedPart.code)
@@ -262,7 +273,9 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
         .map(([stepNumber, machineId]) => ({ stepNumber: Number(stepNumber), machineId }));
 
       const res = await onSubmit({
-        partId: selectedPartId,
+        partId: selectedPart?.id || selectedPartId,
+        partCode: selectedPart?.code,
+        partName: selectedPart?.name,
         targetQuantity: targetQty,
         initialInputQuantity: inputQty,
         sourceStockBalanceId: inputQty > 0 ? sourceStockBalanceId : undefined,

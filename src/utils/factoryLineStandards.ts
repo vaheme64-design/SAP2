@@ -179,6 +179,58 @@ export function inferFactoryLineFromMachine(machine: {
   code?: string | null;
   name?: string | null;
 }): FactoryProductionLineCode {
+  const mt = String(machine.machineType || '').trim().toUpperCase();
+  const pt = String(machine.processType || '').trim().toUpperCase();
+  const text = `${machine.code || ''} ${machine.name || ''}`
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .toUpperCase();
+
+  // Hardware/keyword overrides take precedence over defaulted productionLine='PRESS'
+  if (mt === 'PAINT_LINE' || pt === 'PAINT' || text.includes('PNT') || text.startsWith('PA-') || text.includes('رنگ')) {
+    return 'PAINT';
+  }
+  if (
+    mt === 'SHEARING_MACHINE' ||
+    pt === 'SHEARING' ||
+    text.includes('SHT') ||
+    text.startsWith('CU-') ||
+    text.includes('گیوتین') ||
+    text.includes('رول باز') ||
+    text.includes('رول‌باز') ||
+    text.includes('رول بر') ||
+    text.includes('نواربر') ||
+    text.includes('اره ') ||
+    text.includes('اره آتشی') ||
+    text.includes('اره نواری') ||
+    text.includes('اره آب') ||
+    text.includes('برش')
+  ) {
+    return 'SHEARING';
+  }
+  if (mt === 'CO2_WELDING_CELL' || pt === 'CO2_WELD' || text.includes('CO2') || text.includes('WLD-ROB') || text.startsWith('WE-CO') || text.startsWith('WE-AM') || text.includes('جوش برق')) {
+    return 'CO2_WELD';
+  }
+  if (mt === 'SPOT_WELDER' || pt === 'SPOT_WELD' || text.includes('WLD') || text.startsWith('WE-PW') || text.includes('پرس جوش') || text.includes('پرس‌جوش') || text.includes('نقطه')) {
+    return 'SPOT_WELD';
+  }
+  if (text.includes('PACK') || text.includes('بسته') || text.includes('پالت')) {
+    return 'PACKAGING';
+  }
+  if (
+    mt === 'ASSEMBLY_BENCH' ||
+    pt === 'ASSEMBLY' ||
+    text.includes('ASM') ||
+    text.includes('مونتاژ') ||
+    text.includes('دریل') ||
+    text.includes('اسپیندل') ||
+    text.includes('سنگ دیوار') ||
+    text.includes('قلاویز') ||
+    text.startsWith('HO-')
+  ) {
+    return 'ASSEMBLY';
+  }
+
   const explicit = String(machine.productionLine || '').trim().toUpperCase();
   if (
     explicit === 'SHEARING' ||
@@ -192,28 +244,6 @@ export function inferFactoryLineFromMachine(machine: {
     return explicit;
   }
 
-  const mt = String(machine.machineType || '').trim().toUpperCase();
-  const pt = String(machine.processType || '').trim().toUpperCase();
-  const text = `${machine.code || ''} ${machine.name || ''}`.toUpperCase();
-
-  if (mt === 'PAINT_LINE' || pt === 'PAINT' || text.includes('PNT') || text.includes('رنگ')) {
-    return 'PAINT';
-  }
-  if (mt === 'SHEARING_MACHINE' || pt === 'SHEARING' || text.includes('SHT') || text.includes('گیوتین') || text.includes('برش') || text.includes('نواربری')) {
-    return 'SHEARING';
-  }
-  if (mt === 'CO2_WELDING_CELL' || pt === 'CO2_WELD' || text.includes('CO2') || text.includes('WLD-ROB')) {
-    return 'CO2_WELD';
-  }
-  if (mt === 'SPOT_WELDER' || pt === 'SPOT_WELD' || text.includes('WLD') || text.includes('پرس جوش') || text.includes('پرس‌جوش') || text.includes('نقطه')) {
-    return 'SPOT_WELD';
-  }
-  if (text.includes('PACK') || text.includes('بسته') || text.includes('پالت')) {
-    return 'PACKAGING';
-  }
-  if (mt === 'ASSEMBLY_BENCH' || pt === 'ASSEMBLY' || text.includes('ASM') || text.includes('مونتاژ')) {
-    return 'ASSEMBLY';
-  }
   return 'PRESS';
 }
 
@@ -221,10 +251,34 @@ export function isPressMachineLike(machine: {
   productionLine?: string | null;
   machineType?: string | null;
   processType?: string | null;
+  tonnage?: number | null;
+  tonnageCapacity?: number | null;
   code?: string | null;
   name?: string | null;
 }): boolean {
-  return inferFactoryLineFromMachine(machine) === 'PRESS';
+  const line = inferFactoryLineFromMachine(machine);
+  if (line !== 'PRESS') return false;
+  const text = `${machine.code || ''} ${machine.name || ''}`
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .toUpperCase();
+  const ton = Number(machine.tonnage ?? machine.tonnageCapacity ?? 0);
+  if (
+    text.includes('پرس') ||
+    text.includes('برک') ||
+    text.includes('پانچ') ||
+    text.includes('خم') ||
+    text.includes('کشش') ||
+    text.includes('بلنک') ||
+    text.includes('PRS') ||
+    text.includes('PR-') ||
+    text.includes('BRK') ||
+    text.includes('PU-') ||
+    ton > 0
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function isMultiPartConcurrentMachineLike(machine: {
