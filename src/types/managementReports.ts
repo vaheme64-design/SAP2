@@ -36,7 +36,12 @@ export interface PlanVsActualItem {
   remainingQuantity?: number;
   carryoverQuantity?: number;
   isOverdueCarryover?: boolean;
-  achievementRatePercent: number; // (actual / planned) * 100
+  achievementRatePercent: number; // (actual / planned) * 100 — اثربخشی (Effectiveness)
+  effectivenessPercent?: number;  // اثربخشی (% تحقق برنامه تولید)
+  efficiencyPercent?: number | null; // کارایی (زمان استاندارد ÷ زمان واقعی × ۱۰۰)
+  standardTimeMinutes?: number;   // زمان استاندارد تولید انجام‌شده (دقیقه)
+  actualRunTimeMinutes?: number;  // مدت زمان کارکرد واقعی ثبت‌شده در گزارش تولید (دقیقه)
+  downtimeMinutes?: number;       // مجموع زمان توقف ثبت‌شده (دقیقه)
   varianceQuantity: number;       // actual - planned
   status: 'DRAFT_SUGGESTION' | 'APPROVED' | 'REJECTED' | 'CONVERTED_TO_MO' | 'COMPLETED';
   plannedStartDate?: string;

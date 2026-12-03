@@ -315,7 +315,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
 
     switch (activeReport) {
       case 'plan_vs_actual': {
-        const headers = ['شماره برنامه', 'نسخه', 'کد قطعه', 'نام قطعه', 'تیراژ مصوب', 'تولید واقعی', 'ضایعات', 'درصد تحقق', 'انحراف', 'موعد تحویل'];
+        const headers = ['شماره برنامه', 'نسخه', 'کد قطعه', 'نام قطعه', 'تیراژ مصوب', 'تولید واقعی', 'ضایعات', 'اثربخشی (%)', 'کارایی (%)', 'زمان کارکرد واقعی (دقیقه)', 'زمان استاندارد (دقیقه)', 'انحراف', 'موعد تحویل'];
         const rows = planVsActualData.map(r => [
           r.planNumber,
           r.planVersion,
@@ -324,7 +324,10 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
           r.plannedQuantity,
           r.actualProducedQuantity,
           r.actualScrapQuantity,
-          `${r.achievementRatePercent}%`,
+          `${r.effectivenessPercent ?? r.achievementRatePercent}%`,
+          r.efficiencyPercent != null ? `${r.efficiencyPercent}%` : '—',
+          r.actualRunTimeMinutes || 0,
+          r.standardTimeMinutes || 0,
           r.varianceQuantity,
           r.targetDueDate,
         ]);

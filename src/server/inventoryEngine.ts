@@ -17,6 +17,9 @@ import {
   SapcoContractLedgerEntry,
   InventoryDashboardMetrics,
   Part,
+  Machine,
+  MachineStatus,
+  ProcessType,
   StockOwnership,
   StockQualityStatus,
   PhysicalCoil,
@@ -1973,6 +1976,297 @@ export function extractPartRowFields(row: Record<string, any>) {
   };
 }
 
+function normalizeMachineProductionLine(
+  rawLine: any,
+  rawProcess: any,
+  rawName: any,
+): NonNullable<Machine['productionLine']> {
+  const combined = `${String(rawLine || '')} ${String(rawProcess || '')} ${String(rawName || '')}`
+    .trim()
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .toUpperCase();
+
+  if (
+    combined.includes('SHEAR') ||
+    combined.includes('SLIT') ||
+    combined.includes('گیوتین') ||
+    combined.includes('برش')
+  ) {
+    return 'SHEARING';
+  }
+  if (
+    combined.includes('SPOT_WELD') ||
+    combined.includes('SPOT') ||
+    combined.includes('پرس جوش') ||
+    combined.includes('پرس‌جوش') ||
+    combined.includes('نقطه')
+  ) {
+    return 'SPOT_WELD';
+  }
+  if (
+    combined.includes('CO2') ||
+    combined.includes('MIG') ||
+    combined.includes('جوشکاری') ||
+    combined.includes('جوش co2')
+  ) {
+    return 'CO2_WELD';
+  }
+  if (
+    combined.includes('PAINT') ||
+    combined.includes('COAT') ||
+    combined.includes('رنگ') ||
+    combined.includes('کوره')
+  ) {
+    return 'PAINT';
+  }
+  if (combined.includes('PACK') || combined.includes('بسته')) {
+    return 'PACKAGING';
+  }
+  if (combined.includes('ASSEM') || combined.includes('مونتاژ')) {
+    return 'ASSEMBLY';
+  }
+  return 'PRESS';
+}
+
+function normalizeMachineProcessType(
+  rawProcess: any,
+  productionLine: NonNullable<Machine['productionLine']>,
+): ProcessType {
+  const norm = String(rawProcess || '')
+    .trim()
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .toUpperCase();
+
+  const known: ProcessType[] = [
+    'SHEARING',
+    'BLANKING',
+    'DRAWING',
+    'FORMING',
+    'BENDING',
+    'PIERCING',
+    'TRIMMING',
+    'SPOT_WELD',
+    'CO2_WELD',
+    'ASSEMBLY',
+    'PAINT',
+    'PACKAGING',
+    'INSPECTION',
+  ];
+  if (known.includes(norm as ProcessType)) return norm as ProcessType;
+
+  if (norm.includes('برش') || norm.includes('گیوتین')) return 'SHEARING';
+  if (norm.includes('بلنک') || norm.includes('پانچ اولیه')) return 'BLANKING';
+  if (norm.includes('کشش')) return 'DRAWING';
+  if (norm.includes('فرم')) return 'FORMING';
+  if (norm.includes('خم')) return 'BENDING';
+  if (norm.includes('پانچ') || norm.includes('سوراخ')) return 'PIERCING';
+  if (norm.includes('لبه‌زنی') || norm.includes('لبه زنی') || norm.includes('تریم')) return 'TRIMMING';
+  if (norm.includes('نقطه') || norm.includes('پرس جوش') || norm.includes('پرس‌جوش')) return 'SPOT_WELD';
+  if (norm.includes('CO2') || norm.includes('جوش')) return 'CO2_WELD';
+  if (norm.includes('رنگ')) return 'PAINT';
+  if (norm.includes('مونتاژ')) return 'ASSEMBLY';
+  if (norm.includes('بسته')) return 'PACKAGING';
+  if (norm.includes('کنترل') || norm.includes('بازرسی')) return 'INSPECTION';
+
+  switch (productionLine) {
+    case 'SHEARING':
+      return 'SHEARING';
+    case 'SPOT_WELD':
+      return 'SPOT_WELD';
+    case 'CO2_WELD':
+      return 'CO2_WELD';
+    case 'PAINT':
+      return 'PAINT';
+    case 'ASSEMBLY':
+      return 'ASSEMBLY';
+    case 'PACKAGING':
+      return 'PACKAGING';
+    default:
+      return 'FORMING';
+  }
+}
+
+function normalizeMachineStatus(rawStatus: any): MachineStatus {
+  const norm = String(rawStatus || '')
+    .trim()
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .toUpperCase();
+  if (norm === 'MAINTENANCE' || norm.includes('تعمیر') || norm.includes('نت')) return 'MAINTENANCE';
+  if (norm === 'DOWN' || norm === 'BREAKDOWN' || norm.includes('خراب') || norm.includes('متوقف') || norm.includes('از کار')) return 'DOWN';
+  if (norm === 'IDLE' || norm === 'INACTIVE' || norm.includes('بیکار') || norm.includes('غیرفعال')) return 'IDLE';
+  return 'ACTIVE';
+}
+
+function normalizeShearingMode(rawMode: any): Machine['shearingMode'] | undefined {
+  const norm = String(rawMode || '')
+    .trim()
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .toUpperCase();
+  if (!norm) return undefined;
+  if (norm === 'COIL_TO_BAND' || norm.includes('رول') || norm.includes('باند')) return 'COIL_TO_BAND';
+  if (norm === 'SHEET_TO_BLANK' || norm.includes('شیت') || norm.includes('سایز') || norm.includes('بلنک')) return 'SHEET_TO_BLANK';
+  if (norm === 'BOTH' || norm.includes('هر دو') || norm.includes('هردو')) return 'BOTH';
+  return undefined;
+}
+
+export function extractMachineRowFields(row: Record<string, any>) {
+  const codeRaw = getRowFieldByAliases(row, [
+    'code',
+    'machineCode',
+    'machine_code',
+    'کد ماشین',
+    'کد دستگاه',
+    'کد تجهیز',
+    'کد',
+  ]);
+  const nameRaw = getRowFieldByAliases(row, [
+    'name',
+    'machineName',
+    'machine_name',
+    'title',
+    'نام ماشین',
+    'نام دستگاه',
+    'عنوان ماشین',
+    'عنوان دستگاه',
+    'نام تجهیز',
+  ]);
+  const lineRaw = getRowFieldByAliases(row, [
+    'productionLine',
+    'line',
+    'lineType',
+    'خط تولید',
+    'نوع خط',
+    'خط',
+  ]);
+  const processRaw = getRowFieldByAliases(row, [
+    'processType',
+    'process',
+    'نوع فرآیند',
+    'نوع فرایند',
+    'فرآیند اصلی',
+    'فرایند اصلی',
+    'عملیات اصلی',
+  ]);
+  const tonnageRaw = getRowFieldByAliases(row, [
+    'tonnage',
+    'tonnageCapacity',
+    'capacityTon',
+    'تناژ (تن)',
+    'تناژ',
+    'ظرفیت (تن)',
+    'تناژ اسمی',
+  ]);
+  const locationRaw = getRowFieldByAliases(row, [
+    'location',
+    'hallLocation',
+    'hallName',
+    'hall',
+    'سالن استقرار',
+    'نام سالن',
+    'سالن',
+    'محل استقرار',
+  ]);
+  const statusRaw = getRowFieldByAliases(row, [
+    'status',
+    'وضعیت',
+    'وضعیت دستگاه',
+    'وضعیت ماشین',
+  ]);
+  const bolsterRaw = getRowFieldByAliases(row, [
+    'bolsterSize',
+    'ابعاد میز',
+    'ابعاد میز پرس',
+    'سایز میز',
+  ]);
+  const strokeRaw = getRowFieldByAliases(row, [
+    'strokeLengthMm',
+    'stroke',
+    'کورس ضربه (mm)',
+    'کورس ضربه',
+    'کورس',
+  ]);
+  const spmRaw = getRowFieldByAliases(row, [
+    'strokesPerMinute',
+    'spm',
+    'سرعت ضربه (SPM)',
+    'سرعت ضربه',
+    'ضربه در دقیقه',
+  ]);
+  const shearingModeRaw = getRowFieldByAliases(row, [
+    'shearingMode',
+    'نوع گیوتین',
+    'حالت برش',
+  ]);
+  const toolingHeadsRaw = getRowFieldByAliases(row, [
+    'toolingHeads',
+    'سری‌های پرس‌جوش',
+    'سری های پرس جوش',
+    'سری‌ها',
+    'سری ها',
+  ]);
+  const maxConcurrentRaw = getRowFieldByAliases(row, [
+    'maxConcurrentParts',
+    'ظرفیت هم‌زمان',
+    'ظرفیت همزمان',
+    'تعداد قطعه همزمان',
+  ]);
+  const operatorRaw = getRowFieldByAliases(row, [
+    'operatorName',
+    'operator',
+    'اپراتور مسئول',
+    'اپراتور',
+  ]);
+
+  const code = normalizeExcelDigits(codeRaw).toUpperCase();
+  const name = String(nameRaw ?? '').trim();
+  const productionLine = normalizeMachineProductionLine(lineRaw, processRaw, name);
+  const processType = normalizeMachineProcessType(processRaw, productionLine);
+  const tonnageParsed = parseExcelNumber(tonnageRaw, NaN);
+  const tonnage = Number.isFinite(tonnageParsed) && tonnageParsed >= 0 ? tonnageParsed : undefined;
+  const location = String(locationRaw ?? '').trim();
+  const status = normalizeMachineStatus(statusRaw);
+  const bolsterSize = bolsterRaw ? String(bolsterRaw).trim() : undefined;
+  const strokeParsed = parseExcelNumber(strokeRaw, NaN);
+  const strokeLengthMm = Number.isFinite(strokeParsed) && strokeParsed > 0 ? strokeParsed : undefined;
+  const spmParsed = parseExcelNumber(spmRaw, NaN);
+  const strokesPerMinute = Number.isFinite(spmParsed) && spmParsed > 0 ? spmParsed : undefined;
+  const shearingMode = normalizeShearingMode(shearingModeRaw);
+  const toolingHeads = toolingHeadsRaw
+    ? String(toolingHeadsRaw)
+        .split(/[,،;|/]/)
+        .map(s => s.trim())
+        .filter(Boolean)
+    : undefined;
+  const maxConcurrentParsed = parseExcelNumber(maxConcurrentRaw, NaN);
+  const maxConcurrentParts =
+    Number.isFinite(maxConcurrentParsed) && maxConcurrentParsed >= 1
+      ? Math.round(maxConcurrentParsed)
+      : undefined;
+  const operatorName = operatorRaw ? String(operatorRaw).trim() : undefined;
+
+  return {
+    code,
+    name,
+    productionLine,
+    processType,
+    tonnage,
+    location,
+    status,
+    bolsterSize,
+    strokeLengthMm,
+    strokesPerMinute,
+    shearingMode,
+    toolingHeads,
+    maxConcurrentParts,
+    operatorName,
+  };
+}
+
+
 export function validateImportBatchRows(
   templateType: string,
   rows: Record<string, any>[],
@@ -2144,6 +2438,32 @@ export function validateImportBatchRows(
         hasRowError = true;
       }
       if (!hasRowError) validRows.push(row);
+    } else if (typeUpper === 'MACHINES' || typeUpper === 'MACHINE_LIST') {
+      const extracted = extractMachineRowFields(row);
+      let hasRowError = false;
+      if (!extracted.code) {
+        errors.push({ rowNumber: rowNum, fieldName: 'code', errorMessage: `کد ماشین در ردیف ${rowNum} الزامی است.` });
+        hasRowError = true;
+      }
+      if (!extracted.name) {
+        errors.push({ rowNumber: rowNum, fieldName: 'name', errorMessage: `نام ماشین در ردیف ${rowNum} الزامی است.` });
+        hasRowError = true;
+      }
+      if (extracted.tonnage !== undefined && (Number.isNaN(extracted.tonnage) || extracted.tonnage < 0)) {
+        errors.push({ rowNumber: rowNum, fieldName: 'tonnage', errorMessage: `تناژ ماشین در ردیف ${rowNum} نمی‌تواند منفی یا نامعتبر باشد.` });
+        hasRowError = true;
+      }
+      if (extracted.code && seenIds.has(extracted.code.toUpperCase())) {
+        errors.push({ rowNumber: rowNum, fieldName: 'code', errorMessage: `کد ماشین «${extracted.code}» در ردیف ${rowNum} تکراری است.` });
+        hasRowError = true;
+      }
+      if (extracted.code) seenIds.add(extracted.code.toUpperCase());
+      if (!hasRowError && extracted.code && extracted.name) {
+        validRows.push({
+          ...row,
+          ...extracted,
+        });
+      }
     } else {
       errors.push({ rowNumber: rowNum, fieldName: 'batchType', errorMessage: `نوع قالب ایمپورت «${templateType || 'نامشخص'}» پشتیبانی نمی‌شود.` });
     }

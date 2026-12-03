@@ -464,12 +464,41 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     };
   }, [fetchBoard]);
 
+  const [definedOperators, setDefinedOperators] = useState<Array<{ id: string; fullName: string; personnelCode?: string; active?: boolean }>>([]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/operators')
+      .then(r => r.json())
+      .then(json => {
+        if (active && json.success && Array.isArray(json.data)) {
+          setDefinedOperators(json.data.filter((o: any) => o.active !== false));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const masterMachines = board?.masterData?.machines || [];
   const masterShifts = board?.masterData?.shifts || [];
-  const masterOperators = board?.masterData?.operators || [];
+  const masterOperators = useMemo(() => {
+    const boardOps = board?.masterData?.operators || [];
+    const merged: Array<{ id: string; fullName: string; personnelCode?: string | null }> = [...boardOps];
+    const seenNames = new Set(boardOps.map(o => String(o.fullName || '').trim().toLowerCase()));
+    for (const op of definedOperators) {
+      const key = String(op.fullName || '').trim().toLowerCase();
+      if (key && !seenNames.has(key)) {
+        seenNames.add(key);
+        merged.push({ id: op.id, fullName: op.fullName, personnelCode: op.personnelCode });
+      }
+    }
+    return merged;
+  }, [board?.masterData?.operators, definedOperators]);
 
   const getOperatorName = (userId: string) =>
-    masterOperators.find(o => o.id === userId)?.fullName || undefined;
+    userId ? masterOperators.find(o => o.id === userId)?.fullName || undefined : undefined;
 
   // Open Modal Handlers (fresh idempotency key per new action)
   const openStartModal = (op: ShopFloorOperationDto) => {
@@ -481,7 +510,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     setStartTarget(op);
     setStartMachineId(defaultMachine);
     setStartShiftId(op.shiftId || masterShifts[0]?.id || '');
-    setStartOperatorId(op.assignedOperatorId || masterOperators[0]?.id || '');
+    setStartOperatorId(op.assignedOperatorId || '');
     setStartNotes('');
     setStartKey(makeKey('SF-START'));
     setBanner(null);
@@ -528,7 +557,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     setReportStrokeEnd('');
     setReportMachineId(op.machineId || op.eligibleMachineIds[0] || '');
     setReportShiftId(op.shiftId || masterShifts[0]?.id || '');
-    setReportOperatorId(op.assignedOperatorId || masterOperators[0]?.id || '');
+    setReportOperatorId(op.assignedOperatorId || '');
     setReportAllowOverproduction(false);
     setReportNotes('');
     setReportKey(makeKey('SF-RPT'));
@@ -543,7 +572,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     setDtDurationMin('30');
     setDtReason('');
     setDtMarkBreakdown(false);
-    setDtOperatorId(op?.assignedOperatorId || masterOperators[0]?.id || '');
+    setDtOperatorId(op?.assignedOperatorId || '');
     setDtNotes('');
     setDtKey(makeKey('SF-DT'));
     setBanner(null);
@@ -1917,14 +1946,18 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">اپراتور</label>
+                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">اپراتور (اختیاری)</label>
                 <select
                   value={startOperatorId}
                   onChange={e => setStartOperatorId(e.target.value)}
                   className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5"
                 >
+                  <option value="">— اختیاری / انتخاب نشده —</option>
                   {masterOperators.map(o => (
-                    <option key={o.id} value={o.id}>{o.fullName}</option>
+                    <option key={o.id} value={o.id}>
+                      {o.fullName}
+                      {o.personnelCode ? ` (${o.personnelCode})` : ''}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -2257,7 +2290,10 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">زمان کارکرد (دقیقه)</label>
+                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                  مدت کارکرد واقعی (دقیقه)
+                  <span className="text-[10px] font-normal text-[var(--fiori-text-secondary)] mr-1">(مبنای کارایی)</span>
+                </label>
                 <input
                   type="number"
                   min={0}
@@ -2319,14 +2355,18 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">اپراتور</label>
+                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">اپراتور (اختیاری)</label>
                 <select
                   value={reportOperatorId}
                   onChange={e => setReportOperatorId(e.target.value)}
                   className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5"
                 >
+                  <option value="">— اختیاری / انتخاب نشده —</option>
                   {masterOperators.map(o => (
-                    <option key={o.id} value={o.id}>{o.fullName}</option>
+                    <option key={o.id} value={o.id}>
+                      {o.fullName}
+                      {o.personnelCode ? ` (${o.personnelCode})` : ''}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -2447,14 +2487,18 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
               </select>
             </div>
             <div>
-              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">اپراتور</label>
+              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">اپراتور (اختیاری)</label>
               <select
                 value={dtOperatorId}
                 onChange={e => setDtOperatorId(e.target.value)}
                 className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5"
               >
+                <option value="">— اختیاری / انتخاب نشده —</option>
                 {masterOperators.map(o => (
-                  <option key={o.id} value={o.id}>{o.fullName}</option>
+                  <option key={o.id} value={o.id}>
+                    {o.fullName}
+                    {o.personnelCode ? ` (${o.personnelCode})` : ''}
+                  </option>
                 ))}
               </select>
             </div>

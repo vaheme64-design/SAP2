@@ -4,6 +4,7 @@ import { Part, Routing } from '../../types/inventory';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { QuickEntryModals, QuickCreateEntityType } from '../common/QuickEntryModals';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { SearchableSelect } from '../common/SearchableSelect';
 import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
 
 interface MaterialSourceOption {
@@ -29,6 +30,7 @@ interface CreateMoModalProps {
   onClose: () => void;
   parts: Part[];
   routings: Routing[];
+  initialPartId?: string | null;
   onSubmit: (payload: any) => Promise<{ success: boolean; error?: string }>;
 }
 
@@ -37,6 +39,7 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
   onClose,
   parts: initialParts,
   routings,
+  initialPartId,
   onSubmit,
 }) => {
   const [localParts, setLocalParts] = useState<Part[]>(initialParts);
@@ -95,6 +98,10 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
     setStepMachineOverrides({});
     setCompatReport(null);
     setErrorMsg(null);
+    if (initialPartId) {
+      const matched = localParts.find(p => p.id === initialPartId || p.code === initialPartId);
+      setSelectedPartId(matched ? matched.id : '');
+    }
     fetch('/api/wip/material-sources')
       .then(r => r.json())
       .then(json => {
@@ -111,7 +118,7 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen]);
+  }, [isOpen, initialPartId]);
 
   const selectedPart = localParts.find(p => p.id === selectedPartId);
   const selectedSource = materialSources.find(s => s.id === sourceStockBalanceId);
@@ -339,18 +346,22 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
                   <span>تعریف سریع قطعه جدید</span>
                 </button>
               </div>
-              <select
+              <SearchableSelect
                 value={selectedPartId}
-                onChange={e => setSelectedPartId(e.target.value)}
-                className="fiori-input w-full p-2"
-              >
-                <option value="">-- انتخاب قطعه از فهرست قطعات فعال --</option>
-                {localParts.map(p => (
-                  <option key={p.id} value={p.id}>
-                    {p.code} - {p.name} ({p.carModel || 'سازه بدنه'})
-                  </option>
-                ))}
-              </select>
+                onChange={val => setSelectedPartId(val)}
+                placeholder="جستجو و انتخاب قطعه از فهرست قطعات فعال..."
+                searchPlaceholder="تایپ نام قطعه، کد قطعه یا مدل خودرو..."
+                allowClear
+                required
+                onAddNew={() => setActiveQuickModal('PART')}
+                addNewText="+ تعریف سریع قطعه جدید"
+                options={localParts.map(p => ({
+                  value: p.id,
+                  label: `${p.name} (${p.code})`,
+                  sublabel: `${p.carModel || 'سازه بدنه'} • ${p.materialGrade || 'ST14'}${p.thicknessMm ? ` / ${p.thicknessMm}mm` : ''}`,
+                  badge: p.unit || 'PCS',
+                }))}
+              />
             </div>
 
             {selectedPart && (
@@ -504,31 +515,28 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
               <label className="font-semibold text-[var(--fiori-text-primary)] block">
                 منبع موجودی انبار / کلاف برای بارگذاری اولیه (حواله اتمیک انبار)
               </label>
-              <select
+              <SearchableSelect
                 value={sourceStockBalanceId}
-                onChange={e => handleSourceChange(e.target.value)}
+                onChange={val => handleSourceChange(val)}
                 disabled={sourcesLoading}
-                className="fiori-input w-full p-2"
-              >
-                <option value="">
-                  {sourcesLoading
+                allowClear
+                placeholder={
+                  sourcesLoading
                     ? 'در حال بارگذاری موجودی انبارها...'
-                    : 'بدون بارگذاری اولیه — ۰ ورودی (بارگذاری بعدی با حواله انبار)'}
-                </option>
-                {materialSources.map(src => (
-                  <option key={src.id} value={src.id}>
-                    {src.partCode} — {src.partName} | {src.warehouseName} ({src.locationCode || '-'})
-                    {src.coilId
-                      ? ` | کلاف ${src.coilId}`
-                      : src.lotNumber
-                      ? ` | لات ${src.lotNumber}`
-                      : ''}
-                    {` | آزاد: ${formatNumber(src.quantityAvailable)} ${src.unitSymbol} (${formatNumber(
-                      src.weightKgAvailable
-                    )} kg)`}
-                  </option>
-                ))}
-              </select>
+                    : 'بدون بارگذاری اولیه — ۰ ورودی (بارگذاری بعدی با حواله انبار)'
+                }
+                searchPlaceholder="جستجوی کد کالا، نام ورق، شماره کلاف یا انبار..."
+                options={materialSources.map(src => ({
+                  value: src.id,
+                  label: `${src.partCode} — ${src.partName}${
+                    src.coilId ? ` | کلاف ${src.coilId}` : src.lotNumber ? ` | لات ${src.lotNumber}` : ''
+                  }`,
+                  sublabel: `${src.warehouseName} (${src.locationCode || '-'}) • آزاد: ${formatNumber(
+                    src.quantityAvailable,
+                  )} ${src.unitSymbol} (${formatNumber(src.weightKgAvailable)} kg)`,
+                  badge: src.unitSymbol,
+                }))}
+              />
             </div>
 
             {!sourcesLoading && materialSources.length === 0 && (
@@ -564,6 +572,9 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
                   onChange={e => setInitialInputQuantity(e.target.value)}
                   className="fiori-input w-full p-2 font-mono text-left"
                 />
+                <p className="text-[10px] text-[var(--fiori-text-secondary)] leading-4">
+                  فقط هنگام انتخاب منبع موجودی بالا فعال می‌شود؛ به همین تعداد از انبار کسر و در صف ورودی OP10 شارژ می‌گردد.
+                </p>
               </div>
             </div>
 

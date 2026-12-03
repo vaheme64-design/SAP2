@@ -73,6 +73,10 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
   const [newBomVersion, setNewBomVersion] = useState('V1.0');
   const [newBomCarModel, setNewBomCarModel] = useState('');
   const [newBomNotes, setNewBomNotes] = useState('');
+  const [newBomInitCompPartId, setNewBomInitCompPartId] = useState('');
+  const [newBomInitCompQty, setNewBomInitCompQty] = useState(1);
+  const [newBomInitCompGross, setNewBomInitCompGross] = useState(0);
+  const [newBomInitCompNet, setNewBomInitCompNet] = useState(0);
 
   // Edit BOM Modal
   const [isEditBomModalOpen, setIsEditBomModalOpen] = useState(false);
@@ -235,6 +239,39 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     const part = parts.find(p => p.id === newBomPartId);
     if (!part) return;
 
+    const initialComponents: BomComponentItem[] = [];
+    if (newBomInitCompPartId) {
+      const initComp = parts.find(p => p.id === newBomInitCompPartId || p.code === newBomInitCompPartId);
+      if (initComp && initComp.id !== part.id) {
+        const grossW = Math.max(0, Number(newBomInitCompGross) || initComp.weightPerUnitKg || 0);
+        const netW = Math.max(0, Number(newBomInitCompNet) || (grossW > 0 ? Math.round(grossW * 0.85 * 1000) / 1000 : 0));
+        initialComponents.push({
+          id: `CMP-${Date.now()}`,
+          bomId: '',
+          level: 1,
+          isSubAssembly: false,
+          componentPartId: initComp.id,
+          componentPartCode: initComp.code,
+          componentPartName: initComp.name,
+          componentType:
+            initComp.category === 'RAW_MATERIAL'
+              ? 'RAW_SHEET'
+              : initComp.category === 'WIP_PART'
+              ? 'WIP_SUB_PART'
+              : 'FASTENER_HARDWARE',
+          quantityPerAssembly: Math.max(0.0001, Number(newBomInitCompQty) || 1),
+          unit: initComp.unit === 'KG' ? 'KG' : 'PCS',
+          grossWeightKg: Math.max(grossW, netW),
+          netWeightKg: netW,
+          scrapAllowancePercent: grossW > 0 && netW > 0 ? Math.round(((grossW - netW) / grossW) * 1000) / 10 : 0,
+          joiningProcess: 'SPOT_WELD',
+          subMoRequired: initComp.category === 'WIP_PART',
+          stageJoinedStepNumber: 10,
+          supplierSource: initComp.category === 'RAW_MATERIAL' ? 'SAPCO_CONSIGNMENT' : 'INTERNAL_FABRICATED',
+        });
+      }
+    }
+
     const newBomPayload: Partial<AdvancedBomDefinition> = {
       assemblyPartId: part.id,
       assemblyPartCode: part.code,
@@ -244,7 +281,7 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
       isActive: true,
       effectiveDate: new Date().toISOString().split('T')[0],
       notes: newBomNotes,
-      components: [],
+      components: initialComponents,
     };
 
     try {
@@ -260,8 +297,19 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
         setIsNewBomModalOpen(false);
         setNewBomPartId('');
         setNewBomVersion('V1.0');
+        setNewBomCarModel('');
         setNewBomNotes('');
-        showUndoToast({ title: 'درخت محصول جدید با موفقیت ایجاد شد.', variant: 'success' });
+        setNewBomInitCompPartId('');
+        setNewBomInitCompQty(1);
+        setNewBomInitCompGross(0);
+        setNewBomInitCompNet(0);
+        showUndoToast({
+          title:
+            initialComponents.length > 0
+              ? 'درخت محصول جدید به همراه جزء اولیه با موفقیت ایجاد شد.'
+              : 'درخت محصول جدید ایجاد شد؛ اکنون می‌توانید اجزا و مواد اولیه را اضافه کنید.',
+          variant: 'success',
+        });
       } else {
         showUndoToast({ title: data.error || 'خطا در ثبت درخت محصول جدید', variant: 'danger' });
       }
@@ -486,9 +534,16 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
       if (data.success) {
         await loadBoms();
         setIsComponentModalOpen(false);
+        showUndoToast({
+          title: editingCompId ? 'تغییرات جزء با موفقیت ذخیره شد.' : 'جزء جدید به درخت محصول اضافه شد.',
+          variant: 'success',
+        });
+      } else {
+        showUndoToast({ title: data.error || 'خطا در ثبت جزء در درخت محصول', variant: 'danger' });
       }
     } catch (err) {
       console.error(err);
+      showUndoToast({ title: 'خطا در ارتباط با سرور هنگام ذخیره جزء', variant: 'danger' });
     }
   };
 
@@ -1221,6 +1276,81 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
               placeholder="نکات جوشکاری مقاومتی، تست‌های گشتاور و استانداردهای ساپکو..."
               className="fiori-input w-full p-2.5"
             />
+          </div>
+
+          <div className="p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-[var(--fiori-text-primary)]">
+                اولین جزء یا ورق ماده اولیه (اختیاری)
+              </span>
+              <span className="text-[10px] text-[var(--fiori-text-secondary)]">
+                می‌توانید همین‌جا انتخاب کنید یا پس از ایجاد BOM اضافه نمایید
+              </span>
+            </div>
+            <SearchableSelect
+              value={newBomInitCompPartId}
+              onChange={val => {
+                setNewBomInitCompPartId(val);
+                const found = parts.find(item => item.id === val || item.code === val);
+                if (found) {
+                  const baseW = Number(found.weightPerUnitKg || 0);
+                  setNewBomInitCompNet(baseW);
+                  setNewBomInitCompGross(baseW > 0 ? Math.round(baseW * 1.15 * 1000) / 1000 : 0);
+                }
+              }}
+              placeholder="انتخاب ماده اولیه، زیرقطعه یا پیچ/مهره (اختیاری)..."
+              searchPlaceholder="جستجوی کد یا نام جزء..."
+              options={parts
+                .filter(p => p.id !== newBomPartId)
+                .map(p => ({
+                  value: p.id,
+                  label: p.name,
+                  sublabel: `${p.code} • ${p.materialGrade || p.unit}`,
+                  badge:
+                    p.category === 'RAW_MATERIAL'
+                      ? 'ورق / ماده اولیه'
+                      : p.category === 'WIP_PART'
+                      ? 'زیرقطعه نیمه‌ساخته'
+                      : 'قطعه / مصرفی',
+                }))}
+            />
+            {newBomInitCompPartId && (
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">ضریب مصرف</label>
+                  <input
+                    type="number"
+                    min={0.0001}
+                    step="any"
+                    value={newBomInitCompQty}
+                    onChange={e => setNewBomInitCompQty(Number(e.target.value) || 1)}
+                    className="fiori-input w-full px-2 py-1 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">وزن خالص (kg)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={newBomInitCompNet}
+                    onChange={e => setNewBomInitCompNet(Number(e.target.value) || 0)}
+                    className="fiori-input w-full px-2 py-1 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">وزن ناخالص (kg)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={newBomInitCompGross}
+                    onChange={e => setNewBomInitCompGross(Number(e.target.value) || 0)}
+                    className="fiori-input w-full px-2 py-1 font-mono"
+                  />
+                </div>
+              </div>
+            )}
           </div>
         </form>
       </FioriDialog>

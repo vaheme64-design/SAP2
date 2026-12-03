@@ -874,10 +874,11 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
       return;
     }
     try {
-      const res = await fetch('/api/halls', {
-        method: 'POST',
+      const targetUrl = editingHall ? `/api/halls/${encodeURIComponent(editingHall.id)}` : '/api/halls';
+      const res = await fetch(targetUrl, {
+        method: editingHall ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(hallForm),
+        body: JSON.stringify(editingHall ? { ...hallForm, id: editingHall.id } : hallForm),
       });
       const data = await res.json();
       if (data.success) {

@@ -381,7 +381,7 @@ export async function getUnifiedMpsScheduleDb(options?: {
     : toDateOnlyIso(new Date());
   const todayIso = toDateOnlyIso(new Date());
 
-  const [plansRaw, mosRaw, rawBalances, hallsRaw] = await Promise.all([
+  const [plansRaw, mosRaw, allBalances, hallsRaw, bomsRaw] = await Promise.all([
     prisma.productionPlan.findMany({
       where: { status: { not: 'CANCELLED' } },
       include: {
@@ -444,28 +444,197 @@ export async function getUnifiedMpsScheduleDb(options?: {
     }),
     prisma.stockBalance.findMany({
       where: {
-        warehouse: { type: 'RAW_MATERIALS', active: true },
+        warehouse: { active: true },
         qualityStatus: 'AVAILABLE',
         quantityAvailable: { gt: 0 },
       },
       include: {
+        warehouse: { select: { type: true } },
         part: { select: { id: true, materialId: true, weightGrossKg: true } },
       },
     }),
     prisma.warehouse.findMany({ where: { active: true }, select: { id: true, code: true, name: true } }),
+    prisma.bom.findMany({
+      where: { isActive: true },
+      include: {
+        items: {
+          include: {
+            componentPart: {
+              select: {
+                id: true,
+                partNumber: true,
+                name: true,
+                category: true,
+                weightGrossKg: true,
+                materialId: true,
+                unit: { select: { code: true } },
+              },
+            },
+          },
+          orderBy: [{ level: 'asc' }, { createdAt: 'asc' }],
+        },
+      },
+    }),
   ]);
 
-  // Build available raw material pool by materialId (kg)
+  // Build available stock pools by partId and by raw materialId
   const rawPoolByMaterialId = new Map<string, number>();
+  const availableStockByPartId = new Map<string, number>();
   let totalRawPoolKg = 0;
-  for (const sb of rawBalances) {
+  for (const sb of allBalances) {
     const qty = num(sb.quantityAvailable);
-    totalRawPoolKg += qty;
-    const matId = sb.part?.materialId;
-    if (matId) {
-      rawPoolByMaterialId.set(matId, (rawPoolByMaterialId.get(matId) || 0) + qty);
+    if (sb.partId) {
+      availableStockByPartId.set(sb.partId, (availableStockByPartId.get(sb.partId) || 0) + qty);
+    }
+    if (sb.warehouse?.type === 'RAW_MATERIALS') {
+      totalRawPoolKg += qty;
+      const matId = sb.part?.materialId;
+      if (matId) {
+        rawPoolByMaterialId.set(matId, (rawPoolByMaterialId.get(matId) || 0) + qty);
+      }
     }
   }
+
+  // Index active BOMs by assemblyPartId for multi-level BOM explosion in MPS
+  const activeBomByPartId = new Map<string, (typeof bomsRaw)[number]>();
+  for (const bom of bomsRaw) {
+    if (!activeBomByPartId.has(bom.assemblyPartId)) {
+      activeBomByPartId.set(bom.assemblyPartId, bom);
+    }
+  }
+
+  interface MpsBomRequirementRow {
+    partId: string;
+    partCode: string;
+    partName: string;
+    componentType: string;
+    unit: string;
+    requiredQty: number;
+    requiredWeightKg: number;
+    availableQty: number;
+    shortageQty: number;
+    hasShortage: boolean;
+  }
+
+  const aggregatedMpsBomMap = new Map<string, MpsBomRequirementRow>();
+
+  const explodeBomForMps = (
+    rootPartId: string,
+    parentQty: number,
+    visited = new Set<string>(),
+  ): {
+    bomExploded: boolean;
+    bomVersion: string | null;
+    requirements: MpsBomRequirementRow[];
+    totalRequiredWeightKg: number;
+  } => {
+    const bom = activeBomByPartId.get(rootPartId);
+    if (!bom || !bom.items || bom.items.length === 0 || visited.has(rootPartId)) {
+      return { bomExploded: false, bomVersion: bom?.version || null, requirements: [], totalRequiredWeightKg: 0 };
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(rootPartId);
+
+    const byCompPart = new Map<string, MpsBomRequirementRow>();
+    let totalWeightKg = 0;
+
+    // Build parent-child map inside this BOM (if parentBomItemId is used)
+    const childrenByParentItemId = new Map<string, typeof bom.items>();
+    const topLevelItems: typeof bom.items = [];
+    for (const item of bom.items) {
+      if (item.parentBomItemId) {
+        const list = childrenByParentItemId.get(item.parentBomItemId) || [];
+        list.push(item);
+        childrenByParentItemId.set(item.parentBomItemId, list);
+      } else {
+        topLevelItems.push(item);
+      }
+    }
+
+    const walkItem = (item: (typeof bom.items)[number], multiplierQty: number) => {
+      const qtyPer = Math.max(0, num(item.quantityPerAssembly) || 1);
+      const scrapPct = Math.max(0, num(item.scrapAllowancePercent));
+      const reqQty = round2(multiplierQty * qtyPer * (1 + scrapPct / 100));
+      const grossW = num(item.grossWeightKg || item.componentPart?.weightGrossKg);
+      const isRawSheet =
+        item.componentType === 'RAW_SHEET' ||
+        item.componentPart?.category === 'RAW_MATERIAL' ||
+        item.unit === 'KG';
+      const reqWeightKg = isRawSheet
+        ? round2(grossW > 0 ? multiplierQty * qtyPer * grossW * (1 + scrapPct / 100) : reqQty)
+        : round2(grossW > 0 ? reqQty * grossW : 0);
+
+      if (isRawSheet) {
+        totalWeightKg += reqWeightKg;
+      }
+
+      const compPartId = item.componentPartId;
+      const availableRaw =
+        isRawSheet && item.componentPart?.materialId
+          ? Math.max(
+              availableStockByPartId.get(compPartId) || 0,
+              rawPoolByMaterialId.get(item.componentPart.materialId) || 0,
+            )
+          : availableStockByPartId.get(compPartId) || 0;
+
+      const demandMetric = isRawSheet && item.unit === 'KG' ? reqWeightKg : reqQty;
+      const existing = byCompPart.get(compPartId);
+      if (existing) {
+        existing.requiredQty = round2(existing.requiredQty + demandMetric);
+        existing.requiredWeightKg = round2(existing.requiredWeightKg + reqWeightKg);
+        existing.shortageQty = round2(Math.max(0, existing.requiredQty - existing.availableQty));
+        existing.hasShortage = existing.shortageQty > 0;
+      } else {
+        const shortage = round2(Math.max(0, demandMetric - availableRaw));
+        byCompPart.set(compPartId, {
+          partId: compPartId,
+          partCode: item.componentPart?.partNumber || compPartId,
+          partName: item.componentPart?.name || compPartId,
+          componentType: item.componentType,
+          unit: isRawSheet && grossW > 0 ? 'KG' : item.unit || item.componentPart?.unit?.code || 'PCS',
+          requiredQty: demandMetric,
+          requiredWeightKg: reqWeightKg,
+          availableQty: round2(availableRaw),
+          shortageQty: shortage,
+          hasShortage: shortage > 0,
+        });
+      }
+
+      // Recurse into nested BOM items within the same BOM
+      const nestedChildren = childrenByParentItemId.get(item.id) || [];
+      for (const child of nestedChildren) {
+        walkItem(child, reqQty);
+      }
+
+      // Also recurse into a separate active BOM for this sub-assembly if one exists
+      if (nestedChildren.length === 0 && activeBomByPartId.has(compPartId) && !nextVisited.has(compPartId)) {
+        const subResult = explodeBomForMps(compPartId, reqQty, nextVisited);
+        totalWeightKg += subResult.totalRequiredWeightKg;
+        for (const subReq of subResult.requirements) {
+          const prev = byCompPart.get(subReq.partId);
+          if (prev) {
+            prev.requiredQty = round2(prev.requiredQty + subReq.requiredQty);
+            prev.requiredWeightKg = round2(prev.requiredWeightKg + subReq.requiredWeightKg);
+            prev.shortageQty = round2(Math.max(0, prev.requiredQty - prev.availableQty));
+            prev.hasShortage = prev.shortageQty > 0;
+          } else {
+            byCompPart.set(subReq.partId, { ...subReq });
+          }
+        }
+      }
+    };
+
+    for (const topItem of topLevelItems) {
+      walkItem(topItem, parentQty);
+    }
+
+    return {
+      bomExploded: true,
+      bomVersion: bom.version,
+      requirements: Array.from(byCompPart.values()),
+      totalRequiredWeightKg: round2(totalWeightKg),
+    };
+  };
 
   let monthlyPlansCount = 0;
   let weeklyPlansCount = 0;
@@ -495,16 +664,34 @@ export async function getUnifiedMpsScheduleDb(options?: {
       const isCarryover = remainingQty > 0 && endIso < todayIso;
       const carryoverDays = isCarryover ? Math.max(1, daysBetweenDateKeys(endIso, todayIso)) : 0;
 
-      // MRP live raw material check
+      // MRP live full BOM explosion + fallback raw material check
+      const bomExplosion = explodeBomForMps(line.partId, remainingQty);
       const grossKg = num(line.part?.weightGrossKg);
-      const requiredMaterialKg = round2(remainingQty * grossKg);
+      const requiredMaterialKg =
+        bomExplosion.bomExploded && bomExplosion.totalRequiredWeightKg > 0
+          ? bomExplosion.totalRequiredWeightKg
+          : round2(remainingQty * grossKg);
       const availableMaterialKg = round2(
         line.part?.materialId
           ? rawPoolByMaterialId.get(line.part.materialId) || 0
           : totalRawPoolKg,
       );
       const materialShortageKg = round2(Math.max(0, requiredMaterialKg - availableMaterialKg));
-      if (materialShortageKg > 0) materialShortageLinesCount += 1;
+      const shortageItemsCount = bomExplosion.requirements.filter((r) => r.hasShortage).length;
+      const hasAnyShortage = materialShortageKg > 0 || shortageItemsCount > 0;
+      if (hasAnyShortage) materialShortageLinesCount += 1;
+
+      for (const req of bomExplosion.requirements) {
+        const agg = aggregatedMpsBomMap.get(req.partId);
+        if (agg) {
+          agg.requiredQty = round2(agg.requiredQty + req.requiredQty);
+          agg.requiredWeightKg = round2(agg.requiredWeightKg + req.requiredWeightKg);
+          agg.shortageQty = round2(Math.max(0, agg.requiredQty - agg.availableQty));
+          agg.hasShortage = agg.shortageQty > 0;
+        } else {
+          aggregatedMpsBomMap.set(req.partId, { ...req });
+        }
+      }
 
       totalMpsPlannedQty += plannedQty;
       totalMpsProducedQty += actualProducedQty;
@@ -537,7 +724,12 @@ export async function getUnifiedMpsScheduleDb(options?: {
           requiredMaterialKg,
           availableMaterialKg,
           materialShortageKg,
-          hasShortage: materialShortageKg > 0,
+          hasShortage: hasAnyShortage,
+          bomExploded: bomExplosion.bomExploded,
+          bomVersion: bomExplosion.bomVersion,
+          bomItemsCount: bomExplosion.requirements.length,
+          shortageItemsCount,
+          bomRequirements: bomExplosion.requirements,
         },
         linkedMos: line.manufacturingOrders.map((m) => ({
           id: m.id,
@@ -712,6 +904,7 @@ export async function getUnifiedMpsScheduleDb(options?: {
     dailyOperations,
     standaloneMos,
     hallsCount: hallsRaw.length,
+    mpsBomMrpSummary: Array.from(aggregatedMpsBomMap.values()),
     summary: {
       totalPlans: plans.length,
       monthlyPlansCount,
@@ -777,6 +970,19 @@ export async function getUnifiedPlanVsActualReportDb(
                 completedQty: true,
                 scrapQty: true,
                 status: true,
+                operations: {
+                  select: {
+                    outputGoodQty: true,
+                    standardCycleTimeSec: true,
+                    routeOperation: { select: { standardCycleTimeSec: true } },
+                  },
+                },
+                reports: {
+                  select: {
+                    runTimeMinutes: true,
+                    downtimeMinutes: true,
+                  },
+                },
               },
             },
           },
@@ -804,13 +1010,64 @@ export async function getUnifiedPlanVsActualReportDb(
       include: {
         part: { select: { id: true, partNumber: true, name: true } },
         operations: {
-          select: { stepNumber: true, outputGoodQty: true, outputScrapQty: true },
+          select: {
+            stepNumber: true,
+            outputGoodQty: true,
+            outputScrapQty: true,
+            standardCycleTimeSec: true,
+            routeOperation: { select: { standardCycleTimeSec: true } },
+          },
           orderBy: { stepNumber: 'asc' },
+        },
+        reports: {
+          select: {
+            runTimeMinutes: true,
+            downtimeMinutes: true,
+          },
         },
       },
       orderBy: [{ scheduledStartDate: 'desc' }, { createdAt: 'desc' }],
     }),
   ]);
+
+  const computeTimeMetrics = (
+    mosList: Array<{
+      operations?: Array<{
+        outputGoodQty: any;
+        standardCycleTimeSec?: number | null;
+        routeOperation?: { standardCycleTimeSec?: number | null } | null;
+      }>;
+      reports?: Array<{ runTimeMinutes?: number | null; downtimeMinutes?: number | null }>;
+    }>,
+  ) => {
+    let standardTimeMinutes = 0;
+    let actualRunTimeMinutes = 0;
+    let downtimeMinutes = 0;
+    for (const mo of mosList) {
+      for (const op of mo.operations || []) {
+        const cycleSec = Number(op.standardCycleTimeSec || op.routeOperation?.standardCycleTimeSec || 0);
+        const good = num(op.outputGoodQty);
+        if (cycleSec > 0 && good > 0) {
+          standardTimeMinutes += (good * cycleSec) / 60;
+        }
+      }
+      for (const rep of mo.reports || []) {
+        actualRunTimeMinutes += Math.max(0, Number(rep.runTimeMinutes || 0));
+        downtimeMinutes += Math.max(0, Number(rep.downtimeMinutes || 0));
+      }
+    }
+    const roundedStd = round2(standardTimeMinutes);
+    const roundedAct = Math.round(actualRunTimeMinutes);
+    const roundedDt = Math.round(downtimeMinutes);
+    const efficiencyPercent =
+      roundedAct > 0 && roundedStd > 0 ? Math.round((roundedStd / roundedAct) * 1000) / 10 : null;
+    return {
+      standardTimeMinutes: roundedStd,
+      actualRunTimeMinutes: roundedAct,
+      downtimeMinutes: roundedDt,
+      efficiencyPercent,
+    };
+  };
 
   const rows: PlanVsActualItem[] = [];
 
@@ -828,6 +1085,9 @@ export async function getUnifiedPlanVsActualReportDb(
       const remainingQuantity = Math.max(0, plannedQuantity - actualProducedQuantity);
       const dueIso = toDateOnlyIso(line.plannedEndDate);
       const isOverdueCarryover = remainingQuantity > 0 && dueIso < todayIso;
+      const effectivenessPercent =
+        plannedQuantity > 0 ? Math.round((actualProducedQuantity / plannedQuantity) * 1000) / 10 : 0;
+      const timeMetrics = computeTimeMetrics(line.manufacturingOrders);
 
       rows.push({
         planId: plan.id,
@@ -845,8 +1105,12 @@ export async function getUnifiedPlanVsActualReportDb(
         remainingQuantity,
         carryoverQuantity: isOverdueCarryover ? remainingQuantity : 0,
         isOverdueCarryover,
-        achievementRatePercent:
-          plannedQuantity > 0 ? Math.round((actualProducedQuantity / plannedQuantity) * 1000) / 10 : 0,
+        achievementRatePercent: effectivenessPercent,
+        effectivenessPercent,
+        efficiencyPercent: timeMetrics.efficiencyPercent,
+        standardTimeMinutes: timeMetrics.standardTimeMinutes,
+        actualRunTimeMinutes: timeMetrics.actualRunTimeMinutes,
+        downtimeMinutes: timeMetrics.downtimeMinutes,
         varianceQuantity: actualProducedQuantity - plannedQuantity,
         status:
           plan.status === 'COMPLETED' || (plannedQuantity > 0 && actualProducedQuantity >= plannedQuantity)
@@ -884,6 +1148,10 @@ export async function getUnifiedPlanVsActualReportDb(
       continue;
     }
 
+    const effectivenessPercent =
+      plannedQuantity > 0 ? Math.round((actualProducedQuantity / plannedQuantity) * 1000) / 10 : 0;
+    const timeMetrics = computeTimeMetrics([mo]);
+
     rows.push({
       planId: mo.id,
       planNumber: mo.moNumber,
@@ -900,8 +1168,12 @@ export async function getUnifiedPlanVsActualReportDb(
       remainingQuantity,
       carryoverQuantity: isOverdueCarryover ? remainingQuantity : 0,
       isOverdueCarryover,
-      achievementRatePercent:
-        plannedQuantity > 0 ? Math.round((actualProducedQuantity / plannedQuantity) * 1000) / 10 : 0,
+      achievementRatePercent: effectivenessPercent,
+      effectivenessPercent,
+      efficiencyPercent: timeMetrics.efficiencyPercent,
+      standardTimeMinutes: timeMetrics.standardTimeMinutes,
+      actualRunTimeMinutes: timeMetrics.actualRunTimeMinutes,
+      downtimeMinutes: timeMetrics.downtimeMinutes,
       varianceQuantity: actualProducedQuantity - plannedQuantity,
       status: statusMapped,
       plannedStartDate: toDateOnlyIso(mo.scheduledStartDate),

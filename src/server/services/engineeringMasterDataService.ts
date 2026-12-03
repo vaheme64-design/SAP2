@@ -1194,15 +1194,7 @@ export async function upsertBomInDb(
     );
   }
 
-  if (rawComponents.length === 0) {
-    throw new EngineeringMasterDataError(
-      'ساختار درخت محصول (BOM) باید حداقل شامل یک جزء یا زیرمجموعه باشد.',
-      400,
-      'BOM_COMPONENTS_REQUIRED'
-    );
-  }
-
-  const flattened = validateAndFlattenBomComponents(rawComponents);
+  const flattened = rawComponents.length > 0 ? validateAndFlattenBomComponents(rawComponents) : [];
 
   return prisma.$transaction(async tx => {
     const assemblyPart = await resolveOrSyncPartInTx(

@@ -86,7 +86,7 @@ import {
   resolveMachineCapabilityDiscrepancy,
   validateMoSchedulingCompatibility,
 } from './services/machineCapabilityValidationService';
-import { apiReadCacheMiddleware } from './services/apiReadCache';
+import { apiReadCacheMiddleware, invalidateAllApiReadCache } from './services/apiReadCache';
 import {
   updateOperationScheduleDb,
   getUnifiedMpsScheduleDb,
@@ -160,6 +160,7 @@ import {
   buildCustomInventoryReport,
   validateImportBatchRows,
   extractPartRowFields,
+  extractMachineRowFields,
   normalizePartCategory,
   normalizePartUnit,
   parseExcelNumber,
@@ -3319,109 +3320,107 @@ apiRouter.get('/machines', (_req: Request, res: Response) => {
   res.json({ success: true, count: machinesStore.length, data: machinesStore });
 });
 
+const syncMachineToPostgres = async (machineObj: Machine) => {
+  if (!isDatabaseUrlConfigured()) return;
+  try {
+    const prisma = getPrismaClient();
+    const code = String(machineObj.code || '').trim().toUpperCase();
+    if (!code) return;
+    const existingDbMachine = await prisma.machine.findFirst({
+      where: { OR: [{ code }, { id: machineObj.id }] },
+    });
+    const pt = String(machineObj.processType || '').toUpperCase();
+    const factoryLine = inferFactoryLineFromMachine(machineObj);
+    const lineStd = getFactoryLineStandard(factoryLine);
+    const mappedMachineType =
+      factoryLine === 'PRESS'
+        ? pt === 'BENDING' && Number(machineObj.tonnage || 0) <= 0
+          ? 'PRESS_BRAKE'
+          : Number(machineObj.tonnage || 0) >= 200
+            ? 'HYDRAULIC_PRESS'
+            : 'MECHANICAL_PRESS'
+        : lineStd.prismaMachineType;
+    const rawStatus = String(machineObj.status || 'ACTIVE').toUpperCase();
+    const mappedStatus =
+      rawStatus === 'MAINTENANCE'
+        ? 'MAINTENANCE'
+        : rawStatus === 'DOWN' || rawStatus === 'BREAKDOWN'
+          ? 'BREAKDOWN'
+          : rawStatus === 'INACTIVE' || rawStatus === 'IDLE'
+            ? 'INACTIVE'
+            : 'ACTIVE';
+    const dbMachine = existingDbMachine
+      ? await prisma.machine.update({
+          where: { id: existingDbMachine.id },
+          data: {
+            name: machineObj.name,
+            machineType: mappedMachineType as any,
+            tonnageCapacity: Number(machineObj.tonnage) || 0,
+            hallLocation: machineObj.location || existingDbMachine.hallLocation || lineStd.defaultHallName,
+            status: mappedStatus as any,
+            active: rawStatus !== 'INACTIVE',
+          },
+        })
+      : await prisma.machine.create({
+          data: {
+            id: machineObj.id,
+            code,
+            name: machineObj.name,
+            machineType: mappedMachineType as any,
+            tonnageCapacity: Number(machineObj.tonnage) || 0,
+            hallLocation: machineObj.location || lineStd.defaultHallName,
+            status: mappedStatus as any,
+            active: rawStatus !== 'INACTIVE',
+          },
+        });
+
+    const selectedCaps = new Set<string>(
+      ((machineObj.capabilities && machineObj.capabilities.length > 0)
+        ? machineObj.capabilities
+        : [machineObj.processType]
+      ).map(c => String(c || '').trim().toUpperCase()).filter(Boolean)
+    );
+    selectedCaps.add(pt);
+    if (factoryLine === 'PRESS') {
+      for (const pressPt of PRESS_PROCESS_TYPES) {
+        selectedCaps.add(pressPt);
+      }
+    }
+
+    const allOps = await prisma.operation.findMany();
+    const matchingOps = allOps.filter(op =>
+      selectedCaps.has(String(op.processType || '').trim().toUpperCase())
+    );
+    for (const op of matchingOps) {
+      await prisma.machineCapability.upsert({
+        where: {
+          machineId_operationId: {
+            machineId: dbMachine.id,
+            operationId: op.id,
+          },
+        },
+        update: {
+          maxTonnage: dbMachine.tonnageCapacity,
+        },
+        create: {
+          machineId: dbMachine.id,
+          operationId: op.id,
+          maxTonnage: dbMachine.tonnageCapacity,
+          efficiencyFactor: 1,
+          isPreferred: String(op.processType || '').trim().toUpperCase() === pt,
+        },
+      });
+    }
+  } catch (err) {
+    console.warn('[KPIMS Machines] Warning syncing machine capabilities to PostgreSQL:', err);
+  }
+};
+
 apiRouter.post('/machines', async (req: Request, res: Response) => {
   const payload: Partial<Machine> = req.body;
   if (!payload.code || !payload.name || !payload.processType) {
     return res.status(400).json({ success: false, error: 'اطلاعات ماشین (کد، عنوان، نوع فرایند) تکمیل نشده است.' });
   }
-
-  const syncMachineToPostgres = async (machineObj: Machine) => {
-    if (!isDatabaseUrlConfigured()) return;
-    try {
-      const prisma = getPrismaClient();
-      const code = String(machineObj.code || '').trim().toUpperCase();
-      if (!code) return;
-      const existingDbMachine = await prisma.machine.findFirst({
-        where: { OR: [{ code }, { id: machineObj.id }] },
-      });
-      const pt = String(machineObj.processType || '').toUpperCase();
-      const factoryLine = inferFactoryLineFromMachine(machineObj);
-      const lineStd = getFactoryLineStandard(factoryLine);
-      const mappedMachineType =
-        factoryLine === 'PRESS'
-          ? pt === 'BENDING' && Number(machineObj.tonnage || 0) <= 0
-            ? 'PRESS_BRAKE'
-            : Number(machineObj.tonnage || 0) >= 200
-              ? 'HYDRAULIC_PRESS'
-              : 'MECHANICAL_PRESS'
-          : lineStd.prismaMachineType;
-      const rawStatus = String(machineObj.status || 'ACTIVE').toUpperCase();
-      const mappedStatus =
-        rawStatus === 'MAINTENANCE'
-          ? 'MAINTENANCE'
-          : rawStatus === 'DOWN' || rawStatus === 'BREAKDOWN'
-            ? 'BREAKDOWN'
-            : rawStatus === 'INACTIVE' || rawStatus === 'IDLE'
-              ? 'INACTIVE'
-              : 'ACTIVE';
-      const dbMachine = existingDbMachine
-        ? await prisma.machine.update({
-            where: { id: existingDbMachine.id },
-            data: {
-              name: machineObj.name,
-              machineType: mappedMachineType as any,
-              tonnageCapacity: Number(machineObj.tonnage) || 0,
-              hallLocation: machineObj.location || existingDbMachine.hallLocation || lineStd.defaultHallName,
-              status: mappedStatus as any,
-              active: rawStatus !== 'INACTIVE',
-            },
-          })
-        : await prisma.machine.create({
-            data: {
-              id: machineObj.id,
-              code,
-              name: machineObj.name,
-              machineType: mappedMachineType as any,
-              tonnageCapacity: Number(machineObj.tonnage) || 0,
-              hallLocation: machineObj.location || lineStd.defaultHallName,
-              status: mappedStatus as any,
-              active: rawStatus !== 'INACTIVE',
-            },
-          });
-
-      const selectedCaps = new Set<string>(
-        ((machineObj.capabilities && machineObj.capabilities.length > 0)
-          ? machineObj.capabilities
-          : [machineObj.processType]
-        ).map(c => String(c || '').trim().toUpperCase()).filter(Boolean)
-      );
-      selectedCaps.add(pt);
-      // Real factory rule: Every PRESS can execute ALL press operations (blank, draw, punch, form, bend, trim)
-      // determined by die tonnage rather than manually ticking individual press operations.
-      if (factoryLine === 'PRESS') {
-        for (const pressPt of PRESS_PROCESS_TYPES) {
-          selectedCaps.add(pressPt);
-        }
-      }
-
-      const allOps = await prisma.operation.findMany();
-      const matchingOps = allOps.filter(op =>
-        selectedCaps.has(String(op.processType || '').trim().toUpperCase())
-      );
-      for (const op of matchingOps) {
-        await prisma.machineCapability.upsert({
-          where: {
-            machineId_operationId: {
-              machineId: dbMachine.id,
-              operationId: op.id,
-            },
-          },
-          update: {
-            maxTonnage: dbMachine.tonnageCapacity,
-          },
-          create: {
-            machineId: dbMachine.id,
-            operationId: op.id,
-            maxTonnage: dbMachine.tonnageCapacity,
-            efficiencyFactor: 1,
-            isPreferred: String(op.processType || '').trim().toUpperCase() === pt,
-          },
-        });
-      }
-    } catch (err) {
-      console.warn('[POST /api/machines] Warning syncing machine capabilities to PostgreSQL:', err);
-    }
-  };
 
   const inferredLine = inferFactoryLineFromMachine(payload);
   const lineStandard = getFactoryLineStandard(inferredLine);
@@ -4876,32 +4875,82 @@ apiRouter.get('/halls', (_req: Request, res: Response) => {
   res.json({ success: true, count: hallsStore.length, data: hallsStore });
 });
 
-apiRouter.post('/halls', async (req: Request, res: Response) => {
-  const payload: Partial<FactoryHall> = req.body;
-  if (!payload.code || !payload.name) {
+const handleUpsertHall = async (req: Request, res: Response, explicitId?: string) => {
+  const payload: Partial<FactoryHall> = req.body || {};
+  const cleanCode = String(payload.code || '').trim();
+  const cleanName = String(payload.name || '').trim();
+  if (!cleanCode || !cleanName) {
     return res.status(400).json({ success: false, error: 'کد و نام سالن الزامی است.' });
   }
 
-  const existingIndex = hallsStore.findIndex(h => h.id === payload.id || h.code === payload.code);
+  const targetId = explicitId || (payload.id ? String(payload.id).trim() : undefined);
+  const existingIndex = targetId
+    ? hallsStore.findIndex(h => h.id === targetId)
+    : hallsStore.findIndex(h => h.code === cleanCode);
+
   if (existingIndex >= 0) {
-    hallsStore[existingIndex] = { ...hallsStore[existingIndex], ...payload };
-    await persistInventoryAppState();
-    return res.json({ success: true, message: 'مشخصات سالن به‌روز شد.', data: hallsStore[existingIndex] });
-  } else {
-    const newHall: FactoryHall = {
-      id: payload.id || `HALL-${Date.now()}`,
-      code: payload.code,
-      name: payload.name,
-      type: payload.type || 'STAMPING',
-      supervisorName: payload.supervisorName || '',
-      capacityDesc: payload.capacityDesc || '',
-      description: payload.description || '',
-      active: payload.active ?? true,
+    const previous = hallsStore[existingIndex];
+    const updated: FactoryHall = {
+      ...previous,
+      ...payload,
+      id: previous.id,
+      code: cleanCode,
+      name: cleanName,
+      type: payload.type || previous.type || 'STAMPING',
+      supervisorName: payload.supervisorName !== undefined ? String(payload.supervisorName).trim() : previous.supervisorName,
+      capacityDesc: payload.capacityDesc !== undefined ? String(payload.capacityDesc).trim() : previous.capacityDesc,
+      description: payload.description !== undefined ? String(payload.description).trim() : previous.description,
+      active: payload.active ?? previous.active ?? true,
     };
-    hallsStore.push(newHall);
+    hallsStore[existingIndex] = updated;
+
+    // Cascade renamed hall name to all linked machines in memory and PostgreSQL
+    if (previous.name !== updated.name) {
+      machinesStore = machinesStore.map(m =>
+        m.hallId === updated.id || m.location === previous.name
+          ? { ...m, hallId: updated.id, location: updated.name }
+          : m
+      );
+      if (isDatabaseUrlConfigured()) {
+        try {
+          const prisma = getPrismaClient();
+          await prisma.machine.updateMany({
+            where: { hallLocation: previous.name },
+            data: { hallLocation: updated.name },
+          });
+        } catch (err) {
+          console.warn('[KPIMS Halls] Failed to cascade hall rename to PostgreSQL machines:', err);
+        }
+      }
+    }
+
     await persistInventoryAppState();
-    return res.status(201).json({ success: true, message: 'سالن جدید تعریف گردید.', data: newHall });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, message: 'مشخصات و نام سالن با موفقیت به‌روزرسانی شد.', data: updated });
   }
+
+  const newHall: FactoryHall = {
+    id: targetId || `HALL-${Date.now()}`,
+    code: cleanCode,
+    name: cleanName,
+    type: payload.type || 'STAMPING',
+    supervisorName: String(payload.supervisorName || '').trim(),
+    capacityDesc: String(payload.capacityDesc || '').trim(),
+    description: String(payload.description || '').trim(),
+    active: payload.active ?? true,
+  };
+  hallsStore.push(newHall);
+  await persistInventoryAppState();
+  invalidateAllApiReadCache();
+  return res.status(201).json({ success: true, message: 'سالن جدید تعریف گردید.', data: newHall });
+};
+
+apiRouter.post('/halls', async (req: Request, res: Response) => {
+  return handleUpsertHall(req, res);
+});
+
+apiRouter.put('/halls/:id', async (req: Request, res: Response) => {
+  return handleUpsertHall(req, res, req.params.id);
 });
 
 apiRouter.delete('/halls/:id', async (req: Request, res: Response) => {
@@ -4911,6 +4960,7 @@ apiRouter.delete('/halls/:id', async (req: Request, res: Response) => {
   hallsStore = hallsStore.filter(h => h.id !== id && h.code !== id);
   if (hallsStore.length < initialLen) {
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     res.json({ success: true, message: 'سالن استقرار با موفقیت حذف گردید.' });
   } else {
     res.status(404).json({ success: false, error: 'سالن مورد نظر یافت نشد.' });
@@ -13686,6 +13736,76 @@ apiRouter.get('/inventory/import/templates/:type', (req: Request, res: Response)
         { contractNumber: 'CNT-SAPCO-1403-Q4', title: 'سهمیه ورق DC04 پاییز ساپکو', customerName: 'شرکت ساپکو', contractType: 'HYBRID', materialGrade: 'DC04', allocatedWeightKg: '120000', openingBalanceKg: '15000', startDate: '2024-10-01', endDate: '2025-01-20' },
       ],
     },
+    MACHINES: {
+      type: 'MACHINES',
+      title: 'قالب اکسل ورود لیست ماشین‌آلات و تجهیزات کارخانه',
+      columns: [
+        { key: 'code', titlePersian: 'کد ماشین', required: true, example: 'PRS-160T-01' },
+        { key: 'name', titlePersian: 'نام ماشین', required: true, example: 'پرس ضربه‌ای ۱۶۰ تن شماره ۱' },
+        { key: 'productionLine', titlePersian: 'خط تولید (SHEARING / PRESS / SPOT_WELD / CO2_WELD / PAINT / ASSEMBLY / PACKAGING)', required: false, example: 'PRESS' },
+        { key: 'processType', titlePersian: 'فرآیند اصلی (اختیاری - مثلاً FORMING / SHEARING / SPOT_WELD)', required: false, example: 'FORMING' },
+        { key: 'tonnage', titlePersian: 'تناژ (تن)', required: false, example: '160' },
+        { key: 'location', titlePersian: 'سالن استقرار', required: false, example: 'سالن پرسکاری' },
+        { key: 'status', titlePersian: 'وضعیت (ACTIVE / MAINTENANCE / DOWN / IDLE)', required: false, example: 'ACTIVE' },
+        { key: 'bolsterSize', titlePersian: 'ابعاد میز (اختیاری)', required: false, example: '1200x800 mm' },
+        { key: 'strokeLengthMm', titlePersian: 'کورس ضربه (mm)', required: false, example: '160' },
+        { key: 'strokesPerMinute', titlePersian: 'سرعت ضربه (SPM)', required: false, example: '45' },
+        { key: 'shearingMode', titlePersian: 'نوع گیوتین (COIL_TO_BAND / SHEET_TO_BLANK / BOTH)', required: false, example: '' },
+        { key: 'toolingHeads', titlePersian: 'سری‌های پرس‌جوش (با کاما جدا شود)', required: false, example: '' },
+        { key: 'maxConcurrentParts', titlePersian: 'ظرفیت هم‌زمان (خط رنگ)', required: false, example: '1' },
+        { key: 'operatorName', titlePersian: 'اپراتور مسئول (اختیاری)', required: false, example: '' },
+      ],
+      sampleRows: [
+        {
+          code: 'PRS-160T-01',
+          name: 'پرس ضربه‌ای ۱۶۰ تن شماره ۱',
+          productionLine: 'PRESS',
+          processType: 'FORMING',
+          tonnage: '160',
+          location: 'سالن پرسکاری',
+          status: 'ACTIVE',
+          bolsterSize: '1200x800 mm',
+          strokeLengthMm: '160',
+          strokesPerMinute: '45',
+          shearingMode: '',
+          toolingHeads: '',
+          maxConcurrentParts: '1',
+          operatorName: '',
+        },
+        {
+          code: 'GUI-COIL-01',
+          name: 'گیوتین رول‌بازکن و برش باند شماره ۱',
+          productionLine: 'SHEARING',
+          processType: 'SHEARING',
+          tonnage: '0',
+          location: 'سالن برشکاری',
+          status: 'ACTIVE',
+          bolsterSize: '',
+          strokeLengthMm: '',
+          strokesPerMinute: '',
+          shearingMode: 'COIL_TO_BAND',
+          toolingHeads: '',
+          maxConcurrentParts: '1',
+          operatorName: '',
+        },
+        {
+          code: 'SPT-WLD-01',
+          name: 'پرس جوش چندمنظوره شماره ۱',
+          productionLine: 'SPOT_WELD',
+          processType: 'SPOT_WELD',
+          tonnage: '0',
+          location: 'سالن جوشکاری',
+          status: 'ACTIVE',
+          bolsterSize: '',
+          strokeLengthMm: '',
+          strokesPerMinute: '',
+          shearingMode: '',
+          toolingHeads: 'نقطه‌جوش, پیچ‌جوش, مهره‌جوش',
+          maxConcurrentParts: '1',
+          operatorName: '',
+        },
+      ],
+    },
   };
 
   const tmpl = templates[type.toUpperCase()] || templates.PARTS;
@@ -14000,58 +14120,62 @@ apiRouter.post('/inventory/import/validate', (req: Request, res: Response) => {
     const knownCusts = new Set(customersStore.map(c => c.name.toUpperCase()).concat(customersStore.map(c => c.code.toUpperCase())));
     const bTypeUpper = (batchType || '').toUpperCase();
 
-    rows.forEach(row => {
-      const extractedPart = extractPartRowFields(row);
-      const unitVal = extractedPart.unit;
-      if (unitVal && !knownUnits.has(unitVal)) {
-        const existing = missingUnitsMap.get(unitVal) || { symbol: unitVal, title: `واحد ${unitVal}`, count: 0 };
-        existing.count++;
-        missingUnitsMap.set(unitVal, existing);
-      }
+    const isMachineBatch = bTypeUpper === 'MACHINES' || bTypeUpper === 'MACHINE_LIST';
 
-      // Only report missing parts when importing COILS / OPENING_BALANCES / RECEIPTS / ISSUES
-      // (When batchType is PARTS, the batch itself IS creating the parts!)
-      if (bTypeUpper !== 'PARTS' && bTypeUpper !== 'ITEMS' && bTypeUpper !== 'ITEM_MASTER') {
-        const partCodeVal = extractedPart.code;
-        const partNameVal = extractedPart.name;
-        if (partCodeVal && !knownParts.has(partCodeVal.toUpperCase())) {
-          const existing = missingPartsMap.get(partCodeVal.toUpperCase()) || {
-            code: partCodeVal,
-            name: partNameVal || `کالا / ورق کد ${partCodeVal}`,
-            category: extractedPart.category || 'RAW_MATERIAL',
-            unit: unitVal || 'PCS',
+    if (!isMachineBatch) {
+      rows.forEach(row => {
+        const extractedPart = extractPartRowFields(row);
+        const unitVal = extractedPart.unit;
+        if (unitVal && !knownUnits.has(unitVal)) {
+          const existing = missingUnitsMap.get(unitVal) || { symbol: unitVal, title: `واحد ${unitVal}`, count: 0 };
+          existing.count++;
+          missingUnitsMap.set(unitVal, existing);
+        }
+
+        // Only report missing parts when importing COILS / OPENING_BALANCES / RECEIPTS / ISSUES
+        // (When batchType is PARTS, the batch itself IS creating the parts!)
+        if (bTypeUpper !== 'PARTS' && bTypeUpper !== 'ITEMS' && bTypeUpper !== 'ITEM_MASTER') {
+          const partCodeVal = extractedPart.code;
+          const partNameVal = extractedPart.name;
+          if (partCodeVal && !knownParts.has(partCodeVal.toUpperCase())) {
+            const existing = missingPartsMap.get(partCodeVal.toUpperCase()) || {
+              code: partCodeVal,
+              name: partNameVal || `کالا / ورق کد ${partCodeVal}`,
+              category: extractedPart.category || 'RAW_MATERIAL',
+              unit: unitVal || 'PCS',
+              count: 0,
+            };
+            existing.count++;
+            missingPartsMap.set(partCodeVal.toUpperCase(), existing);
+          }
+        }
+
+        // Check warehouseId
+        const whVal = (row['کد انبار'] || row['warehouseId'] || row['warehouseCode'] || '').toString().trim();
+        const whNameVal = (row['نام انبار'] || row['warehouseName'] || '').toString().trim();
+        if (whVal && !knownWhs.has(whVal.toUpperCase())) {
+          const existing = missingWarehousesMap.get(whVal.toUpperCase()) || {
+            code: whVal,
+            name: whNameVal || `انبار ${whVal}`,
             count: 0,
           };
           existing.count++;
-          missingPartsMap.set(partCodeVal.toUpperCase(), existing);
+          missingWarehousesMap.set(whVal.toUpperCase(), existing);
         }
-      }
 
-      // Check warehouseId
-      const whVal = (row['کد انبار'] || row['warehouseId'] || row['warehouseCode'] || '').toString().trim();
-      const whNameVal = (row['نام انبار'] || row['warehouseName'] || '').toString().trim();
-      if (whVal && !knownWhs.has(whVal.toUpperCase())) {
-        const existing = missingWarehousesMap.get(whVal.toUpperCase()) || {
-          code: whVal,
-          name: whNameVal || `انبار ${whVal}`,
-          count: 0,
-        };
-        existing.count++;
-        missingWarehousesMap.set(whVal.toUpperCase(), existing);
-      }
-
-      // Check customerName for CONTRACTS or CUSTOMERS
-      const custVal = (row['نام مشتری'] || row['customerName'] || row['طرف حساب'] || '').toString().trim();
-      if (custVal && !knownCusts.has(custVal.toUpperCase())) {
-        const existing = missingCustomersMap.get(custVal.toUpperCase()) || {
-          name: custVal,
-          code: `CUST-${custVal.replace(/\s+/g, '-').toUpperCase().slice(0, 15)}`,
-          count: 0,
-        };
-        existing.count++;
-        missingCustomersMap.set(custVal.toUpperCase(), existing);
-      }
-    });
+        // Check customerName for CONTRACTS or CUSTOMERS
+        const custVal = (row['نام مشتری'] || row['customerName'] || row['طرف حساب'] || '').toString().trim();
+        if (custVal && !knownCusts.has(custVal.toUpperCase())) {
+          const existing = missingCustomersMap.get(custVal.toUpperCase()) || {
+            name: custVal,
+            code: `CUST-${custVal.replace(/\s+/g, '-').toUpperCase().slice(0, 15)}`,
+            count: 0,
+          };
+          existing.count++;
+          missingCustomersMap.set(custVal.toUpperCase(), existing);
+        }
+      });
+    }
 
     const missingUnits = Array.from(missingUnitsMap.values());
     const missingCategories = Array.from(missingCategoriesMap.values());
@@ -14265,6 +14389,95 @@ apiRouter.post('/inventory/import/confirm', async (req: Request, res: Response) 
         }
         importedCount++;
       }
+    } else if (bTypeUpper === 'MACHINES' || bTypeUpper === 'MACHINE_LIST') {
+      for (const row of validRowsToImport) {
+        const extracted = extractMachineRowFields(row);
+        if (!extracted.code || !extracted.name) continue;
+
+        const inferredLine = extracted.productionLine || inferFactoryLineFromMachine(extracted);
+        const lineStandard = getFactoryLineStandard(inferredLine);
+        const normalizedCapabilities =
+          inferredLine === 'PRESS'
+            ? (Array.from(new Set([extracted.processType, ...PRESS_PROCESS_TYPES].filter(Boolean))) as any)
+            : lineStandard.defaultCapabilities;
+
+        // Match an existing hall by name or code if provided
+        const matchedHall = extracted.location
+          ? hallsStore.find(
+              h =>
+                h.name.trim().toLowerCase() === extracted.location.trim().toLowerCase() ||
+                h.code.trim().toLowerCase() === extracted.location.trim().toLowerCase(),
+            )
+          : undefined;
+        const resolvedLocation = matchedHall?.name || extracted.location || lineStandard.defaultHallName;
+
+        const existingIdx = machinesStore.findIndex(
+          m => m.code.trim().toUpperCase() === extracted.code.trim().toUpperCase(),
+        );
+        const machineRecord: Machine =
+          existingIdx >= 0
+            ? {
+                ...machinesStore[existingIdx],
+                code: extracted.code,
+                name: extracted.name,
+                productionLine: inferredLine,
+                processType: extracted.processType,
+                capabilities: normalizedCapabilities,
+                tonnage: extracted.tonnage ?? machinesStore[existingIdx].tonnage ?? 0,
+                bolsterSize: extracted.bolsterSize ?? machinesStore[existingIdx].bolsterSize ?? '',
+                strokeLengthMm: extracted.strokeLengthMm ?? machinesStore[existingIdx].strokeLengthMm ?? 0,
+                strokesPerMinute: extracted.strokesPerMinute ?? machinesStore[existingIdx].strokesPerMinute ?? 0,
+                shearingMode:
+                  inferredLine === 'SHEARING'
+                    ? extracted.shearingMode || machinesStore[existingIdx].shearingMode || 'BOTH'
+                    : undefined,
+                toolingHeads:
+                  inferredLine === 'SPOT_WELD'
+                    ? extracted.toolingHeads || machinesStore[existingIdx].toolingHeads || []
+                    : undefined,
+                executionMode: lineStandard.executionMode,
+                maxConcurrentParts:
+                  extracted.maxConcurrentParts ??
+                  machinesStore[existingIdx].maxConcurrentParts ??
+                  lineStandard.defaultMaxConcurrentParts,
+                hallId: matchedHall?.id || machinesStore[existingIdx].hallId || '',
+                location: resolvedLocation,
+                status: extracted.status || machinesStore[existingIdx].status || 'ACTIVE',
+                operatorName: extracted.operatorName ?? machinesStore[existingIdx].operatorName ?? '',
+                isDemo: false,
+              }
+            : {
+                id: `MCH-IMP-${Date.now()}-${importedCount}`,
+                code: extracted.code,
+                name: extracted.name,
+                productionLine: inferredLine,
+                processType: extracted.processType,
+                capabilities: normalizedCapabilities,
+                tonnage: extracted.tonnage ?? 0,
+                bolsterSize: extracted.bolsterSize || '',
+                strokeLengthMm: extracted.strokeLengthMm ?? 0,
+                strokesPerMinute: extracted.strokesPerMinute ?? 0,
+                shearingMode: inferredLine === 'SHEARING' ? extracted.shearingMode || 'BOTH' : undefined,
+                toolingHeads: inferredLine === 'SPOT_WELD' ? extracted.toolingHeads || [] : undefined,
+                executionMode: lineStandard.executionMode,
+                maxConcurrentParts: extracted.maxConcurrentParts ?? lineStandard.defaultMaxConcurrentParts,
+                hallId: matchedHall?.id || '',
+                location: resolvedLocation,
+                status: extracted.status || 'ACTIVE',
+                operatorName: extracted.operatorName || '',
+                isDemo: false,
+                createdAt: new Date().toISOString(),
+              };
+
+        if (existingIdx >= 0) {
+          machinesStore[existingIdx] = machineRecord;
+        } else {
+          machinesStore.push(machineRecord);
+        }
+        await syncMachineToPostgres(machineRecord);
+        importedCount++;
+      }
+      machinesStore = uniqueById(machinesStore);
     } else if (bTypeUpper === 'PHYSICAL_COILS' || bTypeUpper === 'COILS') {
       for (const row of validRowsToImport) {
         const coilPackNumber = normalizeExcelDigits(row.coilPackNumber || row['شماره پکینگ'] || row['شماره پکینگ ساپکو'] || '');
@@ -14547,6 +14760,7 @@ apiRouter.post('/inventory/import/confirm', async (req: Request, res: Response) 
       lastLocalPartMutationMs = Date.now();
     }
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     if (updatedExistingPartsForCascade.length > 0) {
       await persistProductionWipState();
     }
@@ -14578,6 +14792,8 @@ apiRouter.post('/inventory/import/confirm', async (req: Request, res: Response) 
       batch: batchSummary,
       parts: partsStore,
       partsCount: partsStore.length,
+      machines: machinesStore,
+      machinesCount: machinesStore.length,
       errors: validation.invalidRows,
     });
   } catch (error) {

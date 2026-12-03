@@ -66,7 +66,7 @@ export const OperationInputModal: React.FC<OperationInputModalProps> = ({
         operationId: operation.id,
         quantity: qty,
         machineId: selectedMachineId || operation.machineId,
-        operatorName: operatorName.trim() || 'اپراتور شیفت جاری',
+        operatorName: operatorName.trim() || undefined,
         notes: notes.trim(),
         expectedVersion: operation.version,
       });
@@ -191,23 +191,23 @@ export const OperationInputModal: React.FC<OperationInputModalProps> = ({
 
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-[var(--fiori-text-primary)] block">
-                اپراتور مسئول
+                اپراتور مسئول (اختیاری)
               </label>
-              <input
-                type="text"
-                list="wip-input-operators-list"
+              <select
                 value={operatorName}
                 onChange={e => setOperatorName(e.target.value)}
-                placeholder="نام اپراتور شیفت"
                 className="fiori-input"
-              />
-              {operators.length > 0 && (
-                <datalist id="wip-input-operators-list">
-                  {operators.map(op => (
-                    <option key={op.id} value={op.fullName} />
+              >
+                <option value="">— اختیاری / بدون انتخاب اپراتور —</option>
+                {operators
+                  .filter(op => op.active !== false)
+                  .map(op => (
+                    <option key={op.id} value={op.fullName}>
+                      {op.fullName}
+                      {op.personnelCode ? ` (${op.personnelCode})` : ''}
+                    </option>
                   ))}
-                </datalist>
-              )}
+              </select>
             </div>
           </div>
 

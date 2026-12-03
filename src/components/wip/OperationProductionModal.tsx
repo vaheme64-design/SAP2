@@ -24,6 +24,9 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
   const [rejectedQty, setRejectedQty] = useState('0');
   const [scrapReason, setScrapReason] = useState('');
   const [operatorName, setOperatorName] = useState('');
+  const [runTimeMinutes, setRunTimeMinutes] = useState('60');
+  const [downtimeMinutes, setDowntimeMinutes] = useState('0');
+  const [operatorsList, setOperatorsList] = useState<Array<{ id: string; fullName: string; personnelCode?: string; active?: boolean }>>([]);
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -68,13 +71,27 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
       .finally(() => {
         if (!cancelled) setContextLoading(false);
       });
+    fetch('/api/operators')
+      .then(r => r.json())
+      .then(json => {
+        if (!cancelled && json.success && Array.isArray(json.data)) {
+          setOperatorsList(json.data.filter((o: any) => o.active !== false));
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [isOpen, operation?.moId]);
 
   useEffect(() => {
-    if (!isOpen) setIdempotencyKey('');
+    if (!isOpen) {
+      setIdempotencyKey('');
+    } else {
+      setOperatorName('');
+      setRunTimeMinutes('60');
+      setDowntimeMinutes('0');
+    }
   }, [isOpen]);
 
   const selectedRelationalOrder = useMemo(
@@ -187,10 +204,9 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
         reworkQty: rework,
         rejectedQty: rejected,
         scrapReason: scrap > 0 ? scrapReason : undefined,
-        operatorName:
-          operatorName.trim() ||
-          postingContext?.users?.find((user: any) => user.id === createdByUserId)?.fullName ||
-          'اپراتور مسئول خط',
+        operatorName: operatorName.trim() || undefined,
+        runTimeMinutes: runTimeMinutes.trim() !== '' ? Math.max(0, Number(runTimeMinutes) || 0) : undefined,
+        downtimeMinutes: downtimeMinutes.trim() !== '' ? Math.max(0, Number(downtimeMinutes) || 0) : undefined,
         notes: notes.trim(),
         relationalManufacturingOrderId,
         shiftId,
@@ -483,18 +499,53 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
           </div>
         )}
 
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)]">
+          <div className="space-y-1">
+            <label className="font-semibold text-[var(--fiori-text-primary)] block">
+              مدت زمان کارکرد واقعی (دقیقه) <span className="text-[10px] font-normal text-[var(--fiori-text-secondary)]">— مبنای محاسبه کارایی</span>
+            </label>
+            <input
+              type="number"
+              min="0"
+              value={runTimeMinutes}
+              onChange={e => setRunTimeMinutes(e.target.value)}
+              placeholder="مثلاً ۶۰ دقیقه"
+              className="fiori-input w-full p-2 font-mono font-semibold text-left"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="font-semibold text-[var(--fiori-text-primary)] block">
+              توقف حین تولید (دقیقه)
+            </label>
+            <input
+              type="number"
+              min="0"
+              value={downtimeMinutes}
+              onChange={e => setDowntimeMinutes(e.target.value)}
+              placeholder="0"
+              className="fiori-input w-full p-2 font-mono font-semibold text-left"
+            />
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="space-y-1">
             <label className="font-semibold text-[var(--fiori-text-primary)] block">
-              اپراتور / سرپرست ثبت‌کننده
+              اپراتور مجری (اختیاری — از لیست تعریف‌شده)
             </label>
-            <input
-              type="text"
+            <select
               value={operatorName}
               onChange={e => setOperatorName(e.target.value)}
-              placeholder="نام اپراتور شیفت"
               className="fiori-input w-full p-2"
-            />
+            >
+              <option value="">— اختیاری / بدون انتخاب اپراتور —</option>
+              {operatorsList.map(op => (
+                <option key={op.id} value={op.fullName}>
+                  {op.fullName}
+                  {op.personnelCode ? ` (${op.personnelCode})` : ''}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="space-y-1">

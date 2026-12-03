@@ -73,6 +73,7 @@ import { MachineOverlapAlertWidget } from '../planning/MachineOverlapAlertWidget
 import { ManufacturingOrdersManagementView } from './ManufacturingOrdersManagementView';
 import { MoQuickTrackerWidget } from './MoQuickTrackerWidget';
 import { MoRelationalGuideModal } from './MoRelationalGuideModal';
+import { CreateMoModal } from '../wip/CreateMoModal';
 import { ShopFloorExecutionView } from './ShopFloorExecutionView';
 import { usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 
@@ -869,11 +870,30 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [logShiftGoodInput, setLogShiftGoodInput] = useState<string>('0');
   const [logInputMode, setLogInputMode] = useState<'SHIFT_PRODUCTION' | 'CUMULATIVE_TOTAL'>('SHIFT_PRODUCTION');
   const [logScrapInput, setLogScrapInput] = useState<string>('0');
+  const [logRunTimeMinutes, setLogRunTimeMinutes] = useState<string>('60');
+  const [logDowntimeMinutes, setLogDowntimeMinutes] = useState<string>('0');
+  const [logOperatorName, setLogOperatorName] = useState<string>('');
+  const [workbenchOperators, setWorkbenchOperators] = useState<Array<{ id: string; fullName: string; personnelCode?: string; active?: boolean }>>([]);
   const [logMachineCode, setLogMachineCode] = useState<string>('');
   const [logShiftName, setLogShiftName] = useState<string>('شیفت صبح');
   const [logIdempotencyKey, setLogIdempotencyKey] = useState<string>('');
   const [rollForwardToDay, setRollForwardToDay] = useState<number>(2);
   const [isPostingReceipt, setIsPostingReceipt] = useState<boolean>(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/operators')
+      .then(r => r.json())
+      .then(json => {
+        if (active && json.success && Array.isArray(json.data)) {
+          setWorkbenchOperators(json.data.filter((o: any) => o.active !== false));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Slide-Over Drawer State for Interactive Drill-Down Across All Reports & OEE Metrics
   const [drillDownContext, setDrillDownContext] = useState<{
@@ -1738,6 +1758,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     setLogShiftGoodInput(String(currentRem)); // Default shift production to complete remaining target
     setLogInputMode('SHIFT_PRODUCTION');
     setLogScrapInput(String(op.scrapQty || 0));
+    setLogRunTimeMinutes('60');
+    setLogDowntimeMinutes('0');
+    setLogOperatorName('');
     setLogMachineCode(op.machineCode && op.machineCode !== '—' ? op.machineCode : (machines[0]?.code || ''));
     setLogShiftName(op.shiftName || 'شیفت صبح');
     setLogIdempotencyKey('');
@@ -1881,7 +1904,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               scrapQty: deltaScrapQty,
               reworkQty: 0,
               rejectedQty: 0,
-              operatorName: resolvedOperatorName,
+              runTimeMinutes: logRunTimeMinutes.trim() !== '' ? Math.max(0, Number(logRunTimeMinutes) || 0) : undefined,
+              downtimeMinutes: logDowntimeMinutes.trim() !== '' ? Math.max(0, Number(logDowntimeMinutes) || 0) : undefined,
+              operatorName: logOperatorName.trim() || resolvedOperatorName || undefined,
               scrapReason: deltaScrapQty > 0 ? 'ضایعات ثبت‌شده در برنامه مراحل تولید / برگه کار روزانه' : undefined,
               notes: `ثبت عملکرد مرحله ${opStep.opCode} از میز کار برنامه‌ریزی و کنترل تولید`,
             }),
@@ -2084,6 +2109,53 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         detail: err instanceof Error ? err.message : 'ارتباط با سرور برقرار نشد.',
       });
       return false;
+    } finally {
+      setIsIssuingNewMo(false);
+    }
+  };
+
+  const handleUnifiedWorkbenchCreateMo = async (
+    payload: any,
+  ): Promise<{ success: boolean; error?: string }> => {
+    setIsIssuingNewMo(true);
+    try {
+      const res = await fetch('/api/wip/manufacturing-orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          createdBy: 'میز کار و دستورات تولید (PP)',
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success || !json?.data) {
+        return {
+          success: false,
+          error:
+            json?.error ||
+            'دستور کار در پایگاه داده ثبت نشد. لطفاً فعال بودن قطعه و مسیر تولید (Routing) را بررسی کنید.',
+        };
+      }
+
+      const createdMo: ManufacturingOrder = json.data;
+      await fetchRealManufacturingOrders();
+      if (onRefreshData) onRefreshData();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated', { detail: { type: 'MO_CREATED', mo: createdMo } }));
+      window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'MO_CREATED', mo: createdMo } }));
+
+      setToastNotice({
+        type: 'success',
+        title: `دستور ساخت رسمی ${createdMo.moNumber} با موفقیت صادر شد`,
+        detail: `تیراژ هدف: ${formatNumber(payload.targetQuantity || createdMo.targetQuantity)} عدد (${createdMo.operations?.length || 0} مرحله) — بلافاصله در اجرای کارگاه (Shop Floor)، مدیریت MO و برنامه مراحل تولید (OP) فعال شد.`,
+      });
+      setIsAddPartModalOpen(false);
+      router.closeModal();
+      return { success: true };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'خطا در ارتباط با سرور هنگام صدور دستور کار',
+      };
     } finally {
       setIsIssuingNewMo(false);
     }
@@ -5250,6 +5322,47 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                       </div>
                     )}
 
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block font-bold text-[#333333] mb-1">مدت کارکرد واقعی (دقیقه)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={logRunTimeMinutes}
+                          onChange={e => setLogRunTimeMinutes(e.target.value)}
+                          placeholder="مثلاً ۶۰"
+                          className="w-full bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-2.5 py-1.5 font-mono font-bold text-sm text-[#007cc0] focus:outline-none focus:border-[#007cc0]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-[#333333] mb-1">توقف حین کار (دقیقه)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={logDowntimeMinutes}
+                          onChange={e => setLogDowntimeMinutes(e.target.value)}
+                          placeholder="0"
+                          className="w-full bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-2.5 py-1.5 font-mono font-bold text-sm text-[#e9730c] focus:outline-none focus:border-[#007cc0]"
+                        />
+                      </div>
+                      <div className="col-span-2 sm:col-span-1">
+                        <label className="block font-bold text-[#333333] mb-1">اپراتور (اختیاری)</label>
+                        <select
+                          value={logOperatorName}
+                          onChange={e => setLogOperatorName(e.target.value)}
+                          className="w-full bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-2 py-1.5 text-xs font-medium text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                        >
+                          <option value="">— اختیاری / انتخاب نشده —</option>
+                          {workbenchOperators.map(op => (
+                            <option key={op.id} value={op.fullName}>
+                              {op.fullName}
+                              {op.personnelCode ? ` (${op.personnelCode})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="block font-bold text-[#333333] mb-1">تعداد ضایعات این شیفت</label>
@@ -5317,252 +5430,19 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       )}
 
       {/* ==================================================================== */}
-      {/* MODAL 2: ADD NEW PART WITH STAGGERED MULTI-OP SCHEDULE               */}
+      {/* MODAL 2: UNIFIED CREATE NEW MANUFACTURING ORDER (MO)                 */}
       {/* ==================================================================== */}
-      {/* ==================================================================== */}
-      {/* MODAL 2: ADD NEW PART WITH STAGGERED MULTI-OP SCHEDULE               */}
-      {/* ==================================================================== */}
-      {isAddPartModalOpen && (
-        <div className="fixed inset-0 z-50 bg-[#333333]/40 flex items-center justify-center p-4">
-          <div className="bg-[#ffffff] border border-[#d9d9d9] rounded-sm max-w-lg w-full p-5 shadow-md space-y-3.5 text-right text-xs max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-[#e8e8e8] pb-3">
-              <h4 className="font-bold text-sm text-[#333333]">
-                افزودن قطعه جدید به برنامه تولید (بر اساس مسیر تولید و توالی عملیات)
-              </h4>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsAddPartModalOpen(false);
-                  router.closeModal();
-                }}
-                className="p-1 hover:bg-[#f0f0f0] rounded-sm text-[#666666] hover:text-[#333333] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleAddNewScheduledPart} className="space-y-3.5">
-              <div>
-                <label className="block font-bold text-[#333333] mb-1">انتخاب قطعه از کاتالوگ *</label>
-                <SearchableSelect
-                  value={newPartCode}
-                  onChange={val => {
-                    setNewPartCode(val);
-                    setCustomStepDays({});
-                    setCustomStepRanges({});
-                  }}
-                  placeholder="جستجو و انتخاب قطعه..."
-                  searchPlaceholder="نام یا کد قطعه..."
-                  options={parts.map(p => ({
-                    value: p.code,
-                    label: `${p.name} (${p.code})`,
-                    sublabel: p.carModel || 'خودرو',
-                    badge: p.unit,
-                  }))}
-                />
-              </div>
-
-              <div>
-                <label className="block font-bold text-[#333333] mb-1">تیراژ هدف دستور کار *</label>
-                <input
-                  type="number"
-                  min={50}
-                  value={newPartTargetQty}
-                  onChange={e => setNewPartTargetQty(Number(e.target.value) || 1000)}
-                  className="w-full bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-3 py-1.5 font-mono font-bold text-[#333333] focus:outline-none focus:border-[#007cc0]"
-                />
-              </div>
-
-              {selectedPartRouting && selectedPartRouting.operations && selectedPartRouting.operations.length > 0 ? (
-                <div className="bg-[#ebf5ec] p-3 rounded-sm border border-[#b7dfbf] space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <div className="font-bold text-[#107e3e] flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-[#107e3e]"></span>
-                      <span>مراحل عملیاتی استخراج‌شده از مسیر تولید ({selectedPartRouting.operations.length} مرحله):</span>
-                    </div>
-                    <span className="text-[10px] bg-[#ffffff] text-[#107e3e] px-2 py-0.5 rounded-sm border border-[#b7dfbf] font-mono">
-                      Routing v{selectedPartRouting.version || '1.0'}
-                    </span>
-                  </div>
-                  <p className="text-[10px] text-[#333333]">
-                    توالی عملیات، پرس و قالب مستقیماً از مسیر تولید تعریف‌شده خوانده شد. بازه تاریخ اجرای پیوسته (شروع ← پایان شمسی) هر مرحله را تعیین کنید:
-                  </p>
-                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                    {selectedPartRouting.operations.map((op, idx) => {
-                      const todayIso = new Date().toISOString().slice(0, 10);
-                      const defEndIso = new Date(Date.now() + Math.min(6, idx + 1) * 86400000).toISOString().slice(0, 10);
-                      const range = customStepRanges[idx] || { startDate: todayIso, endDate: defEndIso };
-                      const spanDays = Math.max(
-                        1,
-                        Math.round((new Date(range.endDate).getTime() - new Date(range.startDate).getTime()) / 86400000) + 1,
-                      );
-                      return (
-                        <div key={idx} className="bg-[#ffffff] p-2.5 rounded-sm border border-[#d9d9d9] text-[11px] space-y-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="font-bold text-[#333333]">
-                              {op.stepCode || `OP${op.stepNumber || (idx + 1) * 10}`}: {op.stepName}
-                            </div>
-                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#e8f2fc] text-[#0070f2] border border-[#b3d4fc] tabular-nums">
-                              {toPersianDigits(spanDays)} روز پیوسته
-                            </span>
-                          </div>
-                          <div className="text-[10px] text-[#666666] flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                            <span>پرس: {op.machineName || 'پرس ۲۵۰ تن'}</span>
-                            <span>•</span>
-                            <span>قالب: {op.dieMoldName || 'قالب اختصاصی'}</span>
-                            {op.isSharedOperation && (
-                              <span className="text-[#e9730c] font-bold bg-[#fff4e5] px-1.5 py-0.5 rounded-sm border border-[#f5cba7]">
-                                خروجی مشترک با {op.sharedPartName || 'قطعه جفت'}
-                              </span>
-                            )}
-                          </div>
-                          <div className="grid grid-cols-2 gap-2">
-                            <JalaliDatePicker
-                              value={range.startDate}
-                              onChange={(_j, iso) => {
-                                if (!iso) return;
-                                setCustomStepRanges(prev => ({
-                                  ...prev,
-                                  [idx]: {
-                                    startDate: iso,
-                                    endDate: range.endDate < iso ? iso : range.endDate,
-                                  },
-                                }));
-                              }}
-                            />
-                            <JalaliDatePicker
-                              value={range.endDate}
-                              onChange={(_j, iso) => {
-                                if (!iso) return;
-                                setCustomStepRanges(prev => ({
-                                  ...prev,
-                                  [idx]: {
-                                    startDate: range.startDate,
-                                    endDate: iso < range.startDate ? range.startDate : iso,
-                                  },
-                                }));
-                              }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : (
-                <div className="bg-[#f7f7f7] p-3 rounded-sm border border-[#d9d9d9] space-y-2.5">
-                  <div className="font-bold text-[#333333] flex flex-wrap items-center justify-between gap-2">
-                    <span>عملیات قابل شخصی‌سازی از کتابخانه استاندارد:</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsAddPartModalOpen(false);
-                        router.navigate({
-                          tab: 'master_data',
-                          masterSubSection: 'ROUTINGS',
-                          docQuery: newPartCode || undefined,
-                        });
-                      }}
-                      className="text-[11px] font-bold text-[#0070f2] bg-[#e8f2fc] px-2.5 py-1 rounded-sm border border-[#b3d4fc] hover:bg-[#d8e9fb] cursor-pointer"
-                    >
-                      تعریف مسیر تولید اختصاصی در Routings
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-[#bb0000] bg-[#ffecec] border border-[#f5b7b1] rounded-sm px-2.5 py-1.5">
-                    برای این قطعه مسیر تولید اختصاصی ثبت نشده است. هیچ مرحله از پیش فرض‌شده‌ای به صورت پنهان اعمال نمی‌شود؛ می‌توانید مراحل را مستقیماً از کتابخانه عملیات استاندارد زیر انتخاب و بازه تاریخ پیوسته آن را تنظیم کنید:
-                  </p>
-                  <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
-                    {customNewOps.length === 0 ? (
-                      <div className="text-[11px] text-[#666666] py-2">
-                        عملیات استانداردی یافت نشد. ابتدا از منوی اطلاعات پایه › عملیات استاندارد یا مسیرهای تولید، ایستگاه‌ها را تعریف کنید.
-                      </div>
-                    ) : (
-                      customNewOps.map((st, idx) => {
-                        const sDate = st.startDate || new Date().toISOString().slice(0, 10);
-                        const eDate = st.endDate || sDate;
-                        return (
-                          <div key={`${st.code}-${idx}`} className="bg-white p-2 rounded-sm border border-[#e0e0e0] space-y-1.5">
-                            <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
-                              <input
-                                type="checkbox"
-                                checked={st.enabled}
-                                onChange={e =>
-                                  setCustomNewOps(prev =>
-                                    prev.map((row, rIdx) => (rIdx === idx ? { ...row, enabled: e.target.checked } : row)),
-                                  )
-                                }
-                                className="w-4 h-4 rounded-sm shrink-0"
-                              />
-                              <input
-                                type="text"
-                                value={st.name}
-                                onChange={e =>
-                                  setCustomNewOps(prev =>
-                                    prev.map((row, rIdx) => (rIdx === idx ? { ...row, name: e.target.value } : row)),
-                                  )
-                                }
-                                className="flex-1 min-w-0 bg-transparent border-b border-transparent focus:border-[#007cc0] text-xs font-medium text-[#333333] focus:outline-none"
-                              />
-                            </label>
-                            <div className="grid grid-cols-2 gap-1.5">
-                              <JalaliDatePicker
-                                value={sDate}
-                                onChange={(_j, iso) => {
-                                  if (!iso) return;
-                                  setCustomNewOps(prev =>
-                                    prev.map((row, rIdx) =>
-                                      rIdx === idx
-                                        ? { ...row, startDate: iso, endDate: eDate < iso ? iso : eDate }
-                                        : row,
-                                    ),
-                                  );
-                                }}
-                              />
-                              <JalaliDatePicker
-                                value={eDate}
-                                onChange={(_j, iso) => {
-                                  if (!iso) return;
-                                  setCustomNewOps(prev =>
-                                    prev.map((row, rIdx) =>
-                                      rIdx === idx
-                                        ? { ...row, endDate: iso < sDate ? sDate : iso }
-                                        : row,
-                                    ),
-                                  );
-                                }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              )}
-
-              <div className="flex justify-end gap-2 pt-3 border-t border-[#e8e8e8]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsAddPartModalOpen(false);
-                    router.closeModal();
-                  }}
-                  className="sap-btn-standard px-4 py-1.5"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="submit"
-                  disabled={isIssuingNewMo}
-                  className="sap-btn-emphasized px-5 py-1.5 flex items-center gap-1.5 disabled:opacity-60"
-                >
-                  <span>{isIssuingNewMo ? 'در حال صدور دستور ساخت...' : 'صدور دستور ساخت و ثبت در کارگاه'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      <CreateMoModal
+        isOpen={isAddPartModalOpen}
+        onClose={() => {
+          setIsAddPartModalOpen(false);
+          router.closeModal();
+        }}
+        parts={parts}
+        routings={routings}
+        initialPartId={router.route.modalPartId || newPartCode || null}
+        onSubmit={handleUnifiedWorkbenchCreateMo}
+      />
 
       {/* ==================================================================== */}
       {/* MODAL: PRE-FLIGHT INTER-STAGE WIP & SUB-ASSEMBLY BOM INSPECTION     */}

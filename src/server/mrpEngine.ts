@@ -112,6 +112,21 @@ export interface MrpRuntimeStoresSnapshot {
    * When undefined (in-memory legacy fallback), legacy behavior without relational PR supply is preserved.
    */
   purchaseRequisitionLines?: MrpPurchaseRequisitionLineSnapshot[];
+  /**
+   * Independent active MPS ProductionPlanLines (not already tied to a CustomerOrderLine)
+   * so Master Production Schedule (MPS) demand automatically flows into MRP BOM explosion.
+   */
+  mpsPlanLines?: Array<{
+    id: string;
+    planId: string;
+    planNumber: string;
+    planTitle: string;
+    partId: string;
+    partCode: string;
+    partName: string;
+    remainingQuantity: number;
+    dueDate: string;
+  }>;
   dataSource?: 'POSTGRESQL' | 'IN_MEMORY_FALLBACK';
 }
 
@@ -1491,6 +1506,64 @@ export function runFullMrp(options?: {
       current.orderCount += 1;
       grossDemandByPart.set(key, current);
     });
+  });
+
+  // 1b. Merge independent MPS ProductionPlanLines (not linked to CustomerOrderLines)
+  // so Master Production Schedule (MPS) plans automatically explode BOMs inside MRP!
+  const mpsPlanLines = liveSnapshot.mpsPlanLines ?? [];
+  mpsPlanLines.forEach(line => {
+    if (options?.partIds?.length && !options.partIds.includes(line.partId) && !options.partIds.includes(line.partCode)) return;
+    if (!line.remainingQuantity || line.remainingQuantity <= 0) return;
+
+    const rawDate = line.dueDate;
+    const lineDayNum = rawDate
+      ? parseCalendarDayInFactoryTimezone(rawDate, KPIMS_FACTORY_TIMEZONE)
+      : NaN;
+    const isUndated = !rawDate || Number.isNaN(lineDayNum);
+    const isOverdue = !isUndated && lineDayNum < todayDayNum;
+    const isBeyondHorizon = hasHorizonFilter && !isUndated && lineDayNum > horizonCutoffDayNum;
+
+    const key = line.partId || line.partCode;
+    const current = grossDemandByPart.get(key) || {
+      totalDemand: 0,
+      overdueDemand: 0,
+      futureDemand: 0,
+      beyondHorizonDemand: 0,
+      undatedDemand: 0,
+      totalOpenDemand: 0,
+      orderCount: 0,
+    };
+
+    const effectiveLineDemand = Math.round(line.remainingQuantity * demandGrowthMultiplier);
+    current.totalOpenDemand += effectiveLineDemand;
+
+    if (isUndated) {
+      undatedOrderLines++;
+      current.undatedDemand += effectiveLineDemand;
+      current.orderCount += 1;
+      grossDemandByPart.set(key, current);
+      return;
+    }
+
+    if (isBeyondHorizon) {
+      beyondHorizonOrderLines++;
+      current.beyondHorizonDemand += effectiveLineDemand;
+      grossDemandByPart.set(key, current);
+      return;
+    }
+
+    totalOrderLines++;
+    if (isOverdue) {
+      overdueOrderLines++;
+      current.overdueDemand += effectiveLineDemand;
+    } else {
+      futureOrderLines++;
+      current.futureDemand += effectiveLineDemand;
+    }
+
+    current.totalDemand += effectiveLineDemand;
+    current.orderCount += 1;
+    grossDemandByPart.set(key, current);
   });
 
   // Authoritative stock balances: use PostgreSQL StockBalance projection when active,

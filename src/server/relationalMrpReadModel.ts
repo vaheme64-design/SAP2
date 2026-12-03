@@ -500,6 +500,7 @@ async function loadSnapshotUsingClient(
     dbCustomerOrders,
     dbProductionFgTxs,
     dbPurchaseRequisitionLines,
+    dbMpsPlanLines,
   ] = await Promise.all([
     queryDetailedStockBalancesFromDb(tx),
     queryInventoryDocumentsFromDb(tx, context.mapDbDocumentToInventoryDocument),
@@ -635,6 +636,21 @@ async function loadSnapshotUsingClient(
           orderBy: [{ createdAt: 'asc' }, { lineNumber: 'asc' }],
         })
       : Promise.resolve([]),
+    safeFindMany(tx.productionPlanLine, {
+      where: {
+        customerOrderLineId: null,
+        status: { notIn: ['COMPLETED', 'CANCELLED'] },
+        plan: { status: { in: ['DRAFT', 'APPROVED'] } },
+      },
+      include: {
+        plan: { select: { id: true, planNumber: true, title: true, endDate: true } },
+        part: { select: { id: true, partNumber: true, name: true } },
+        manufacturingOrders: {
+          where: { status: { not: 'CANCELLED' } },
+          select: { completedQty: true },
+        },
+      },
+    }),
   ]);
 
   const fallbackParts = context.fallbackParts || [];
@@ -854,6 +870,34 @@ async function loadSnapshotUsingClient(
     qcHolds: {},
     productionFgReceipts,
     purchaseRequisitionLines,
+    mpsPlanLines: (dbMpsPlanLines || [])
+      .map((line: any) => {
+        const plannedQty = Number(line.plannedQty ?? 0);
+        const producedFromMos = Array.isArray(line.manufacturingOrders)
+          ? line.manufacturingOrders.reduce((s: number, m: any) => s + Number(m.completedQty ?? 0), 0)
+          : 0;
+        const producedQty = Math.max(Number(line.producedQty ?? 0), producedFromMos);
+        const remainingQuantity = Math.max(0, plannedQty - producedQty);
+        const rawDue = line.plannedEndDate ?? line.plan?.endDate ?? null;
+        const dueDate =
+          rawDue instanceof Date && !Number.isNaN(rawDue.getTime())
+            ? rawDue.toISOString().slice(0, 10)
+            : typeof rawDue === 'string'
+              ? rawDue.slice(0, 10)
+              : '';
+        return {
+          id: String(line.id),
+          planId: String(line.planId),
+          planNumber: String(line.plan?.planNumber || line.planId),
+          planTitle: String(line.plan?.title || 'برنامه تولید MPS'),
+          partId: String(line.partId),
+          partCode: String(line.part?.partNumber || line.partId),
+          partName: String(line.part?.name || line.part?.partNumber || line.partId),
+          remainingQuantity,
+          dueDate,
+        };
+      })
+      .filter((l: any) => l.remainingQuantity > 0),
     dataSource: 'POSTGRESQL',
   };
 }

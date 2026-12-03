@@ -56,7 +56,15 @@ export function buildPlanVsActualDrillDown(r: PlanVsActualItem): DrillDownData {
       { label: 'تولید واقعی تایید شده', value: r.actualProducedQuantity, isHighlight: true },
       { label: 'مانده / انتقالی', value: r.remainingQuantity ?? Math.max(0, r.plannedQuantity - r.actualProducedQuantity) },
       { label: 'تعداد ضایعات ثبت شده', value: r.actualScrapQuantity },
-      { label: 'درصد تحقق برنامه', value: `${toPersianDigits(r.achievementRatePercent)}%` },
+      { label: 'اثربخشی (درصد تحقق برنامه)', value: `${toPersianDigits(r.effectivenessPercent ?? r.achievementRatePercent)}%`, isHighlight: true },
+      {
+        label: 'کارایی (زمان استاندارد ÷ زمان واقعی)',
+        value: r.efficiencyPercent != null ? `${toPersianDigits(r.efficiencyPercent)}%` : 'ثبت زمان واقعی نشده',
+        isHighlight: true,
+      },
+      { label: 'زمان استاندارد تولید (دقیقه)', value: `${formatNumber(r.standardTimeMinutes || 0)} دقیقه` },
+      { label: 'زمان کارکرد واقعی ثبت‌شده (دقیقه)', value: `${formatNumber(r.actualRunTimeMinutes || 0)} دقیقه` },
+      { label: 'توقف ثبت‌شده (دقیقه)', value: `${formatNumber(r.downtimeMinutes || 0)} دقیقه` },
       { label: 'انحراف از برنامه', value: r.varianceQuantity },
     ],
     detailsList: [
@@ -178,13 +186,55 @@ export function getPlanVsActualColumns(traceDocument: TraceFn): FioriTableColumn
     },
     {
       key: 'achievementRatePercent',
-      header: 'درصد تحقق',
+      header: 'اثربخشی (%)',
       align: 'center',
       isMono: true,
       sortable: true,
-      sortValue: r => r.achievementRatePercent,
+      sortValue: r => r.effectivenessPercent ?? r.achievementRatePercent,
       cellClassName: 'font-semibold text-[var(--fiori-text-primary)]',
-      render: r => `${toPersianDigits(r.achievementRatePercent)}%`,
+      render: r => `${toPersianDigits(r.effectivenessPercent ?? r.achievementRatePercent)}%`,
+    },
+    {
+      key: 'efficiencyPercent',
+      header: 'کارایی (%)',
+      align: 'center',
+      isMono: true,
+      sortable: true,
+      sortValue: r => r.efficiencyPercent ?? -1,
+      render: r =>
+        r.efficiencyPercent != null ? (
+          <span
+            className={`font-semibold ${
+              r.efficiencyPercent >= 90
+                ? 'text-[var(--fiori-positive)]'
+                : r.efficiencyPercent >= 70
+                ? 'text-[var(--fiori-critical)]'
+                : 'text-[var(--fiori-negative)]'
+            }`}
+          >
+            {toPersianDigits(r.efficiencyPercent)}%
+          </span>
+        ) : (
+          <span className="text-[10px] font-sans text-[var(--fiori-text-muted)]">بدون زمان</span>
+        ),
+    },
+    {
+      key: 'actualRunTimeMinutes',
+      header: 'زمان واقعی / استاندارد',
+      align: 'center',
+      isMono: true,
+      sortable: true,
+      sortValue: r => r.actualRunTimeMinutes || 0,
+      render: r => (
+        <div className="text-[11px] tabular-nums">
+          <div className="font-semibold text-[var(--fiori-text-primary)]">
+            {formatNumber(r.actualRunTimeMinutes || 0)} د
+          </div>
+          <div className="text-[10px] text-[var(--fiori-text-muted)]">
+            استاندارد: {formatNumber(r.standardTimeMinutes || 0)} د
+          </div>
+        </div>
+      ),
     },
     {
       key: 'varianceQuantity',

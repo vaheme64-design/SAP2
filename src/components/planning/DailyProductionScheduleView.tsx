@@ -86,6 +86,22 @@ interface MpsPlanLineDto {
     availableMaterialKg: number;
     materialShortageKg: number;
     hasShortage: boolean;
+    bomExploded?: boolean;
+    bomVersion?: string | null;
+    bomItemsCount?: number;
+    shortageItemsCount?: number;
+    bomRequirements?: Array<{
+      partId: string;
+      partCode: string;
+      partName: string;
+      componentType: string;
+      unit: string;
+      requiredQty: number;
+      requiredWeightKg: number;
+      availableQty: number;
+      shortageQty: number;
+      hasShortage: boolean;
+    }>;
   };
   linkedMos: MpsLinkedMo[];
 }
@@ -856,13 +872,15 @@ export const DailyProductionScheduleView: React.FC<{
       },
       {
         key: 'mrp',
-        header: 'بررسی مواد اولیه (MRP)',
+        header: 'انفجار BOM و بررسی مواد (MRP)',
         render: line => (
           <div className="text-[11px] space-y-0.5">
             {line.mrp.hasShortage ? (
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--fiori-negative-bg)] text-[var(--fiori-negative)] border border-[var(--fiori-negative-border)] text-[10px] font-semibold">
                 <AlertTriangle className="w-3 h-3" />
-                کسری: {formatNumber(line.mrp.materialShortageKg)} کیلوگرم
+                {line.mrp.shortageItemsCount && line.mrp.shortageItemsCount > 0
+                  ? `کسری ${toPersianDigits(line.mrp.shortageItemsCount)} قلم BOM`
+                  : `کسری: ${formatNumber(line.mrp.materialShortageKg)} کیلوگرم`}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] border border-[var(--fiori-positive-border)] text-[10px] font-semibold">
@@ -871,7 +889,9 @@ export const DailyProductionScheduleView: React.FC<{
               </span>
             )}
             <div className="text-[10px] text-[var(--fiori-text-muted)] font-mono tabular-nums">
-              موجودی انبار: {formatNumber(line.mrp.availableMaterialKg)} ک‌گ
+              {line.mrp.bomExploded
+                ? `BOM (${line.mrp.bomVersion || 'V1'}): ${toPersianDigits(line.mrp.bomItemsCount || 0)} جزء → متصل به MRP`
+                : `موجودی انبار: ${formatNumber(line.mrp.availableMaterialKg)} ک‌گ (بدون BOM)`}
             </div>
           </div>
         ),

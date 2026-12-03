@@ -174,68 +174,153 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
   // Dynamic Factory Halls State
   const [hallsList, setHallsList] = useState<FactoryHall[]>(halls);
   const [isQuickHallModalOpen, setIsQuickHallModalOpen] = useState(false);
+  const [editingHallId, setEditingHallId] = useState<string | null>(null);
   const [quickHallCode, setQuickHallCode] = useState('');
   const [quickHallName, setQuickHallName] = useState('');
   const [quickHallType, setQuickHallType] = useState<FactoryHall['type']>('STAMPING');
   const [quickHallSupervisor, setQuickHallSupervisor] = useState('');
+  const [quickHallCapacityDesc, setQuickHallCapacityDesc] = useState('');
   const [savingQuickHall, setSavingQuickHall] = useState(false);
+
+  const reloadHallsFromServer = async () => {
+    try {
+      const r = await fetch('/api/halls');
+      const data = await r.json();
+      if (data.success && Array.isArray(data.data)) {
+        setHallsList(data.data);
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     if (halls && halls.length > 0) {
       setHallsList(halls);
     } else {
-      fetch('/api/halls')
-        .then(r => r.json())
-        .then(data => {
-          if (data.success && Array.isArray(data.data)) {
-            setHallsList(data.data);
-          }
-        })
-        .catch(() => {});
+      reloadHallsFromServer();
     }
   }, [halls]);
+
+  const handleOpenCreateHall = () => {
+    setEditingHallId(null);
+    setQuickHallCode('');
+    setQuickHallName('');
+    setQuickHallType('STAMPING');
+    setQuickHallSupervisor('');
+    setQuickHallCapacityDesc('');
+    setIsQuickHallModalOpen(true);
+  };
+
+  const handleOpenEditHall = (hall: FactoryHall) => {
+    setEditingHallId(hall.id);
+    setQuickHallCode(hall.code || '');
+    setQuickHallName(hall.name || '');
+    setQuickHallType(hall.type || 'STAMPING');
+    setQuickHallSupervisor(hall.supervisorName || '');
+    setQuickHallCapacityDesc(hall.capacityDesc || '');
+    setIsQuickHallModalOpen(true);
+  };
+
+  const handleDeleteHall = (hall: FactoryHall) => {
+    requestConfirm({
+      title: 'حذف سالن تولید',
+      message: `آیا از حذف سالن «${hall.name}» (${hall.code}) اطمینان دارید؟`,
+      confirmLabel: 'حذف سالن',
+      cancelLabel: 'انصراف',
+      variant: 'danger',
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`/api/halls/${encodeURIComponent(hall.id)}`, { method: 'DELETE' });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            setHallsList(prev => prev.filter(h => h.id !== hall.id));
+            window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+            showUndoToast({ title: `سالن «${hall.name}» حذف شد.`, variant: 'info' });
+          } else {
+            showUndoToast({ title: data.error || 'خطا در حذف سالن', variant: 'danger' });
+          }
+        } catch {
+          showUndoToast({ title: 'خطا در ارتباط با سرور هنگام حذف سالن', variant: 'danger' });
+        }
+      },
+    });
+  };
 
   const handleCreateQuickHall = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!quickHallCode.trim() || !quickHallName.trim()) return;
     setSavingQuickHall(true);
     try {
-      const newHall: Partial<FactoryHall> = {
+      const payload: Partial<FactoryHall> = {
+        ...(editingHallId ? { id: editingHallId } : {}),
         code: quickHallCode.trim(),
         name: quickHallName.trim(),
         type: quickHallType,
         supervisorName: quickHallSupervisor.trim(),
+        capacityDesc: quickHallCapacityDesc.trim(),
         active: true,
       };
-      if (onSaveHall) {
-        await onSaveHall(newHall);
+      let savedHall: FactoryHall | null = null;
+      if (editingHallId) {
+        const res = await fetch(`/api/halls/${encodeURIComponent(editingHallId)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          showUndoToast({ title: data.error || 'خطا در ویرایش سالن', variant: 'danger' });
+          return;
+        }
+        savedHall = data.data as FactoryHall;
+      } else if (onSaveHall) {
+        await onSaveHall(payload);
+        await reloadHallsFromServer();
       } else {
-        await fetch('/api/halls', {
+        const res = await fetch('/api/halls', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(newHall),
+          body: JSON.stringify(payload),
         });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          showUndoToast({ title: data.error || 'خطا در ثبت سالن جدید', variant: 'danger' });
+          return;
+        }
+        savedHall = data.data as FactoryHall;
       }
-      const createdObj: FactoryHall = {
-        id: `hall-${Date.now()}`,
-        code: quickHallCode.trim(),
-        name: quickHallName.trim(),
-        type: quickHallType,
-        supervisorName: quickHallSupervisor.trim(),
-        active: true,
-      };
-      setHallsList(prev => [...prev, createdObj]);
-      setMachineFormData(prev => ({
-        ...prev,
-        hallId: createdObj.id,
-        location: createdObj.name,
-      }));
+
+      if (savedHall) {
+        setHallsList(prev => {
+          const exists = prev.some(h => h.id === savedHall!.id);
+          return exists ? prev.map(h => (h.id === savedHall!.id ? savedHall! : h)) : [...prev, savedHall!];
+        });
+        if (!editingHallId && isMachineModalOpen) {
+          setMachineFormData(prev => ({
+            ...prev,
+            hallId: savedHall!.id,
+            location: savedHall!.name,
+          }));
+        }
+      }
+
+      window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+      showUndoToast({
+        title: editingHallId
+          ? `نام و مشخصات سالن «${quickHallName.trim()}» به‌روزرسانی شد.`
+          : `سالن «${quickHallName.trim()}» ثبت شد.`,
+        variant: 'success',
+      });
       setIsQuickHallModalOpen(false);
+      setEditingHallId(null);
       setQuickHallCode('');
       setQuickHallName('');
       setQuickHallSupervisor('');
+      setQuickHallCapacityDesc('');
     } catch (err) {
       console.error(err);
+      showUndoToast({ title: 'خطا در ارتباط با سرور هنگام ذخیره سالن', variant: 'danger' });
     } finally {
       setSavingQuickHall(false);
     }
@@ -1144,50 +1229,95 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
 
       {/* TAB 3: FACTORY HALLS */}
       {activeSubTab === 'halls' && (
-        halls.length === 0 ? (
-          <div className="sap-card">
-            <EmptyState
-              compact
-              variant="NO_DATA"
-              title="سالنی ثبت نشده است"
-              description="سالن‌های استقرار خطوط تولید در این بخش نمایش داده می‌شوند."
-            />
+        <div className="space-y-4">
+          <div className="sap-card p-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-[var(--fiori-text-primary)]">
+                مدیریت نام و مشخصات سالن‌های تولید کارخانه ({toPersianDigits(hallsList.length)} سالن)
+              </h3>
+              <p className="text-[11px] text-[var(--fiori-text-secondary)]">
+                می‌توانید نام هر سالن را مطابق نام‌گذاری واقعی کارخانه خود ویرایش کنید، سالن جدید اضافه نمایید یا سالن‌های اضافه را حذف کنید.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleOpenCreateHall}
+              className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>تعریف سالن جدید</span>
+            </button>
           </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {halls.map(hall => {
-              const machinesInHall = machines.filter(m => m.location?.includes(hall.name) || m.hallId === hall.id);
-              return (
-                <div key={hall.id} className="sap-card p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="fiori-ltr-code text-xs font-bold text-[var(--fiori-brand)] bg-[var(--fiori-info-bg)] px-2.5 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-info-border)]">
-                      {hall.code}
-                    </span>
-                    <FioriObjectStatus tone="neutral" size="sm" label={hall.type} />
-                  </div>
 
-                  <h3 className="text-sm font-bold text-[var(--fiori-text-primary)]">{hall.name}</h3>
+          {hallsList.length === 0 ? (
+            <div className="sap-card">
+              <EmptyState
+                compact
+                variant="NO_DATA"
+                title="سالنی ثبت نشده است"
+                description="برای شروع، نام و کد اولین سالن تولید کارخانه را تعریف کنید."
+                actionLabel="تعریف سالن جدید"
+                onAction={handleOpenCreateHall}
+              />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {hallsList.map(hall => {
+                const machinesInHall = machines.filter(m => m.location?.includes(hall.name) || m.hallId === hall.id);
+                return (
+                  <div key={hall.id} className="sap-card p-4 space-y-3 flex flex-col justify-between">
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="fiori-ltr-code text-xs font-bold text-[var(--fiori-brand)] bg-[var(--fiori-info-bg)] px-2.5 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-info-border)]">
+                          {hall.code}
+                        </span>
+                        <FioriObjectStatus tone="neutral" size="sm" label={hall.type} />
+                      </div>
 
-                  <div className="space-y-1.5 text-xs text-[var(--fiori-text-primary)]">
-                    <div className="flex justify-between pb-1 border-b border-[var(--fiori-border-subtle)]">
-                      <span className="text-[var(--fiori-text-secondary)]">سرپرست سالن:</span>
-                      <span className="text-[var(--fiori-text-primary)] font-bold">{hall.supervisorName || '-'}</span>
+                      <h3 className="text-sm font-bold text-[var(--fiori-text-primary)]">{hall.name}</h3>
+
+                      <div className="space-y-1.5 text-xs text-[var(--fiori-text-primary)]">
+                        <div className="flex justify-between pb-1 border-b border-[var(--fiori-border-subtle)]">
+                          <span className="text-[var(--fiori-text-secondary)]">سرپرست سالن:</span>
+                          <span className="text-[var(--fiori-text-primary)] font-bold">{hall.supervisorName || '-'}</span>
+                        </div>
+                        <div className="flex justify-between pb-1 border-b border-[var(--fiori-border-subtle)]">
+                          <span className="text-[var(--fiori-text-secondary)]">تجهیزات و پرس‌ها:</span>
+                          <span className="text-[var(--fiori-positive)] font-bold tabular-nums">{toPersianDigits(machinesInHall.length)} دستگاه</span>
+                        </div>
+                        {hall.capacityDesc && (
+                          <p className="text-[11px] text-[var(--fiori-text-secondary)] pt-1 leading-relaxed">
+                            {hall.capacityDesc}
+                          </p>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex justify-between pb-1 border-b border-[var(--fiori-border-subtle)]">
-                      <span className="text-[var(--fiori-text-secondary)]">تجهیزات و پرس‌ها:</span>
-                      <span className="text-[var(--fiori-positive)] font-bold tabular-nums">{toPersianDigits(machinesInHall.length)} دستگاه</span>
+
+                    <div className="pt-2.5 border-t border-[var(--fiori-border-subtle)] flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenEditHall(hall)}
+                        className="inline-flex items-center gap-1 text-xs font-bold text-[var(--fiori-brand)] hover:text-[var(--fiori-brand-hover)] cursor-pointer"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                        <span>ویرایش / تغییر نام</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteHall(hall)}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--fiori-negative)] hover:opacity-80 cursor-pointer"
+                        title="حذف سالن"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>حذف</span>
+                      </button>
                     </div>
-                    {hall.capacityDesc && (
-                      <p className="text-[11px] text-[var(--fiori-text-secondary)] pt-1 leading-relaxed">
-                        {hall.capacityDesc}
-                      </p>
-                    )}
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
 
       {/* TAB 4: OPERATORS & LINE TECHNICIANS */}
@@ -1586,7 +1716,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
                     <label className="text-[var(--fiori-text-primary)] font-medium">سالن استقرار</label>
                     <button
                       type="button"
-                      onClick={() => setIsQuickHallModalOpen(true)}
+                      onClick={handleOpenCreateHall}
                       className="text-[11px] text-[var(--fiori-brand)] hover:text-[var(--fiori-brand-hover)] font-bold flex items-center gap-1 cursor-pointer"
                     >
                       <Plus className="w-3 h-3" />
@@ -2263,18 +2393,24 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
         </div>
       </FioriDialog>
 
-      {/* MODAL: QUICK ADD FACTORY HALL (تعریف سالن استقرار جدید) */}
+      {/* MODAL: ADD / EDIT FACTORY HALL (تعریف و تغییر نام سالن تولید) */}
       <FioriDialog
         isOpen={isQuickHallModalOpen}
-        onClose={() => setIsQuickHallModalOpen(false)}
-        title="ثبت و تعریف سالن تولید جدید"
+        onClose={() => {
+          setIsQuickHallModalOpen(false);
+          setEditingHallId(null);
+        }}
+        title={editingHallId ? 'ویرایش و تغییر نام سالن تولید' : 'ثبت و تعریف سالن تولید جدید'}
         icon={<Building className="w-4 h-4" />}
         size="md"
         footer={
           <>
             <button
               type="button"
-              onClick={() => setIsQuickHallModalOpen(false)}
+              onClick={() => {
+                setIsQuickHallModalOpen(false);
+                setEditingHallId(null);
+              }}
               className="sap-btn-standard text-xs"
             >
               انصراف
@@ -2285,7 +2421,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
               disabled={savingQuickHall}
               className="sap-btn-emphasized text-xs disabled:opacity-50"
             >
-              {savingQuickHall ? 'در حال ثبت...' : 'ثبت و انتخاب سالن'}
+              {savingQuickHall ? 'در حال ثبت...' : editingHallId ? 'ذخیره تغییرات سالن' : 'ثبت و انتخاب سالن'}
             </button>
           </>
         }
@@ -2309,7 +2445,7 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
             <input
               type="text"
               required
-              placeholder="مثال: سالن پرس متوسط و فیدر خطوط تارا"
+              placeholder="مثال: سالن پرس ۱، سالن برشکاری، خط رنگ..."
               value={quickHallName}
               onChange={e => setQuickHallName(e.target.value)}
               className="fiori-input w-full px-3 py-2 font-medium"
@@ -2318,16 +2454,16 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="text-[11px] font-bold text-[var(--fiori-text-primary)] block mb-1">نوع سالن *</label>
+              <label className="text-[11px] font-bold text-[var(--fiori-text-primary)] block mb-1">نوع سالن / خط *</label>
               <select
                 value={quickHallType}
                 onChange={e => setQuickHallType(e.target.value as any)}
                 className="fiori-input w-full px-3 py-2"
               >
-                <option value="STAMPING">پرسکاری و پرس ضربه‌ای</option>
-                <option value="WELDING">مجموعه‌سازی و جوشکاری</option>
-                <option value="PAINT">رنگ و پوشش‌دهی</option>
-                <option value="ASSEMBLY">مونتاژ نهایی</option>
+                <option value="STAMPING">پرسکاری / برشکاری</option>
+                <option value="WELDING">پرس‌جوش و جوشکاری CO2</option>
+                <option value="PAINT">خط رنگ و پوشش‌دهی</option>
+                <option value="ASSEMBLY">مونتاژ و بسته‌بندی</option>
                 <option value="WAREHOUSE">انبار و لجستیک داخلی</option>
               </select>
             </div>
@@ -2335,12 +2471,23 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
               <label className="text-[11px] font-bold text-[var(--fiori-text-primary)] block mb-1">سرپرست سالن</label>
               <input
                 type="text"
-                placeholder="مهندس مرادی"
+                placeholder="نام سرپرست (اختیاری)"
                 value={quickHallSupervisor}
                 onChange={e => setQuickHallSupervisor(e.target.value)}
                 className="fiori-input w-full px-3 py-2"
               />
             </div>
+          </div>
+
+          <div>
+            <label className="text-[11px] font-bold text-[var(--fiori-text-primary)] block mb-1">توضیحات ظرفیت و استقرار (اختیاری)</label>
+            <textarea
+              rows={2}
+              placeholder="شرح ماشین‌آلات، ظرفیت یا توضیحات سالن..."
+              value={quickHallCapacityDesc}
+              onChange={e => setQuickHallCapacityDesc(e.target.value)}
+              className="fiori-input w-full px-3 py-2"
+            />
           </div>
         </form>
       </FioriDialog>

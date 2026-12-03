@@ -43,21 +43,45 @@ const PART_COLUMN_ALIASES: Record<string, string[]> = {
   maxStock: ['maxStock', 'حداکثر موجودی', 'حداکثر ظرفیت'],
 };
 
-function normalizeUploadedRowKeys(rawRow: Record<string, any>): Record<string, any> {
+const MACHINE_COLUMN_ALIASES: Record<string, string[]> = {
+  code: ['code', 'machineCode', 'machine_code', 'کد ماشین', 'کد دستگاه', 'کد تجهیز'],
+  name: ['name', 'machineName', 'machine_name', 'نام ماشین', 'نام دستگاه', 'عنوان ماشین', 'عنوان دستگاه', 'نام تجهیز'],
+  productionLine: ['productionLine', 'line', 'lineType', 'خط تولید', 'نوع خط', 'خط'],
+  processType: ['processType', 'process', 'نوع فرآیند', 'نوع فرایند', 'فرآیند اصلی', 'فرایند اصلی', 'عملیات اصلی'],
+  tonnage: ['tonnage', 'tonnageCapacity', 'capacityTon', 'تناژ (تن)', 'تناژ', 'ظرفیت (تن)', 'تناژ اسمی'],
+  location: ['location', 'hallLocation', 'hallName', 'hall', 'سالن استقرار', 'نام سالن', 'سالن', 'محل استقرار'],
+  status: ['status', 'وضعیت', 'وضعیت دستگاه', 'وضعیت ماشین'],
+  bolsterSize: ['bolsterSize', 'ابعاد میز', 'ابعاد میز پرس', 'ابعاد میز (اختیاری)', 'سایز میز'],
+  strokeLengthMm: ['strokeLengthMm', 'stroke', 'کورس ضربه (mm)', 'کورس ضربه', 'کورس'],
+  strokesPerMinute: ['strokesPerMinute', 'spm', 'سرعت ضربه (SPM)', 'سرعت ضربه', 'ضربه در دقیقه'],
+  shearingMode: ['shearingMode', 'نوع گیوتین', 'حالت برش'],
+  toolingHeads: ['toolingHeads', 'سری‌های پرس‌جوش', 'سری های پرس جوش', 'سری‌ها', 'سری ها'],
+  maxConcurrentParts: ['maxConcurrentParts', 'ظرفیت هم‌زمان', 'ظرفیت همزمان', 'ظرفیت هم‌زمان (خط رنگ)'],
+  operatorName: ['operatorName', 'operator', 'اپراتور مسئول', 'اپراتور مسئول (اختیاری)', 'اپراتور'],
+};
+
+function normalizeUploadedRowKeys(rawRow: Record<string, any>, targetBatchType?: string): Record<string, any> {
   const normalized: Record<string, any> = { ...rawRow };
   const rawEntries = Object.entries(rawRow || {}).map(([k, v]) => [
     k.trim().replace(/ي/g, 'ی').replace(/ك/g, 'ک').replace(/\u200c/g, ' ').replace(/\s+/g, ' '),
     v,
   ] as const);
 
-  for (const [canonicalKey, aliases] of Object.entries(PART_COLUMN_ALIASES)) {
-    if (normalized[canonicalKey] !== undefined && String(normalized[canonicalKey]).trim() !== '') continue;
-    for (const alias of aliases) {
-      const normAlias = alias.trim().replace(/ي/g, 'ی').replace(/ك/g, 'ک').replace(/\u200c/g, ' ').replace(/\s+/g, ' ').toLowerCase();
-      const match = rawEntries.find(([rk]) => rk.toLowerCase() === normAlias);
-      if (match && match[1] !== undefined && String(match[1]).trim() !== '') {
-        normalized[canonicalKey] = match[1];
-        break;
+  const aliasGroups =
+    targetBatchType === 'MACHINES'
+      ? [MACHINE_COLUMN_ALIASES, PART_COLUMN_ALIASES]
+      : [PART_COLUMN_ALIASES, MACHINE_COLUMN_ALIASES];
+
+  for (const aliasMap of aliasGroups) {
+    for (const [canonicalKey, aliases] of Object.entries(aliasMap)) {
+      if (normalized[canonicalKey] !== undefined && String(normalized[canonicalKey]).trim() !== '') continue;
+      for (const alias of aliases) {
+        const normAlias = alias.trim().replace(/ي/g, 'ی').replace(/ك/g, 'ک').replace(/\u200c/g, ' ').replace(/\s+/g, ' ').toLowerCase();
+        const match = rawEntries.find(([rk]) => rk.toLowerCase() === normAlias);
+        if (match && match[1] !== undefined && String(match[1]).trim() !== '') {
+          normalized[canonicalKey] = match[1];
+          break;
+        }
       }
     }
   }
@@ -69,6 +93,23 @@ function detectBatchTypeFromRows(rows: Record<string, any>[], currentType: strin
   const keys = Object.keys(rows[0] || {}).map(k =>
     k.trim().replace(/ي/g, 'ی').replace(/ك/g, 'ک').replace(/\u200c/g, ' ').replace(/\s+/g, ' ').toLowerCase()
   );
+  const hasMachineCols = keys.some(k =>
+    k === 'کد ماشین' ||
+    k === 'کد دستگاه' ||
+    k === 'نام ماشین' ||
+    k === 'نام دستگاه' ||
+    k === 'machinecode' ||
+    k === 'machinename' ||
+    k === 'productionline' ||
+    k === 'tonnage' ||
+    k === 'تناژ' ||
+    k === 'تناژ (تن)' ||
+    k === 'سالن استقرار' ||
+    k === 'خط تولید' ||
+    k === 'نوع گیوتین' ||
+    k === 'ابعاد میز'
+  );
+  if (hasMachineCols) return 'MACHINES';
   const hasCoilCols = keys.some(k =>
     k.includes('پکینگ') || k.includes('کویل') || k.includes('coilpack') || k.includes('شماره ذوب')
   );
@@ -110,7 +151,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   // Export mode state
-  const [exportDataset, setExportDataset] = useState<'STOCK' | 'COILS' | 'CONTRACTS'>('COILS');
+  const [exportDataset, setExportDataset] = useState<'STOCK' | 'COILS' | 'CONTRACTS' | 'MACHINES'>('COILS');
   const [exportFilterGrade, setExportFilterGrade] = useState<string>('ALL');
   const [exportPreviewList, setExportPreviewList] = useState<any[]>([]);
   const [exportLoading, setExportLoading] = useState(false);
@@ -144,6 +185,8 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
         ? '/api/inventory/coils'
         : exportDataset === 'CONTRACTS'
         ? '/api/inventory/contracts'
+        : exportDataset === 'MACHINES'
+        ? '/api/machines'
         : '/api/inventory/stock-inquiry';
 
     fetch(endpoint)
@@ -158,8 +201,8 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
   }, [activeMode, exportDataset]);
 
   const applyUploadedRows = async (rawParsed: any[], fileNameLabel: string) => {
-    const normalizedRows = rawParsed.map(r => normalizeUploadedRowKeys(r));
-    const detectedType = detectBatchTypeFromRows(normalizedRows, templateType);
+    const detectedType = detectBatchTypeFromRows(rawParsed, templateType);
+    const normalizedRows = rawParsed.map(r => normalizeUploadedRowKeys(r, detectedType));
     if (detectedType !== templateType) {
       setTemplateType(detectedType);
       await fetchTemplate(detectedType, true);
@@ -251,7 +294,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
     setIsValidating(true);
     setValidationResult(null);
     try {
-      const normalizedRows = previewRows.map(r => normalizeUploadedRowKeys(r));
+      const normalizedRows = previewRows.map(r => normalizeUploadedRowKeys(r, templateType));
       const res = await fetch('/api/inventory/import/validate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -323,7 +366,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
     if (previewRows.length === 0) return;
     setIsConfirming(true);
     try {
-      const normalizedRows = previewRows.map(r => normalizeUploadedRowKeys(r));
+      const normalizedRows = previewRows.map(r => normalizeUploadedRowKeys(r, templateType));
       const res = await fetch('/api/inventory/import/confirm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -343,11 +386,16 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
           data.persistedTarget === 'POSTGRESQL'
             ? 'پایگاه داده اصلی PostgreSQL'
             : 'پایگاه داده پایدار محلی (Durable Disk Storage)';
+        const destinationHint =
+          templateType === 'MACHINES'
+            ? 'هم‌اکنون کلیه ماشین‌آلات واردشده در بخش «ماشین‌آلات و تجهیزات» و برنامه‌ریزی تولید قابل مشاهده می‌باشند.'
+            : 'هم‌اکنون کلیه قطعات و ردیف‌ها در کاتالوگ اصلی قطعات و استعلام موجودی قابل مشاهده می‌باشند.';
         setNotification({
           type: 'success',
-          message: `${data.message || `اطلاعات با موفقیت در ${targetLabel} ثبت شد.`} هم‌اکنون کلیه قطعات و ردیف‌ها در کاتالوگ اصلی قطعات و استعلام موجودی قابل مشاهده می‌باشند.`,
+          message: `${data.message || `اطلاعات با موفقیت در ${targetLabel} ثبت شد.`} ${destinationHint}`,
         });
         setValidationResult(null);
+        window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { batchType: templateType } }));
         if (onSuccess) await onSuccess();
       }
     } catch (err: any) {
@@ -432,6 +480,43 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
         ],
         rows
       );
+    } else if (exportDataset === 'MACHINES') {
+      const rows = exportPreviewList.map(m => [
+        m.code,
+        m.name,
+        m.productionLine || 'PRESS',
+        m.processType || 'FORMING',
+        m.tonnage ?? 0,
+        m.location || '',
+        m.status || 'ACTIVE',
+        m.bolsterSize || '',
+        m.strokeLengthMm ?? '',
+        m.strokesPerMinute ?? '',
+        m.shearingMode || '',
+        Array.isArray(m.toolingHeads) ? m.toolingHeads.join(', ') : '',
+        m.maxConcurrentParts ?? 1,
+        m.operatorName || '',
+      ]);
+      exportToCsv(
+        `لیست_ماشین_آلات_کارخانه_${Date.now()}`,
+        [
+          'کد ماشین',
+          'نام ماشین',
+          'خط تولید',
+          'فرآیند اصلی',
+          'تناژ (تن)',
+          'سالن استقرار',
+          'وضعیت',
+          'ابعاد میز',
+          'کورس ضربه (mm)',
+          'سرعت ضربه (SPM)',
+          'نوع گیوتین',
+          'سری‌های پرس‌جوش',
+          'ظرفیت هم‌زمان',
+          'اپراتور مسئول',
+        ],
+        rows
+      );
     } else {
       const rows = exportPreviewList.map(b => [
         b.partCode,
@@ -456,7 +541,7 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
     <FioriDynamicPage
       embedded={embedded}
       title="مرکز ورود اطلاعات از اکسل (.xlsx / .csv) و دریافت خروجی‌های کارخانه‌ای"
-      subtitle="ورود گروهی رول‌ها، کالاها (ورق، پیچ و مهره، لاستیک)، انبارها و قراردادها همراه با پشتیبانی مستقیم از فایل‌های اکسل Excel"
+      subtitle="ورود گروهی ماشین‌آلات، رول‌ها، کالاها (ورق، پیچ و مهره، لاستیک)، انبارها و قراردادها همراه با پشتیبانی مستقیم از فایل‌های اکسل Excel"
       collapsibleFilters={false}
       tabs={
         <FioriIconTabBar
@@ -509,8 +594,9 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
               </button>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-2">
               {[
+                { id: 'MACHINES', label: 'ماشین‌آلات و تجهیزات' },
                 { id: 'PHYSICAL_COILS', label: 'رول‌های ورق و کویل‌پک' },
                 { id: 'CONTRACTS', label: 'قراردادها و سهمیه‌ها' },
                 { id: 'PARTS', label: 'کالاها (ورق، پیچ، لاستیک)' },
@@ -820,8 +906,9 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             {[
+              { id: 'MACHINES', title: 'لیست ماشین‌آلات و تجهیزات', desc: 'شامل کد، نام ماشین، خط تولید، تناژ، سالن استقرار و وضعیت' },
               { id: 'COILS', title: 'لیست رول‌های ورق و کویل‌پک‌ها', desc: 'شامل کد کویل‌پک، ضخامت، جنس، وزن باقی‌مانده و قراردادها' },
               { id: 'STOCK', title: 'موجودی لحظه‌ای همه انبارها', desc: 'شامل ورق، پیچ و مهره، لاستیک و قطعات محصول نهایی' },
               { id: 'CONTRACTS', title: 'وضعیت قراردادها و تعهدات', desc: 'شامل سقف قرارداد، مقدار دریافتی، مصرفی و مانده' },
