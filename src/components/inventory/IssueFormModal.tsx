@@ -450,7 +450,8 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
     setLoading(true);
     setErrorMessage(null);
 
-    const warehouse = localWarehouses.find(w => w.id === warehouseId);
+    const effectiveWarehouseId = selectedLotBalance?.warehouseId || warehouseId;
+    const warehouse = localWarehouses.find(w => w.id === effectiveWarehouseId);
     const targetWh = localWarehouses.find(w => w.id === targetWarehouseId);
     const customer = localCustomers.find(c => c.id === selectedCustomerId || c.code === selectedCustomerId);
     const contract = localContracts.find(c => c.id === selectedContractId);
@@ -464,7 +465,7 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
 
     const payload = {
       documentType: docType,
-      warehouseId,
+      warehouseId: effectiveWarehouseId,
       warehouseName: warehouse?.name,
       targetWarehouseId: issuePurpose === 'CUSTOMER_DELIVERY' ? undefined : targetWarehouseId || undefined,
       targetWarehouseName: targetWh?.name || (issuePurpose === 'CUSTOMER_DELIVERY' ? `تحویل به ${customer?.name || 'مشتری'}` : undefined),
@@ -476,7 +477,7 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
       autoPost,
       lines: [
         {
-          partId: selectedPartId,
+          partId: selectedPart?.id || selectedPartId,
           partCode: selectedPart?.code,
           partName: selectedPart?.name,
           lotNumber: selectedLotNumber || undefined,
@@ -484,7 +485,7 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
           ownership: selectedLotBalance?.ownership || 'COMPANY_OWNED',
           contractId: contract?.id || selectedLotBalance?.contractId,
           contractNumber: contract?.contractNumber || selectedLotBalance?.contractNumber,
-          locationCode: selectedLotBalance?.locationCode || warehouse?.locations?.[0] || 'LOC-01',
+          locationCode: selectedLotBalance?.locationCode || warehouse?.locations?.[0] || undefined,
           quantity: requestedQty,
           unit: selectedPart?.unit || 'PCS',
           qualityStatus: 'AVAILABLE',

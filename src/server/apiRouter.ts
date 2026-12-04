@@ -7527,6 +7527,10 @@ function applyPostedDocumentSideEffects(doc: InventoryDocument): void {
 }
 
 function findPhysicalCoilForLine(line: InventoryDocumentLine, fallbackLotCode?: string): PhysicalCoil | undefined {
+  const partObj = partsStore.find(p => p.id === line.partId || p.code === line.partCode);
+  if (partObj && partObj.category !== 'RAW_MATERIAL') {
+    return undefined;
+  }
   return physicalCoilsStore.find(
     c =>
       (line.physicalCoilId && c.id === line.physicalCoilId) ||
@@ -7537,10 +7541,7 @@ function findPhysicalCoilForLine(line: InventoryDocumentLine, fallbackLotCode?: 
 }
 
 function reverseDocumentSideEffects(targetDoc: InventoryDocument): void {
-  if (
-    targetDoc.documentType === 'ISSUE_RAW_MATERIAL' ||
-    targetDoc.documentType === 'ISSUE_FINISHED_GOODS'
-  ) {
+  if (targetDoc.documentType === 'ISSUE_RAW_MATERIAL') {
     for (const line of targetDoc.lines) {
       const restoredKg = Number(line.quantityKg || line.quantity || 0);
       const coil = findPhysicalCoilForLine(line);

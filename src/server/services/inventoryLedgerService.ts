@@ -690,7 +690,47 @@ export async function postInventoryDocumentInTransaction(
             qualityStatus,
           };
 
-          const existingBalance = await tx.stockBalance.findFirst({ where: balanceKey });
+          let existingBalance = await tx.stockBalance.findFirst({ where: balanceKey });
+          if (!existingBalance && signedQuantity < 0 && movementType === 'OUTBOUND') {
+            if (physicalCoilId || materialLotId) {
+              existingBalance =
+                (await tx.stockBalance.findFirst({
+                  where: {
+                    partId,
+                    warehouseId,
+                    ...(locationId ? { locationId } : {}),
+                    ...(physicalCoilId ? { physicalCoilId } : {}),
+                    ...(materialLotId ? { materialLotId } : {}),
+                    qualityStatus,
+                    quantityOnHand: { gte: round6(absQty - EPS) },
+                  },
+                  orderBy: { quantityAvailable: 'desc' },
+                })) ||
+                (await tx.stockBalance.findFirst({
+                  where: {
+                    partId,
+                    warehouseId,
+                    ...(physicalCoilId ? { physicalCoilId } : {}),
+                    ...(materialLotId ? { materialLotId } : {}),
+                    qualityStatus,
+                    quantityOnHand: { gte: round6(absQty - EPS) },
+                  },
+                  orderBy: { quantityAvailable: 'desc' },
+                }));
+            }
+            if (!existingBalance) {
+              existingBalance = await tx.stockBalance.findFirst({
+                where: {
+                  partId,
+                  warehouseId,
+                  ...(locationId ? { locationId } : {}),
+                  qualityStatus,
+                  quantityOnHand: { gte: round6(absQty - EPS) },
+                },
+                orderBy: { quantityAvailable: 'desc' },
+              });
+            }
+          }
           const currentQty = round6(Number(existingBalance?.quantityOnHand || 0));
           const currentReserved = round6(Number(existingBalance?.quantityReserved || 0));
           const currentKg = round6(Number(existingBalance?.weightKgOnHand || 0));
@@ -943,7 +983,10 @@ export async function postInventoryDocumentInTransaction(
             const coil = await tx.physicalCoil.findUnique({ where: { id: coilId } });
             if (coil) {
               const coilBalances = await tx.stockBalance.findMany({
-                where: { physicalCoilId: coil.id },
+                where: {
+                  physicalCoilId: coil.id,
+                  ...(coil.partId ? { partId: coil.partId } : {}),
+                },
               });
               const derivedQuality = deriveAggregateQualityStatus(coilBalances, coil.qualityStatus);
               const nextPhysicalStatus = physicalStatusForCoil(
@@ -976,7 +1019,10 @@ export async function postInventoryDocumentInTransaction(
             const lot = await tx.materialLot.findUnique({ where: { id: lotId } });
             if (lot) {
               const lotBalances = await tx.stockBalance.findMany({
-                where: { materialLotId: lot.id },
+                where: {
+                  materialLotId: lot.id,
+                  ...(lot.partId ? { partId: lot.partId } : {}),
+                },
               });
               const derivedQuality = deriveAggregateQualityStatus(lotBalances, 'AVAILABLE');
               const nextLotStatus = lotStatusForQuality(derivedQuality, Number(lot.remainingWeightKg));
@@ -1035,7 +1081,12 @@ export async function postInventoryDocumentInTransaction(
           }
 
           const finalWeight = Math.abs(nextWeight) <= EPS ? 0 : nextWeight;
-          const coilBalances = await tx.stockBalance.findMany({ where: { physicalCoilId: coil.id } });
+          const coilBalances = await tx.stockBalance.findMany({
+            where: {
+              physicalCoilId: coil.id,
+              ...(coil.partId ? { partId: coil.partId } : {}),
+            },
+          });
           const derivedQuality = deriveAggregateQualityStatus(coilBalances, coil.qualityStatus);
           const nextPhysicalStatus = physicalStatusForCoil(finalWeight, originalWeight, derivedQuality, {
             isReversedReceipt: options?.isReversedReceipt,
@@ -1291,7 +1342,8 @@ export async function postInventoryDocumentInTransaction(
               productionOperationId: origTrx.productionOperationId || null,
             });
 
-            if (origTrx.physicalCoilId) {
+            const isRawTrxPart = !partRow || partRow.category === 'RAW_MATERIAL';
+            if (origTrx.physicalCoilId && isRawTrxPart) {
               if (origTrx.transactionType === 'TRANSFER_OUT') {
                 coilLocationRestores.set(origTrx.physicalCoilId, {
                   warehouseId: origTrx.warehouseId,
@@ -1308,7 +1360,7 @@ export async function postInventoryDocumentInTransaction(
               }
             }
 
-            if (origTrx.materialLotId) {
+            if (origTrx.materialLotId && isRawTrxPart) {
               if (origTrx.transactionType === 'TRANSFER_OUT') {
                 lotLocationRestores.set(origTrx.materialLotId, origTrx.locationId || null);
               } else if (origTrx.transactionType !== 'TRANSFER_IN') {
@@ -2273,23 +2325,32 @@ export async function postInventoryDocumentInTransaction(
               `کلاف فیزیکی «${resolvedCoil.coilId}» با بچ «${resolvedLot.lotNumber}» همخوانی ندارد.`
             );
           }
-          if (resolvedCoil && resolvedCoil.partId && resolvedCoil.partId !== part.id) {
-            throw new InventoryPostingError(
-              'COIL_PART_MISMATCH',
-              400,
-              `کلاف فیزیکی «${resolvedCoil.coilId}» متعلق به قطعه «${line.partCode}» نیست.`
-            );
-          }
+
+          // A physical sheet-metal coil (e.g. 3*1000 roll) may be used to produce multiple parts
+          // sharing the same sheet thickness/grade across contracts, and produced WIP/FG balances
+          // retain physicalCoilId and materialLotId for genealogy traceability.
+          // Only mutate the raw PhysicalCoil / MaterialLot weight & warehouse when the document line
+          // is directly moving the raw material part itself.
+          const isDirectCoilPartMovement =
+            part.category === 'RAW_MATERIAL' &&
+            (!resolvedCoil?.partId || resolvedCoil.partId === part.id);
+          const isDirectLotPartMovement =
+            part.category === 'RAW_MATERIAL' &&
+            (!resolvedLot?.partId || resolvedLot.partId === part.id);
 
           const lotId: string | null = resolvedLot?.id || null;
           const coilId: string | null = resolvedCoil?.id || null;
           if (coilId) {
             line.physicalCoilId = coilId;
-            touchedCoilIds.add(coilId);
+            if (isDirectCoilPartMovement) {
+              touchedCoilIds.add(coilId);
+            }
           }
           if (lotId) {
             line.materialLotId = lotId;
-            touchedLotIds.add(lotId);
+            if (isDirectLotPartMovement) {
+              touchedLotIds.add(lotId);
+            }
           }
 
           // Validate PR receipt linkage BEFORE inserting dbLine / stock balance
@@ -2476,7 +2537,10 @@ export async function postInventoryDocumentInTransaction(
 
             // Derive aggregate coil & lot quality status from remaining positive stock balances
             // so partial QM transfers never falsely overwrite unrestricted stock status.
-            await syncDerivedCoilAndLotQuality(coilId, lotId);
+            await syncDerivedCoilAndLotQuality(
+              isDirectCoilPartMovement ? coilId : null,
+              isDirectLotPartMovement ? lotId : null
+            );
 
             continue;
           }
@@ -2502,7 +2566,7 @@ export async function postInventoryDocumentInTransaction(
             const absQty = Math.abs(qty);
             const absKg = Math.abs(kg);
 
-            if (resolvedCoil) {
+            if (resolvedCoil && isDirectCoilPartMovement) {
               const existingAgg = deferredCoilTransfers.get(resolvedCoil.id);
               const nextTargetLocId = targetLocation?.id || null;
               if (existingAgg) {
@@ -2575,7 +2639,7 @@ export async function postInventoryDocumentInTransaction(
             });
 
             // Non-coil lot location update (guarded against concurrent changes)
-            if (!resolvedCoil && lotId && resolvedLot) {
+            if (!resolvedCoil && lotId && resolvedLot && isDirectLotPartMovement) {
               const updatedLot = await tx.materialLot.updateMany({
                 where: {
                   id: lotId,
@@ -2802,12 +2866,12 @@ export async function postInventoryDocumentInTransaction(
             });
           }
 
-          if (coilId) {
+          if (coilId && isDirectCoilPartMovement) {
             await reconcileCoilWeightDelta(coilId, signedWeightKg, {
               enforceUpperBound: false,
             });
           }
-          if (lotId && !createdNewNonCoilLot) {
+          if (lotId && !createdNewNonCoilLot && isDirectLotPartMovement) {
             await reconcileLotWeightDelta(lotId, signedWeightKg, lineQualityStatus);
           }
         }
@@ -7998,7 +8062,10 @@ export async function reallocatePhysicalCoilContractsInDbTransaction(
           }
 
           const existingCoilBalances = await tx.stockBalance.findMany({
-            where: { physicalCoilId: dbCoil.id },
+            where: {
+              physicalCoilId: dbCoil.id,
+              ...(dbCoil.partId ? { partId: dbCoil.partId } : {}),
+            },
           });
           const hasReservedOrBlocked = existingCoilBalances.some(
             (sb: any) =>
@@ -8378,7 +8445,12 @@ export async function reallocatePhysicalCoilContractsInDbTransaction(
             });
           }
 
-          await tx.stockBalance.deleteMany({ where: { physicalCoilId: dbCoil.id } });
+          await tx.stockBalance.deleteMany({
+            where: {
+              physicalCoilId: dbCoil.id,
+              ...(dbCoil.partId ? { partId: dbCoil.partId } : {}),
+            },
+          });
 
           const targetSegments: Array<{
             contractId: string | null;
@@ -8672,7 +8744,6 @@ export async function issuePhysicalCoilInDbTransaction(
   for (const request of requested) {
     if (request.initialInputQuantityPcs) {
       if (
-        requested.length !== 1 ||
         !Number.isInteger(request.initialInputQuantityPcs) ||
         request.initialInputQuantityPcs <= 0
       ) {
@@ -8680,7 +8751,7 @@ export async function issuePhysicalCoilInDbTransaction(
           success: false,
           statusCode: 400,
           errorCode: 'INVALID_INITIAL_INPUT_PCS',
-          error: 'تعداد ورودی مرحله اول باید عددی صحیح و مثبت و برای یک دستور ساخت باشد.',
+          error: 'تعداد ورودی مرحله اول باید عددی صحیح و مثبت باشد.',
         };
       }
     }
@@ -9001,6 +9072,7 @@ export async function issuePhysicalCoilInDbTransaction(
           const balances = await tx.stockBalance.findMany({
             where: {
               physicalCoilId: dbCoil.id,
+              partId: dbPart.id,
               qualityStatus: 'AVAILABLE',
               weightKgAvailable: { gt: 0 },
             },
