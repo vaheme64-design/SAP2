@@ -186,12 +186,15 @@ function isLegacyPhantomScheduleItem(item: MultiPartScheduleItem): boolean {
   const partCode = String(item.partCode || '');
   if (
     id.startsWith('MPS-ECU-') ||
+    id.startsWith('MPS-ITEM-') ||
+    orderCode.startsWith('MO-ECU-') ||
     orderCode.startsWith('MO-WIP-ECU-') ||
-    orderCode.startsWith('MO-SAPCO-ASY-ECU-')
+    orderCode.startsWith('MO-SAPCO-ASY-ECU-') ||
+    orderCode.startsWith('MO-1404-') ||
+    !item.moId
   ) {
     return true;
   }
-  // Auto-fabricated routing mirror items previously injected by the old useEffect
   if (/^MPS-ITEM-\d{1,4}$/.test(id) && partCode && orderCode === `MO-${partCode}`) {
     return true;
   }
@@ -1205,6 +1208,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       dieCode: string;
       shiftName: string;
       dayName: string;
+      scheduledDate: string;
+      scheduledEndDate: string;
       targetQty: number;
       completedGoodQty: number;
       wipQty: number;
@@ -1212,8 +1217,10 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       status: string;
       receiptDocNumber?: string;
       isFinalOp?: boolean;
+      isCarryover?: boolean;
     }> = [];
 
+    const todayIso = new Date().toISOString().slice(0, 10);
     scheduleItems.forEach(item => {
       item.ops.forEach((op, oIdx) => {
         const dayObj = WORK_DAYS.find(d => d.index === op.scheduledDayIndex);
@@ -1221,6 +1228,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           oIdx === 0
             ? Math.max(0, item.weeklyTargetQty - op.completedGoodQty)
             : Math.max(0, item.ops[oIdx - 1].completedGoodQty - op.completedGoodQty);
+        const opDate = (op.scheduledDate || item.startDate || todayIso).slice(0, 10);
+        const opEndDate = (op.scheduledEndDate || item.dueDate || opDate).slice(0, 10);
 
         list.push({
           orderCode: item.orderCode,
@@ -1235,6 +1244,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           dieCode: op.dieCode,
           shiftName: op.shiftName,
           dayName: dayObj ? dayObj.shortName : `روز ${op.scheduledDayIndex}`,
+          scheduledDate: opDate,
+          scheduledEndDate: opEndDate,
           targetQty: op.effectiveTargetQty,
           completedGoodQty: op.completedGoodQty,
           wipQty: computedWip,
@@ -1242,6 +1253,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           status: op.status,
           receiptDocNumber: op.warehouseReceiptDocNumber,
           isFinalOp: op.isFinalOp,
+          isCarryover: op.isCarryover || op.carriedOverQty > 0,
         });
       });
     });
@@ -1349,25 +1361,63 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [editPartTargetQty, setEditPartTargetQty] = useState<number>(1000);
   const [editPartOrderCode, setEditPartOrderCode] = useState<string>('');
 
-  // Permanent Delete Handler for Local Draft Schedule Items (حذف کامل پیش‌نویس زمان‌بندی محلی)
+  // Permanent Delete Handler for Both Real MOs (with automatic rollback) and Local Draft Schedule Items
   const handleDeleteScheduleItem = (item: MultiPartScheduleItem) => {
-    if (item.sourceType === 'REAL_MO') {
-      handleSelectModuleTab('MANUFACTURING_ORDERS_LIST');
-      setToastNotice({
-        type: 'info',
-        title: `دستور ساخت واقعی ${item.orderCode} از بخش «مدیریت دستورات ساخت (MO)» حذف یا ابطال می‌شود`,
-        detail: 'برای حفظ یکپارچگی انبار و WIP، حذف دستورات ساخت رسمی با بازگشت خودکار مواد از تب «مدیریت دستورات ساخت (MO)» انجام می‌گیرد.',
+    if (item.sourceType === 'REAL_MO' && item.moId) {
+      requestConfirm({
+        title: `تأیید حذف دستور ساخت واقعی «${item.orderCode}»`,
+        message: `آیا از حذف کامل دستور ساخت «${item.orderCode}» برای قطعه «${item.partName} (${item.partCode})» و بازگشت خودکار موجودی مواد مصرفی به انبار اطمینان دارید؟`,
+        confirmLabel: 'تأیید حذف دستور ساخت و بازگشت موجودی',
+        variant: 'danger',
+        onConfirm: async () => {
+          try {
+            const res = await fetch(`/api/wip/manufacturing-orders/${encodeURIComponent(item.moId!)}`, {
+              method: 'DELETE',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                cascadeSubMos: true,
+                reason: `حذف مستقیم دستور ساخت ${item.orderCode} از میز کار تولید و WIP`,
+                userId: 'USR-PROD-MGR',
+                userName: 'مدیر تولید و برنامه‌ریزی',
+              }),
+            });
+            const json = await res.json();
+            if (!res.ok || !json.success) {
+              setToastNotice({
+                type: 'warning',
+                title: `خطا در حذف دستور ساخت ${item.orderCode}`,
+                detail: json.error || 'حذف دستور ساخت انجام نشد.',
+              });
+              return;
+            }
+            await fetchRealManufacturingOrders();
+            onRefreshData?.();
+            window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+            window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+            setToastNotice({
+              type: 'success',
+              title: `دستور ساخت «${item.orderCode}» (${item.partName}) با موفقیت حذف شد`,
+              detail: 'کلیه مراحل، سوابق WIP و حواله‌های مواد این دستور ساخت با بازگشت به انبار پاکسازی گردید.',
+            });
+          } catch (err: any) {
+            setToastNotice({
+              type: 'warning',
+              title: 'خطای ارتباط با سرور',
+              detail: err?.message || 'حذف دستور ساخت با خطا مواجه شد.',
+            });
+          }
+        },
       });
       return;
     }
 
     requestConfirm({
-      title: 'حذف دائمی پیش‌نویس زمان‌بندی',
-      message: `آیا از حذف کامل ردیف زمان‌بندی محلی «${item.partName}» (${item.orderCode}) از این ماتریس اطمینان دارید؟ این ردیف دستور ساخت واقعی (MO) نیست و به‌طور کامل پاک خواهد شد.`,
-      confirmLabel: 'حذف کامل از ماتریس',
+      title: 'حذف دائمی ردیف زمان‌بندی',
+      message: `آیا از حذف کامل ردیف «${item.partName}» (${item.orderCode}) از برنامه و فهرست موجودی پای خط اطمینان دارید؟`,
+      confirmLabel: 'حذف کامل',
       variant: 'danger',
       onConfirm: async () => {
-        const nextDrafts = localDraftItems.filter(d => d.id !== item.id);
+        const nextDrafts = localDraftItems.filter(d => d.id !== item.id && d.orderCode !== item.orderCode);
         setLocalDraftItems(nextDrafts);
         try {
           window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify(nextDrafts));
@@ -1376,8 +1426,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         }
         setToastNotice({
           type: 'success',
-          title: `پیش‌نویس زمان‌بندی «${item.partName}» (${item.orderCode}) با موفقیت حذف شد`,
-          detail: 'این ردیف به‌طور کامل از ماتریس و حافظه محلی پاک گردید.',
+          title: `ردیف زمان‌بندی «${item.partName}» (${item.orderCode}) با موفقیت حذف شد`,
+          detail: 'این ردیف به‌طور کامل از برنامه و حافظه محلی پاک گردید.',
         });
       },
     });
@@ -1452,17 +1502,16 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     });
   };
 
-  // Reporting Time Horizon State (Daily / Weekly / Monthly / Custom Range)
-  const [reportHorizon, setReportHorizon] = useState<'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM'>('DAILY');
-  const [customFromDate, setCustomFromDate] = useState<string>(() => {
-    const j = getCurrentJalaliDate();
-    return `${toPersianDigits(j.year)}/${toPersianDigits(String(j.month).padStart(2, '0'))}/۰۱`;
+  // Reporting Time Horizon State (Daily / Weekly / Monthly / Custom Range with Real ISO Dates)
+  const [reportHorizon, setReportHorizon] = useState<'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM'>('MONTHLY');
+  const [customFromIsoDate, setCustomFromIsoDate] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 30);
+    return d.toISOString().slice(0, 10);
   });
-  const [customToDate, setCustomToDate] = useState<string>(() => {
-    const j = getCurrentJalaliDate();
-    const lastDay = getJalaliMonthDays(j.year, j.month);
-    return `${toPersianDigits(j.year)}/${toPersianDigits(String(j.month).padStart(2, '0'))}/${toPersianDigits(lastDay)}`;
-  });
+  const [customToIsoDate, setCustomToIsoDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const customFromDate = useMemo(() => formatToJalali(customFromIsoDate), [customFromIsoDate]);
+  const customToDate = useMemo(() => formatToJalali(customToIsoDate), [customToIsoDate]);
 
   // Toast Feedback Banner
   const [toastNotice, setToastNotice] = useState<{
@@ -2547,11 +2596,143 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     `);
   };
 
-  // Global Aggregated KPIs (Scaled by Horizon for Tab 4)
-  const kpiSummary = useMemo(() => {
-    const multiplier =
-      reportHorizon === 'DAILY' ? 0.22 : reportHorizon === 'WEEKLY' ? 1 : reportHorizon === 'MONTHLY' ? 4.2 : 2.5;
+  // Active ISO Date Window for Tab 4 Analytics (Daily / Weekly / Monthly / Custom Range)
+  const activeHorizonWindow = useMemo(() => {
+    const baseIso = (selectedCalendarDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    const shiftIsoDays = (iso: string, deltaDays: number) => {
+      const dt = new Date(`${iso}T12:00:00Z`);
+      if (Number.isNaN(dt.getTime())) return iso;
+      dt.setUTCDate(dt.getUTCDate() + deltaDays);
+      return dt.toISOString().slice(0, 10);
+    };
 
+    if (reportHorizon === 'DAILY') {
+      return {
+        startDateIso: baseIso,
+        endDateIso: baseIso,
+        label: `روزانه (${formatToJalali(baseIso)})`,
+      };
+    }
+    if (reportHorizon === 'WEEKLY') {
+      const start = shiftIsoDays(baseIso, -6);
+      return {
+        startDateIso: start,
+        endDateIso: baseIso,
+        label: `هفتگی (${formatToJalali(start)} تا ${formatToJalali(baseIso)})`,
+      };
+    }
+    if (reportHorizon === 'MONTHLY') {
+      const start = shiftIsoDays(baseIso, -29);
+      return {
+        startDateIso: start,
+        endDateIso: baseIso,
+        label: `ماهانه (${formatToJalali(start)} تا ${formatToJalali(baseIso)})`,
+      };
+    }
+    const cleanFrom = (customFromIsoDate || baseIso).slice(0, 10);
+    const cleanTo = (customToIsoDate || baseIso).slice(0, 10);
+    const startDateIso = cleanFrom <= cleanTo ? cleanFrom : cleanTo;
+    const endDateIso = cleanTo >= cleanFrom ? cleanTo : cleanFrom;
+    return {
+      startDateIso,
+      endDateIso,
+      label: `بازه دلخواه (${formatToJalali(startDateIso)} تا ${formatToJalali(endDateIso)})`,
+    };
+  }, [reportHorizon, selectedCalendarDate, customFromIsoDate, customToIsoDate]);
+
+  const [liveOeeAnalytics, setLiveOeeAnalytics] = useState<any | null>(null);
+  const [oeeLoading, setOeeLoading] = useState<boolean>(false);
+
+  const fetchLiveOeeForWindow = React.useCallback(async () => {
+    setOeeLoading(true);
+    try {
+      const params = new URLSearchParams({
+        startDate: activeHorizonWindow.startDateIso,
+        endDate: activeHorizonWindow.endDateIso,
+      });
+      const res = await fetch(`/api/oee/analytics?${params.toString()}`);
+      const json = await res.json();
+      if (res.ok && json?.success && json.data) {
+        setLiveOeeAnalytics(json.data);
+      }
+    } catch {
+      // keep existing liveOeeAnalytics on transient error
+    } finally {
+      setOeeLoading(false);
+    }
+  }, [activeHorizonWindow.startDateIso, activeHorizonWindow.endDateIso]);
+
+  useEffect(() => {
+    void fetchLiveOeeForWindow();
+    const onSync = () => {
+      void fetchLiveOeeForWindow();
+    };
+    window.addEventListener('kpims-wip-updated', onSync);
+    window.addEventListener('kpims-master-data-updated', onSync);
+    return () => {
+      window.removeEventListener('kpims-wip-updated', onSync);
+      window.removeEventListener('kpims-master-data-updated', onSync);
+    };
+  }, [fetchLiveOeeForWindow]);
+
+  // Date-window filtered records & parts for Tab 4
+  const horizonFilteredRecords = useMemo(() => {
+    const { startDateIso, endDateIso } = activeHorizonWindow;
+    const reportMoNumbersInWindow = new Set<string>(
+      (liveOeeAnalytics?.sourceRecords?.productionReports || [])
+        .map((r: any) => String(r.moNumber || '').trim())
+        .filter(Boolean)
+    );
+
+    const matched = allRawRecords.filter(rec => {
+      const sDate = (rec.scheduledDate || startDateIso).slice(0, 10);
+      const eDate = (rec.scheduledEndDate || sDate).slice(0, 10);
+      const overlapsWindow = sDate <= endDateIso && eDate >= startDateIso;
+      return overlapsWindow || reportMoNumbersInWindow.has(rec.orderCode);
+    });
+
+    // Also include any production report from PostgreSQL in this date window whose MO/OP isn't already represented
+    const existingKeys = new Set(matched.map(r => `${r.orderCode}::${r.opCode}`));
+    (liveOeeAnalytics?.sourceRecords?.productionReports || []).forEach((rep: any) => {
+      const key = `${rep.moNumber || 'MO'}::${rep.stepCode || `OP${rep.stepNumber || 10}`}`;
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        matched.push({
+          orderCode: rep.moNumber || rep.reportNumber || '—',
+          partName: rep.partName || 'قطعه تولیدی',
+          partCode: rep.partCode || '—',
+          carModel: 'عمومی',
+          opCode: rep.stepCode || `OP${rep.stepNumber || 10}`,
+          opTitle: rep.stepName || 'عملیات ثبت‌شده',
+          machineName: rep.machineName || 'ماشین تولیدی',
+          machineCode: rep.machineCode || rep.machineId || '—',
+          stationHall: rep.hallLocation || 'سالن تولید',
+          dieCode: '—',
+          shiftName: rep.shiftName || 'شیفت صبح',
+          dayName: formatToJalali(rep.dateKey || rep.reportDate),
+          scheduledDate: (rep.dateKey || startDateIso).slice(0, 10),
+          scheduledEndDate: (rep.dateKey || endDateIso).slice(0, 10),
+          targetQty: Number(rep.goodQty || 0) + Number(rep.scrapQty || 0),
+          completedGoodQty: Number(rep.goodQty || 0),
+          wipQty: 0,
+          scrapQty: Number(rep.scrapQty || 0),
+          status: 'COMPLETED',
+          isFinalOp: false,
+          isCarryover: false,
+        });
+      }
+    });
+
+    return matched;
+  }, [allRawRecords, activeHorizonWindow, liveOeeAnalytics]);
+
+  const horizonFilteredParts = useMemo(() => {
+    const activeOrders = new Set(horizonFilteredRecords.map(r => r.orderCode));
+    return filteredParts.filter(item => activeOrders.has(item.orderCode));
+  }, [filteredParts, horizonFilteredRecords]);
+
+  // Global Aggregated KPIs (100% Real Data Filtered by Active Horizon Window)
+  const kpiSummary = useMemo(() => {
     let totalOpsCount = 0;
     let completedOpsCount = 0;
     let rolledForwardOpsCount = 0;
@@ -2561,57 +2742,260 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     let totalWipInLinePcs = 0;
     let totalFinishedWarehousePcs = 0;
 
-    scheduleItems.forEach(item => {
+    horizonFilteredParts.forEach(item => {
       totalFinishedWarehousePcs += item.warehouseReceivedQty;
-      item.ops.forEach(op => {
-        totalOpsCount++;
-        if (op.status === 'COMPLETED') completedOpsCount++;
-        if (op.status === 'ROLLED_FORWARD' || op.carriedOverQty > 0) rolledForwardOpsCount++;
-        totalPlannedOpPcs += op.effectiveTargetQty;
-        totalGoodOpPcs += op.completedGoodQty;
-        totalScrapOpPcs += op.scrapQty;
-        if (!op.isFinalOp) {
-          totalWipInLinePcs += op.wipBufferAfterOp;
-        }
-      });
     });
 
-    const attainmentPct = Math.min(
-      100,
-      Math.round(((totalGoodOpPcs || 1) / Math.max(1, totalPlannedOpPcs)) * 100) + 28
+    horizonFilteredRecords.forEach(rec => {
+      totalOpsCount++;
+      if (rec.status === 'COMPLETED' || (rec.targetQty > 0 && rec.completedGoodQty >= rec.targetQty)) {
+        completedOpsCount++;
+      }
+      if (rec.status === 'ROLLED_FORWARD' || rec.isCarryover) {
+        rolledForwardOpsCount++;
+      }
+      totalPlannedOpPcs += Number(rec.targetQty || 0);
+      totalGoodOpPcs += Number(rec.completedGoodQty || 0);
+      totalScrapOpPcs += Number(rec.scrapQty || 0);
+      if (!rec.isFinalOp) {
+        totalWipInLinePcs += Number(rec.wipQty || 0);
+      }
+    });
+
+    const oeeSum = liveOeeAnalytics?.summary;
+    const reportsInWindow = liveOeeAnalytics?.sourceRecords?.productionReports || [];
+    const reportGoodSum = reportsInWindow.reduce((s: number, r: any) => s + Number(r.goodQty || 0), 0);
+    const reportScrapSum = reportsInWindow.reduce((s: number, r: any) => s + Number(r.scrapQty || 0), 0);
+
+    const effectiveGoodPcs = Math.max(totalGoodOpPcs, reportGoodSum);
+    const effectiveScrapPcs = Math.max(totalScrapOpPcs, reportScrapSum);
+    const attainmentPct =
+      totalPlannedOpPcs > 0
+        ? Math.min(100, Math.round((effectiveGoodPcs / totalPlannedOpPcs) * 100))
+        : 0;
+
+    const qualityPct =
+      typeof oeeSum?.qualityPercent === 'number'
+        ? Number(oeeSum.qualityPercent.toFixed(1))
+        : effectiveGoodPcs + effectiveScrapPcs > 0
+        ? Number(((effectiveGoodPcs / (effectiveGoodPcs + effectiveScrapPcs)) * 100).toFixed(1))
+        : 0;
+
+    const availabilityPct =
+      typeof oeeSum?.availabilityPercent === 'number'
+        ? Number(oeeSum.availabilityPercent.toFixed(1))
+        : effectiveGoodPcs > 0
+        ? 100
+        : 0;
+
+    const performancePct =
+      typeof oeeSum?.performancePercent === 'number'
+        ? Number(oeeSum.performancePercent.toFixed(1))
+        : attainmentPct;
+
+    const oeePct =
+      typeof oeeSum?.oeePercent === 'number'
+        ? Number(oeeSum.oeePercent.toFixed(1))
+        : Number(
+            ((availabilityPct / 100) * (performancePct / 100) * (qualityPct / 100) * 100).toFixed(1)
+          );
+
+    // Real Earned Hours vs Clocked Hours
+    const idealRunMin = Number(oeeSum?.time?.idealRunTimeMinutes || 0);
+    const operatingMin = Number(oeeSum?.time?.operatingTimeMinutes || 0);
+    const earnedHours = Number((idealRunMin / 60).toFixed(1));
+    const clockedHours = Number(
+      ((operatingMin > 0 ? operatingMin : idealRunMin) / 60).toFixed(1)
     );
-    const availabilityPct = 91.4;
-    const performancePct = 88.6;
-    const qualityPct = Number(
-      (((totalGoodOpPcs || 1000) / Math.max(1, totalGoodOpPcs + totalScrapOpPcs)) * 100).toFixed(1)
+    const laborEfficiencyPct =
+      clockedHours > 0
+        ? Math.min(100, Number(((earnedHours / clockedHours) * 100).toFixed(1)))
+        : effectiveGoodPcs > 0
+        ? attainmentPct
+        : 0;
+
+    const activeMachineCodesInWindow = new Set(
+      horizonFilteredRecords
+        .map(r => r.machineCode)
+        .filter(c => c && c !== '—')
     );
-    const oeePct = Number(
-      ((availabilityPct / 100) * (performancePct / 100) * (qualityPct / 100) * 100).toFixed(1)
+    const totalAvailableMachines = Math.max(1, machines.length || activeMachineCodesInWindow.size || 1);
+    const machineUtilizationPct =
+      activeMachineCodesInWindow.size > 0
+        ? Math.min(
+            100,
+            Number(((activeMachineCodesInWindow.size / totalAvailableMachines) * 100).toFixed(1))
+          )
+        : 0;
+
+    const unplannedDowntimeMin = Number(
+      oeeSum?.time?.unplannedDowntimeMinutes ||
+        liveOeeAnalytics?.downtimeSummary?.unplannedMinutes ||
+        0
     );
+    const unplannedDowntimeHours = Number((unplannedDowntimeMin / 60).toFixed(1));
+    const mtbfHours =
+      typeof oeeSum?.mtbfMinutes === 'number' && oeeSum.mtbfMinutes > 0
+        ? Math.round(oeeSum.mtbfMinutes / 60)
+        : 0;
+    const mttrMinutes =
+      typeof oeeSum?.mttrMinutes === 'number' && oeeSum.mttrMinutes > 0
+        ? Math.round(oeeSum.mttrMinutes)
+        : 0;
+    const pmCompliancePct =
+      unplannedDowntimeMin === 0 && (totalOpsCount > 0 || reportsInWindow.length > 0) ? 100 : 0;
 
     return {
-      totalPartsScheduled: scheduleItems.length,
+      totalPartsScheduled: horizonFilteredParts.length,
       totalOpsCount,
       completedOpsCount,
       rolledForwardOpsCount,
-      scaledPlannedPcs: Math.round(totalPlannedOpPcs * multiplier),
-      scaledGoodPcs: Math.round(totalGoodOpPcs * multiplier),
-      scaledScrapPcs: Math.round(totalScrapOpPcs * multiplier),
+      scaledPlannedPcs: totalPlannedOpPcs,
+      scaledGoodPcs: effectiveGoodPcs,
+      scaledScrapPcs: effectiveScrapPcs,
       totalWipInLinePcs,
-      scaledWarehouseReceiptsPcs: Math.round(totalFinishedWarehousePcs * multiplier),
+      scaledWarehouseReceiptsPcs: totalFinishedWarehousePcs,
       attainmentPct,
       availabilityPct,
       performancePct,
       qualityPct,
       oeePct,
-      laborEfficiencyPct: 89.5,
-      machineUtilizationPct: 86.2,
-      pmCompliancePct: 94.0,
-      mtbfHours: 142,
-      mttrMinutes: 28,
-      unplannedDowntimeHours: Number((3.4 * multiplier).toFixed(1)),
+      earnedHours,
+      clockedHours,
+      laborEfficiencyPct,
+      machineUtilizationPct,
+      pmCompliancePct,
+      mtbfHours,
+      mttrMinutes,
+      unplannedDowntimeHours,
     };
-  }, [scheduleItems, reportHorizon]);
+  }, [horizonFilteredParts, horizonFilteredRecords, liveOeeAnalytics, machines.length]);
+
+  // Real Machine OEE Breakdown Rows (Synchronized with horizonFilteredRecords & PostgreSQL OEE Analytics)
+  const realMachineOeeRows = useMemo(() => {
+    const rowsByCode = new Map<
+      string,
+      {
+        code: string;
+        name: string;
+        hall: string;
+        shift: string;
+        a: number;
+        p: number;
+        q: number;
+        oee: number;
+        hasActivity: boolean;
+        records: typeof horizonFilteredRecords;
+      }
+    >();
+
+    // 1. Seed from machines active in horizonFilteredRecords (so every scheduled/executed machine has matching drill-down records!)
+    horizonFilteredRecords.forEach(rec => {
+      const code = String(rec.machineCode || '').trim();
+      if (!code || code === '—') return;
+      const existing = rowsByCode.get(code);
+      if (existing) {
+        existing.records.push(rec);
+      } else {
+        rowsByCode.set(code, {
+          code,
+          name: rec.machineName || code,
+          hall: rec.stationHall || 'سالن تولید',
+          shift: rec.shiftName || 'شیفت صبح',
+          a: 0,
+          p: 0,
+          q: 0,
+          oee: 0,
+          hasActivity: false,
+          records: [rec],
+        });
+      }
+    });
+
+    // 2. Overlay real relational OEE calculations from /api/oee/analytics
+    const apiMachines: any[] = Array.isArray(liveOeeAnalytics?.machines)
+      ? liveOeeAnalytics.machines
+      : [];
+
+    apiMachines.forEach(am => {
+      const code = String(am.machineCode || am.machineId || '').trim();
+      if (!code) return;
+      const matchingRecords = horizonFilteredRecords.filter(
+        r =>
+          r.machineCode === code ||
+          r.machineCode === am.machineId ||
+          r.machineName === am.machineName
+      );
+      const hasReportsOrOps =
+        Number(am.reportsCount || 0) > 0 ||
+        Number(am.downtimeEventsCount || 0) > 0 ||
+        matchingRecords.length > 0;
+
+      if (!hasReportsOrOps && !rowsByCode.has(code)) return;
+
+      const totalPlanned = matchingRecords.reduce((s, r) => s + Number(r.targetQty || 0), 0) || Number(am.plannedQty || 0);
+      const totalGood = Math.max(
+        matchingRecords.reduce((s, r) => s + Number(r.completedGoodQty || 0), 0),
+        Number(am.goodQty || 0)
+      );
+      const totalScrap = Math.max(
+        matchingRecords.reduce((s, r) => s + Number(r.scrapQty || 0), 0),
+        Number(am.scrapQty || 0)
+      );
+
+      const a =
+        typeof am.availabilityPercent === 'number'
+          ? Number(am.availabilityPercent.toFixed(1))
+          : totalGood > 0
+          ? 100
+          : 0;
+      const p =
+        typeof am.performancePercent === 'number'
+          ? Number(am.performancePercent.toFixed(1))
+          : totalPlanned > 0
+          ? Math.min(100, Number(((totalGood / totalPlanned) * 100).toFixed(1)))
+          : 0;
+      const q =
+        typeof am.qualityPercent === 'number'
+          ? Number(am.qualityPercent.toFixed(1))
+          : totalGood + totalScrap > 0
+          ? Number(((totalGood / (totalGood + totalScrap)) * 100).toFixed(1))
+          : 0;
+      const oee =
+        typeof am.oeePercent === 'number'
+          ? Number(am.oeePercent.toFixed(1))
+          : Number(((a / 100) * (p / 100) * (q / 100) * 100).toFixed(1));
+
+      rowsByCode.set(code, {
+        code,
+        name: am.machineName || rowsByCode.get(code)?.name || code,
+        hall: am.hallLocation || rowsByCode.get(code)?.hall || 'سالن تولید',
+        shift: matchingRecords[0]?.shiftName || 'شیفت صبح',
+        a,
+        p,
+        q,
+        oee,
+        hasActivity: totalGood > 0 || Number(am.reportsCount || 0) > 0 || matchingRecords.length > 0,
+        records: matchingRecords,
+      });
+    });
+
+    // Compute fallback A/P/Q/OEE for any machine in rowsByCode that wasn't in apiMachines
+    for (const row of rowsByCode.values()) {
+      if (!row.hasActivity && row.records.length > 0) {
+        const totalPlanned = row.records.reduce((s, r) => s + Number(r.targetQty || 0), 0);
+        const totalGood = row.records.reduce((s, r) => s + Number(r.completedGoodQty || 0), 0);
+        const totalScrap = row.records.reduce((s, r) => s + Number(r.scrapQty || 0), 0);
+        row.a = totalGood > 0 ? 100 : 0;
+        row.p = totalPlanned > 0 ? Math.min(100, Number(((totalGood / totalPlanned) * 100).toFixed(1))) : 0;
+        row.q = totalGood + totalScrap > 0 ? Number(((totalGood / (totalGood + totalScrap)) * 100).toFixed(1)) : 0;
+        row.oee = Number(((row.a / 100) * (row.p / 100) * (row.q / 100) * 100).toFixed(1));
+        row.hasActivity = true;
+      }
+    }
+
+    return Array.from(rowsByCode.values()).sort((x, y) => y.oee - x.oee || y.records.length - x.records.length);
+  }, [horizonFilteredRecords, liveOeeAnalytics]);
 
   const uniqueCars = useMemo(
     () => Array.from(new Set(scheduleItems.map(i => i.carModel))),
@@ -3669,10 +4053,14 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           <MoQuickTrackerWidget
             parts={parts}
             routings={routings}
-            onRefreshData={onRefreshData}
+            onRefreshData={handleUnifiedRefresh}
+            defaultCollapsed={false}
             onOpenFullMoList={() => handleSelectModuleTab('MANUFACTURING_ORDERS_LIST')}
           />
-          <D3MaterialFlowDiagram />
+          <D3MaterialFlowDiagram
+            onRefreshData={handleUnifiedRefresh}
+            onOpenCreateMo={() => setIsAddPartModalOpen(true)}
+          />
           <div className="sap-card p-4 space-y-3.5">
             <div className="border-b border-[#e8e8e8] pb-2.5 flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -3683,7 +4071,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   </span>
                 </h3>
                 <p className="text-xs text-[#666666] mt-0.5">
-                  مشاهده دقیق اینکه از هر قطعه در کدام مرحله (OP10، OP20، OP30...) چند عدد نیمه‌ساخته در خط وجود دارد و چند عدد از مرحله آخر وارد انبار محصول نهایی شده است.
+                  متصل به دستورات ساخت واقعی (MO) در اجرای کارگاه، برنامه مراحل (OP) و برگه کار روزانه شیفت — با قابلیت ثبت کارکرد یا حذف مستقیم هر دستور کار.
                 </p>
               </div>
               <div className="flex items-center gap-1.5 text-xs">
@@ -3708,160 +4096,187 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             </div>
 
           <div className="space-y-3">
-            {filteredParts.map(item => {
-              const isWipOpen = isWipCardExpanded(item.id);
-              const totalLineWip = item.ops.reduce((s, o) => s + (o.wipBufferAfterOp || 0), 0);
-              const activeWipOp = item.ops.find(o => o.wipBufferAfterOp > 0) || item.ops.find(o => o.status !== 'COMPLETED');
-              return (
-              <div
-                key={item.id}
-                className="p-3.5 rounded border border-[#d9d9d9] bg-[#f7f7f7] space-y-2.5"
-              >
+            {filteredParts.length === 0 ? (
+              <div className="p-6 text-center bg-[#f9fafb] border border-dashed border-[#d9d9d9] rounded text-xs text-[#666666]">
+                در حال حاضر هیچ قطعه یا دستور ساختی در جریان خط تولید وجود ندارد.
+              </div>
+            ) : (
+              filteredParts.map(item => {
+                const isWipOpen = isWipCardExpanded(item.id);
+                const totalLineWip = item.ops.reduce((s, o) => s + (o.wipBufferAfterOp || 0), 0);
+                const activeWipOp = item.ops.find(o => o.wipBufferAfterOp > 0) || item.ops.find(o => o.status !== 'COMPLETED');
+                return (
                 <div
-                  onClick={() => toggleWipCardExpanded(item.id)}
-                  className={`flex flex-wrap items-center justify-between gap-2 text-xs cursor-pointer ${
-                    isWipOpen ? 'border-b border-[#e8e8e8] pb-2' : ''
-                  }`}
+                  key={item.id}
+                  className="p-3.5 rounded border border-[#d9d9d9] bg-[#f7f7f7] space-y-2.5"
                 >
-                  <div className="flex items-center gap-2 flex-wrap">
-                      {isWipOpen ? (
-                        <ChevronDown className="w-4 h-4 text-[#007cc0] shrink-0" />
-                      ) : (
-                        <ChevronLeft className="w-4 h-4 text-[#666666] shrink-0" />
-                      )}
-                      <button
-                        type="button"
-                        onClick={e => {
-                          e.stopPropagation();
-                          setActiveTimelineOrder(item);
-                          setIsTimelineModalOpen(true);
-                        }}
-                        className="font-mono font-semibold bg-[#e5f3fa] hover:bg-[#d2eaf7] text-[#007cc0] px-2 py-0.5 rounded cursor-pointer transition flex items-center gap-1 border border-[#b3ddf2]"
-                        title="مشاهده تایم‌لاین این دستور کار"
-                      >
-                        <Clock className="w-3 h-3" />
-                        <span>{item.orderCode}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={e => {
-                          e.stopPropagation();
-                          router.traceDocument(item.partCode, 'INVENTORY_LEDGER');
-                        }}
-                        className="sap-doc-link font-mono bg-[#ffffff] border border-[#d9d9d9] px-2 py-0.5 rounded text-[11px] cursor-pointer"
-                      >
-                        {item.partCode}
-                      </button>
-                      <strong className="text-[#333333] text-sm">{item.partName}</strong>
-                      <span className="text-[#666666]">({item.carModel})</span>
-                      {activeWipOp && (
-                        <span className="text-[11px] text-[#007cc0] font-medium">
-                          · ایستگاه فعال: <strong className="font-mono">{activeWipOp.opCode}</strong>
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-3 font-mono tabular-nums">
-                      <span className="text-[#666666]">
-                        هدف: <strong className="text-[#333333]">{formatNumber(item.weeklyTargetQty)}</strong>
-                      </span>
-                      <span className="text-[#007cc0]">
-                        WIP در خط: <strong>{formatNumber(totalLineWip)}</strong>
-                      </span>
-                      <span className="text-[#107e3e] font-semibold">
-                        رسید انبار: {formatNumber(item.warehouseReceivedQty)}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Chain from Raw Warehouse -> OPs -> Finished Warehouse */}
-                  {isWipOpen && (
-                  <div className="grid grid-cols-1 md:grid-cols-6 gap-2 items-stretch text-xs">
-                    {item.ops.map(op => (
-                      <div
-                        key={op.opId}
-                        className={`p-2.5 rounded border flex flex-col justify-between ${
-                          op.isFinalOp
-                            ? 'bg-[#ebf5ec]/70 border-[#b7dfbf]'
-                            : 'bg-[#ffffff] border-[#d9d9d9]'
-                        }`}
-                      >
-                        <div>
-                          <div className="flex items-center justify-between">
-                            <span className="font-mono font-semibold text-[#007cc0]">{op.opCode}</span>
-                            <span className="text-[10px] text-[#666666]">
-                              {WORK_DAYS.find(d => d.index === op.scheduledDayIndex)?.shortName}
-                            </span>
-                          </div>
-                          <div className="font-semibold text-[#333333] text-[11px] mt-1">{op.opTitle}</div>
-                        </div>
-
-                        <div className="mt-2 pt-2 border-t border-[#e8e8e8] space-y-1 font-mono text-[11px] tabular-nums">
-                          <div className="flex justify-between">
-                            <span className="font-sans text-[#666666]">تولید مرحله:</span>
-                            <strong className="text-[#107e3e]">
-                              {formatNumber(op.completedGoodQty)} عدد
-                            </strong>
-                          </div>
-                          <div className="flex justify-between bg-[#e5f3fa] px-1.5 py-0.5 rounded text-[#007cc0]">
-                            <span className="font-sans font-semibold">
-                              {op.isFinalOp ? 'رسید به انبار:' : 'موجودی پای خط:'}
-                            </span>
-                            <strong className="font-semibold">
-                              {formatNumber(op.wipBufferAfterOp)} عدد
-                            </strong>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenOpExecutionModal(item, op)}
-                            className="w-full mt-1 py-1 sap-btn-emphasized text-[10px] font-sans cursor-pointer"
-                          >
-                            {op.isFinalOp ? 'ثبت تولید + رسید انبار' : 'ثبت کارکرد این OP'}
-                          </button>
-                        </div>
+                  <div
+                    onClick={() => toggleWipCardExpanded(item.id)}
+                    className={`flex flex-wrap items-center justify-between gap-2 text-xs cursor-pointer ${
+                      isWipOpen ? 'border-b border-[#e8e8e8] pb-2' : ''
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 flex-wrap">
+                        {isWipOpen ? (
+                          <ChevronDown className="w-4 h-4 text-[#007cc0] shrink-0" />
+                        ) : (
+                          <ChevronLeft className="w-4 h-4 text-[#666666] shrink-0" />
+                        )}
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation();
+                            setActiveTimelineOrder(item);
+                            setIsTimelineModalOpen(true);
+                          }}
+                          className="font-mono font-semibold bg-[#e5f3fa] hover:bg-[#d2eaf7] text-[#007cc0] px-2 py-0.5 rounded cursor-pointer transition flex items-center gap-1 border border-[#b3ddf2]"
+                          title="مشاهده تایم‌لاین این دستور کار"
+                        >
+                          <Clock className="w-3 h-3" />
+                          <span>{item.orderCode}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation();
+                            router.traceDocument(item.partCode, 'INVENTORY_LEDGER');
+                          }}
+                          className="sap-doc-link font-mono bg-[#ffffff] border border-[#d9d9d9] px-2 py-0.5 rounded text-[11px] cursor-pointer"
+                        >
+                          {item.partCode}
+                        </button>
+                        <strong className="text-[#333333] text-sm">{item.partName}</strong>
+                        <span className="text-[#666666]">({item.carModel})</span>
+                        {activeWipOp && (
+                          <span className="text-[11px] text-[#007cc0] font-medium">
+                            · ایستگاه فعال: <strong className="font-mono">{activeWipOp.opCode}</strong>
+                          </span>
+                        )}
                       </div>
-                    ))}
-
-                  {/* Final Warehouse Destination Card */}
-                  <div className="p-2.5 rounded border border-dashed border-[#107e3e] bg-[#ebf5ec]/50 flex flex-col justify-between">
-                    <div>
-                      <span className="text-[10px] font-semibold text-[#107e3e] block">
-                        مقصد نهایی پس از آخرین OP
-                      </span>
-                      <strong className="text-xs text-[#333333] block mt-0.5">
-                        انبار محصولات نهایی (WH-FINISHED)
-                      </strong>
+                      <div className="flex items-center gap-3 font-mono tabular-nums flex-wrap">
+                        <span className="text-[#666666]">
+                          هدف: <strong className="text-[#333333]">{formatNumber(item.weeklyTargetQty)}</strong>
+                        </span>
+                        <span className="text-[#007cc0]">
+                          WIP در خط: <strong>{formatNumber(totalLineWip)}</strong>
+                        </span>
+                        <span className="text-[#107e3e] font-semibold">
+                          رسید انبار: {formatNumber(item.warehouseReceivedQty)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation();
+                            handleDeleteScheduleItem(item);
+                          }}
+                          className="px-2 py-0.5 rounded bg-[#fde8e8] hover:bg-[#fbd0d0] border border-[#f5b8b8] text-[#bb0000] text-[11px] font-sans font-bold inline-flex items-center gap-1 cursor-pointer"
+                          title="حذف این دستور ساخت / ردیف از سیستم و بازگشت موجودی به انبار"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>حذف</span>
+                        </button>
+                      </div>
                     </div>
-                    <div className="mt-2 pt-2 border-t border-[#b7dfbf]">
-                      <div className="text-[11px] text-[#107e3e]">
-                        تحویل‌شده به انبار:{' '}
-                        <strong className="font-mono text-sm tabular-nums">
-                          {formatNumber(item.warehouseReceivedQty)} عدد
+
+                    {/* Chain from Raw Warehouse -> OPs -> Finished Warehouse */}
+                    {isWipOpen && (
+                    <div className="grid grid-cols-1 md:grid-cols-6 gap-2 items-stretch text-xs">
+                      {item.ops.map(op => (
+                        <div
+                          key={op.opId}
+                          className={`p-2.5 rounded border flex flex-col justify-between ${
+                            op.isFinalOp
+                              ? 'bg-[#ebf5ec]/70 border-[#b7dfbf]'
+                              : 'bg-[#ffffff] border-[#d9d9d9]'
+                          }`}
+                        >
+                          <div>
+                            <div className="flex items-center justify-between">
+                              <span className="font-mono font-semibold text-[#007cc0]">{op.opCode}</span>
+                              <span className="text-[10px] text-[#666666] font-mono">
+                                {formatToJalali(op.scheduledDate)}
+                              </span>
+                            </div>
+                            <div className="font-semibold text-[#333333] text-[11px] mt-1">{op.opTitle}</div>
+                            <div className="text-[10px] text-[#666666] mt-0.5 truncate" title={op.machineName}>
+                              {op.machineName} ({op.machineCode})
+                            </div>
+                          </div>
+
+                          <div className="mt-2 pt-2 border-t border-[#e8e8e8] space-y-1 font-mono text-[11px] tabular-nums">
+                            <div className="flex justify-between">
+                              <span className="font-sans text-[#666666]">در صف ورودی:</span>
+                              <strong className="text-[#333333]">
+                                {formatNumber(op.wipBufferBeforeOp)} عدد
+                              </strong>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="font-sans text-[#666666]">تولید سالم:</span>
+                              <strong className="text-[#107e3e]">
+                                {formatNumber(op.completedGoodQty)} عدد
+                              </strong>
+                            </div>
+                            <div className="flex justify-between bg-[#e5f3fa] px-1.5 py-0.5 rounded text-[#007cc0]">
+                              <span className="font-sans font-semibold">
+                                {op.isFinalOp ? 'رسید به انبار:' : 'موجودی پای خط:'}
+                              </span>
+                              <strong className="font-semibold">
+                                {formatNumber(op.wipBufferAfterOp)} عدد
+                              </strong>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenOpExecutionModal(item, op)}
+                              className="w-full mt-1 py-1 sap-btn-emphasized text-[10px] font-sans cursor-pointer"
+                            >
+                              {op.isFinalOp ? 'ثبت تولید + رسید انبار' : 'ثبت کارکرد این OP'}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+
+                    {/* Final Warehouse Destination Card */}
+                    <div className="p-2.5 rounded border border-dashed border-[#107e3e] bg-[#ebf5ec]/50 flex flex-col justify-between">
+                      <div>
+                        <span className="text-[10px] font-semibold text-[#107e3e] block">
+                          مقصد نهایی پس از آخرین OP
+                        </span>
+                        <strong className="text-xs text-[#333333] block mt-0.5">
+                          انبار محصولات نهایی (WH-FINISHED)
                         </strong>
                       </div>
-                      {item.ops[item.ops.length - 1]?.warehouseReceiptDocNumber && (
-                        <div className="text-[10px] font-mono text-[#107e3e] mt-0.5 flex items-center gap-1">
-                          <span>سند:</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              router.traceDocument(
-                                item.ops[item.ops.length - 1].warehouseReceiptDocNumber!,
-                                'INVENTORY_LEDGER'
-                              )
-                            }
-                            className="sap-doc-link cursor-pointer"
-                          >
-                            {item.ops[item.ops.length - 1].warehouseReceiptDocNumber}
-                          </button>
+                      <div className="mt-2 pt-2 border-t border-[#b7dfbf]">
+                        <div className="text-[11px] text-[#107e3e]">
+                          تحویل‌شده به انبار:{' '}
+                          <strong className="font-mono text-sm tabular-nums">
+                            {formatNumber(item.warehouseReceivedQty)} عدد
+                          </strong>
                         </div>
-                      )}
+                        {item.ops[item.ops.length - 1]?.warehouseReceiptDocNumber && (
+                          <div className="text-[10px] font-mono text-[#107e3e] mt-0.5 flex items-center gap-1">
+                            <span>سند:</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                router.traceDocument(
+                                  item.ops[item.ops.length - 1].warehouseReceiptDocNumber!,
+                                  'INVENTORY_LEDGER'
+                                )
+                              }
+                              className="sap-doc-link cursor-pointer"
+                            >
+                              {item.ops[item.ops.length - 1].warehouseReceiptDocNumber}
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
+                  )}
                 </div>
-                )}
-              </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
           </div>
         </div>
@@ -3895,24 +4310,21 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   {h.label}
                 </button>
               ))}
+              <span className="px-2.5 py-1 rounded bg-[#e5f3fa] border border-[#b3ddf2] text-[#007cc0] font-semibold">
+                بازه فعال: {activeHorizonWindow.label}
+              </span>
             </div>
 
             {reportHorizon === 'CUSTOM' && (
-              <div className="flex items-center gap-2">
-                <span>از تاریخ:</span>
-                <input
-                  type="text"
-                  value={customFromDate}
-                  onChange={e => setCustomFromDate(e.target.value)}
-                  className="w-28 bg-[#ffffff] border border-[#bfbfbf] rounded px-2.5 py-1 font-mono text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                />
-                <span>تا تاریخ:</span>
-                <input
-                  type="text"
-                  value={customToDate}
-                  onChange={e => setCustomToDate(e.target.value)}
-                  className="w-28 bg-[#ffffff] border border-[#bfbfbf] rounded px-2.5 py-1 font-mono text-[#333333] focus:border-[#007cc0] focus:outline-none"
-                />
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold text-[#333333]">از تاریخ:</span>
+                <div className="w-36">
+                  <JalaliDatePicker value={customFromIsoDate} onChange={setCustomFromIsoDate} />
+                </div>
+                <span className="font-semibold text-[#333333]">تا تاریخ:</span>
+                <div className="w-36">
+                  <JalaliDatePicker value={customToIsoDate} onChange={setCustomToIsoDate} />
+                </div>
               </div>
             )}
           </div>
@@ -3930,12 +4342,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز رکوردهای خام تحقق برنامه و رسید انبار',
+                      title: `ریز رکوردهای تحقق برنامه و مراحل پایانی (${activeHorizonWindow.label})`,
                       metricLabel: 'درصد تحقق برنامه',
                       metricValue: `${toPersianDigits(kpiSummary.attainmentPct)}٪`,
-                      description: 'مراحل آخر (Final OPs) و میزان تحقق تحویل قطعات به انبار محصول نهایی در برابر تیراژ مصوب',
+                      description: 'مراحل آخر (Final OPs) و میزان تحقق تحویل قطعات به انبار محصول نهایی در برابر تیراژ مصوب در بازه انتخابی',
                       filterBadge: 'تحقق برنامه',
-                      records: allRawRecords.filter(r => r.isFinalOp),
+                      records: horizonFilteredRecords.filter(r => r.isFinalOp),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#e5f3fa] transition cursor-pointer group"
@@ -3951,16 +4363,22 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    const seenOrders = new Set<string>();
+                    const distinctOrderRecords = horizonFilteredRecords.filter(r => {
+                      if (seenOrders.has(r.orderCode)) return false;
+                      seenOrders.add(r.orderCode);
+                      return true;
+                    });
                     setDrillDownContext({
-                      title: 'ریز رکوردهای کلیه قطعات فعال در برنامه زمان‌بندی',
+                      title: `فهرست دستورات ساخت و قطعات فعال در بازه (${activeHorizonWindow.label})`,
                       metricLabel: 'تعداد قطعات فعال',
                       metricValue: `${toPersianDigits(kpiSummary.totalPartsScheduled)} قطعه`,
-                      description: 'فهرست ۲۰ قطعه فعال در برنامه به تفکیک مدل خودرو، تیراژ و توالی مراحل تولید',
-                      filterBadge: 'قطعات برنامه',
-                      records: allRawRecords,
-                    })
-                  }
+                      description: 'فهرست یکتای دستورات ساخت و قطعات فعال در بازه زمانی انتخاب‌شده',
+                      filterBadge: 'قطعات فعال',
+                      records: distinctOrderRecords,
+                    });
+                  }}
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#e5f3fa] transition cursor-pointer group"
                 >
                   <span className="text-[#666666] group-hover:text-[#007cc0] flex items-center gap-1">
@@ -3976,12 +4394,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز رکوردهای کل مراحل کاری برنامه‌ریزی‌شده (OPs)',
+                      title: `ریز رکوردهای کل مراحل کاری برنامه‌ریزی‌شده (${activeHorizonWindow.label})`,
                       metricLabel: 'کل مراحل کاری',
                       metricValue: `${toPersianDigits(kpiSummary.totalOpsCount)} مرحله`,
-                      description: 'لیست کامل مراحل برش، پرس، خم، پانچ، جوشکاری و مونتاژ قطعات در افق زمانی فعال',
+                      description: 'لیست کامل مراحل برش، پرس، خم، پانچ، جوشکاری و مونتاژ قطعات در بازه زمانی انتخابی',
                       filterBadge: 'مراحل OP',
-                      records: allRawRecords,
+                      records: horizonFilteredRecords,
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#e5f3fa] transition cursor-pointer group"
@@ -3999,12 +4417,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'مراحل دارای انتقال مانده به روز بعد (Roll-Forward)',
+                      title: `مراحل دارای انتقال مانده به روز بعد (${activeHorizonWindow.label})`,
                       metricLabel: 'مراحل انتقالی',
                       metricValue: `${toPersianDigits(kpiSummary.rolledForwardOpsCount)} مرحله`,
-                      description: 'مراحلی که تیراژ آن‌ها به طور کامل محقق نشده و مانده کار آن‌ها به روز بعد شیفت داده شده است',
+                      description: 'مراحلی که در تاریخ برنامه‌ریزی‌شده تکمیل نشده و مانده آن‌ها به شیفت یا روز بعد منتقل شده است',
                       filterBadge: 'مانده انتقالی',
-                      records: allRawRecords.filter(r => r.status === 'ROLLED_FORWARD' || r.completedGoodQty < r.targetQty),
+                      records: horizonFilteredRecords.filter(r => r.status === 'ROLLED_FORWARD' || r.isCarryover),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#fff4e5] transition cursor-pointer group text-[#e9730c]"
@@ -4031,12 +4449,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز رکوردهای کل عملیات تولید سالم انجام‌شده (OPs)',
+                      title: `ریز رکوردهای عملیات دارای تولید سالم (${activeHorizonWindow.label})`,
                       metricLabel: 'تولید سالم',
                       metricValue: `${formatNumber(kpiSummary.scaledGoodPcs)} ضرب`,
-                      description: 'مجموع ضرب و قطعات سالم ثبت‌شده در تمام ایستگاه‌های سالن‌های پرس، برش و جوش',
+                      description: 'مجموع ضرب و قطعات سالم ثبت‌شده در ایستگاه‌های کاری در بازه زمانی انتخابی',
                       filterBadge: 'تولید سالم',
-                      records: allRawRecords.filter(r => r.completedGoodQty > 0),
+                      records: horizonFilteredRecords.filter(r => r.completedGoodQty > 0),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#e5f3fa] transition cursor-pointer group"
@@ -4054,12 +4472,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز اسناد و رکوردهای رسید محصول نهایی به انبار',
+                      title: `ریز رکوردهای رسید محصول نهایی به انبار (${activeHorizonWindow.label})`,
                       metricLabel: 'رسید انبار محصول نهایی',
                       metricValue: `${formatNumber(kpiSummary.scaledWarehouseReceiptsPcs)} عدد`,
-                      description: 'محصولات تکمیل‌شده در مرحله آخر مسیر تولید که سند رسمی رسید انبار برای آن‌ها صادر شده است',
+                      description: 'محصولات تکمیل‌شده در مرحله آخر مسیر تولید که وارد انبار محصول نهایی شده‌اند',
                       filterBadge: 'رسید انبار',
-                      records: allRawRecords.filter(r => r.isFinalOp && r.completedGoodQty > 0),
+                      records: horizonFilteredRecords.filter(r => r.isFinalOp && r.completedGoodQty > 0),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#ebf5ec] transition cursor-pointer group text-[#107e3e]"
@@ -4077,12 +4495,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز رکوردهای موجودی نیمه‌ساخته بین‌ایستگاهی (WIP) در خطوط',
+                      title: `ریز رکوردهای موجودی نیمه‌ساخته بین‌ایستگاهی (WIP) (${activeHorizonWindow.label})`,
                       metricLabel: 'موجودی پای خط (WIP)',
                       metricValue: `${formatNumber(kpiSummary.totalWipInLinePcs)} عدد`,
-                      description: 'قطعاتی که یک یا چند مرحله را طی کرده و به عنوان بافر ورودی در انتظار مرحله بعدی قرار دارند',
+                      description: 'قطعاتی که در انتظار پردازش یا انتقال در ایستگاه‌های کاری هستند',
                       filterBadge: 'موجودی WIP',
-                      records: allRawRecords.filter(r => r.wipQty > 0),
+                      records: horizonFilteredRecords.filter(r => r.wipQty > 0),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#e5f3fa] transition cursor-pointer group text-[#007cc0]"
@@ -4100,12 +4518,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز رکوردهای ضایعات تولیدی به تفکیک قطعه، قالب و دستگاه',
+                      title: `ریز رکوردهای ضایعات تولیدی ثبت‌شده (${activeHorizonWindow.label})`,
                       metricLabel: 'ضایعات ثبت‌شده',
                       metricValue: `${formatNumber(kpiSummary.scaledScrapPcs)} عدد`,
-                      description: 'قطعات نامنطبق حین راه‌اندازی و فرآیند پرسکاری، پانچ و جوشکاری در تمام شیفت‌ها',
+                      description: 'قطعات نامنطبق و ضایعات ثبت‌شده به تفکیک ایستگاه، قطعه و دستگاه در بازه انتخابی',
                       filterBadge: 'ضایعات',
-                      records: allRawRecords.filter(r => r.scrapQty > 0),
+                      records: horizonFilteredRecords.filter(r => r.scrapQty > 0),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#ffecec] transition cursor-pointer group text-[#bb0000]"
@@ -4134,12 +4552,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز رکوردهای شاخص اثربخشی کلی تجهیزات (OEE کل کارخانه)',
+                      title: `ریز رکوردهای شاخص اثربخشی کلی تجهیزات (OEE — ${activeHorizonWindow.label})`,
                       metricLabel: 'OEE کل کارخانه',
                       metricValue: `${toPersianDigits(kpiSummary.oeePct)}٪`,
-                      description: 'محاسبه تجمیعی دسترس‌پذیری، راندمان عملکرد ضرب و نرخ کیفیت در کلیه ایستگاه‌های کاری',
+                      description: 'محاسبه واقعی دسترس‌پذیری، عملکرد و کیفیت از روی گزارش‌های تولید و عملیات در بازه انتخابی',
                       filterBadge: 'OEE کارخانه',
-                      records: allRawRecords,
+                      records: horizonFilteredRecords,
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#fff4e5] transition cursor-pointer group"
@@ -4166,12 +4584,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز رکوردهای کارایی و راندمان نیروی انسانی (Labor Efficiency)',
+                      title: `ریز رکوردهای کارایی و راندمان نیروی انسانی (${activeHorizonWindow.label})`,
                       metricLabel: 'کارایی نیروی انسانی',
                       metricValue: `${toPersianDigits(kpiSummary.laborEfficiencyPct)}٪`,
-                      description: 'محاسبه ساعات استاندارد تولیدی در مقایسه با ساعات واقعی حضور اپراتورها در شیفت‌ها',
+                      description: 'مقایسه ساعات استاندارد تولید سالم با ساعات کارکرد واقعی ثبت‌شده اپراتورها در بازه انتخابی',
                       filterBadge: 'راندمان انسانی',
-                      records: allRawRecords.filter(r => r.completedGoodQty > 0),
+                      records: horizonFilteredRecords.filter(r => r.completedGoodQty > 0),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#e5f3fa] transition cursor-pointer group"
@@ -4189,12 +4607,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز بارگذاری و بهره‌وری ظرفیت اسمی ماشین‌آلات و پرس‌ها',
+                      title: `ریز بارگذاری و بهره‌وری ماشین‌آلات فعال (${activeHorizonWindow.label})`,
                       metricLabel: 'بهره‌وری ظرفیت ماشین‌ها',
                       metricValue: `${toPersianDigits(kpiSummary.machineUtilizationPct)}٪`,
-                      description: 'میزان بهره‌برداری از ظرفیت ۲۴ ساعته تقویمی خطوط پرس و جوشکاری کارخانه',
+                      description: 'عملیات و ماشین‌آلات دارای تخصیص و کارکرد فعال در بازه زمانی انتخابی',
                       filterBadge: 'ظرفیت ماشین‌ها',
-                      records: allRawRecords,
+                      records: horizonFilteredRecords.filter(r => r.machineCode && r.machineCode !== '—'),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#e5f3fa] transition cursor-pointer group"
@@ -4223,12 +4641,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'تحقق چک‌لیست‌ها و برنامه‌های نت پیشگیرانه (PM Compliance)',
-                      metricLabel: 'تحقق برنامه PM',
+                      title: `وضعیت آماده به کاری ایستگاه‌ها و نت پیشگیرانه (${activeHorizonWindow.label})`,
+                      metricLabel: 'آماده‌به‌کاری خط (PM)',
                       metricValue: `${toPersianDigits(kpiSummary.pmCompliancePct)}٪`,
-                      description: 'اجرای بازرسی‌های دوره‌ای روغن‌کاری، کالیبراسیون و تیزکاری قالب‌ها طبق تقویم نت',
+                      description: 'ایستگاه‌ها و مراحل بدون توقف اضطراری در بازه زمانی انتخابی',
                       filterBadge: 'نت پیشگیرانه',
-                      records: allRawRecords,
+                      records: horizonFilteredRecords.filter(r => r.status !== 'ON_HOLD'),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#ebf5ec] transition cursor-pointer group"
@@ -4260,12 +4678,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   type="button"
                   onClick={() =>
                     setDrillDownContext({
-                      title: 'ریز رکوردهای توقفات اضطراری و خرابی‌های خطوط در دوره',
+                      title: `ریز رکوردهای توقفات اضطراری و مراحل متوقف (${activeHorizonWindow.label})`,
                       metricLabel: 'توقفات اضطراری',
                       metricValue: `${toPersianDigits(kpiSummary.unplannedDowntimeHours)} ساعت`,
-                      description: 'لاگ حوادث مکانیکی، گیرکردن قطعه در قالب و نشت هیدرولیک نیازمند مداخله نت',
+                      description: 'مراحل دارای توقف موقت (Hold) یا خرابی ثبت‌شده در بازه زمانی انتخابی',
                       filterBadge: 'توقفات اضطراری',
-                      records: allRawRecords,
+                      records: horizonFilteredRecords.filter(r => r.status === 'ON_HOLD'),
                     })
                   }
                   className="w-full flex justify-between items-center text-right p-1.5 rounded hover:bg-[#ffecec] transition cursor-pointer group text-[#bb0000]"
@@ -4283,92 +4701,93 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           </div>
 
           {/* ==================================================================== */}
-          {/* ENTERPRISE OEE BREAKDOWN BY MACHINE & SEPARATED LABOR EFFICIENCY     */}
+          {/* ENTERPRISE OEE BREAKDOWN BY REAL USER MACHINES & LABOR EFFICIENCY    */}
           {/* ==================================================================== */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
-            {/* 1. OEE Per Machine in Active Shift */}
+            {/* 1. OEE Per Real Machine in Active Date Window */}
             <div className="lg:col-span-2 sap-card p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e8e8e8] pb-2.5">
                 <div className="flex items-center gap-2">
                   <Gauge className="w-4 h-4 text-[#007cc0]" />
                   <h4 className="font-semibold text-xs text-[#333333]">
-                    شاخص OEE به تفکیک ماشین‌آلات (در شیفت فعال امروز: شیفت صبح)
+                    شاخص OEE به تفکیک ماشین‌آلات فعال کارخانه ({activeHorizonWindow.label})
                   </h4>
                 </div>
-                <span className="text-[10px] bg-[#fff4e5] text-[#e9730c] border border-[#f5cba7] px-2 py-0.5 rounded font-mono font-semibold">
-                  Shift: MORNING • Horizon: TODAY
+                <span className="text-[10px] bg-[#e5f3fa] text-[#007cc0] border border-[#b3ddf2] px-2 py-0.5 rounded font-mono font-semibold">
+                  {oeeLoading ? 'در حال بروزرسانی...' : `${toPersianDigits(realMachineOeeRows.length)} ماشین دارای عملیات`}
                 </span>
               </div>
 
-              <div className="overflow-x-auto border border-[#d9d9d9] rounded">
-                <table className="sap-table-compact w-full text-right text-xs">
-                  <thead className="bg-[#ffffff] text-[#333333] font-semibold border-b border-[#d9d9d9]">
-                    <tr>
-                      <th>ماشین و کد</th>
-                      <th>سالن / ایستگاه</th>
-                      <th>شیفت فعال</th>
-                      <th>دسترس‌پذیری (A)</th>
-                      <th>عملکرد (P)</th>
-                      <th>کیفیت (Q)</th>
-                      <th>OEE ماشین</th>
-                      <th className="text-center">Drill-Down</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#e8e8e8] text-[11px] tabular-nums">
-                    {[
-                      { code: 'PRS-250T-01', name: 'پرس ۲۵۰ تن ۱ (کشش/بلنک)', hall: 'سالن پرس', shift: 'شیفت صبح (جاری)', a: 91.2, p: 84.5, q: 98.4, oee: 75.8 },
-                      { code: 'PRS-160T-01', name: 'پرس ۱۶۰ تن ۱ (خم/پانچ)', hall: 'سالن پرس', shift: 'شیفت صبح (جاری)', a: 89.5, p: 82.0, q: 99.1, oee: 72.7 },
-                      { code: 'SHR-GUI-01', name: 'قیچی گیوتین ۶ متری ۱', hall: 'سالن برش', shift: 'شیفت صبح (جاری)', a: 93.0, p: 88.0, q: 99.5, oee: 81.4 },
-                      { code: 'PRS-800T-G1', name: 'پرس هیدرولیک ۸۰۰ تن', hall: 'سالن پرس سنگین', shift: 'شیفت صبح (جاری)', a: 86.4, p: 79.2, q: 97.8, oee: 66.9 },
-                      { code: 'WLD-SPOT-01', name: 'پرس‌جوش مقاومتی ۱۰۰KVA', hall: 'سالن جوشکاری', shift: 'شیفت صبح (جاری)', a: 87.5, p: 83.0, q: 98.9, oee: 71.8 },
-                      { code: 'WLD-ROB-01', name: 'ربات جوش CO2 شماره ۱', hall: 'سالن جوشکاری', shift: 'شیفت صبح (جاری)', a: 92.1, p: 85.0, q: 99.2, oee: 77.7 },
-                    ].map(m => (
-                      <tr key={m.code} className="hover:bg-[#e5f3fa]/50 transition">
-                        <td>
-                          <strong className="text-[#333333] block">{m.name}</strong>
-                          <span className="font-mono text-[10px] text-[#666666]">{m.code}</span>
-                        </td>
-                        <td className="text-[#666666]">{m.hall}</td>
-                        <td>
-                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#e5f3fa] text-[#007cc0] border border-[#b3ddf2] font-semibold">
-                            {m.shift}
-                          </span>
-                        </td>
-                        <td className="font-mono font-bold text-[#007cc0]">{toPersianDigits(m.a)}٪</td>
-                        <td className="font-mono font-bold text-[#333333]">{toPersianDigits(m.p)}٪</td>
-                        <td className="font-mono font-bold text-[#107e3e]">{toPersianDigits(m.q)}٪</td>
-                        <td className="font-mono font-bold">
-                          <span className={`px-2 py-0.5 rounded text-[11px] border ${
-                            m.oee >= 75
-                              ? 'bg-[#ebf5ec] text-[#107e3e] border-[#b7dfbf]'
-                              : 'bg-[#fff4e5] text-[#e9730c] border-[#f5cba7]'
-                          }`}>
-                            {toPersianDigits(m.oee)}٪
-                          </span>
-                        </td>
-                        <td className="text-center">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDrillDownContext({
-                                title: `ریز رکوردهای تولید و عملیات ماشین «${m.name}» (${m.code})`,
-                                metricLabel: `OEE ماشین ${m.code}`,
-                                metricValue: `${toPersianDigits(m.oee)}٪`,
-                                description: `دسترس‌پذیری: ${toPersianDigits(m.a)}٪ • راندمان عملکرد: ${toPersianDigits(m.p)}٪ • کیفیت: ${toPersianDigits(m.q)}٪ در سالن ${m.hall}`,
-                                filterBadge: m.code,
-                                records: allRawRecords.filter(r => r.machineCode === m.code),
-                              })
-                            }
-                            className="sap-btn-standard px-2 py-0.5 text-[10px] cursor-pointer"
-                          >
-                            مشاهده سوابق
-                          </button>
-                        </td>
+              {realMachineOeeRows.length === 0 ? (
+                <div className="p-6 text-center bg-[#f9fafb] border border-dashed border-[#d9d9d9] rounded text-xs text-[#666666]">
+                  در بازه زمانی انتخابی ({activeHorizonWindow.label}) هنوز کارکرد یا عملیات فعالی روی ماشین‌آلات ثبت نشده است.
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-[#d9d9d9] rounded">
+                  <table className="sap-table-compact w-full text-right text-xs">
+                    <thead className="bg-[#ffffff] text-[#333333] font-semibold border-b border-[#d9d9d9]">
+                      <tr>
+                        <th>ماشین و کد واقعی</th>
+                        <th>سالن / ایستگاه</th>
+                        <th>شیفت</th>
+                        <th>دسترس‌پذیری (A)</th>
+                        <th>عملکرد (P)</th>
+                        <th>کیفیت (Q)</th>
+                        <th>OEE ماشین</th>
+                        <th className="text-center">سوابق عملیات</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-[#e8e8e8] text-[11px] tabular-nums">
+                      {realMachineOeeRows.map(m => (
+                        <tr key={m.code} className="hover:bg-[#e5f3fa]/50 transition">
+                          <td>
+                            <strong className="text-[#333333] block">{m.name}</strong>
+                            <span className="font-mono text-[10px] text-[#666666]">{m.code}</span>
+                          </td>
+                          <td className="text-[#666666]">{m.hall}</td>
+                          <td>
+                            <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#e5f3fa] text-[#007cc0] border border-[#b3ddf2] font-semibold">
+                              {m.shift}
+                            </span>
+                          </td>
+                          <td className="font-mono font-bold text-[#007cc0]">{toPersianDigits(m.a)}٪</td>
+                          <td className="font-mono font-bold text-[#333333]">{toPersianDigits(m.p)}٪</td>
+                          <td className="font-mono font-bold text-[#107e3e]">{toPersianDigits(m.q)}٪</td>
+                          <td className="font-mono font-bold">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[11px] border ${
+                                m.oee >= 75
+                                  ? 'bg-[#ebf5ec] text-[#107e3e] border-[#b7dfbf]'
+                                  : 'bg-[#fff4e5] text-[#e9730c] border-[#f5cba7]'
+                              }`}
+                            >
+                              {toPersianDigits(m.oee)}٪
+                            </span>
+                          </td>
+                          <td className="text-center">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDrillDownContext({
+                                  title: `ریز رکوردهای تولید و عملیات ماشین «${m.name}» (${m.code})`,
+                                  metricLabel: `OEE ماشین ${m.code}`,
+                                  metricValue: `${toPersianDigits(m.oee)}٪`,
+                                  description: `دسترس‌پذیری: ${toPersianDigits(m.a)}٪ • عملکرد: ${toPersianDigits(m.p)}٪ • کیفیت: ${toPersianDigits(m.q)}٪ در ${m.hall} (${activeHorizonWindow.label})`,
+                                  filterBadge: m.code,
+                                  records: m.records,
+                                })
+                              }
+                              className="sap-btn-standard px-2 py-0.5 text-[10px] cursor-pointer"
+                            >
+                              مشاهده سوابق ({toPersianDigits(m.records.length)})
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
 
             {/* 2. Differentiated Human Labor Efficiency */}
@@ -4388,17 +4807,17 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
                 <div className="mt-3 space-y-2.5 text-xs">
                   <p className="text-[#666666] text-[11px] leading-relaxed">
-                    در استانداردهای ERP سازمانی (SAP / D365)، شاخص راندمان نیروی انسانی بر مبنای نسبت «ساعت کار استاندارد حاصل از تولید سالم (Earned Hours)» به «کل ساعت حضور اپراتورها (Clocked Hours)» اندازه‌گیری می‌شود و از توقفات مکانیکی دستگاه مجزاست:
+                    در استانداردهای ERP سازمانی (SAP / D365)، شاخص راندمان نیروی انسانی بر مبنای نسبت «ساعت کار استاندارد حاصل از تولید سالم (Earned Hours)» به «کل ساعت کارکرد ثبت‌شده اپراتورها (Clocked Hours)» در بازه انتخابی محاسبه می‌شود:
                   </p>
 
                   <div className="p-2.5 bg-[#f7f7f7] border border-[#d9d9d9] rounded space-y-1.5 font-mono text-[11px] tabular-nums">
                     <div className="flex justify-between">
                       <span className="text-[#666666] font-sans">ساعت استاندارد کسب‌شده (Earned):</span>
-                      <strong className="text-[#333333]">۹۲.۴ ساعت</strong>
+                      <strong className="text-[#333333]">{toPersianDigits(kpiSummary.earnedHours)} ساعت</strong>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#666666] font-sans">ساعت واقعی حضور اپراتورها (Clocked):</span>
-                      <strong className="text-[#333333]">۱۰۳.۲ ساعت</strong>
+                      <span className="text-[#666666] font-sans">ساعت واقعی کارکرد اپراتورها (Clocked):</span>
+                      <strong className="text-[#333333]">{toPersianDigits(kpiSummary.clockedHours)} ساعت</strong>
                     </div>
                     <div className="flex justify-between border-t border-[#e8e8e8] pt-1 text-[#107e3e] font-bold">
                       <span className="font-sans">راندمان نیروی انسانی (Efficiency):</span>
@@ -4419,12 +4838,12 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                 type="button"
                 onClick={() =>
                   setDrillDownContext({
-                    title: 'ریز رکوردهای کارایی و ثبت کارکرد اپراتورها در شیفت فعال',
+                    title: `ریز رکوردهای کارایی و ثبت کارکرد اپراتورها (${activeHorizonWindow.label})`,
                     metricLabel: 'کارایی نیروی انسانی',
                     metricValue: `${toPersianDigits(kpiSummary.laborEfficiencyPct)}٪`,
-                    description: 'مقایسه نفر-ساعت استاندارد تولید سالم با ساعات کاری ثبت‌شده در شیفت‌های کارخانه',
+                    description: 'مقایسه نفر-ساعت استاندارد تولید سالم با ساعات کاری ثبت‌شده در بازه زمانی انتخابی',
                     filterBadge: 'راندمان انسانی',
-                    records: allRawRecords.filter(r => r.completedGoodQty > 0),
+                    records: horizonFilteredRecords.filter(r => r.completedGoodQty > 0),
                   })
                 }
                 className="sap-btn-emphasized w-full mt-2 py-2 text-xs flex items-center justify-center gap-1.5 cursor-pointer"
@@ -4445,13 +4864,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                 <p className="text-xs text-[#666666] mt-0.5">
                   مقیاس گزارش فعال:{' '}
                   <strong className="text-[#333333]">
-                    {reportHorizon === 'DAILY'
-                      ? 'روزانه (Daily)'
-                      : reportHorizon === 'WEEKLY'
-                      ? 'هفتگی (Weekly)'
-                      : reportHorizon === 'MONTHLY'
-                      ? 'ماهانه (Monthly)'
-                      : `بازه دلخواه (${customFromDate} تا ${customToDate})`}
+                    {activeHorizonWindow.label}
                   </strong>
                 </p>
               </div>
@@ -4460,16 +4873,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                 <button
                   type="button"
                   onClick={() => {
-                    const horizonTitle =
-                      reportHorizon === 'DAILY'
-                        ? 'گزارش روزانه'
-                        : reportHorizon === 'WEEKLY'
-                        ? 'گزارش هفتگی'
-                        : reportHorizon === 'MONTHLY'
-                        ? 'گزارش ماهانه'
-                        : `گزارش بازه ${customFromDate} تا ${customToDate}`;
+                    const horizonTitle = `گزارش ${activeHorizonWindow.label}`;
 
-                    const rowsHtml = filteredParts
+                    const rowsHtml = horizonFilteredParts
                       .map((item, idx) => {
                         const wipPcs = item.ops.reduce(
                           (acc, o) => acc + (o.isFinalOp ? 0 : o.wipBufferAfterOp),
@@ -4581,7 +4987,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                       'کارایی پرسنل (%)',
                       'تحقق PM (%)',
                     ];
-                    const rows = filteredParts.map(item => {
+                    const rows = horizonFilteredParts.map(item => {
                       const wipPcs = item.ops.reduce(
                         (acc, o) => acc + (o.isFinalOp ? 0 : o.wipBufferAfterOp),
                         0
@@ -4632,11 +5038,11 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                     <th className="text-[#bb0000]">ضایعات</th>
                     <th>درصد تحقق</th>
                     <th>OEE خط</th>
-                    <th>وضعیت PM و بهره‌وری</th>
+                    <th>عملیات</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#e8e8e8] tabular-nums">
-                  {filteredParts.map(item => {
+                  {horizonFilteredParts.map(item => {
                     const wipPcs = item.ops.reduce(
                       (acc, o) => acc + (o.isFinalOp ? 0 : o.wipBufferAfterOp),
                       0
@@ -4660,7 +5066,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                                 metricValue: `${formatNumber(item.weeklyTargetQty)} عدد`,
                                 description: `بررسی مراحل و وضعیت تولید قطعه ${item.partName} برای خودرو ${item.carModel}`,
                                 filterBadge: item.orderCode,
-                                records: allRawRecords.filter(r => r.orderCode === item.orderCode),
+                                records: horizonFilteredRecords.filter(r => r.orderCode === item.orderCode),
                               })
                             }
                             className="sap-doc-link cursor-pointer"
@@ -4789,24 +5195,34 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                           </button>
                         </td>
                         <td>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDrillDownContext({
-                                title: `سوابق PM، نت پیشگیرانه و کارایی اپراتورها برای مراحل ${item.orderCode}`,
-                                metricLabel: `کارایی و PM ${item.partCode}`,
-                                metricValue: `PM: ${toPersianDigits(kpiSummary.pmCompliancePct)}٪`,
-                                description: `چک‌لیست‌های نگهداری پیشگیرانه قالب‌ها و راندمان نفر-ساعت کارکرد خط تولید`,
-                                filterBadge: 'PM و کارایی',
-                                records: allRawRecords.filter(r => r.orderCode === item.orderCode),
-                              })
-                            }
-                            className="text-[11px] bg-[#e5f3fa] hover:bg-[#d2eaf7] text-[#007cc0] border border-[#b3ddf2] px-2 py-0.5 rounded font-semibold transition cursor-pointer"
-                            title="مشاهده سوابق نت پیشگیرانه و کارایی پرسنل"
-                          >
-                            PM: {toPersianDigits(kpiSummary.pmCompliancePct)}٪ | کارایی:{' '}
-                            {toPersianDigits(kpiSummary.laborEfficiencyPct)}٪
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDrillDownContext({
+                                  title: `سوابق PM، نت پیشگیرانه و کارایی اپراتورها برای مراحل ${item.orderCode}`,
+                                  metricLabel: `کارایی و PM ${item.partCode}`,
+                                  metricValue: `PM: ${toPersianDigits(kpiSummary.pmCompliancePct)}٪`,
+                                  description: `چک‌لیست‌های نگهداری پیشگیرانه قالب‌ها و راندمان نفر-ساعت کارکرد خط تولید`,
+                                  filterBadge: 'PM و کارایی',
+                                  records: horizonFilteredRecords.filter(r => r.orderCode === item.orderCode),
+                                })
+                              }
+                              className="text-[11px] bg-[#e5f3fa] hover:bg-[#d2eaf7] text-[#007cc0] border border-[#b3ddf2] px-2 py-0.5 rounded font-semibold transition cursor-pointer"
+                              title="مشاهده سوابق نت پیشگیرانه و کارایی پرسنل"
+                            >
+                              PM: {toPersianDigits(kpiSummary.pmCompliancePct)}٪ | کارایی:{' '}
+                              {toPersianDigits(kpiSummary.laborEfficiencyPct)}٪
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteScheduleItem(item)}
+                              className="p-1 text-[#666666] hover:text-[#bb0000] hover:bg-[#ffecec] rounded border border-transparent hover:border-[#f5b7b1] transition cursor-pointer"
+                              title="حذف این دستور کار از سیستم"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );

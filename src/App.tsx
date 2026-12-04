@@ -59,6 +59,7 @@ import {
   SLICE_STALE_TTL_MS,
   resolveErpCacheTags,
 } from './utils/erpDataCacheTags';
+import { clearAllClientDemoAndOperationalCaches } from './utils/systemResetStorage';
 import {
   CloudDownload,
   CloudUpload,
@@ -996,10 +997,16 @@ function AppContent() {
   const handleCleanDemo = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/demo-data/clean', { method: 'POST' });
+      const res = await fetch('/api/demo-data/clean', {
+        method: 'POST',
+        headers: { 'x-erp-role': currentUser.role },
+      });
       const data = await res.json();
       if (data.success) {
+        clearAllClientDemoAndOperationalCaches();
         await loadAllData('all', { force: true });
+        window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+        window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
       }
     } catch (err) {
       console.error(err);

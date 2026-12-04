@@ -31,130 +31,51 @@ export interface ParetoCauseItem {
   isDeleted?: boolean;
 }
 
-const INITIAL_SCRAP_CAUSES: ParetoCauseItem[] = [
-  {
-    id: 'SCR-01',
-    title: 'ایراد قالب، کندی لبه برش و پلیسه سنبه/ماتریس (Die & Tooling Wear)',
-    category6M: 'قالب و ابزار (Tooling)',
-    value: 54,
-    unitLabel: 'قطعه',
-    affectedStation: 'پرس ۲۵۰ تن و ۴۰۰ تن (OP-10 / OP-20)',
-    capaAction: 'سنگ‌زنی لبه برش قالب DIE-206-DRW-02 و تنظیم لقی سنبه به ۰.۱۲ میلی‌متر',
-  },
-  {
-    id: 'SCR-02',
-    title: 'کیفیت ورق، نوسان ضخامت و ترک در کشش عمیق (Coil Material Defect)',
-    category6M: 'مواد اولیه (Material)',
-    value: 36,
-    unitLabel: 'قطعه',
-    affectedStation: 'پرس هیدرولیک ۸۰۰ تن (کشش ستون B و صندلی)',
-    capaAction: 'ثبت گزارش عدم انطباق (NCR) برای ذوب HT-88412 و بهینه‌سازی روغن‌کاری ورق',
-  },
-  {
-    id: 'SCR-03',
-    title: 'خطای اپراتور در استقرار قطعه و گام‌دهی اولیه نوار (Operator Positioning)',
-    category6M: 'نیروی انسانی (Man)',
-    value: 19,
-    unitLabel: 'قطعه',
-    affectedStation: 'پرس ضربه‌ای ۱۶۰ تن (پانچ و خم کاری)',
-    capaAction: 'نصب پین خطاناپذیر (Poka-Yoke) روی کفشک قالب و بازآموزی اپراتور شیفت',
-  },
-  {
-    id: 'SCR-04',
-    title: 'نوسان فشار بالشتک هیدرولیک و چروک لبه قطعه (Die Cushion Pressure)',
-    category6M: 'ماشین‌آلات (Machine)',
-    value: 12,
-    unitLabel: 'قطعه',
-    affectedStation: 'پرس هیدرولیک ۴۰۰ تن ۱',
-    capaAction: 'کالیبراسیون شیر تناسبی هیدرولیک و تثبیت فشار بالشتک روی ۱۲۰ بار',
-  },
-  {
-    id: 'SCR-05',
-    title: 'پاشش جرقه جوش و انحراف جزئی مهره جوشی M6/M8 (Weld Spatter)',
-    category6M: 'فرآیند جوش (Method)',
-    value: 7,
-    unitLabel: 'قطعه',
-    affectedStation: 'ایستگاه پرس‌جوش مقاومتی و ربات CO2',
-    capaAction: 'پاکسازی الکترود مسی و تنظیم جریان جوش مقاومتی به ۱۱.۵ کیلوآمپر',
-  },
-];
+interface ScrapParetoChartProps {
+  liveScrapItems?: ParetoCauseItem[];
+  liveDowntimeItems?: ParetoCauseItem[];
+}
 
-const INITIAL_DOWNTIME_CAUSES: ParetoCauseItem[] = [
-  {
-    id: 'DT-P01',
-    title: 'خرابی اضطراری مدار هیدرولیک و بالشتک کشش پرس (Hydraulic Breakdown)',
-    category6M: 'ماشین‌آلات (TPM)',
-    value: 95,
-    unitLabel: 'دقیقه',
-    affectedStation: 'پرس ۲۵۰ تن و ۴۰۰ تن',
-    capaAction: 'تعویض پیشگیرانه شیلنگ‌های فشارقوی در برنامه PM هفتگی',
-  },
-  {
-    id: 'DT-P02',
-    title: 'زمان تعویض قالب، تنظیم ارتفاع بسته و رگلاژ اولیه (SMED Setup)',
-    category6M: 'تعویض قالب (Setup)',
-    value: 80,
-    unitLabel: 'دقیقه',
-    affectedStation: 'سالن پرس سنگین و متوسط',
-    capaAction: 'استانداردسازی کلمپ‌های سریع و آماده‌سازی قالب بعدی بیرون خط (External Setup)',
-  },
-  {
-    id: 'DT-P03',
-    title: 'تأخیر در تغذیه فیدر اتوماتیک و گیرکردن قطعه در پران قالب (Minor Stops)',
-    category6M: 'قالب و فیدر (Tooling)',
-    value: 45,
-    unitLabel: 'دقیقه',
-    affectedStation: 'پرس ۱۶۰ تن ۲ و فیدر مهره‌جوش',
-    capaAction: 'تعویض فنرهای پین پران (Ejector Pin) و شارژ به‌موقع مخزن فیدر',
-  },
-  {
-    id: 'DT-P04',
-    title: 'انتظار تأمین شیت برش‌خورده و جابجایی لیفتراک (Material Handling)',
-    category6M: 'لجستیک خط (Material)',
-    value: 28,
-    unitLabel: 'دقیقه',
-    affectedStation: 'خط برش گیوتین به سالن پرس',
-    capaAction: 'تعریف بافر کانبان ۲ ساعته پای هر پرس بر اساس تقویم ظرفیت',
-  },
-  {
-    id: 'DT-P05',
-    title: 'سرویس نازل تورچ و تعویض قرقره سیم جوش CO2 (Consumables)',
-    category6M: 'ایستگاه جوش (Method)',
-    value: 18,
-    unitLabel: 'دقیقه',
-    affectedStation: 'کابین جوش CO2 شماره ۱',
-    capaAction: 'استفاده از اسپری ضدجرقه اتوماتیک در هر ۵۰ سیکل کاری',
-  },
-];
+const STORAGE_SCRAP_KEY = 'kpims_pareto_scrap_v2';
+const STORAGE_DOWNTIME_KEY = 'kpims_pareto_downtime_v2';
 
-export const ScrapParetoChart: React.FC = () => {
+export const ScrapParetoChart: React.FC<ScrapParetoChartProps> = ({
+  liveScrapItems = [],
+  liveDowntimeItems = [],
+}) => {
   const { openQuickEditDrawer, requestConfirm, showUndoToast, recordAudit } = useEnterpriseUx();
   const [mode, setMode] = useState<'SCRAP' | 'DOWNTIME'>('SCRAP');
   const [isDetailsExpanded, , toggleDetailsExpanded] = usePersistedOpen('report_scrap_pareto_open', false);
 
   const [scrapCauses, setScrapCauses] = useState<ParetoCauseItem[]>(() => {
     try {
-      const saved = localStorage.getItem('kpims_pareto_scrap_v1');
-      if (saved) return JSON.parse(saved);
+      const saved = localStorage.getItem(STORAGE_SCRAP_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
     } catch {
       // ignore
     }
-    return INITIAL_SCRAP_CAUSES;
+    return [];
   });
 
   const [downtimeCauses, setDowntimeCauses] = useState<ParetoCauseItem[]>(() => {
     try {
-      const saved = localStorage.getItem('kpims_pareto_downtime_v1');
-      if (saved) return JSON.parse(saved);
+      const saved = localStorage.getItem(STORAGE_DOWNTIME_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
     } catch {
       // ignore
     }
-    return INITIAL_DOWNTIME_CAUSES;
+    return [];
   });
 
   useEffect(() => {
     try {
-      localStorage.setItem('kpims_pareto_scrap_v1', JSON.stringify(scrapCauses));
+      localStorage.setItem(STORAGE_SCRAP_KEY, JSON.stringify(scrapCauses));
     } catch {
       // ignore
     }
@@ -162,15 +83,37 @@ export const ScrapParetoChart: React.FC = () => {
 
   useEffect(() => {
     try {
-      localStorage.setItem('kpims_pareto_downtime_v1', JSON.stringify(downtimeCauses));
+      localStorage.setItem(STORAGE_DOWNTIME_KEY, JSON.stringify(downtimeCauses));
     } catch {
       // ignore
     }
   }, [downtimeCauses]);
 
+  // Listen for global demo cleanup / system reset events
+  useEffect(() => {
+    const onReset = () => {
+      setScrapCauses([]);
+      setDowntimeCauses([]);
+    };
+    window.addEventListener('kpims-master-data-updated', onReset);
+    return () => window.removeEventListener('kpims-master-data-updated', onReset);
+  }, []);
+
+  const mergedSource = useMemo(() => {
+    const manualList = (mode === 'SCRAP' ? scrapCauses : downtimeCauses).filter(i => !i.isDeleted);
+    const liveList = (mode === 'SCRAP' ? liveScrapItems : liveDowntimeItems).filter(i => !i.isDeleted && i.value > 0);
+    const map = new Map<string, ParetoCauseItem>();
+    for (const item of liveList) {
+      map.set(item.id, item);
+    }
+    for (const item of manualList) {
+      map.set(item.id, item);
+    }
+    return Array.from(map.values());
+  }, [mode, scrapCauses, downtimeCauses, liveScrapItems, liveDowntimeItems]);
+
   const computedRows = useMemo(() => {
-    const source = (mode === 'SCRAP' ? scrapCauses : downtimeCauses).filter(i => !i.isDeleted);
-    const sorted = [...source].sort((a, b) => b.value - a.value);
+    const sorted = [...mergedSource].sort((a, b) => b.value - a.value);
     const total = Math.max(1, sorted.reduce((sum, item) => sum + item.value, 0));
     const maxVal = Math.max(1, sorted[0]?.value || 1);
 
@@ -191,9 +134,9 @@ export const ScrapParetoChart: React.FC = () => {
         total,
       };
     });
-  }, [mode, scrapCauses, downtimeCauses]);
+  }, [mergedSource]);
 
-  const totalSum = computedRows[0]?.total || 0;
+  const totalSum = computedRows.length > 0 ? computedRows.reduce((s, r) => s + r.value, 0) : 0;
   const topTwoCumulative = computedRows[1]?.cumulativePercent || computedRows[0]?.cumulativePercent || 0;
 
   const handleEditCause = (item: ParetoCauseItem) => {
@@ -234,19 +177,19 @@ export const ScrapParetoChart: React.FC = () => {
         capaAction: item.capaAction,
       },
       onSave: updated => {
-        const updater = (prev: ParetoCauseItem[]) =>
-          prev.map(c =>
-            c.id === item.id
-              ? {
-                  ...c,
-                  title: String(updated.title || c.title),
-                  category6M: String(updated.category6M || c.category6M),
-                  value: Math.max(1, Number(updated.value) || 1),
-                  affectedStation: String(updated.affectedStation || c.affectedStation),
-                  capaAction: String(updated.capaAction || c.capaAction),
-                }
-              : c
-          );
+        const updatedObj: ParetoCauseItem = {
+          ...item,
+          title: String(updated.title || item.title),
+          category6M: String(updated.category6M || item.category6M),
+          value: Math.max(1, Number(updated.value) || 1),
+          affectedStation: String(updated.affectedStation || item.affectedStation),
+          capaAction: String(updated.capaAction || item.capaAction),
+        };
+        const updater = (prev: ParetoCauseItem[]) => {
+          const exists = prev.some(c => c.id === item.id);
+          if (exists) return prev.map(c => (c.id === item.id ? updatedObj : c));
+          return [...prev, updatedObj];
+        };
         if (mode === 'SCRAP') setScrapCauses(updater);
         else setDowntimeCauses(updater);
       },
@@ -283,20 +226,20 @@ export const ScrapParetoChart: React.FC = () => {
         { key: 'capaAction', label: 'اقدام اصلاحی (CAPA)', type: 'text' },
       ],
       initialValues: {
-        title: mode === 'SCRAP' ? 'خراشیدگی سطحی ورق در قالب کشش' : 'توقف تنظیم سنسور نوری فیدر',
+        title: '',
         category6M: 'قالب و ابزار (Tooling)',
-        value: 15,
-        affectedStation: 'سالن پرس متوسط',
-        capaAction: 'پولیش سطح ماتریس و بازبینی سنسور',
+        value: 10,
+        affectedStation: '',
+        capaAction: '',
       },
       onSave: vals => {
         const newItem: ParetoCauseItem = {
           id: newId,
-          title: String(vals.title || 'علت جدید'),
+          title: String(vals.title || 'علت ثبت‌شده'),
           category6M: String(vals.category6M || 'قالب و ابزار (Tooling)'),
-          value: Math.max(1, Number(vals.value) || 10),
+          value: Math.max(1, Number(vals.value) || 1),
           unitLabel: mode === 'SCRAP' ? 'قطعه' : 'دقیقه',
-          affectedStation: String(vals.affectedStation || 'سالن پرس'),
+          affectedStation: String(vals.affectedStation || 'ایستگاه تولید'),
           capaAction: String(vals.capaAction || 'ثبت اقدام اصلاحی'),
         };
         if (mode === 'SCRAP') setScrapCauses(prev => [...prev, newItem]);
@@ -307,45 +250,53 @@ export const ScrapParetoChart: React.FC = () => {
 
   const handleDeleteCause = (item: ParetoCauseItem) => {
     requestConfirm({
-      title: `حذف منطقی ردیف پارتو (${item.id})`,
-      message: `آیا از حذف منطقی علت «${item.title}» از نمودار پارتو اطمینان دارید؟`,
+      title: `حذف ردیف پارتو (${item.id})`,
+      message: `آیا از حذف علت «${item.title}» از نمودار پارتو اطمینان دارید؟`,
       consequences: [
         'بازمحاسبه خودکار سهم درصدی و منحنی تجمعی ۸۰/۲۰ پارتو',
         'امکان بازگردانی فوری (Undo) تا ۸ ثانیه پس از حذف',
       ],
-      confirmLabel: 'حذف منطقی (Soft Delete)',
+      confirmLabel: 'حذف ردیف',
       variant: 'danger',
       onConfirm: () => {
         if (mode === 'SCRAP') {
           const prevSnap = [...scrapCauses];
-          setScrapCauses(prev => prev.map(c => (c.id === item.id ? { ...c, isDeleted: true } : c)));
+          setScrapCauses(prev => {
+            const exists = prev.some(c => c.id === item.id);
+            if (exists) return prev.map(c => (c.id === item.id ? { ...c, isDeleted: true } : c));
+            return [...prev, { ...item, isDeleted: true }];
+          });
           recordAudit({
             entityId: item.id,
             entityCode: item.id,
             moduleName: 'پارتو ضایعات',
             actionType: 'SOFT_DELETE',
-            title: `حذف منطقی علت ضایعات: ${item.title}`,
-            details: `تعداد ${item.value} قطعه از محاسبات پارتو آرشیو شد.`,
+            title: `حذف علت ضایعات: ${item.title}`,
+            details: `تعداد ${item.value} قطعه از محاسبات پارتو حذف شد.`,
           });
           showUndoToast({
-            title: `علت ضایعات «${item.id}» حذف منطقی شد`,
+            title: `علت ضایعات «${item.id}» حذف شد`,
             detail: 'برای بازگردانی به نمودار پارتو روی لغو (Undo) کلیک کنید.',
             variant: 'danger',
             onUndo: () => setScrapCauses(prevSnap),
           });
         } else {
           const prevSnap = [...downtimeCauses];
-          setDowntimeCauses(prev => prev.map(c => (c.id === item.id ? { ...c, isDeleted: true } : c)));
+          setDowntimeCauses(prev => {
+            const exists = prev.some(c => c.id === item.id);
+            if (exists) return prev.map(c => (c.id === item.id ? { ...c, isDeleted: true } : c));
+            return [...prev, { ...item, isDeleted: true }];
+          });
           recordAudit({
             entityId: item.id,
             entityCode: item.id,
             moduleName: 'پارتو توقفات',
             actionType: 'SOFT_DELETE',
-            title: `حذف منطقی علت توقف: ${item.title}`,
-            details: `مدت ${item.value} دقیقه از محاسبات پارتو آرشیو شد.`,
+            title: `حذف علت توقف: ${item.title}`,
+            details: `مدت ${item.value} دقیقه از محاسبات پارتو حذف شد.`,
           });
           showUndoToast({
-            title: `علت توقف «${item.id}» حذف منطقی شد`,
+            title: `علت توقف «${item.id}» حذف شد`,
             detail: 'برای بازگردانی به نمودار پارتو روی لغو (Undo) کلیک کنید.',
             variant: 'danger',
             onUndo: () => setDowntimeCauses(prevSnap),
@@ -360,7 +311,7 @@ export const ScrapParetoChart: React.FC = () => {
       <FioriToolbar
         variant="section"
         title="نمودار پارتو ضایعات و توقفات خط (Scrap & Downtime Pareto — تحلیل ۸۰/۲۰)"
-        subtitle="رتبه‌بندی نزولی علل ضایعات و توقفات؛ برای ویرایش مقادیر یا اقدام اصلاحی هر ردیف از آیکون مداد استفاده کنید."
+        subtitle="رتبه‌بندی نزولی علل واقعی ضایعات و توقفات ثبت‌شده در بازه زمانی انتخابی"
         count={computedRows.length}
         countLabel="علت"
         startContent={
@@ -419,138 +370,142 @@ export const ScrapParetoChart: React.FC = () => {
         }
       />
 
-      {/* 80/20 Insight Strip (Always visible at a glance) */}
-      <div
-        onClick={toggleDetailsExpanded}
-        className="cursor-pointer"
-        role="button"
-        tabIndex={0}
-        onKeyDown={e => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            toggleDetailsExpanded();
-          }
-        }}
-      >
-        <FioriMessageStrip
-          tone="warning"
-          compact
-          icon={<TrendingDown className="w-4 h-4 shrink-0" />}
-          actions={
-            <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
-              <span className="text-[var(--fiori-text-secondary)]">
-                مجموع کل:{' '}
-                <strong className="text-[var(--fiori-text-primary)]">
-                  {formatNumber(totalSum)} {mode === 'SCRAP' ? 'قطعه' : 'دقیقه'}
-                </strong>
-              </span>
-              <FioriObjectStatus tone="negative" label="Vital 80%" size="sm" />
-            </div>
-          }
-        >
-          <span>
-            تحلیل پارتو (۸۰/۲۰): <strong className="text-[var(--fiori-negative)]">۲ علت اول</strong> به تنهایی عامل{' '}
-            <strong className="font-mono tabular-nums text-[var(--fiori-text-primary)]">
-              {toPersianDigits(topTwoCumulative)}٪
-            </strong>{' '}
-            از کل {mode === 'SCRAP' ? 'ضایعات ثبت‌شده' : 'توقفات خطوط تولید'} هستند.
-          </span>
-        </FioriMessageStrip>
-      </div>
-
-      {/* Minimal Descending Bar Chart Rows with Pencil Edit & Soft Delete */}
-      {isDetailsExpanded && (
-        <div className="space-y-2.5">
-          {computedRows.map(row => (
-            <div
-              key={row.id}
-              className={`p-3 rounded-[var(--fiori-radius-sm)] border transition-colors ${
-                row.isVitalFew
-                  ? 'bg-[var(--fiori-negative-bg)]/45 border-[var(--fiori-negative-border)]'
-                  : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-subtle)]'
-              }`}
-            >
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span
-                    className={`w-6 h-6 rounded-[var(--fiori-radius-sm)] font-mono text-xs font-semibold flex items-center justify-center shrink-0 tabular-nums ${
-                      row.rank === 1
-                        ? 'bg-[var(--fiori-negative)] text-white'
-                        : row.rank === 2
-                        ? 'bg-[var(--fiori-critical)] text-white'
-                        : 'bg-[var(--fiori-neutral-bg)] text-[var(--fiori-text-primary)] border border-[var(--fiori-border-default)]'
-                    }`}
-                  >
-                    {toPersianDigits(row.rank)}
-                  </span>
-                  <span className="text-xs font-semibold text-[var(--fiori-text-primary)]">{row.title}</span>
-                  <FioriObjectStatus tone="neutral" label={row.category6M} size="sm" />
-                  {row.isVitalFew && <FioriObjectStatus tone="negative" label="اولویت ۸۰/۲۰" size="sm" />}
-                </div>
-
-                <div className="flex items-center gap-2 font-mono text-xs shrink-0 self-end sm:self-center tabular-nums">
-                  <span className="font-semibold text-[var(--fiori-text-primary)] ml-1">
-                    {formatNumber(row.value)}{' '}
-                    <span className="text-[10px] font-sans font-normal text-[var(--fiori-text-secondary)]">
-                      {row.unitLabel}
-                    </span>
-                  </span>
-                  <FioriObjectStatus tone="neutral" label={`سهم: ${toPersianDigits(row.sharePercent)}٪`} size="sm" />
-                  <FioriObjectStatus
-                    tone={row.cumulativePercent <= 82 ? 'negative' : 'neutral'}
-                    label={`تجمعی: ${toPersianDigits(row.cumulativePercent)}٪`}
-                    size="sm"
-                  />
-
-                  <button
-                    type="button"
-                    onClick={() => handleEditCause(row)}
-                    title="ویرایش در کشو (Edit)"
-                    className="p-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] hover:bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] border border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] transition cursor-pointer"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteCause(row)}
-                    title="حذف منطقی (Soft Delete)"
-                    className="p-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] hover:bg-[var(--fiori-negative)] text-[var(--fiori-text-secondary)] hover:text-white border border-[var(--fiori-border-default)] transition cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Descending Horizontal Bar */}
-              <div className="w-full h-2.5 bg-[var(--fiori-neutral-bg)] rounded-[var(--fiori-radius-sm)] overflow-hidden p-0.5 border border-[var(--fiori-border-default)]">
-                <div
-                  className={`h-full rounded-[2px] transition-all duration-500 ${
-                    row.rank === 1
-                      ? 'bg-[var(--fiori-negative)]'
-                      : row.rank === 2
-                      ? 'bg-[var(--fiori-critical)]'
-                      : row.rank === 3
-                      ? 'bg-[var(--fiori-brand)]'
-                      : 'bg-[var(--fiori-neutral)]'
-                  }`}
-                  style={{ width: `${Math.max(6, row.widthRatioPercent)}%` }}
-                />
-              </div>
-
-              {/* Sub-row: Station & IATF 16949 Corrective Action */}
-              <div className="mt-2 pt-1.5 border-t border-[var(--fiori-border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] text-[var(--fiori-text-secondary)]">
-                <span>
-                  ایستگاه درگیر: <strong className="text-[var(--fiori-text-primary)]">{row.affectedStation}</strong>
-                </span>
-                <span className="text-[var(--fiori-positive)] font-medium flex items-center gap-1">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-[var(--fiori-positive)] shrink-0" />
-                  اقدام اصلاحی (CAPA): {row.capaAction}
-                </span>
-              </div>
-            </div>
-          ))}
+      {computedRows.length === 0 ? (
+        <div className="p-4 text-center text-xs text-[var(--fiori-text-secondary)] bg-[var(--fiori-bg-subtle)] rounded-[var(--fiori-radius-sm)] border border-dashed border-[var(--fiori-border-default)]">
+          در بازه زمانی انتخاب‌شده هیچ رکورد {mode === 'SCRAP' ? 'ضایعاتی' : 'توقفی'} برای رسم نمودار پارتو ثبت نشده است.
         </div>
+      ) : (
+        <>
+          <div
+            onClick={toggleDetailsExpanded}
+            className="cursor-pointer"
+            role="button"
+            tabIndex={0}
+            onKeyDown={e => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleDetailsExpanded();
+              }
+            }}
+          >
+            <FioriMessageStrip
+              tone="warning"
+              compact
+              icon={<TrendingDown className="w-4 h-4 shrink-0" />}
+              actions={
+                <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                  <span className="text-[var(--fiori-text-secondary)]">
+                    مجموع کل:{' '}
+                    <strong className="text-[var(--fiori-text-primary)]">
+                      {formatNumber(totalSum)} {mode === 'SCRAP' ? 'قطعه' : 'دقیقه'}
+                    </strong>
+                  </span>
+                  <FioriObjectStatus tone="negative" label="Vital 80%" size="sm" />
+                </div>
+              }
+            >
+              <span>
+                تحلیل پارتو (۸۰/۲۰): <strong className="text-[var(--fiori-negative)]">علل اول</strong> عامل{' '}
+                <strong className="font-mono tabular-nums text-[var(--fiori-text-primary)]">
+                  {toPersianDigits(topTwoCumulative)}٪
+                </strong>{' '}
+                از کل {mode === 'SCRAP' ? 'ضایعات ثبت‌شده' : 'توقفات خطوط تولید'} هستند.
+              </span>
+            </FioriMessageStrip>
+          </div>
+
+          {isDetailsExpanded && (
+            <div className="space-y-2.5">
+              {computedRows.map(row => (
+                <div
+                  key={row.id}
+                  className={`p-3 rounded-[var(--fiori-radius-sm)] border transition-colors ${
+                    row.isVitalFew
+                      ? 'bg-[var(--fiori-negative-bg)]/45 border-[var(--fiori-negative-border)]'
+                      : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-subtle)]'
+                  }`}
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span
+                        className={`w-6 h-6 rounded-[var(--fiori-radius-sm)] font-mono text-xs font-semibold flex items-center justify-center shrink-0 tabular-nums ${
+                          row.rank === 1
+                            ? 'bg-[var(--fiori-negative)] text-white'
+                            : row.rank === 2
+                            ? 'bg-[var(--fiori-critical)] text-white'
+                            : 'bg-[var(--fiori-neutral-bg)] text-[var(--fiori-text-primary)] border border-[var(--fiori-border-default)]'
+                        }`}
+                      >
+                        {toPersianDigits(row.rank)}
+                      </span>
+                      <span className="text-xs font-semibold text-[var(--fiori-text-primary)]">{row.title}</span>
+                      <FioriObjectStatus tone="neutral" label={row.category6M} size="sm" />
+                      {row.isVitalFew && <FioriObjectStatus tone="negative" label="اولویت ۸۰/۲۰" size="sm" />}
+                    </div>
+
+                    <div className="flex items-center gap-2 font-mono text-xs shrink-0 self-end sm:self-center tabular-nums">
+                      <span className="font-semibold text-[var(--fiori-text-primary)] ml-1">
+                        {formatNumber(row.value)}{' '}
+                        <span className="text-[10px] font-sans font-normal text-[var(--fiori-text-secondary)]">
+                          {row.unitLabel}
+                        </span>
+                      </span>
+                      <FioriObjectStatus tone="neutral" label={`سهم: ${toPersianDigits(row.sharePercent)}٪`} size="sm" />
+                      <FioriObjectStatus
+                        tone={row.cumulativePercent <= 82 ? 'negative' : 'neutral'}
+                        label={`تجمعی: ${toPersianDigits(row.cumulativePercent)}٪`}
+                        size="sm"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => handleEditCause(row)}
+                        title="ویرایش در کشو (Edit)"
+                        className="p-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] hover:bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] border border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] transition cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCause(row)}
+                        title="حذف ردیف"
+                        className="p-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] hover:bg-[var(--fiori-negative)] text-[var(--fiori-text-secondary)] hover:text-white border border-[var(--fiori-border-default)] transition cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="w-full h-2.5 bg-[var(--fiori-neutral-bg)] rounded-[var(--fiori-radius-sm)] overflow-hidden p-0.5 border border-[var(--fiori-border-default)]">
+                    <div
+                      className={`h-full rounded-[2px] transition-all duration-500 ${
+                        row.rank === 1
+                          ? 'bg-[var(--fiori-negative)]'
+                          : row.rank === 2
+                          ? 'bg-[var(--fiori-critical)]'
+                          : row.rank === 3
+                          ? 'bg-[var(--fiori-brand)]'
+                          : 'bg-[var(--fiori-neutral)]'
+                      }`}
+                      style={{ width: `${Math.max(6, row.widthRatioPercent)}%` }}
+                    />
+                  </div>
+
+                  <div className="mt-2 pt-1.5 border-t border-[var(--fiori-border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] text-[var(--fiori-text-secondary)]">
+                    <span>
+                      ایستگاه درگیر: <strong className="text-[var(--fiori-text-primary)]">{row.affectedStation}</strong>
+                    </span>
+                    <span className="text-[var(--fiori-positive)] font-medium flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[var(--fiori-positive)] shrink-0" />
+                      اقدام اصلاحی (CAPA): {row.capaAction}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </div>
   );

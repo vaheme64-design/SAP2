@@ -12,6 +12,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -20,6 +21,7 @@ import { CloudSyncCheckResult } from '../../../types/dbSync';
 import { RouteNavigateParams, RouteState, useErpRouter } from '../../../context/RouterContext';
 import { TabKey } from '../../Sidebar';
 import { GlobalSearchPaletteModal } from '../../common/GlobalSearchPaletteModal';
+import { SystemZeroPointModal } from '../../common/SystemZeroPointModal';
 import { PWAInstallButton } from '../../pwa/PWAInstallButton';
 import {
   CustomFactoryUser,
@@ -157,6 +159,7 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
   const [showAppMatrix, setShowAppMatrix] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [isSearchPaletteOpen, setIsSearchPaletteOpen] = useState(false);
+  const [isZeroPointModalOpen, setIsZeroPointModalOpen] = useState(false);
 
   const [customUsers, setCustomUsers] = useState<CustomFactoryUser[]>(() => loadCustomUsers());
   const [roleLabels, setRoleLabels] = useState<Record<UserRoleProfile['role'], string>>(() =>
@@ -473,6 +476,18 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
           >
             <Compass className="w-3.5 h-3.5 shrink-0" />
             <span className="hidden xl:inline">راهنمای سیستم</span>
+          </button>
+        )}
+
+        {currentUser.role === 'ADMIN' && (
+          <button
+            type="button"
+            onClick={() => setIsZeroPointModalOpen(true)}
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-negative-bg)] text-[var(--fiori-text-primary)] hover:text-[var(--fiori-negative)] border border-[var(--fiori-border-default)] hover:border-[var(--fiori-negative-border)] transition-colors cursor-pointer whitespace-nowrap shrink-0 fiori-focus-ring"
+            title="پشتیبان‌گیری کامل، بازگردانی بکاپ و نقطه صفر نرم‌افزار (مخصوص مدیر ارشد سیستم)"
+          >
+            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden xl:inline">نقطه صفر و بکاپ</span>
           </button>
         )}
 
@@ -850,6 +865,18 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
                   <>
                     <button
                       type="button"
+                      onClick={() => {
+                        setShowUserMenu(false);
+                        setIsZeroPointModalOpen(true);
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)]/50 hover:bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] font-semibold cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>پشتیبان‌گیری، بازگردانی و نقطه صفر سیستم</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={async () => {
                         await onSeedDemo();
                         setShowUserMenu(false);
@@ -929,6 +956,16 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
           } else {
             onNavigateRoute({ tab });
           }
+        }}
+      />
+
+      {/* System Backup, Restore & Zero-Point Reset Modal (ADMIN Only) */}
+      <SystemZeroPointModal
+        isOpen={isZeroPointModalOpen}
+        onClose={() => setIsZeroPointModalOpen(false)}
+        userRole={currentUser.role}
+        onAfterSystemChange={async () => {
+          window.dispatchEvent(new CustomEvent('kpims:invalidate-cache', { detail: { tags: 'all' } }));
         }}
       />
     </header>

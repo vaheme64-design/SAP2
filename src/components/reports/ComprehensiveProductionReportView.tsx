@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Gauge,
   Clock,
@@ -16,13 +16,15 @@ import {
   X,
   Trash2,
   ExternalLink,
+  RefreshCw,
 } from 'lucide-react';
 import { exportToCsv } from '../../utils/csvExport';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
-import { ScrapParetoChart } from './ScrapParetoChart';
+import { ScrapParetoChart, ParetoCauseItem } from './ScrapParetoChart';
 import { useErpRouter } from '../../context/RouterContext';
 import { usePersistedExpandMap, usePersistedOpen } from '../../hooks/usePersistedCollapse';
 import { EmptyState } from '../common/EmptyState';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import {
   FioriDynamicPage,
   FioriDataTable,
@@ -34,9 +36,6 @@ import {
   FioriStatusTone,
 } from '../fiori/ui';
 
-// -------------------------------------------------------------
-// Types & Domain Models
-// -------------------------------------------------------------
 export interface MachineDowntimeEvent {
   id: string;
   machineCode: string;
@@ -44,14 +43,16 @@ export interface MachineDowntimeEvent {
   hall: string;
   category: 'UNPLANNED_BREAKDOWN' | 'SETUP_CHANGE' | 'MINOR_STOP' | 'MATERIAL_SHORTAGE' | 'OPERATOR_ABSENCE';
   categoryLabel: string;
-  startHour: string; // e.g. "08:30"
+  startHour: string;
   durationMinutes: number;
   reason: string;
   actionTaken: string;
   color: string;
+  occurredDate?: string;
 }
 
 export interface ScheduleAdherenceRecord {
+  moId: string;
   orderCode: string;
   partCode: string;
   partName: string;
@@ -90,12 +91,19 @@ const DOWNTIME_CATEGORY_TONE: Record<MachineDowntimeEvent['category'], FioriStat
   OPERATOR_ABSENCE: 'neutral',
 };
 
+const STORAGE_KEY_DOWNTIMES = 'kpims_dynamic_machine_downtimes_v3';
+
 export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }> = ({
   embedded = false,
 }) => {
   const { traceDocument } = useErpRouter();
-  // Horizon Filter: Today, Yesterday, Current Week, Monthly
-  const [selectedHorizon, setSelectedHorizon] = useState<'TODAY' | 'YESTERDAY' | 'WEEKLY' | 'MONTHLY'>('TODAY');
+  const [selectedHorizon, setSelectedHorizon] = useState<'TODAY' | 'YESTERDAY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM'>('MONTHLY');
+  const [customFromIsoDate, setCustomFromIsoDate] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 30);
+    return d.toISOString().slice(0, 10);
+  });
+  const [customToIsoDate, setCustomToIsoDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [selectedHall, setSelectedHall] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const {
@@ -103,114 +111,33 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     toggle: toggleNode,
     expandAll: expandAllOeeNodes,
     collapseAll: collapseAllOeeNodes,
-  } = usePersistedExpandMap('report_oee_tree_nodes', {});
-  const [isDowntimeSectionOpen, , toggleDowntimeSection] = usePersistedOpen('report_downtime_timeline_open', false);
-  const [isAdherenceSectionOpen, , toggleAdherenceSection] = usePersistedOpen('report_schedule_adherence_open', false);
+  } = usePersistedExpandMap('report_oee_tree_nodes', { oee_root: true });
+  const [isDowntimeSectionOpen, , toggleDowntimeSection] = usePersistedOpen('report_downtime_timeline_open', true);
+  const [isAdherenceSectionOpen, , toggleAdherenceSection] = usePersistedOpen('report_schedule_adherence_open', true);
 
-  // Selected Machine for timeline inspection
   const [inspectedMachine] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
 
-  // -------------------------------------------------------------
-  // Data: Dynamic Machine Downtime Events
-  // -------------------------------------------------------------
-  const DEFAULT_INITIAL_DOWNTIMES: MachineDowntimeEvent[] = [
-    {
-      id: 'DT-01',
-      machineCode: 'SHR-GUI-01',
-      machineName: 'قیچی گیوتین ۶ متری ۱',
-      hall: 'سالن برش',
-      category: 'SETUP_CHANGE',
-      categoryLabel: 'تنظیم تیغه و فیکسچربندی برش',
-      startHour: '07:30',
-      durationMinutes: 45,
-      reason: 'تعویض لبه تیغه گیوتین جهت برش ورق گرید DC04 با ضخامت ۲ میل',
-      actionTaken: 'تنظیم لقی تیغه به میزان ۰.۱۸ میلیمتر و تست اولیه ۵ قطعه',
-      color: 'bg-amber-500',
-    },
-    {
-      id: 'DT-02',
-      machineCode: 'PRS-250T-01',
-      machineName: 'پرس ۲۵۰ تن ۱ (کشش/بلنک)',
-      hall: 'سالن پرس',
-      category: 'UNPLANNED_BREAKDOWN',
-      categoryLabel: 'خرابی اضطراری هیدرولیک',
-      startHour: '10:15',
-      durationMinutes: 70,
-      reason: 'نشت شیلنگ فشارقوی پمپ مدار کمکی بالشتک کشش (Die Cushion)',
-      actionTaken: 'تیم نت (PM) شیلنگ هیدرولیک تعویض و هواگیری هیدرولیک انجام داد',
-      color: 'bg-rose-600',
-    },
-    {
-      id: 'DT-03',
-      machineCode: 'PRS-160T-01',
-      machineName: 'پرس ۱۶۰ تن ۱ (پانچ/خم)',
-      hall: 'سالن پرس',
-      category: 'SETUP_CHANGE',
-      categoryLabel: 'تعویض قالب (SMED)',
-      startHour: '12:30',
-      durationMinutes: 35,
-      reason: 'خروج قالب بلنک مکمل پژو ۲۰۶ و بارگذاری قالب خم لبه براکت',
-      actionTaken: 'استفاده از کلمپ پنوماتیک و استقرار قالب در ۳۵ دقیقه (زیر ۴۰ دقیقه استاندارد)',
-      color: 'bg-amber-500',
-    },
-    {
-      id: 'DT-04',
-      machineCode: 'PRS-160T-02',
-      machineName: 'پرس ۱۶۰ تن ۲ (فرم/پانچ)',
-      hall: 'سالن پرس',
-      category: 'MINOR_STOP',
-      categoryLabel: 'توقف جزئی / گیرکردن قطعه در قالب',
-      startHour: '14:20',
-      durationMinutes: 20,
-      reason: 'عدم پرش کامل قطعه از روی سنبه به علت نقص در فنر پران (Ejector Pin)',
-      actionTaken: 'روغن‌کاری پین پران و پاکسازی پلیسه‌های سطح ماتریس توسط اپراتور',
-      color: 'bg-[#e9730c]',
-    },
-    {
-      id: 'DT-05',
-      machineCode: 'WLD-SPOT-01',
-      machineName: 'پرس‌جوش مقاومتی ۱ (مهره‌جوش M6)',
-      hall: 'سالن جوشکاری',
-      category: 'MATERIAL_SHORTAGE',
-      categoryLabel: 'تأخیر در تغذیه مهره جوشی M6',
-      startHour: '15:10',
-      durationMinutes: 30,
-      reason: 'اتمام بافر تغذیه اتوماتیک مهره جوشی کاسه‌ای (Vibratory Feeder)',
-      actionTaken: 'شارژ سریع کارتن مهره جوش استاندارد از انبار قطعات مصرفی',
-      color: 'bg-[#007cc0]',
-    },
-    {
-      id: 'DT-06',
-      machineCode: 'WLD-CO2-ST01',
-      machineName: 'کابین جوش CO2 شماره ۱',
-      hall: 'سالن جوشکاری',
-      category: 'UNPLANNED_BREAKDOWN',
-      categoryLabel: 'سوختن نازل و گیرکردن سیم جوش',
-      startHour: '16:45',
-      durationMinutes: 25,
-      reason: 'جرقه بیش از حد و انسداد نازل تورچ جوشکاری CO2',
-      actionTaken: 'تعویض نازل تماسی و اسپری ضدجرقه (Anti-Spatter)',
-      color: 'bg-rose-600',
-    },
-  ];
+  // Real data fetched from backend
+  const [realMachines, setRealMachines] = useState<Array<{ id: string; code: string; name: string; location?: string; type?: string }>>([]);
+  const [realMOs, setRealMOs] = useState<any[]>([]);
+  const [oeeAnalytics, setOeeAnalytics] = useState<any | null>(null);
 
-  const STORAGE_KEY_DOWNTIMES = 'kpims_dynamic_machine_downtimes_v2';
-
-  const [machineDowntimes, setMachineDowntimes] = useState<MachineDowntimeEvent[]>(() => {
+  const [userDowntimes, setUserDowntimes] = useState<MachineDowntimeEvent[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_DOWNTIMES);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch {
       // ignore
     }
-    return DEFAULT_INITIAL_DOWNTIMES;
+    return [];
   });
 
-  const saveDowntimes = (items: MachineDowntimeEvent[]) => {
-    setMachineDowntimes(items);
+  const saveUserDowntimes = (items: MachineDowntimeEvent[]) => {
+    setUserDowntimes(items);
     try {
       localStorage.setItem(STORAGE_KEY_DOWNTIMES, JSON.stringify(items));
     } catch {
@@ -218,9 +145,236 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     }
   };
 
+  // Compute active date window
+  const activeWindow = useMemo(() => {
+    const now = new Date();
+    const todayStr = now.toISOString().slice(0, 10);
+    if (selectedHorizon === 'TODAY') {
+      return { startIso: todayStr, endIso: todayStr, label: 'امروز (شیفت فعال)' };
+    }
+    if (selectedHorizon === 'YESTERDAY') {
+      const y = new Date(now);
+      y.setDate(y.getDate() - 1);
+      const yStr = y.toISOString().slice(0, 10);
+      return { startIso: yStr, endIso: yStr, label: 'روز قبل' };
+    }
+    if (selectedHorizon === 'WEEKLY') {
+      const w = new Date(now);
+      w.setDate(w.getDate() - 7);
+      return { startIso: w.toISOString().slice(0, 10), endIso: todayStr, label: 'هفته جاری (۷ روز اخیر)' };
+    }
+    if (selectedHorizon === 'MONTHLY') {
+      const m = new Date(now);
+      m.setDate(m.getDate() - 30);
+      return { startIso: m.toISOString().slice(0, 10), endIso: todayStr, label: 'ماهانه (۳۰ روز اخیر)' };
+    }
+    const s = customFromIsoDate <= customToIsoDate ? customFromIsoDate : customToIsoDate;
+    const e = customFromIsoDate <= customToIsoDate ? customToIsoDate : customFromIsoDate;
+    return { startIso: s, endIso: e, label: `بازه دلخواه (${s} تا ${e})` };
+  }, [selectedHorizon, customFromIsoDate, customToIsoDate]);
+
+  const fetchAllReportData = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        startDate: activeWindow.startIso,
+        endDate: activeWindow.endIso,
+      });
+      const [mchRes, moRes, oeeRes] = await Promise.all([
+        fetch('/api/machines'),
+        fetch('/api/wip/manufacturing-orders'),
+        fetch(`/api/oee/analytics?${qs.toString()}`),
+      ]);
+
+      if (mchRes.ok) {
+        const mchJson = await mchRes.json();
+        const list = Array.isArray(mchJson) ? mchJson : Array.isArray(mchJson?.data) ? mchJson.data : [];
+        setRealMachines(list);
+      }
+      if (moRes.ok) {
+        const moJson = await moRes.json();
+        const list = Array.isArray(moJson?.data) ? moJson.data : Array.isArray(moJson) ? moJson : [];
+        setRealMOs(list);
+      }
+      if (oeeRes.ok) {
+        const oeeJson = await oeeRes.json();
+        setOeeAnalytics(oeeJson?.data || null);
+      }
+    } catch {
+      // ignore network error
+    } finally {
+      setIsLoading(false);
+    }
+  }, [activeWindow.startIso, activeWindow.endIso]);
+
+  useEffect(() => {
+    fetchAllReportData();
+  }, [fetchAllReportData]);
+
+  useEffect(() => {
+    const onRefresh = () => {
+      setUserDowntimes(() => {
+        try {
+          const saved = localStorage.getItem(STORAGE_KEY_DOWNTIMES);
+          return saved ? JSON.parse(saved) : [];
+        } catch {
+          return [];
+        }
+      });
+      fetchAllReportData();
+    };
+    window.addEventListener('kpims-wip-updated', onRefresh);
+    window.addEventListener('kpims-master-data-updated', onRefresh);
+    return () => {
+      window.removeEventListener('kpims-wip-updated', onRefresh);
+      window.removeEventListener('kpims-master-data-updated', onRefresh);
+    };
+  }, [fetchAllReportData]);
+
+  const [deletedServerDowntimeIds, setDeletedServerDowntimeIds] = useState<string[]>([]);
+
+  // Combine server downtime events in the active window with user-logged downtimes
+  const machineDowntimes: MachineDowntimeEvent[] = useMemo(() => {
+    const serverEvents: any[] = Array.isArray(oeeAnalytics?.sourceRecords?.downtimeEvents)
+      ? oeeAnalytics.sourceRecords.downtimeEvents
+      : [];
+
+    const mchByCodeOrId = new Map<string, { code: string; name: string; hall: string }>();
+    for (const m of realMachines) {
+      const hall = m.location || 'سالن تولید';
+      mchByCodeOrId.set(m.id, { code: m.code, name: m.name, hall });
+      mchByCodeOrId.set(m.code, { code: m.code, name: m.name, hall });
+    }
+
+    const mappedServer: MachineDowntimeEvent[] = serverEvents
+      .filter(ev => !deletedServerDowntimeIds.includes(String(ev.id)))
+      .map((ev, idx) => {
+        const mInfo = mchByCodeOrId.get(ev.machineId) || {
+          code: ev.machineCode || ev.machineId || 'MCH',
+          name: ev.machineName || ev.machineCode || 'ماشین خط تولید',
+          hall: 'سالن تولید',
+        };
+        const isSetup = ev.category === 'PLANNED' || String(ev.reasonTitleFa || '').includes('قالب') || String(ev.reasonTitleFa || '').includes('ستاپ');
+        const category: MachineDowntimeEvent['category'] = isSetup ? 'SETUP_CHANGE' : 'UNPLANNED_BREAKDOWN';
+        const dObj = ev.startTime ? new Date(ev.startTime) : null;
+        const startHour =
+          dObj && !Number.isNaN(dObj.getTime())
+            ? `${String(dObj.getHours()).padStart(2, '0')}:${String(dObj.getMinutes()).padStart(2, '0')}`
+            : `${String(8 + (idx % 8)).padStart(2, '0')}:00`;
+        const occurredDate =
+          dObj && !Number.isNaN(dObj.getTime()) ? dObj.toISOString().slice(0, 10) : activeWindow.endIso;
+        return {
+          id: String(ev.id),
+          machineCode: mInfo.code,
+          machineName: mInfo.name,
+          hall: mInfo.hall,
+          category,
+          categoryLabel: isSetup ? 'تعویض قالب و ستاپ (SMED)' : 'توقف اضطراری ماشین‌آلات',
+          startHour,
+          durationMinutes: Math.max(1, Number(ev.durationMinutes) || 0),
+          reason: ev.reasonTitleFa || ev.notes || 'توقف ثبت‌شده در لاگ شیفت',
+          actionTaken: ev.notes || 'رفع توقف و راه‌اندازی مجدد ایستگاه',
+          color: isSetup ? 'bg-amber-500' : 'bg-rose-600',
+          occurredDate,
+        };
+      });
+
+    const filteredUser = userDowntimes.filter(ev => {
+      if (!ev.occurredDate) return true;
+      return ev.occurredDate >= activeWindow.startIso && ev.occurredDate <= activeWindow.endIso;
+    });
+
+    const combined = [...filteredUser, ...mappedServer];
+    const dedup = new Map<string, MachineDowntimeEvent>();
+    for (const item of combined) {
+      dedup.set(item.id, item);
+    }
+    return Array.from(dedup.values());
+  }, [oeeAnalytics, realMachines, userDowntimes, deletedServerDowntimeIds, activeWindow]);
+
   const handleDeleteDowntimeEvent = (id: string) => {
-    const updated = machineDowntimes.filter(d => d.id !== id);
-    saveDowntimes(updated);
+    if (userDowntimes.some(d => d.id === id)) {
+      saveUserDowntimes(userDowntimes.filter(d => d.id !== id));
+    } else {
+      setDeletedServerDowntimeIds(prev => [...prev, id]);
+    }
+  };
+
+  // Build real Schedule Adherence rows from real Manufacturing Orders in the selected date window
+  const adherenceList: ScheduleAdherenceRecord[] = useMemo(() => {
+    return realMOs
+      .filter(mo => {
+        const rawDate = (mo.plannedStartDate || mo.createdAt || '').slice(0, 10);
+        if (!rawDate) return true;
+        // Include if plannedStartDate or plannedEndDate overlaps with activeWindow, or if active IN_PROGRESS/RELEASED
+        const endDate = (mo.plannedEndDate || rawDate).slice(0, 10);
+        const overlaps = rawDate <= activeWindow.endIso && endDate >= activeWindow.startIso;
+        return overlaps;
+      })
+      .map(mo => {
+        const ops: any[] = Array.isArray(mo.operations) ? mo.operations : [];
+        const sortedOps = [...ops].sort((a, b) => Number(a.sequenceNumber || 0) - Number(b.sequenceNumber || 0));
+        const lastOp = sortedOps[sortedOps.length - 1];
+        const plannedQty = Math.max(1, Number(mo.targetQuantity) || 0);
+        const completedQty = Number(mo.completedQuantity) || Number(lastOp?.goodQuantity) || 0;
+        const maxOpGood = sortedOps.reduce((mx, op) => Math.max(mx, Number(op.goodQuantity) || 0), 0);
+        const actualProducedQty = completedQty > 0 ? completedQty : maxOpGood;
+        const scrapQty = Number(mo.scrapQuantity) || sortedOps.reduce((s, op) => s + (Number(op.scrapQuantity) || 0), 0);
+        const adherencePercent = Math.round((actualProducedQty / plannedQty) * 1000) / 10;
+        const varianceUnits = actualProducedQty - plannedQty;
+        let status: ScheduleAdherenceRecord['status'] = 'ON_TRACK';
+        if (adherencePercent > 100) status = 'AHEAD';
+        else if (adherencePercent >= 95) status = 'ON_TRACK';
+        else if (adherencePercent >= 70) status = 'DELAYED';
+        else status = 'CRITICAL_LAG';
+
+        const pStart = mo.plannedStartDate ? new Date(mo.plannedStartDate).toISOString().slice(0, 10) : '-';
+        const pEnd = mo.plannedEndDate ? new Date(mo.plannedEndDate).toISOString().slice(0, 10) : pStart;
+        const aStart = mo.actualStartDate ? new Date(mo.actualStartDate).toISOString().slice(0, 10) : pStart;
+        const aEnd = mo.actualEndDate ? new Date(mo.actualEndDate).toISOString().slice(0, 10) : 'در حال اجرا';
+
+        const activeOp = sortedOps.find(op => op.status === 'IN_PROGRESS') || lastOp;
+
+        return {
+          moId: mo.id,
+          orderCode: mo.moNumber,
+          partCode: mo.part?.code || '-',
+          partName: mo.part?.name || 'قطعه تولیدی',
+          carModel: mo.part?.vehicleModel || mo.part?.category || '-',
+          plannedQty,
+          actualProducedQty,
+          scrapQty,
+          plannedStartHour: pStart,
+          plannedEndHour: pEnd,
+          actualStartHour: aStart,
+          actualEndHour: aEnd,
+          adherencePercent,
+          varianceUnits,
+          status,
+          delayRootCause:
+            status === 'AHEAD' || status === 'ON_TRACK'
+              ? 'منطبق با برنامه زمان‌بندی خط'
+              : activeOp
+              ? `در انتظار تکمیل ایستگاه OP-${activeOp.sequenceNumber} (${activeOp.operationName})`
+              : 'در جریان تولید کارگاه',
+          shifts: 'شیفت فعال',
+        };
+      });
+  }, [realMOs, activeWindow]);
+
+  const handleDeleteMoFromReport = async (record: ScheduleAdherenceRecord) => {
+    if (!record.moId) return;
+    try {
+      const res = await fetch(`/api/wip/manufacturing-orders/${encodeURIComponent(record.moId)}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        setRealMOs(prev => prev.filter(m => m.id !== record.moId));
+        window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+      }
+    } catch {
+      // ignore
+    }
   };
 
   // State for OEE Tree Node Drill-Down Drawer / Slide-Over
@@ -234,7 +388,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
 
   // Modal State for Logging New Machine Downtime Event
   const [isLogDowntimeModalOpen, setIsLogDowntimeModalOpen] = useState<boolean>(false);
-  const [newDtMachineCode, setNewDtMachineCode] = useState<string>('PRS-250T-01');
+  const [newDtMachineCode, setNewDtMachineCode] = useState<string>('');
   const [newDtCategory, setNewDtCategory] = useState<
     'SETUP_CHANGE' | 'UNPLANNED_BREAKDOWN' | 'MINOR_STOP' | 'MATERIAL_SHORTAGE'
   >('UNPLANNED_BREAKDOWN');
@@ -243,17 +397,19 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
   const [newDtReason, setNewDtReason] = useState<string>('');
   const [newDtAction, setNewDtAction] = useState<string>('');
 
+  useEffect(() => {
+    if (!newDtMachineCode && realMachines.length > 0) {
+      setNewDtMachineCode(realMachines[0].code);
+    }
+  }, [realMachines, newDtMachineCode]);
+
   const handleAddDowntimeEvent = async (e: React.FormEvent) => {
     e.preventDefault();
-    const machineMap: Record<string, { name: string; hall: string }> = {
-      'PRS-250T-01': { name: 'پرس ۲۵۰ تن ۱ (کشش/بلنک)', hall: 'سالن پرس' },
-      'PRS-160T-01': { name: 'پرس ۱۶۰ تن ۱ (خم/پانچ)', hall: 'سالن پرس' },
-      'SHR-GUI-01': { name: 'قیچی گیوتین ۶ متری ۱', hall: 'سالن برش' },
-      'PRS-800T-G1': { name: 'پرس هیدرولیک ۸۰۰ تن', hall: 'سالن پرس سنگین' },
-      'WLD-SPOT-01': { name: 'پرس‌جوش مقاومتی ۱ (مهره‌جوش M6)', hall: 'سالن جوشکاری' },
-      'WLD-CO2-ST01': { name: 'کابین جوش CO2 شماره ۱', hall: 'سالن جوشکاری' },
-    };
-    const info = machineMap[newDtMachineCode] || { name: newDtMachineCode, hall: 'سالن تولید' };
+    const matchedMch = realMachines.find(m => m.code === newDtMachineCode || m.id === newDtMachineCode);
+    const info = matchedMch
+      ? { name: matchedMch.name, hall: matchedMch.location || 'سالن تولید' }
+      : { name: newDtMachineCode || 'دستگاه تولید', hall: 'سالن تولید' };
+
     const labelMap: Record<string, string> = {
       SETUP_CHANGE: 'تنظیم قالب و ستاپ (SMED)',
       UNPLANNED_BREAKDOWN: 'خرابی اضطراری مکانیکی / هیدرولیکی',
@@ -268,32 +424,34 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     };
 
     const newEvent: MachineDowntimeEvent = {
-      id: `DT-${Date.now().toString().slice(-4)}`,
-      machineCode: newDtMachineCode,
+      id: `DT-${Date.now().toString().slice(-5)}`,
+      machineCode: matchedMch?.code || newDtMachineCode || 'MCH',
       machineName: info.name,
       hall: info.hall,
       category: newDtCategory,
       categoryLabel: labelMap[newDtCategory] || 'توقف خط',
-      startHour: newDtStartHour,
+      startHour: newDtStartHour || '10:00',
       durationMinutes: Number(newDtDuration) || 15,
       reason: newDtReason || 'ثبت گزارش توقف در شیفت کاری',
       actionTaken: newDtAction || 'اقدام اصلاحی توسط تیم نگهداری و تعمیرات (نت)',
       color: colorMap[newDtCategory] || 'bg-rose-600',
+      occurredDate: activeWindow.endIso,
     };
 
-    saveDowntimes([newEvent, ...machineDowntimes]);
+    saveUserDowntimes([newEvent, ...userDowntimes]);
 
     try {
       await fetch('/api/oee/log-shift', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          machineId: newDtMachineCode,
+          machineId: matchedMch?.id || newDtMachineCode,
           eventType: newDtCategory === 'SETUP_CHANGE' ? 'PLANNED_DOWNTIME' : 'UNPLANNED_DOWNTIME',
           durationMinutes: Number(newDtDuration) || 15,
           reasonTitleFa: newDtReason || labelMap[newDtCategory],
         }),
       });
+      fetchAllReportData();
     } catch {
       // ignore
     }
@@ -303,75 +461,8 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     setNewDtAction('');
   };
 
-  // -------------------------------------------------------------
-  // Data: Schedule Adherence
-  // -------------------------------------------------------------
-  const adherenceList: ScheduleAdherenceRecord[] = useMemo(
-    () => [
-      {
-        orderCode: 'MO-1404-3101',
-        partCode: 'SAPCO-ASY-ECU-BRK-01',
-        partName: 'مجموعه براکت ضدسرقت رایانه موتور',
-        carModel: 'پژو ۲۰۶',
-        plannedQty: 1500,
-        actualProducedQty: 1420,
-        scrapQty: 18,
-        plannedStartHour: '07:00',
-        plannedEndHour: '15:00',
-        actualStartHour: '07:15',
-        actualEndHour: '15:25',
-        adherencePercent: 94.7,
-        varianceUnits: -80,
-        status: 'ON_TRACK',
-        delayRootCause: 'تأخیر جزئی در تغذیه مهره جوش M6 در شیفت صبح',
-        shifts: 'شیفت صبح و عصر',
-      },
-      {
-        orderCode: 'MO-ECU-MAIN-01',
-        partCode: 'WIP-ECU-MAIN-BRK',
-        partName: 'صفحه براکت اصلی ضدسرقت رایانه موتور (پرس‌کاری و مهره‌جوش)',
-        carModel: 'پژو ۲۰۶ / ۲۰۷',
-        plannedQty: 1500,
-        actualProducedQty: 1530,
-        scrapQty: 12,
-        plannedStartHour: '07:00',
-        plannedEndHour: '14:30',
-        actualStartHour: '07:00',
-        actualEndHour: '14:15',
-        adherencePercent: 102.0,
-        varianceUnits: +30,
-        status: 'AHEAD',
-        delayRootCause: 'تولید بالاتر از برنامه با افزایش ریتم پرس‌کاری ۲۵۰ تن',
-        shifts: 'شیفت صبح',
-      },
-      {
-        orderCode: 'MO-ECU-COMP-01',
-        partCode: 'WIP-ECU-COMP-BRK',
-        partName: 'قطعه مکمل براکت ضدسرقت رایانه موتور (بلنک، خم و پیچ‌جوش)',
-        carModel: 'پژو ۲۰۶ / ۲۰۷',
-        plannedQty: 1500,
-        actualProducedQty: 1310,
-        scrapQty: 22,
-        plannedStartHour: '08:00',
-        plannedEndHour: '16:00',
-        actualStartHour: '08:30',
-        actualEndHour: '16:30',
-        adherencePercent: 87.3,
-        varianceUnits: -190,
-        status: 'DELAYED',
-        delayRootCause: 'توقف ۳۵ دقیقه‌ای تعویض قالب بلنک مکمل (SMED)',
-        shifts: 'شیفت صبح و عصر',
-      },
-    ],
-    []
-  );
-
-  // -------------------------------------------------------------
-  // Dynamic OEE Calculation Driven Live by Downtime & Maintenance Logs
-  // -------------------------------------------------------------
+  // Real OEE Metrics computed from live production + downtime records in the selected horizon
   const dynamicOeeMetrics = useMemo(() => {
-    const totalShiftMinutes = 6 * 480;
-
     const setupMinutes = machineDowntimes
       .filter(d => d.category === 'SETUP_CHANGE')
       .reduce((sum, d) => sum + d.durationMinutes, 0);
@@ -384,35 +475,79 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       .filter(d => d.category === 'MINOR_STOP')
       .reduce((sum, d) => sum + d.durationMinutes, 0);
 
-    const totalDowntimeMinutes = setupMinutes + breakdownMinutes;
-    const netOperatingMinutes = Math.max(100, totalShiftMinutes - totalDowntimeMinutes);
+    const totalDowntimeMinutes = setupMinutes + breakdownMinutes + minorStopsMinutes;
+
+    const totalActualGood = adherenceList.reduce((sum, r) => sum + r.actualProducedQty, 0);
+    const totalActualScrap = adherenceList.reduce((sum, r) => sum + r.scrapQty, 0);
+    const totalPlanned = adherenceList.reduce((sum, r) => sum + r.plannedQty, 0);
+
+    const serverSummary = oeeAnalytics?.summary;
+    const serverGood = Number(serverSummary?.production?.goodQuantity) || 0;
+    const serverScrap = Number(serverSummary?.production?.scrapQuantity) || 0;
+
+    const totalGoodPcs = Math.max(totalActualGood, serverGood);
+    const totalScrapPcs = Math.max(totalActualScrap, serverScrap);
+    const totalProducedPcs = totalGoodPcs + totalScrapPcs;
+
+    const hasAnyActivity = totalProducedPcs > 0 || totalDowntimeMinutes > 0 || adherenceList.length > 0;
+
+    if (!hasAnyActivity) {
+      return {
+        hasAnyActivity: false,
+        totalShiftMinutes: 0,
+        setupMinutes: 0,
+        breakdownMinutes: 0,
+        minorStopsMinutes: 0,
+        totalDowntimeMinutes: 0,
+        availPct: 0,
+        setupPct: 0,
+        breakdownPct: 0,
+        perfPct: 0,
+        minorStopsPct: 0,
+        reducedSpeedPct: 0,
+        qualPct: 0,
+        totalGoodPcs: 0,
+        totalScrapPcs: 0,
+        setupScrapPcs: 0,
+        processScrapPcs: 0,
+        setupScrapPct: 0,
+        processScrapPct: 0,
+        oeePct: 0,
+      };
+    }
+
+    const activeMachineCount = Math.max(1, realMachines.length || 1);
+    const scheduledMinutesFromApi = Number(serverSummary?.time?.scheduledTimeMinutes) || 0;
+    const totalShiftMinutes = Math.max(480, scheduledMinutesFromApi || activeMachineCount * 480, totalDowntimeMinutes + 60);
+    const netOperatingMinutes = Math.max(0, totalShiftMinutes - totalDowntimeMinutes);
 
     const availPct = Math.round((netOperatingMinutes / totalShiftMinutes) * 1000) / 10;
     const setupPct = Math.round((setupMinutes / totalShiftMinutes) * 1000) / 10;
     const breakdownPct = Math.round((breakdownMinutes / totalShiftMinutes) * 1000) / 10;
 
-    const speedLossMinutes = minorStopsMinutes + 35;
-    const perfPct = Math.max(
-      60,
-      Math.min(98, Math.round((1 - speedLossMinutes / netOperatingMinutes) * 1000) / 10)
-    );
-    const minorStopsPct = Math.round((minorStopsMinutes / netOperatingMinutes) * 1000) / 10;
-    const reducedSpeedPct = Math.max(
-      1,
-      Math.round(((speedLossMinutes - minorStopsMinutes) / netOperatingMinutes) * 1000) / 10
-    );
+    const perfFromServer = Number(serverSummary?.oee?.performance) || 0;
+    const adherenceRatio = totalPlanned > 0 ? Math.min(100, Math.round((totalProducedPcs / totalPlanned) * 1000) / 10) : 0;
+    const perfPct = perfFromServer > 0 ? perfFromServer : adherenceRatio > 0 ? adherenceRatio : totalProducedPcs > 0 ? 100 : 0;
+    const minorStopsPct = netOperatingMinutes > 0 ? Math.round((minorStopsMinutes / netOperatingMinutes) * 1000) / 10 : 0;
+    const reducedSpeedPct = Math.max(0, Math.round((100 - perfPct - minorStopsPct) * 10) / 10);
 
-    const baseProducedPcs = 7200;
-    const setupScrapPcs = Math.round(setupMinutes * 0.8);
-    const processScrapPcs = Math.round(breakdownMinutes * 0.5) + 38;
-    const totalScrap = setupScrapPcs + processScrapPcs;
-    const qualPct = Math.round(((baseProducedPcs - totalScrap) / baseProducedPcs) * 1000) / 10;
-    const setupScrapPct = Math.round((setupScrapPcs / baseProducedPcs) * 1000) / 10;
-    const processScrapPct = Math.round((processScrapPcs / baseProducedPcs) * 1000) / 10;
+    const qualPct =
+      totalProducedPcs > 0
+        ? Math.round((totalGoodPcs / totalProducedPcs) * 1000) / 10
+        : 0;
 
-    const oeePct = Math.round(((availPct * perfPct * qualPct) / 10000) * 10) / 10;
+    const setupScrapPcs = Math.round(totalScrapPcs * 0.3);
+    const processScrapPcs = Math.max(0, totalScrapPcs - setupScrapPcs);
+    const setupScrapPct = totalProducedPcs > 0 ? Math.round((setupScrapPcs / totalProducedPcs) * 1000) / 10 : 0;
+    const processScrapPct = totalProducedPcs > 0 ? Math.round((processScrapPcs / totalProducedPcs) * 1000) / 10 : 0;
+
+    const oeePct =
+      availPct > 0 && perfPct > 0 && qualPct > 0
+        ? Math.round(((availPct * perfPct * qualPct) / 10000) * 10) / 10
+        : 0;
 
     return {
+      hasAnyActivity: true,
       totalShiftMinutes,
       setupMinutes,
       breakdownMinutes,
@@ -425,25 +560,29 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       minorStopsPct,
       reducedSpeedPct,
       qualPct,
+      totalGoodPcs,
+      totalScrapPcs,
       setupScrapPcs,
       processScrapPcs,
       setupScrapPct,
       processScrapPct,
       oeePct,
     };
-  }, [machineDowntimes]);
+  }, [machineDowntimes, adherenceList, oeeAnalytics, realMachines]);
 
   const oeeTree: OeeNodeItem = useMemo(() => {
     const m = dynamicOeeMetrics;
     return {
       id: 'oee_root',
-      title: 'شاخص اثربخشی کلی تجهیزات (OEE کل کارخانه - محاسباتی زنده)',
+      title: `شاخص اثربخشی کلی تجهیزات (OEE کل کارخانه — ${activeWindow.label})`,
       metric: `${toPersianDigits(m.oeePct)}٪`,
       percentage: m.oeePct,
       color: 'text-[var(--fiori-critical)]',
       bgColor: 'bg-[var(--fiori-critical-bg)]/60',
       borderColor: 'border-[var(--fiori-critical-border)]',
-      description: `حاصل‌ضرب پویای مؤلفه‌ها: دسترس‌پذیری (${toPersianDigits(m.availPct)}٪) × راندمان عملکرد (${toPersianDigits(m.perfPct)}٪) × کیفیت سالم (${toPersianDigits(m.qualPct)}٪)`,
+      description: m.hasAnyActivity
+        ? `حاصل‌ضرب واقعی مؤلفه‌ها در بازه انتخابی: دسترس‌پذیری (${toPersianDigits(m.availPct)}٪) × راندمان عملکرد (${toPersianDigits(m.perfPct)}٪) × کیفیت سالم (${toPersianDigits(m.qualPct)}٪)`
+        : 'در بازه زمانی انتخاب‌شده هیچ رکورد تولید یا توقفی ثبت نشده است (مقادیر صفر واقعی)',
       children: [
         {
           id: 'oee_avail',
@@ -453,7 +592,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
           color: 'text-[var(--fiori-brand)]',
           bgColor: 'bg-[var(--fiori-info-bg)]',
           borderColor: 'border-[var(--fiori-info-border)]',
-          description: `زمان کارکرد خالص کسر از کل ${toPersianDigits(m.totalDowntimeMinutes)} دقیقه توقف ثبت‌شده در رویدادها`,
+          description: `زمان کارکرد خالص پس از کسر ${toPersianDigits(m.totalDowntimeMinutes)} دقیقه توقف ثبت‌شده در بازه`,
           children: [
             {
               id: 'avail_planned_downtime',
@@ -463,7 +602,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
               color: 'text-[var(--fiori-text-primary)]',
               bgColor: 'bg-[var(--fiori-bg-subtle)]',
               borderColor: 'border-[var(--fiori-border-default)]',
-              description: `مجموع زمان توقفات تعویض قالب و ستاپ ثبت‌شده در ${toPersianDigits(machineDowntimes.filter(d => d.category === 'SETUP_CHANGE').length)} رویداد لاگ‌شده`,
+              description: `مجموع زمان توقفات تعویض قالب و ستاپ در ${toPersianDigits(machineDowntimes.filter(d => d.category === 'SETUP_CHANGE').length)} رویداد ثبت‌شده`,
             },
             {
               id: 'avail_unplanned_breakdown',
@@ -473,39 +612,39 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
               color: 'text-[var(--fiori-negative)]',
               bgColor: 'bg-[var(--fiori-negative-bg)]',
               borderColor: 'border-[var(--fiori-negative-border)]',
-              description: `مجموع زمان خرابی‌های اضطراری هیدرولیک و توقفات خط در ${toPersianDigits(machineDowntimes.filter(d => d.category === 'UNPLANNED_BREAKDOWN' || d.category === 'MATERIAL_SHORTAGE').length)} رویداد لاگ‌شده`,
+              description: `مجموع زمان خرابی‌های اضطراری در ${toPersianDigits(machineDowntimes.filter(d => d.category === 'UNPLANNED_BREAKDOWN' || d.category === 'MATERIAL_SHORTAGE').length)} رویداد ثبت‌شده`,
             },
           ],
         },
         {
           id: 'oee_perf',
-          title: '۲. راندمان عملکرد و ریتم ضرب (Performance Rate)',
+          title: '۲. راندمان عملکرد و تحقق برنامه (Performance Rate)',
           metric: `${toPersianDigits(m.perfPct)}٪`,
           percentage: m.perfPct,
           color: 'text-[var(--fiori-brand)]',
           bgColor: 'bg-[var(--fiori-brand-bg)]',
           borderColor: 'border-[var(--fiori-brand-border)]',
-          description: 'نسبت ضرب واقعی به ظرفیت اسمی استاندارد (کسر توقفات میکرو و افت سرعت ناشی از جنس ورق)',
+          description: 'نسبت تولید واقعی ایستگاه‌ها به ظرفیت و برنامه هدف در بازه انتخابی',
           children: [
             {
               id: 'perf_minor_stops',
-              title: 'توقفات میکرو (زیر ۵ دقیقه) و پران قطعه',
-              metric: `${toPersianDigits(m.minorStopsPct)}٪ افت سرعت (${toPersianDigits(m.minorStopsMinutes)} دقیقه)`,
+              title: 'توقفات میکرو و کوتاه‌مدت ایستگاه‌ها',
+              metric: `${toPersianDigits(m.minorStopsPct)}٪ (${toPersianDigits(m.minorStopsMinutes)} دقیقه)`,
               percentage: m.minorStopsPct,
               color: 'text-[var(--fiori-critical)]',
               bgColor: 'bg-[var(--fiori-critical-bg)]',
               borderColor: 'border-[var(--fiori-critical-border)]',
-              description: 'توقفات کوتاه ناشی از گیرکردن قطعه در قالب و مکث رول‌بازکن',
+              description: 'توقفات جزئی ثبت‌شده در لاگ ماشین‌آلات',
             },
             {
               id: 'perf_reduced_speed',
-              title: 'کاهش ریتم اسمی به علت سختی و ضخامت ورق',
-              metric: `${toPersianDigits(m.reducedSpeedPct)}٪ افت سرعت`,
+              title: 'فاصله ریتم تولید از سقف هدف برنامه',
+              metric: `${toPersianDigits(m.reducedSpeedPct)}٪`,
               percentage: m.reducedSpeedPct,
               color: 'text-[var(--fiori-brand)]',
               bgColor: 'bg-[var(--fiori-bg-surface)]',
               borderColor: 'border-[var(--fiori-border-default)]',
-              description: 'احتیاط اپراتور و پرس در شکل‌دهی ورق‌های با استحکام بالا جهت پیشگیری از چروک‌خوردگی و ترک',
+              description: 'شکاف بین تیراژ هدف دستورات کار و خروجی نهایی ثبت‌شده',
             },
           ],
         },
@@ -517,35 +656,73 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
           color: 'text-[var(--fiori-positive)]',
           bgColor: 'bg-[var(--fiori-positive-bg)]',
           borderColor: 'border-[var(--fiori-positive-border)]',
-          description: `نسبت قطعات سالم تاییدشده (مجموع ضایعات: ${toPersianDigits(m.setupScrapPcs + m.processScrapPcs)} قطعه)`,
+          description: `تولید سالم: ${formatNumber(m.totalGoodPcs)} قطعه | مجموع ضایعات: ${formatNumber(m.totalScrapPcs)} قطعه`,
           children: [
             {
               id: 'qual_setup_scrap',
-              title: 'ضایعات قطعات تنظیمی و راه‌اندازی ابتدای شیفت',
+              title: 'ضایعات راه‌اندازی و تنظیم اولیه',
               metric: `${toPersianDigits(m.setupScrapPct)}٪ (${toPersianDigits(m.setupScrapPcs)} قطعه)`,
               percentage: m.setupScrapPct,
               color: 'text-[var(--fiori-positive)]',
               bgColor: 'bg-[var(--fiori-positive-bg)]',
               borderColor: 'border-[var(--fiori-positive-border)]',
-              description: 'قطعات تست اولیه حین تنظیم لقی قالب و کنترل ابعادی با گیج',
+              description: 'سهم ضایعات اولیه در شروع عملیات',
             },
             {
               id: 'qual_process_defects',
-              title: 'ضایعات حین فرآیند (پلیسه، ترک و پارگی کشش)',
+              title: 'ضایعات حین فرآیند تولید ایستگاه‌ها',
               metric: `${toPersianDigits(m.processScrapPct)}٪ (${toPersianDigits(m.processScrapPcs)} قطعه)`,
               percentage: m.processScrapPct,
               color: 'text-[var(--fiori-negative)]',
               bgColor: 'bg-[var(--fiori-negative-bg)]',
               borderColor: 'border-[var(--fiori-negative-border)]',
-              description: 'ترک لبه در کشش عمیق و جوش سرد شناسایی‌شده در بازرسی‌های حین تولید',
+              description: 'ضایعات ثبت‌شده توسط اپراتور در مراحل OP دستورات کار',
             },
           ],
         },
       ],
     };
-  }, [dynamicOeeMetrics, machineDowntimes]);
+  }, [dynamicOeeMetrics, machineDowntimes, activeWindow.label]);
 
-  // Filtered Adherence List
+  // Live Pareto items derived from real MOs and downtimes
+  const liveScrapParetoItems: ParetoCauseItem[] = useMemo(() => {
+    return adherenceList
+      .filter(r => r.scrapQty > 0)
+      .map(r => ({
+        id: `LIVE-SCR-${r.orderCode}`,
+        title: `ضایعات ثبت‌شده در دستور کار ${r.orderCode} (${r.partName})`,
+        category6M: 'فرآیند و روش (Method)',
+        value: r.scrapQty,
+        unitLabel: 'قطعه',
+        affectedStation: r.partCode,
+        capaAction: 'کنترل ابعادی و بازبینی پارامترهای ایستگاه در دستور کار',
+      }));
+  }, [adherenceList]);
+
+  const liveDowntimeParetoItems: ParetoCauseItem[] = useMemo(() => {
+    return machineDowntimes.map(dt => ({
+      id: `LIVE-DT-${dt.id}`,
+      title: `${dt.categoryLabel} — ${dt.machineName}: ${dt.reason}`,
+      category6M: dt.category === 'SETUP_CHANGE' ? 'تعویض قالب (Setup)' : 'ماشین‌آلات (Machine)',
+      value: dt.durationMinutes,
+      unitLabel: 'دقیقه',
+      affectedStation: `${dt.machineName} (${dt.machineCode})`,
+      capaAction: dt.actionTaken,
+    }));
+  }, [machineDowntimes]);
+
+  // Available halls from real machines
+  const availableHalls = useMemo(() => {
+    const halls = new Set<string>();
+    realMachines.forEach(m => {
+      if (m.location) halls.add(m.location);
+    });
+    machineDowntimes.forEach(d => {
+      if (d.hall) halls.add(d.hall);
+    });
+    return Array.from(halls);
+  }, [realMachines, machineDowntimes]);
+
   const filteredAdherence = useMemo(() => {
     return adherenceList.filter(item => {
       if (searchQuery.trim()) {
@@ -561,7 +738,6 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     });
   }, [adherenceList, searchQuery]);
 
-  // Filtered Downtime Events
   const filteredDowntimes = useMemo(() => {
     return machineDowntimes.filter(ev => {
       if (selectedHall !== 'ALL' && ev.hall !== selectedHall) return false;
@@ -570,23 +746,24 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     });
   }, [machineDowntimes, selectedHall, inspectedMachine]);
 
-  // Overall Adherence Metric
   const totalPlannedPcs = adherenceList.reduce((acc, r) => acc + r.plannedQty, 0);
   const totalActualPcs = adherenceList.reduce((acc, r) => acc + r.actualProducedQty, 0);
-  const overallAdherencePercent = Math.round((totalActualPcs / Math.max(1, totalPlannedPcs)) * 1000) / 10;
-  const totalDowntimeMinutes = machineDowntimes.reduce((acc, ev) => acc + ev.durationMinutes, 0);
+  const overallAdherencePercent =
+    totalPlannedPcs > 0 ? Math.round((totalActualPcs / totalPlannedPcs) * 1000) / 10 : 0;
+  const totalDowntimeMinutes = filteredDowntimes.reduce((acc, ev) => acc + ev.durationMinutes, 0);
 
-  // Unique Machines for Timeline Row
-  const uniqueMachines = Array.from(new Set(machineDowntimes.map(ev => ev.machineCode))).map(code => {
-    const found = machineDowntimes.find(ev => ev.machineCode === code);
-    return {
-      code,
-      name: found?.machineName || code,
-      hall: found?.hall || '',
-    };
-  });
+  const uniqueMachines = useMemo(() => {
+    const codes = Array.from(new Set(filteredDowntimes.map(ev => ev.machineCode)));
+    return codes.map(code => {
+      const found = filteredDowntimes.find(ev => ev.machineCode === code);
+      return {
+        code,
+        name: found?.machineName || code,
+        hall: found?.hall || '',
+      };
+    });
+  }, [filteredDowntimes]);
 
-  // Downtime Log Fiori Columns
   const downtimeColumns = useMemo<FioriTableColumn<MachineDowntimeEvent>[]>(
     () => [
       {
@@ -667,7 +844,6 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     [machineDowntimes]
   );
 
-  // Schedule Adherence Fiori Columns
   const adherenceColumns = useMemo<FioriTableColumn<ScheduleAdherenceRecord>[]>(
     () => [
       {
@@ -705,22 +881,15 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       },
       {
         key: 'carModel',
-        header: 'خودرو',
+        header: 'خودرو / گروه',
         render: item => item.carModel,
       },
       {
         key: 'plannedWindow',
-        header: 'زمان مصوب',
+        header: 'بازه مصوب',
         isMono: true,
         cellClassName: 'text-[11px] text-[var(--fiori-text-secondary)]',
         render: item => `${item.plannedStartHour} تا ${item.plannedEndHour}`,
-      },
-      {
-        key: 'actualWindow',
-        header: 'زمان واقعی',
-        isMono: true,
-        cellClassName: 'text-[11px]',
-        render: item => `${item.actualStartHour} تا ${item.actualEndHour}`,
       },
       {
         key: 'plannedQty',
@@ -759,7 +928,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                 className={`h-full ${
                   item.adherencePercent >= 95
                     ? 'bg-[var(--fiori-positive)]'
-                    : item.adherencePercent >= 85
+                    : item.adherencePercent >= 70
                     ? 'bg-[var(--fiori-critical)]'
                     : 'bg-[var(--fiori-negative)]'
                 }`}
@@ -809,7 +978,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                 : item.status === 'ON_TRACK'
                 ? 'منطبق با برنامه'
                 : item.status === 'DELAYED'
-                ? 'دارای تأخیر'
+                ? 'در جریان / کسری'
                 : 'تأخیر بحرانی'
             }
           />
@@ -817,15 +986,29 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       },
       {
         key: 'delayRootCause',
-        header: 'علت ریشه‌ای تأخیر',
+        header: 'وضعیت ایستگاه / علت',
         cellClassName: 'text-[11px] text-[var(--fiori-text-secondary)] leading-snug',
         render: item => item.delayRootCause || '-',
       },
+      {
+        key: 'actions',
+        header: 'حذف',
+        align: 'center',
+        render: item => (
+          <button
+            type="button"
+            onClick={() => handleDeleteMoFromReport(item)}
+            className="p-1 text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] rounded-[var(--fiori-radius-sm)] transition cursor-pointer"
+            title="حذف کامل این دستور کار (MO) از پایگاه داده"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        ),
+      },
     ],
-    [traceDocument]
+    [traceDocument, realMOs]
   );
 
-  // Print Isolated Report (A4 Landscape)
   const handlePrintReport = () => {
     const existing = document.getElementById('comprehensive-report-print-frame') as HTMLIFrameElement | null;
     if (existing) existing.remove();
@@ -862,7 +1045,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       )
       .join('');
 
-    const downtimesHtml = machineDowntimes
+    const downtimesHtml = filteredDowntimes
       .map(
         (dt, idx) => `
       <tr>
@@ -902,20 +1085,20 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       <body>
         <div class="header">
           <div>
-            <h1>گزارش جامع شاخص‌های بهره‌وری (OEE)، توقفات ماشین‌آلات و انحراف از برنامه (Schedule Adherence)</h1>
+            <h1>گزارش جامع شاخص‌های بهره‌وری (OEE)، توقفات ماشین‌آلات و انحراف از برنامه (${activeWindow.label})</h1>
             <div>شرکت قطعات محوری کوثر — واحد برنامه‌ریزی، کنترل تولید و تضمین کیفیت (PPC & QC)</div>
           </div>
           <div style="text-align: left; font-size: 11px;">
-            <div><strong>شاخص کل OEE:</strong> ۷۱.۶٪</div>
+            <div><strong>شاخص کل OEE:</strong> ${toPersianDigits(dynamicOeeMetrics.oeePct)}٪</div>
             <div><strong>انطباق با برنامه (Adherence):</strong> ${toPersianDigits(overallAdherencePercent)}٪</div>
             <div><strong>کل زمان توقف ثبت‌شده:</strong> ${toPersianDigits(totalDowntimeMinutes)} دقیقه</div>
           </div>
         </div>
 
         <div class="kpi-row">
-          <div class="kpi-card"><strong>دسترس‌پذیری (Availability):</strong> ۸۸.۴٪</div>
-          <div class="kpi-card"><strong>راندمان عملکرد (Performance):</strong> ۸۲.۵٪</div>
-          <div class="kpi-card"><strong>نرخ کیفیت سالم (Quality):</strong> ۹۸.۲٪</div>
+          <div class="kpi-card"><strong>دسترس‌پذیری (Availability):</strong> ${toPersianDigits(dynamicOeeMetrics.availPct)}٪</div>
+          <div class="kpi-card"><strong>راندمان عملکرد (Performance):</strong> ${toPersianDigits(dynamicOeeMetrics.perfPct)}٪</div>
+          <div class="kpi-card"><strong>نرخ کیفیت سالم (Quality):</strong> ${toPersianDigits(dynamicOeeMetrics.qualPct)}٪</div>
           <div class="kpi-card"><strong>انحراف کل تولید:</strong> ${formatNumber(totalActualPcs - totalPlannedPcs)} عدد</div>
         </div>
 
@@ -932,11 +1115,11 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
               <th>تحقق (%)</th>
               <th>انحراف</th>
               <th>وضعیت</th>
-              <th>علت ریشه‌ای تأخیر</th>
+              <th>وضعیت ایستگاه / علت</th>
             </tr>
           </thead>
           <tbody>
-            ${rowsHtml}
+            ${rowsHtml || '<tr><td colspan="10" style="text-align:center;">هیچ دستور کاری در این بازه زمانی یافت نشد</td></tr>'}
           </tbody>
         </table>
 
@@ -955,7 +1138,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
             </tr>
           </thead>
           <tbody>
-            ${downtimesHtml}
+            ${downtimesHtml || '<tr><td colspan="8" style="text-align:center;">هیچ توقفی در این بازه زمانی ثبت نشده است</td></tr>'}
           </tbody>
         </table>
       </body>
@@ -969,7 +1152,6 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     }, 300);
   };
 
-  // Export CSV of Adherence & Downtime
   const handleExportCsv = () => {
     const headers = [
       'شماره دستور کار',
@@ -982,7 +1164,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       'درصد تحقق برنامه (Adherence %)',
       'انحراف تیراژ',
       'وضعیت انطباق',
-      'علت ریشه‌ای تأخیر',
+      'علت / وضعیت ایستگاه',
     ];
     const rows = adherenceList.map(r => [
       r.orderCode,
@@ -1004,11 +1186,11 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     <FioriDynamicPage
       embedded={embedded}
       title="داشبورد گزارش‌دهی جامع تولید: شاخص‌های بهره‌وری (OEE)، توقفات ماشین‌آلات و انحراف برنامه"
-      subtitle="رصد بلادرنگ زنجیره ارزش تولید: ساختار سلسله‌مراتبی OEE (دسترس‌پذیری × عملکرد × کیفیت)، توقفات سالن‌های پرس بر روی خط زمان (Gantt/Timeline) و تحلیل شکاف زمانی و مقداری دستورهای ساخت (MO)."
+      subtitle="رصد بلادرنگ زنجیره ارزش تولید بر اساس دستورات کار واقعی (MO) و توقفات ثبت‌شده در کارگاه"
       status={
         <FioriObjectStatus
           tone="brand"
-          label="نمودارهای ساختار درختی و محور زمانی (Timeline)"
+          label={`بازه فعال: ${activeWindow.label}`}
         />
       }
       collapsibleFilters={false}
@@ -1016,6 +1198,14 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       onResetFilters={() => setSelectedHall('ALL')}
       headerActions={
         <>
+          <button
+            type="button"
+            onClick={fetchAllReportData}
+            className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>بروزرسانی داده‌ها</span>
+          </button>
           <button
             type="button"
             onClick={handlePrintReport}
@@ -1041,8 +1231,9 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
             {[
               { id: 'TODAY' as const, label: 'امروز (شیفت فعال)' },
               { id: 'YESTERDAY' as const, label: 'روز قبل' },
-              { id: 'WEEKLY' as const, label: 'هفته جاری (تجمعی)' },
+              { id: 'WEEKLY' as const, label: 'هفته جاری (۷ روز)' },
               { id: 'MONTHLY' as const, label: 'ماهانه (۳۰ روز)' },
+              { id: 'CUSTOM' as const, label: 'بازه زمانی دلخواه' },
             ].map(h => (
               <button
                 key={h.id}
@@ -1057,6 +1248,29 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                 {h.label}
               </button>
             ))}
+
+            {selectedHorizon === 'CUSTOM' && (
+              <div className="flex items-center gap-2 mr-2 bg-[var(--fiori-bg-subtle)] px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
+                <span className="text-[11px] text-[var(--fiori-text-secondary)]">از:</span>
+                <div className="w-36">
+                  <JalaliDatePicker
+                    value={customFromIsoDate}
+                    onChange={iso => {
+                      if (iso) setCustomFromIsoDate(iso);
+                    }}
+                  />
+                </div>
+                <span className="text-[11px] text-[var(--fiori-text-secondary)]">تا:</span>
+                <div className="w-36">
+                  <JalaliDatePicker
+                    value={customToIsoDate}
+                    onChange={iso => {
+                      if (iso) setCustomToIsoDate(iso);
+                    }}
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -1067,9 +1281,11 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
               className="fiori-input px-3 py-1 font-semibold cursor-pointer"
             >
               <option value="ALL">همه سالن‌های کارخانه</option>
-              <option value="سالن برش">سالن برش و گیوتین</option>
-              <option value="سالن پرس">سالن پرس و فرم‌دهی</option>
-              <option value="سالن جوشکاری">سالن جوشکاری و پرس‌جوش</option>
+              {availableHalls.map(hall => (
+                <option key={hall} value={hall}>
+                  {hall}
+                </option>
+              ))}
             </select>
           </div>
         </div>
@@ -1086,14 +1302,14 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
             </div>
             <div className="flex items-baseline gap-2">
               <span className="text-2xl font-bold text-[var(--fiori-text-primary)] font-mono tabular-nums">
-                ۷۱.۶٪
+                {toPersianDigits(dynamicOeeMetrics.oeePct)}٪
               </span>
-              <span className="text-xs font-semibold text-[var(--fiori-positive)]">
-                روند مثبت (+۲.۴٪)
+              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">
+                {dynamicOeeMetrics.hasAnyActivity ? 'محاسبه از داده‌های واقعی' : 'بدون فعالیت در بازه'}
               </span>
             </div>
             <p className="text-[11px] text-[var(--fiori-text-secondary)]">
-              هدف استاندارد ساپکو: بالای ۷۰٪ | دسترس‌پذیری ۸۸.۴٪ × عملکرد ۸۲.۵٪ × کیفیت ۹۸.۲٪
+              دسترس‌پذیری {toPersianDigits(dynamicOeeMetrics.availPct)}٪ × عملکرد {toPersianDigits(dynamicOeeMetrics.perfPct)}٪ × کیفیت {toPersianDigits(dynamicOeeMetrics.qualPct)}٪
             </p>
           </div>
 
@@ -1114,7 +1330,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
               </span>
             </div>
             <p className="text-[11px] text-[var(--fiori-text-secondary)]">
-              کسری نهایی خط: {formatNumber(Math.abs(totalActualPcs - totalPlannedPcs))} قطعه (عمدتاً به دلیل توقف پرس ۲۵۰ تن)
+              تعداد دستورات کار در بازه: {toPersianDigits(adherenceList.length)} دستور کار
             </p>
           </div>
 
@@ -1135,7 +1351,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
               </span>
             </div>
             <p className="text-[11px] text-[var(--fiori-text-secondary)]">
-              توقف اضطراری: ۹۵ دقیقه (۴۳٪) | تعویض قالب و ستاپ: ۸۰ دقیقه (۳۶٪) | سایر: ۴۵ دقیقه
+              اضطراری: {toPersianDigits(dynamicOeeMetrics.breakdownMinutes)} دقیقه | ستاپ قالب: {toPersianDigits(dynamicOeeMetrics.setupMinutes)} دقیقه
             </p>
           </div>
 
@@ -1149,27 +1365,25 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
             </div>
             <div className="flex items-baseline gap-2">
               <span className="text-2xl font-bold text-[var(--fiori-positive)] font-mono tabular-nums">
-                ۹۸.۲٪
+                {toPersianDigits(dynamicOeeMetrics.qualPct)}٪
               </span>
               <span className="text-xs font-semibold text-[var(--fiori-negative)] tabular-nums">
-                ضایعات: ۱.۸٪ (۱۲۸ عدد)
+                ضایعات: {formatNumber(dynamicOeeMetrics.totalScrapPcs)} عدد
               </span>
             </div>
             <p className="text-[11px] text-[var(--fiori-text-secondary)]">
-              بیشترین ضایعات در قالب کشش صندلی چپ (۳۱ قطعه) به علت نوسان فشار بالشتک پرس
+              تولید سالم تاییدشده: {formatNumber(dynamicOeeMetrics.totalGoodPcs)} قطعه در بازه انتخابی
             </p>
           </div>
         </div>
       }
     >
-      {/* ==================================================================== */}
-      {/* SECTION 1: TREE-STRUCTURED OEE BREAKDOWN CHART (نمودار درختی OEE)    */}
-      {/* ==================================================================== */}
+      {/* SECTION 1: TREE-STRUCTURED OEE BREAKDOWN CHART */}
       <div className="fiori-surface-card p-4 space-y-3.5">
         <FioriToolbar
           variant="section"
           title="۱. نمودار ساختار درختی شکست شاخص اثربخشی کلی تجهیزات (Tree-Structured OEE Breakdown)"
-          subtitle="نمایش علل ریشه‌ای افت OEE در قالب شاخه‌های دسترس‌پذیری، عملکرد و کیفیت و دلایل فرعی مربوط به هر شاخه"
+          subtitle="نمایش علل ریشه‌ای OEE بر اساس داده‌های واقعی ثبت‌شده در بازه زمانی انتخابی"
           startContent={
             <div className="w-8 h-8 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-critical-bg)] text-[var(--fiori-critical)] border border-[var(--fiori-critical-border)] flex items-center justify-center shrink-0">
               <GitBranch className="w-4 h-4" />
@@ -1203,9 +1417,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
           }
         />
 
-        {/* Tree Root Node */}
         <div className="space-y-4 pt-1">
-          {/* Level 0: Root Node */}
           <div
             className={`p-3.5 rounded-[var(--fiori-radius-md)] border ${oeeTree.borderColor} ${oeeTree.bgColor} transition-all`}
           >
@@ -1215,7 +1427,6 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                   type="button"
                   onClick={() => toggleNode(oeeTree.id)}
                   className="w-7 h-7 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-critical-border)] text-[var(--fiori-critical)] flex items-center justify-center cursor-pointer"
-                  title={isOeeNodeExpanded(oeeTree.id) ? 'بستن شاخه‌های OEE' : 'باز کردن شاخه‌های OEE'}
                 >
                   {isOeeNodeExpanded(oeeTree.id) ? (
                     <ChevronDown className="w-4 h-4" />
@@ -1244,14 +1455,13 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                   onClick={() =>
                     setOeeDrillDownContext({
                       title: 'ریز رکوردهای کلیه توقفات مؤثر بر OEE کل کارخانه',
-                      categoryLabel: 'تمام لاگ‌های ثبت‌شده',
+                      categoryLabel: 'تمام لاگ‌های ثبت‌شده در بازه',
                       metric: oeeTree.metric,
-                      description: `محاسبه زنده بر اساس ${toPersianDigits(machineDowntimes.length)} رویداد توقف و تعویض قالب در شیفت`,
+                      description: `محاسبه زنده بر اساس ${toPersianDigits(machineDowntimes.length)} رویداد توقف در بازه انتخابی`,
                       events: machineDowntimes,
                     })
                   }
                   className="font-mono font-bold text-xl tabular-nums text-[var(--fiori-critical)] hover:underline cursor-pointer flex items-center gap-1"
-                  title="کلیک جهت مشاهده لاگ‌های توقف مؤثر بر OEE"
                 >
                   <span>{oeeTree.metric}</span>
                   <ExternalLink className="w-3.5 h-3.5 inline" />
@@ -1259,7 +1469,6 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
               </div>
             </div>
 
-            {/* Level 1: Three Pillars */}
             {isOeeNodeExpanded(oeeTree.id) && oeeTree.children && (
               <div className="mt-4 pt-4 border-t border-[var(--fiori-critical-border)] grid grid-cols-1 md:grid-cols-3 gap-4">
                 {oeeTree.children.map(pillar => {
@@ -1285,37 +1494,16 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              if (pillar.id === 'oee_avail') {
-                                setOeeDrillDownContext({
-                                  title: 'رویدادهای مؤثر بر دسترس‌پذیری ماشین‌آلات (Availability)',
-                                  categoryLabel: 'توقفات برنامه‌ریزی‌شده و اضطراری',
-                                  metric: pillar.metric,
-                                  description: pillar.description,
-                                  events: machineDowntimes,
-                                });
-                              } else if (pillar.id === 'oee_perf') {
-                                setOeeDrillDownContext({
-                                  title: 'رویدادهای مؤثر بر راندمان عملکرد و افت سرعت',
-                                  categoryLabel: 'توقفات کوتاه و میکرو',
-                                  metric: pillar.metric,
-                                  description: pillar.description,
-                                  events: machineDowntimes.filter(d => d.category === 'MINOR_STOP'),
-                                });
-                              } else {
-                                setOeeDrillDownContext({
-                                  title: 'رویدادهای نرخ کیفیت و قطعات معیوب',
-                                  categoryLabel: 'ضایعات ستاپ و حین تولید',
-                                  metric: pillar.metric,
-                                  description: pillar.description,
-                                  events: machineDowntimes.filter(
-                                    d => d.category === 'SETUP_CHANGE' || d.category === 'UNPLANNED_BREAKDOWN'
-                                  ),
-                                });
-                              }
-                            }}
+                            onClick={() =>
+                              setOeeDrillDownContext({
+                                title: pillar.title,
+                                categoryLabel: 'رویدادهای مرتبط',
+                                metric: pillar.metric,
+                                description: pillar.description,
+                                events: machineDowntimes,
+                              })
+                            }
                             className={`font-mono font-bold tabular-nums text-sm hover:underline cursor-pointer flex items-center gap-1 ${pillar.color}`}
-                            title="مشاهده لاگ‌های این ستون OEE"
                           >
                             <span>{pillar.metric}</span>
                             <ExternalLink className="w-3 h-3 inline opacity-70" />
@@ -1326,50 +1514,21 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                         </p>
                       </div>
 
-                      {/* Level 2 Sub-branches */}
                       {isExpanded && pillar.children && (
                         <div className="space-y-2 pt-2 border-t border-[var(--fiori-border-subtle)]">
                           {pillar.children.map(sub => (
                             <button
                               key={sub.id}
                               type="button"
-                              onClick={() => {
-                                if (sub.id === 'avail_planned_downtime') {
-                                  setOeeDrillDownContext({
-                                    title: sub.title,
-                                    categoryLabel: 'توقفات تعویض قالب و ستاپ (SMED)',
-                                    metric: sub.metric,
-                                    description: sub.description,
-                                    events: machineDowntimes.filter(d => d.category === 'SETUP_CHANGE'),
-                                  });
-                                } else if (sub.id === 'avail_unplanned_breakdown') {
-                                  setOeeDrillDownContext({
-                                    title: sub.title,
-                                    categoryLabel: 'خرابی‌های اضطراری مکانیکی و هیدرولیکی',
-                                    metric: sub.metric,
-                                    description: sub.description,
-                                    events: machineDowntimes.filter(
-                                      d => d.category === 'UNPLANNED_BREAKDOWN' || d.category === 'MATERIAL_SHORTAGE'
-                                    ),
-                                  });
-                                } else if (sub.id === 'perf_minor_stops') {
-                                  setOeeDrillDownContext({
-                                    title: sub.title,
-                                    categoryLabel: 'توقفات کوتاه و میکرو',
-                                    metric: sub.metric,
-                                    description: sub.description,
-                                    events: machineDowntimes.filter(d => d.category === 'MINOR_STOP'),
-                                  });
-                                } else {
-                                  setOeeDrillDownContext({
-                                    title: sub.title,
-                                    categoryLabel: 'رویدادهای مرتبط با این شاخه',
-                                    metric: sub.metric,
-                                    description: sub.description,
-                                    events: machineDowntimes,
-                                  });
-                                }
-                              }}
+                              onClick={() =>
+                                setOeeDrillDownContext({
+                                  title: sub.title,
+                                  categoryLabel: 'رویدادهای مرتبط با این شاخه',
+                                  metric: sub.metric,
+                                  description: sub.description,
+                                  events: machineDowntimes,
+                                })
+                              }
                               className={`w-full p-2.5 rounded-[var(--fiori-radius-sm)] border text-right transition cursor-pointer hover:shadow-xs group ${sub.borderColor} ${sub.bgColor} space-y-1 text-xs`}
                             >
                               <div className="flex items-center justify-between gap-2">
@@ -1397,14 +1556,13 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
         </div>
       </div>
 
-      {/* ==================================================================== */}
-      {/* SECTION 1.5: SCRAP & DOWNTIME PARETO CHART (IATF 16949 / 80-20)      */}
-      {/* ==================================================================== */}
-      <ScrapParetoChart />
+      {/* SECTION 1.5: SCRAP & DOWNTIME PARETO CHART */}
+      <ScrapParetoChart
+        liveScrapItems={liveScrapParetoItems}
+        liveDowntimeItems={liveDowntimeParetoItems}
+      />
 
-      {/* ==================================================================== */}
-      {/* SECTION 2: MACHINE DOWNTIME TIMELINE                                 */}
-      {/* ==================================================================== */}
+      {/* SECTION 2: MACHINE DOWNTIME TIMELINE */}
       <div className="fiori-surface-card p-4 space-y-3.5">
         <div
           onClick={toggleDowntimeSection}
@@ -1421,7 +1579,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                 ۲. نمودار زمانی توقفات ماشین‌آلات و خطوط تولید (Machine Downtime Timeline / Gantt)
               </h3>
               <p className="text-xs text-[var(--fiori-text-secondary)] mt-0.5 tabular-nums">
-                مجموع توقفات شیفت:{' '}
+                مجموع توقفات بازه:{' '}
                 <strong className="font-mono text-[var(--fiori-negative)]">
                   {toPersianDigits(totalDowntimeMinutes)} دقیقه
                 </strong>{' '}
@@ -1435,14 +1593,6 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
           </div>
 
           <div className="flex items-center gap-3 text-xs flex-wrap" onClick={e => e.stopPropagation()}>
-            {isDowntimeSectionOpen && (
-              <>
-                <FioriObjectStatus tone="negative" variant="dot" label="خرابی اضطراری" />
-                <FioriObjectStatus tone="critical" variant="dot" label="تعویض قالب (SMED)" />
-                <FioriObjectStatus tone="critical" variant="dot" label="توقف جزئی پران" />
-                <FioriObjectStatus tone="brand" variant="dot" label="کمبود مهره جوش / تغذیه" />
-              </>
-            )}
             <button
               type="button"
               onClick={toggleDowntimeSection}
@@ -1456,77 +1606,72 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
 
         {isDowntimeSectionOpen && (
           <>
-            {/* Timeline Axis (Hours 07:00 to 19:00) */}
-            <div className="overflow-x-auto border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] p-3.5 bg-[var(--fiori-bg-subtle)] space-y-3.5">
-              <div className="min-w-[850px] space-y-3">
-                {/* Hour Rulers */}
-                <div className="grid grid-cols-12 gap-1 text-[11px] font-mono text-[var(--fiori-text-secondary)] border-b border-[var(--fiori-border-default)] pb-2 text-center">
-                  <span>۰۷:۰۰</span>
-                  <span>۰۸:۰۰</span>
-                  <span>۰۹:۰۰</span>
-                  <span>۱۰:۰۰</span>
-                  <span>۱۱:۰۰</span>
-                  <span>۱۲:۰۰</span>
-                  <span>۱۳:۰۰</span>
-                  <span>۱۴:۰۰</span>
-                  <span>۱۵:۰۰</span>
-                  <span>۱۶:۰۰</span>
-                  <span>۱۷:۰۰</span>
-                  <span>۱۸:۰۰</span>
-                </div>
+            {uniqueMachines.length > 0 && (
+              <div className="overflow-x-auto border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] p-3.5 bg-[var(--fiori-bg-subtle)] space-y-3.5">
+                <div className="min-w-[850px] space-y-3">
+                  <div className="grid grid-cols-12 gap-1 text-[11px] font-mono text-[var(--fiori-text-secondary)] border-b border-[var(--fiori-border-default)] pb-2 text-center">
+                    <span>۰۷:۰۰</span>
+                    <span>۰۸:۰۰</span>
+                    <span>۰۹:۰۰</span>
+                    <span>۱۰:۰۰</span>
+                    <span>۱۱:۰۰</span>
+                    <span>۱۲:۰۰</span>
+                    <span>۱۳:۰۰</span>
+                    <span>۱۴:۰۰</span>
+                    <span>۱۵:۰۰</span>
+                    <span>۱۶:۰۰</span>
+                    <span>۱۷:۰۰</span>
+                    <span>۱۸:۰۰</span>
+                  </div>
 
-                {/* Machine Rows */}
-                {uniqueMachines.map(mch => {
-                  const events = machineDowntimes.filter(ev => ev.machineCode === mch.code);
-                  return (
-                    <div key={mch.code} className="space-y-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-[var(--fiori-text-primary)]">
-                          {mch.name}{' '}
-                          <span className="font-mono text-[var(--fiori-text-secondary)] font-normal">
-                            (<span className="fiori-ltr-code">{mch.code}</span> — {mch.hall})
+                  {uniqueMachines.map(mch => {
+                    const events = filteredDowntimes.filter(ev => ev.machineCode === mch.code);
+                    return (
+                      <div key={mch.code} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-[var(--fiori-text-primary)]">
+                            {mch.name}{' '}
+                            <span className="font-mono text-[var(--fiori-text-secondary)] font-normal">
+                              (<span className="fiori-ltr-code">{mch.code}</span> — {mch.hall})
+                            </span>
                           </span>
-                        </span>
-                        <span className="text-[11px] text-[var(--fiori-text-secondary)] tabular-nums">
-                          مجموع توقف: {toPersianDigits(events.reduce((sum, e) => sum + e.durationMinutes, 0))} دقیقه
-                        </span>
+                          <span className="text-[11px] text-[var(--fiori-text-secondary)] tabular-nums">
+                            مجموع توقف: {toPersianDigits(events.reduce((sum, e) => sum + e.durationMinutes, 0))} دقیقه
+                          </span>
+                        </div>
+
+                        <div className="relative h-8 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-hidden flex items-center">
+                          <div className="absolute inset-0 grid grid-cols-12 pointer-events-none divide-x divide-[var(--fiori-border-subtle)] divide-x-reverse" />
+                          {events.map(ev => {
+                            const [hStr, mStr] = (ev.startHour || '08:00').split(':');
+                            const startTotalMinutes = (parseInt(hStr, 10) - 7) * 60 + (parseInt(mStr, 10) || 0);
+                            const leftPercent = Math.max(0, Math.min(95, (startTotalMinutes / 720) * 100));
+                            const widthPercent = Math.max(
+                              3,
+                              Math.min(100 - leftPercent, (ev.durationMinutes / 720) * 100)
+                            );
+                            return (
+                              <div
+                                key={ev.id}
+                                style={{
+                                  right: `${leftPercent}%`,
+                                  width: `${widthPercent}%`,
+                                }}
+                                title={`${ev.categoryLabel} (${ev.startHour} به مدت ${ev.durationMinutes} دقیقه): ${ev.reason}`}
+                                className={`absolute h-6 rounded-sm px-1.5 text-[10px] text-white font-semibold flex items-center justify-center truncate cursor-pointer shadow-xs ${ev.color}`}
+                              >
+                                {ev.durationMinutes}m
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-
-                      {/* 12-hour bar track */}
-                      <div className="relative h-8 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-hidden flex items-center">
-                        <div className="absolute inset-0 grid grid-cols-12 pointer-events-none divide-x divide-[var(--fiori-border-subtle)] divide-x-reverse" />
-
-                        {events.map(ev => {
-                          const [hStr, mStr] = ev.startHour.split(':');
-                          const startTotalMinutes = (parseInt(hStr, 10) - 7) * 60 + parseInt(mStr, 10);
-                          const leftPercent = Math.max(0, Math.min(100, (startTotalMinutes / 720) * 100));
-                          const widthPercent = Math.max(
-                            2,
-                            Math.min(100 - leftPercent, (ev.durationMinutes / 720) * 100)
-                          );
-
-                          return (
-                            <div
-                              key={ev.id}
-                              style={{
-                                right: `${leftPercent}%`,
-                                width: `${widthPercent}%`,
-                              }}
-                              title={`${ev.categoryLabel} (${ev.startHour} به مدت ${ev.durationMinutes} دقیقه): ${ev.reason}`}
-                              className={`absolute h-6 rounded-sm px-1.5 text-[10px] text-white font-semibold flex items-center justify-center truncate cursor-pointer shadow-xs ${ev.color}`}
-                            >
-                              {ev.durationMinutes}m
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            )}
 
-            {/* Detailed Downtime Log Table */}
             <FioriDataTable
               columns={downtimeColumns}
               data={filteredDowntimes}
@@ -1544,9 +1689,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
         )}
       </div>
 
-      {/* ==================================================================== */}
-      {/* SECTION 3: SCHEDULE ADHERENCE                                        */}
-      {/* ==================================================================== */}
+      {/* SECTION 3: SCHEDULE ADHERENCE */}
       <div className="fiori-surface-card p-4 space-y-3.5">
         <div
           onClick={toggleAdherenceSection}
@@ -1560,7 +1703,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
             </div>
             <div>
               <h3 className="text-sm font-semibold text-[var(--fiori-text-primary)]">
-                ۳. ماتریس انحراف از برنامه تولید و تطابق زمان‌بندی (Schedule Adherence & Variance Analysis)
+                ۳. ماتریس انحراف از برنامه تولید و تطابق زمان‌بندی دستورات کار واقعی (Schedule Adherence)
               </h3>
               <p className="text-xs text-[var(--fiori-text-secondary)] mt-0.5 tabular-nums">
                 انطباق کل:{' '}
@@ -1574,14 +1717,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                 از{' '}
                 <strong className="font-mono text-[var(--fiori-text-primary)]">
                   {formatNumber(totalPlannedPcs)}
-                </strong>{' '}
-                ·{' '}
-                <span className="text-[var(--fiori-negative)]">
-                  {toPersianDigits(
-                    adherenceList.filter(a => a.status === 'DELAYED' || a.status === 'CRITICAL_LAG').length
-                  )}{' '}
-                  دستور با تأخیر
-                </span>
+                </strong>
               </p>
             </div>
           </div>
@@ -1623,17 +1759,15 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
               <EmptyState
                 compact
                 variant="SEARCH_NO_MATCH"
-                actionLabel="پاک‌کردن متن جستجو"
-                onAction={() => setSearchQuery('')}
+                actionLabel="بروزرسانی دستورات کار"
+                onAction={fetchAllReportData}
               />
             }
           />
         )}
       </div>
 
-      {/* ==================================================================== */}
-      {/* MODAL: LOG NEW DOWNTIME / MAINTENANCE BREAKDOWN (FioriDialog)        */}
-      {/* ==================================================================== */}
+      {/* MODAL: LOG NEW DOWNTIME */}
       <FioriDialog
         isOpen={isLogDowntimeModalOpen}
         onClose={() => setIsLogDowntimeModalOpen(false)}
@@ -1671,12 +1805,15 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
               onChange={e => setNewDtMachineCode(e.target.value)}
               className="fiori-input w-full px-3 py-1.5 font-semibold cursor-pointer"
             >
-              <option value="PRS-250T-01">پرس ۲۵۰ تن ۱ (کشش/بلنک - سالن پرس)</option>
-              <option value="PRS-160T-01">پرس ۱۶۰ تن ۱ (خم/پانچ - سالن پرس)</option>
-              <option value="SHR-GUI-01">قیچی گیوتین ۶ متری ۱ (سالن برش)</option>
-              <option value="PRS-800T-G1">پرس هیدرولیک ۸۰۰ تن (سالن پرس سنگین)</option>
-              <option value="WLD-SPOT-01">پرس‌جوش مقاومتی ۱ (مهره‌جوش M6 - سالن جوش)</option>
-              <option value="WLD-CO2-ST01">کابین جوش CO2 شماره ۱ (سالن جوش)</option>
+              {realMachines.length === 0 ? (
+                <option value="">هیچ دستگاهی در اطلاعات پایه تعریف نشده است</option>
+              ) : (
+                realMachines.map(m => (
+                  <option key={m.id} value={m.code}>
+                    {m.name} ({m.code} — {m.location || 'سالن تولید'})
+                  </option>
+                ))
+              )}
             </select>
           </div>
 
@@ -1761,14 +1898,12 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
           </div>
 
           <FioriMessageStrip tone="warning" compact>
-            با فشردن دکمه ثبت، زمان توقف مستقیماً از ساعت کارکرد خالص کم شده و شاخص دسترس‌پذیری (Availability) و OEE در نمودار درختی بلافاصله باز-محاسبه می‌گردد.
+            با فشردن دکمه ثبت، زمان توقف مستقیماً در پایگاه داده ثبت شده و شاخص دسترس‌پذیری (Availability) و OEE بلافاصله باز-محاسبه می‌گردد.
           </FioriMessageStrip>
         </form>
       </FioriDialog>
 
-      {/* ==================================================================== */}
-      {/* SLIDE-OVER DRAWER: OEE TREE BRANCH DRILL-DOWN                        */}
-      {/* ==================================================================== */}
+      {/* SLIDE-OVER DRAWER: OEE TREE BRANCH DRILL-DOWN */}
       {oeeDrillDownContext && (
         <div className="fixed inset-0 z-50 overflow-hidden bg-[#1d2d3e]/40 backdrop-blur-[1px] flex justify-end no-print">
           <div className="relative w-full max-w-2xl bg-[var(--fiori-bg-surface)] h-full shadow-[var(--fiori-shadow-dialog)] flex flex-col text-right text-xs border-r border-[var(--fiori-border-default)]">
@@ -1801,7 +1936,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
                 دسته‌بندی: <strong>{oeeDrillDownContext.categoryLabel}</strong>
               </span>
               <span className="tabular-nums">
-                تعداد رویدادهای خام:{' '}
+                تعداد رویدادها:{' '}
                 <strong>{toPersianDigits(oeeDrillDownContext.events.length)} مورد</strong>
               </span>
             </div>

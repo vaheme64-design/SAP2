@@ -45,13 +45,13 @@ export const MoQuickTrackerWidget: React.FC<MoQuickTrackerWidgetProps> = ({
   parts,
   routings,
   onRefreshData,
-  defaultCollapsed = true,
+  defaultCollapsed = false,
   onOpenFullMoList,
 }) => {
   const router = useErpRouter();
   const [orders, setOrders] = useState<ManufacturingOrder[]>([]);
   const [loading, setLoading] = useState(false);
-  const [collapsed, , toggleCollapsed] = usePersistedOpen('mo_quick_tracker_collapsed', defaultCollapsed);
+  const [collapsed, , toggleCollapsed] = usePersistedOpen('mo_quick_tracker_collapsed_v2', defaultCollapsed);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);

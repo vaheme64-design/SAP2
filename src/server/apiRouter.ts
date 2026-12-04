@@ -5564,66 +5564,142 @@ apiRouter.post('/demo-data/seed', async (req: Request, res: Response) => {
   });
 });
 
+const KNOWN_DEMO_DIE_CODES = new Set([
+  'DIE-ECU-BLK-01',
+  'DIE-ECU-BND-02',
+  'DIE-ECU-PNC-03',
+  'JIG-ECU-NUT15',
+  'DIE-CMP-BLK-01',
+  'DIE-CMP-BP-02',
+  'JIG-CMP-BLT2',
+  'JIG-ECU-CO2-ASY',
+  'DIE-01',
+  'DIE-02',
+  'DIE-03',
+  'DIE-04',
+  'DIE-05',
+  'DIE-06',
+  'DIE-07',
+  'DIE-08',
+  'DIE-09',
+  'DIE-10',
+]);
+
+const KNOWN_SEEDED_MACHINE_IDS = new Set([
+  'MCH-001',
+  'MCH-002',
+  'MCH-003',
+  'MCH-004',
+  'MCH-005',
+  'MCH-006',
+  'MCH-007',
+  'MCH-008',
+  'MCH-009',
+  'MCH-010',
+]);
+
 apiRouter.post('/demo-data/clean', async (req: Request, res: Response) => {
   if (!assertAuthorizedRole(req, res, ['ADMIN'], 'پاکسازی کامل داده‌های نمونه')) return;
-  // Safely remove demo data from all modules (Parts, Inventories, WIP, Customer Orders, Plans)
-  const demoPartsRemoved = partsStore.filter(p => p.isDemo).length;
-  const demoTxRemoved = transactionsStore.filter(t => t.isDemo).length;
-  const demoDiesRemoved = diesStore.filter(d => d.isDemo).length;
 
-  partsStore = partsStore.filter(p => !p.isDemo);
-  machinesStore = machinesStore.filter(m => !m.isDemo);
-  routingsStore = routingsStore.filter(r => !r.isDemo);
+  partsStore = partsStore.filter(
+    p => !p.isDemo && !String(p.code || '').startsWith('ECU-') && !String(p.code || '').startsWith('WIP-ECU')
+  );
+  routingsStore = routingsStore.filter(r => !r.isDemo && !String(r.partId || '').includes('ECU'));
+
+  // Determine which machines and dies are actively referenced by user routings
+  const referencedMachineIds = new Set<string>();
+  const referencedDieIds = new Set<string>();
+  for (const r of routingsStore) {
+    for (const op of (r.operations || []) as any[]) {
+      if (op.machineId) referencedMachineIds.add(op.machineId);
+      if (Array.isArray(op.BackupMachineIds)) {
+        op.BackupMachineIds.forEach((id: string) => referencedMachineIds.add(id));
+      }
+      if (op.dieId) referencedDieIds.add(op.dieId);
+    }
+  }
+
+  machinesStore = machinesStore.filter(
+    m => !m.isDemo && (!KNOWN_SEEDED_MACHINE_IDS.has(m.id) || referencedMachineIds.has(m.id))
+  );
+  diesStore = diesStore.filter(
+    d =>
+      !d.isDemo &&
+      !KNOWN_DEMO_DIE_CODES.has(d.code) &&
+      !KNOWN_DEMO_DIE_CODES.has(d.id) &&
+      !String(d.code || '').includes('ECU') &&
+      !String(d.code || '').includes('CMP-B')
+  );
   transactionsStore = transactionsStore.filter(t => !t.isDemo);
-  diesStore = diesStore.filter(d => !d.isDemo);
   operatorsStore = operatorsStore.filter(o => !o.isDemo);
+  setAllBoms(
+    getAllBoms().filter(
+      (b: any) => !b.isDemo && !String(b.partId || '').includes('ECU') && !String(b.code || '').includes('ECU')
+    )
+  );
+  productStructuresStore = (productStructuresStore || []).filter(
+    (ps: any) => !ps.isDemo && !String(ps.parentPartCode || '').includes('ECU')
+  );
 
-  // Clear Production Plans, Customer Orders, and WIP Tracking
-  plansStore = [];
-  coilsStore = [];
-  physicalCoilsStore.length = 0;
-  inventoryDocsStore.length = 0;
-  contractsStore.length = 0;
-  reservationsStore.length = 0;
-  coilIssueRecordsStore.length = 0;
-  auditLogsStore.length = 0;
-  for (const key of Object.keys(serverQcHoldStore)) delete serverQcHoldStore[key];
+  // Clear demo maintenance requests, demo PRs, and SAP PP relational demo file
+  maintenanceRequestsStore = (maintenanceRequestsStore || []).filter(
+    (mr: any) => !['MR-01', 'MR-02', 'MR-03', 'MR-04'].includes(String(mr.id))
+  );
+  mrpPurchaseRequisitionsStore.length = 0;
+  hydrateOeeConsumablesSnapshot({ purchaseRequisitions: [] });
+  planSuggestionsStore.length = 0;
 
-  clearCustomerOrdersAndPlans();
-  clearFallbackProposalsStore();
-  clearProductionWipData();
+  try {
+    const sapPpFile = path.resolve(process.cwd(), 'data', 'kpims-sap-pp-relational.json');
+    if (fs.existsSync(sapPpFile)) {
+      fs.writeFileSync(
+        sapPpFile,
+        JSON.stringify(
+          { items: [], bomComponents: [], routingOperations: [], workOrders: [], productionLogs: [] },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+    }
+  } catch {
+    // ignore
+  }
 
-  // Also clean PostgreSQL / Prisma database records if connected
+  // Also clean demo rows in PostgreSQL while preserving real user records
   try {
     const prisma = getPrismaClient();
     if (prisma) {
-      await prisma.wipStateSnapshot.deleteMany({});
-      await prisma.inventoryAppStateSnapshot.deleteMany({});
-      await prisma.productionScrap.deleteMany({}).catch(() => {});
-      await prisma.machineAssignment.deleteMany({}).catch(() => {});
-      await prisma.productionReport.deleteMany({}).catch(() => {});
-      await prisma.productionTransfer.deleteMany({}).catch(() => {});
-      await prisma.productionOperation.deleteMany({}).catch(() => {});
-      await prisma.manufacturingOrder.deleteMany({}).catch(() => {});
-      await prisma.customerOrderLine.deleteMany({}).catch(() => {});
-      await prisma.customerOrder.deleteMany({}).catch(() => {});
-      await prisma.productionPlanLine.deleteMany({}).catch(() => {});
-      await prisma.productionPlan.deleteMany({}).catch(() => {});
-      await prisma.inventoryTransaction.deleteMany({}).catch(() => {});
-      await prisma.inventoryDocumentLine.deleteMany({}).catch(() => {});
-      await prisma.inventoryDocument.deleteMany({}).catch(() => {});
-      await prisma.inventoryReservation.deleteMany({}).catch(() => {});
-      await prisma.coilIssueReturnRecord.deleteMany({}).catch(() => {});
-      await prisma.contractCoilAllocation.deleteMany({}).catch(() => {});
-      await prisma.physicalCoil.deleteMany({}).catch(() => {});
-      await prisma.contractCommercialLine.deleteMany({}).catch(() => {});
-      await prisma.materialContractTransaction.deleteMany({}).catch(() => {});
-      await prisma.materialContract.deleteMany({}).catch(() => {});
-      await prisma.materialLot.deleteMany({}).catch(() => {});
-      await prisma.stockBalance.deleteMany({}).catch(() => {});
+      await prisma.die
+        .deleteMany({
+          where: {
+            OR: [
+              { code: { in: Array.from(KNOWN_DEMO_DIE_CODES) } },
+              { id: { in: Array.from(KNOWN_DEMO_DIE_CODES) } },
+            ],
+          },
+        })
+        .catch(() => {});
+
+      // Check which machines are referenced by PostgreSQL MachineAssignment or RouteOperation
+      const dbAssigns = await prisma.machineAssignment.findMany({ select: { machineId: true } }).catch(() => []);
+      const dbRouteOps = await prisma.routeOperation.findMany({ select: { machineId: true } }).catch(() => []);
+      const dbRefMachines = new Set<string>([
+        ...Array.from(referencedMachineIds),
+        ...dbAssigns.map((o: any) => o.machineId).filter(Boolean),
+        ...dbRouteOps.map((o: any) => o.machineId).filter(Boolean),
+      ]);
+      const unreferencedDemoMachineIds = Array.from(KNOWN_SEEDED_MACHINE_IDS).filter(id => !dbRefMachines.has(id));
+      if (unreferencedDemoMachineIds.length > 0) {
+        await prisma.machine
+          .deleteMany({
+            where: { id: { in: unreferencedDemoMachineIds } },
+          })
+          .catch(() => {});
+      }
     }
   } catch (dbErr) {
-    console.warn('Prisma tables wipe notice:', dbErr);
+    console.warn('Prisma demo cleanup notice:', dbErr);
   }
 
   await persistInventoryAppState();
@@ -5632,9 +5708,287 @@ apiRouter.post('/demo-data/clean', async (req: Request, res: Response) => {
   const summary = calculateInventoryLedger(transactionsStore, partsStore);
   res.json({
     success: true,
-    message: `پاکسازی کامل انجام شد. کلیه سفارشات نمونه، کار در جریان (WIP)، برنامه‌ریزی‌ها و اسناد آزمایشی با موفقیت حذف شدند و سیستم آماده ورود اطلاعات واقعی گردید.`,
+    message:
+      'کلیه اطلاعات نمونه و آزمایشی (قالب‌های نمونه ECU، ماشین‌آلات نمونه بدون استفاده، درخواست‌های نت و خرید آزمایشی) با موفقیت پاکسازی شدند و اطلاعات واقعی شما حفظ گردید.',
     summary,
   });
+});
+
+/**
+ * 12.5 System Backup, Restore & Zero-Point Reset (ADMIN Only)
+ */
+apiRouter.get('/system/backup', async (req: Request, res: Response) => {
+  if (!assertAuthorizedRole(req, res, ['ADMIN'], 'دریافت فایل پشتیبان کامل سیستم')) return;
+  try {
+    const prisma = getPrismaClient();
+    let postgresOperational: any = {};
+    if (prisma) {
+      const [manufacturingOrders, physicalCoils, materialContracts, inventoryDocuments] = await Promise.all([
+        prisma.manufacturingOrder.findMany({ include: { operations: true } }).catch(() => []),
+        prisma.physicalCoil.findMany().catch(() => []),
+        prisma.materialContract.findMany({ include: { commercialLines: true } }).catch(() => []),
+        prisma.inventoryDocument.findMany({ include: { lines: true } }).catch(() => []),
+      ]);
+      postgresOperational = {
+        manufacturingOrders,
+        physicalCoils,
+        materialContracts,
+        inventoryDocuments,
+      };
+    }
+
+    const backupPayload = {
+      version: 'KPIMS-ENTERPRISE-BACKUP-V1',
+      createdAt: new Date().toISOString(),
+      inventoryState: buildInventoryAppStatePayload(),
+      wipState: exportProductionWipSnapshotPayload(),
+      postgresOperational,
+    };
+
+    res.json({
+      success: true,
+      data: backupPayload,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در تولید فایل پشتیبان سیستم',
+    });
+  }
+});
+
+apiRouter.post('/system/restore', async (req: Request, res: Response) => {
+  if (!assertAuthorizedRole(req, res, ['ADMIN'], 'بازگردانی اطلاعات از فایل پشتیبان')) return;
+  try {
+    const backup = req.body?.backup || req.body;
+    const invState = backup?.inventoryState || (backup?.parts ? backup : null);
+    if (!invState || typeof invState !== 'object') {
+      return res.status(400).json({
+        success: false,
+        error: 'ساختار فایل پشتیبان نامعتبر است. لطفاً فایل JSON معتبر پشتیبان سیستم را انتخاب نمایید.',
+      });
+    }
+
+    // Save an automatic pre-restore backup on disk
+    try {
+      const backupDir = path.resolve(process.cwd(), 'data', 'backups');
+      if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+      const safetyFile = path.join(backupDir, `pre-restore-${Date.now()}.json`);
+      fs.writeFileSync(
+        safetyFile,
+        JSON.stringify(
+          {
+            createdAt: new Date().toISOString(),
+            inventoryState: buildInventoryAppStatePayload(),
+            wipState: exportProductionWipSnapshotPayload(),
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+    } catch {
+      // ignore disk backup warning
+    }
+
+    applyHydratedInventoryPayload(invState);
+    if (backup?.wipState) {
+      replaceProductionWipStateFromSync(backup.wipState);
+    }
+
+    await persistInventoryAppState();
+    await persistProductionWipState();
+
+    res.json({
+      success: true,
+      message: 'بازگردانی اطلاعات از فایل پشتیبان با موفقیت انجام شد.',
+      counts: {
+        parts: partsStore.length,
+        machines: machinesStore.length,
+        dies: diesStore.length,
+        routings: routingsStore.length,
+        contracts: contractsStore.length,
+        coils: physicalCoilsStore.length,
+      },
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در بازگردانی فایل پشتیبان',
+    });
+  }
+});
+
+apiRouter.post('/system/zero-point-reset', async (req: Request, res: Response) => {
+  if (!assertAuthorizedRole(req, res, ['ADMIN'], 'بازگشت نرم‌افزار به نقطه صفر')) return;
+  try {
+    const mode: 'OPERATIONAL_ONLY' | 'FULL_FACTORY_ZERO' =
+      req.body?.mode === 'FULL_FACTORY_ZERO' ? 'FULL_FACTORY_ZERO' : 'OPERATIONAL_ONLY';
+
+    // Always write an automatic safety backup on server disk before zero-point reset
+    let savedBackupFile = '';
+    try {
+      const backupDir = path.resolve(process.cwd(), 'data', 'backups');
+      if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+      savedBackupFile = path.join(backupDir, `pre-zero-point-${Date.now()}.json`);
+      fs.writeFileSync(
+        savedBackupFile,
+        JSON.stringify(
+          {
+            version: 'KPIMS-ENTERPRISE-BACKUP-V1',
+            createdAt: new Date().toISOString(),
+            modeBeforeReset: mode,
+            inventoryState: buildInventoryAppStatePayload(),
+            wipState: exportProductionWipSnapshotPayload(),
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+    } catch {
+      // ignore disk warning
+    }
+
+    // 1. Wipe all operational stores
+    plansStore = [];
+    coilsStore = [];
+    physicalCoilsStore.length = 0;
+    inventoryDocsStore.length = 0;
+    contractsStore.length = 0;
+    reservationsStore.length = 0;
+    coilIssueRecordsStore.length = 0;
+    transactionsStore.length = 0;
+    auditLogsStore.length = 0;
+    customerOrdersStore.length = 0;
+    planSuggestionsStore.length = 0;
+    mrpPurchaseRequisitionsStore.length = 0;
+    maintenanceRequestsStore = [];
+    for (const key of Object.keys(serverQcHoldStore)) delete serverQcHoldStore[key];
+    for (const key of Object.keys(machineWorkloadHoursMap)) delete machineWorkloadHoursMap[key];
+    hydrateOeeConsumablesSnapshot({ purchaseRequisitions: [] });
+    clearCustomerOrdersAndPlans();
+    clearFallbackProposalsStore();
+    clearProductionWipData();
+
+    // 2. If FULL_FACTORY_ZERO, also wipe master data stores
+    if (mode === 'FULL_FACTORY_ZERO') {
+      partsStore = [];
+      machinesStore = [];
+      routingsStore = [];
+      diesStore = [];
+      operatorsStore = [];
+      operationsStore = [];
+      customersStore = [];
+      setAllBoms([]);
+      setAllParallelFlows([]);
+      setAllTraceabilityTags([]);
+      productStructuresStore = [];
+    } else {
+      // Even in OPERATIONAL_ONLY mode, strip any residual demo master data
+      partsStore = partsStore.filter(p => !p.isDemo);
+      machinesStore = machinesStore.filter(m => !m.isDemo && !KNOWN_SEEDED_MACHINE_IDS.has(m.id));
+      diesStore = diesStore.filter(
+        d => !d.isDemo && !KNOWN_DEMO_DIE_CODES.has(d.code) && !KNOWN_DEMO_DIE_CODES.has(d.id)
+      );
+      routingsStore = routingsStore.filter(r => !r.isDemo);
+      operatorsStore = operatorsStore.filter(o => !o.isDemo);
+    }
+
+    try {
+      const sapPpFile = path.resolve(process.cwd(), 'data', 'kpims-sap-pp-relational.json');
+      if (fs.existsSync(sapPpFile)) {
+        fs.writeFileSync(
+          sapPpFile,
+          JSON.stringify(
+            { items: [], bomComponents: [], routingOperations: [], workOrders: [], productionLogs: [] },
+            null,
+            2
+          ),
+          'utf-8'
+        );
+      }
+    } catch {
+      // ignore
+    }
+
+    // 3. Wipe PostgreSQL tables
+    try {
+      const prisma = getPrismaClient();
+      if (prisma) {
+        await prisma.wipStateSnapshot.deleteMany({}).catch(() => {});
+        await prisma.inventoryAppStateSnapshot.deleteMany({}).catch(() => {});
+        await prisma.productionActivityLog.deleteMany({}).catch(() => {});
+        await prisma.productionScrap.deleteMany({}).catch(() => {});
+        await prisma.machineAssignment.deleteMany({}).catch(() => {});
+        await prisma.productionReport.deleteMany({}).catch(() => {});
+        await prisma.productionTransfer.deleteMany({}).catch(() => {});
+        await prisma.productionOperation.deleteMany({}).catch(() => {});
+        await prisma.manufacturingOrder.deleteMany({}).catch(() => {});
+        await prisma.customerOrderLine.deleteMany({}).catch(() => {});
+        await prisma.customerOrder.deleteMany({}).catch(() => {});
+        await prisma.productionPlanLine.deleteMany({}).catch(() => {});
+        await prisma.productionPlan.deleteMany({}).catch(() => {});
+        await prisma.inventoryTransaction.deleteMany({}).catch(() => {});
+        await prisma.inventoryDocumentLine.deleteMany({}).catch(() => {});
+        await prisma.inventoryDocument.deleteMany({}).catch(() => {});
+        await prisma.inventoryReservation.deleteMany({}).catch(() => {});
+        await prisma.coilIssueReturnRecord.deleteMany({}).catch(() => {});
+        await prisma.contractCoilAllocation.deleteMany({}).catch(() => {});
+        await prisma.physicalCoil.deleteMany({}).catch(() => {});
+        await prisma.contractCommercialLine.deleteMany({}).catch(() => {});
+        await prisma.materialContractTransaction.deleteMany({}).catch(() => {});
+        await prisma.materialContract.deleteMany({}).catch(() => {});
+        await prisma.materialLot.deleteMany({}).catch(() => {});
+        await prisma.stockBalance.deleteMany({}).catch(() => {});
+
+        if (mode === 'FULL_FACTORY_ZERO') {
+          await prisma.routeOperation.deleteMany({}).catch(() => {});
+          await prisma.bomItem.deleteMany({}).catch(() => {});
+          await prisma.die.deleteMany({}).catch(() => {});
+          await prisma.machine.deleteMany({}).catch(() => {});
+          await prisma.part.deleteMany({}).catch(() => {});
+          await prisma.customer.deleteMany({}).catch(() => {});
+        } else {
+          await prisma.die
+            .deleteMany({
+              where: {
+                OR: [
+                  { code: { in: Array.from(KNOWN_DEMO_DIE_CODES) } },
+                  { id: { in: Array.from(KNOWN_DEMO_DIE_CODES) } },
+                ],
+              },
+            })
+            .catch(() => {});
+          await prisma.machine
+            .deleteMany({
+              where: { id: { in: Array.from(KNOWN_SEEDED_MACHINE_IDS) } },
+            })
+            .catch(() => {});
+        }
+      }
+    } catch (dbErr) {
+      console.warn('Prisma zero-point wipe notice:', dbErr);
+    }
+
+    await persistInventoryAppState();
+    await persistProductionWipState();
+
+    res.json({
+      success: true,
+      mode,
+      savedBackupFile,
+      message:
+        mode === 'FULL_FACTORY_ZERO'
+          ? 'نقطه صفر کامل کارخانه اعمال شد. کلیه اطلاعات عملیاتی و اطلاعات پایه پاکسازی گردید و یک نسخه پشتیبان خودکار قبل از حذف ذخیره شد.'
+          : 'نقطه صفر عملیاتی اعمال شد. کلیه دستورات کار، موجودی‌ها، برنامه‌ها و تراکنش‌ها صفر شدند و اطلاعات پایه قطعات و ماشین‌آلات واقعی شما حفظ گردید.',
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اجرای بازگشت به نقطه صفر',
+    });
+  }
 });
 
 /**
