@@ -946,33 +946,67 @@ export async function getManufacturingOrderByIdDb(idOrNumber: string) {
 
 export async function listWipTransfersDb() {
   const prisma = getWipPrisma();
-  const rows = await prisma.productionTransfer.findMany({
-    include: {
-      manufacturingOrder: { select: { id: true, moNumber: true } },
-      part: { select: { id: true, partNumber: true, name: true } },
-      fromWarehouse: { select: { id: true, code: true, name: true } },
-      toWarehouse: { select: { id: true, code: true, name: true } },
-      fromLocation: { select: { id: true, code: true } },
-      toLocation: { select: { id: true, code: true } },
-    },
-    orderBy: [{ dispatchedAt: 'desc' }],
-    take: 500,
-  });
-  return rows.map(mapRelationalTransferToDto);
+  const [rows, mos, parts] = await Promise.all([
+    prisma.productionTransfer.findMany({
+      include: {
+        fromWarehouse: { select: { id: true, code: true, name: true } },
+        toWarehouse: { select: { id: true, code: true, name: true } },
+        fromLocation: { select: { id: true, code: true } },
+        toLocation: { select: { id: true, code: true } },
+      },
+      orderBy: [{ dispatchedAt: 'desc' }],
+      take: 500,
+    }),
+    prisma.manufacturingOrder.findMany({
+      select: { id: true, moNumber: true },
+    }),
+    prisma.part.findMany({
+      select: { id: true, partNumber: true, name: true },
+    }),
+  ]);
+  const moById = new Map(mos.map((m: any) => [m.id, m]));
+  const partById = new Map(parts.map((p: any) => [p.id, p]));
+  return rows.map((row: any) =>
+    mapRelationalTransferToDto({
+      ...row,
+      manufacturingOrder: row.manufacturingOrderId ? moById.get(row.manufacturingOrderId) || null : null,
+      part: row.partId ? partById.get(row.partId) || null : null,
+    }),
+  );
 }
 
 export async function listProductionActivityLogsDb() {
   const prisma = getWipPrisma();
-  const rows = await prisma.productionActivityLog.findMany({
-    include: {
-      manufacturingOrder: {
-        select: { partId: true, part: { select: { partNumber: true, name: true } } },
+  const [rows, mos, parts] = await Promise.all([
+    prisma.productionActivityLog.findMany({
+      orderBy: [{ timestamp: 'desc' }],
+      take: 500,
+    }),
+    prisma.manufacturingOrder.findMany({
+      select: { id: true, partId: true },
+    }),
+    prisma.part.findMany({
+      select: { id: true, partNumber: true, name: true },
+    }),
+  ]);
+  const partById = new Map(parts.map((p: any) => [p.id, p]));
+  const moById = new Map(
+    mos.map((m: any) => [
+      m.id,
+      {
+        partId: m.partId,
+        part: m.partId ? partById.get(m.partId) || null : null,
       },
-    },
-    orderBy: [{ timestamp: 'desc' }],
-    take: 500,
+    ]),
+  );
+  return rows.map((row: any) => {
+    const moInfo = row.manufacturingOrderId ? moById.get(row.manufacturingOrderId) || null : null;
+    const directPart = row.partId ? partById.get(row.partId) || null : null;
+    return mapRelationalActivityLogToDto({
+      ...row,
+      manufacturingOrder: moInfo || (directPart ? { partId: row.partId, part: directPart } : null),
+    });
   });
-  return rows.map(mapRelationalActivityLogToDto);
 }
 
 export async function calculateMoReconciliationDb(moIdOrNumber: string): Promise<MoReconciliationReport | null> {
