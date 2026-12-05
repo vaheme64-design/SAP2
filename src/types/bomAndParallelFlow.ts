@@ -11,12 +11,21 @@ export type BomComponentType =
   | 'CHEMICAL_CONSUMABLE'; // چسب موم، سیلر یا سیم جوش
 
 export type JoiningProcessType =
+  | 'SHEARING'            // برش و نواربری ورق
+  | 'BLANKING'            // پرس بلنکینگ و برش اولیه
+  | 'DRAWING'             // کشش عمیق و فرم‌دهی
+  | 'PUNCH_FORM'          // پانچ، سوراخ‌کاری و فرم‌دهی
+  | 'BENDING'             // خم‌کاری و پرس برک
+  | 'TRIMMING'            // دوربری و آرایش لبه
   | 'SPOT_WELD'           // پرس‌جوش مقاومتی نقطه‌ای
-  | 'CO2_WELD'            // جوش تحت گاز محافظ
-  | 'FASTENING'           // پیچ‌کاری و بستن مهره
-  | 'HEMMING'             // همبربندی و لبه‌برگردان هیدرولیک
-  | 'RIVET'               // پرچ‌کاری فشاری
-  | 'PRESS_FIT';          // پرس‌کاری فشاری بوش
+  | 'CO2_WELD'            // جوش تحت گاز محافظ CO2
+  | 'PAINT'               // شستشو، فسفاته و رنگ
+  | 'ASSEMBLY'            // مونتاژ و بسته‌بندی
+  | 'FASTENING'           // پیچ‌کاری و بستن مهره (قدیمی)
+  | 'HEMMING'             // همبربندی و لبه‌برگردان هیدرولیک (قدیمی)
+  | 'RIVET'               // پرچ‌کاری فشاری (قدیمی)
+  | 'PRESS_FIT'           // پرس‌کاری فشاری بوش (قدیمی)
+  | 'NONE';
 
 export interface BomComponentItem {
   id: string;

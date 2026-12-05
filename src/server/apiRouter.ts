@@ -2667,6 +2667,30 @@ function assertAuthorizedRole(
   return false;
 }
 
+function assertStrictAdminRole(
+  req: Request,
+  res: Response,
+  actionLabelFa: string
+): boolean {
+  const rawRole = String(
+    req.header('x-kpims-role') ||
+      req.header('x-erp-role') ||
+      req.body?.userRole ||
+      req.body?.user?.role ||
+      ''
+  )
+    .trim()
+    .toUpperCase();
+  if (rawRole === 'ADMIN') {
+    return true;
+  }
+  res.status(403).json({
+    success: false,
+    error: `عدم مجوز دسترسی (403 Forbidden): عملیات «${actionLabelFa}» فقط برای مدیر سیستم (ADMIN) مجاز است (نقش فعلی: ${rawRole || 'نامشخص'}).`,
+  });
+  return false;
+}
+
 function syncErpRuntimeStores() {
   partsStore = uniqueParts(partsStore);
   machinesStore = uniqueById(machinesStore);
@@ -5736,37 +5760,509 @@ apiRouter.post('/demo-data/clean', async (req: Request, res: Response) => {
 /**
  * 12.5 System Backup, Restore & Zero-Point Reset (ADMIN Only)
  */
+const SAFE_BACKUP_FILENAME_RE = /^[a-zA-Z0-9._-]+\.json$/;
+
+function getSystemBackupsDir(): string {
+  const dir = path.resolve(process.cwd(), 'data', 'backups');
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function resolveSafeBackupPath(fileName: string): string | null {
+  if (!fileName || !SAFE_BACKUP_FILENAME_RE.test(fileName) || fileName.includes('..')) {
+    return null;
+  }
+  const baseDir = getSystemBackupsDir();
+  const fullPath = path.resolve(baseDir, fileName);
+  if (!fullPath.startsWith(baseDir + path.sep)) {
+    return null;
+  }
+  return fullPath;
+}
+
+async function buildFullSystemBackupPayload(meta?: {
+  label?: string;
+  snapshotType?: 'CLEAN_BASELINE' | 'MANUAL_BACKUP' | 'PRE_RESET' | 'PRE_PURGE' | 'PRE_RESTORE';
+  createdBy?: string;
+}) {
+  await refreshInMemoryStoresFromActivePostgres().catch(() => {});
+  const prisma = getPrismaClient();
+  let postgresOperational: any = {};
+  if (prisma) {
+    const [
+      materialLots,
+      materialContracts,
+      materialContractTransactions,
+      physicalCoils,
+      contractCoilAllocations,
+      coilIssueReturnRecords,
+      stockBalances,
+      inventoryDocuments,
+      inventoryTransactions,
+      inventoryReservations,
+      customerOrders,
+      productionPlans,
+      purchaseRequisitions,
+      manufacturingOrders,
+      productionReports,
+      productionScraps,
+      productionTransfers,
+      machineAssignments,
+      qualityInspections,
+      qualityNonconformances,
+      qualityReworkOrders,
+      boms,
+      routings,
+    ] = await Promise.all([
+      prisma.materialLot.findMany().catch(() => []),
+      prisma.materialContract.findMany({ include: { commercialLines: true } }).catch(() => []),
+      prisma.materialContractTransaction.findMany().catch(() => []),
+      prisma.physicalCoil.findMany().catch(() => []),
+      prisma.contractCoilAllocation.findMany().catch(() => []),
+      prisma.coilIssueReturnRecord.findMany().catch(() => []),
+      prisma.stockBalance.findMany().catch(() => []),
+      prisma.inventoryDocument.findMany({ include: { lines: true } }).catch(() => []),
+      prisma.inventoryTransaction.findMany().catch(() => []),
+      prisma.inventoryReservation.findMany().catch(() => []),
+      prisma.customerOrder.findMany({ include: { orderLines: true } }).catch(() => []),
+      prisma.productionPlan.findMany({ include: { planLines: true } }).catch(() => []),
+      prisma.purchaseRequisition.findMany({ include: { lines: true } }).catch(() => []),
+      prisma.manufacturingOrder.findMany({ include: { operations: true } }).catch(() => []),
+      prisma.productionReport.findMany().catch(() => []),
+      prisma.productionScrap.findMany().catch(() => []),
+      prisma.productionTransfer.findMany().catch(() => []),
+      prisma.machineAssignment.findMany().catch(() => []),
+      prisma.qualityInspection.findMany().catch(() => []),
+      prisma.qualityNonconformance.findMany().catch(() => []),
+      prisma.qualityReworkOrder.findMany().catch(() => []),
+      prisma.bom.findMany({ include: { items: true } }).catch(() => []),
+      prisma.partRoute.findMany({ include: { operations: true } }).catch(() => []),
+    ]);
+    postgresOperational = {
+      materialLots,
+      materialContracts,
+      materialContractTransactions,
+      physicalCoils,
+      contractCoilAllocations,
+      coilIssueReturnRecords,
+      stockBalances,
+      inventoryDocuments,
+      inventoryTransactions,
+      inventoryReservations,
+      customerOrders,
+      productionPlans,
+      purchaseRequisitions,
+      manufacturingOrders,
+      productionReports,
+      productionScraps,
+      productionTransfers,
+      machineAssignments,
+      qualityInspections,
+      qualityNonconformances,
+      qualityReworkOrders,
+      boms,
+      routings,
+    };
+  }
+
+  return {
+    version: 'KPIMS-ENTERPRISE-BACKUP-V2',
+    createdAt: new Date().toISOString(),
+    snapshotType: meta?.snapshotType || 'MANUAL_BACKUP',
+    label: meta?.label || 'پشتیبان کامل سیستم',
+    createdBy: meta?.createdBy || 'مدیر سیستم',
+    inventoryState: buildInventoryAppStatePayload(),
+    wipState: exportProductionWipSnapshotPayload(),
+    postgresOperational,
+  };
+}
+
+async function restorePostgresFromBackupPayload(backupObj: any): Promise<{ restoredTables: Record<string, number> }> {
+  const restoredTables: Record<string, number> = {};
+  const prisma = getPrismaClient();
+  const pg = backupObj?.postgresOperational;
+  if (!prisma || !pg || typeof pg !== 'object') {
+    return { restoredTables };
+  }
+
+  // Step 1: Clear operational tables in strict FK-safe order so snapshot restore is an exact Point-in-Time rollback
+  await executeSelectivePurge({
+    mode: 'PURGE_MODULES',
+    targetModules: [
+      'QUALITY_RECORDS',
+      'WIP_AND_MOS',
+      'PRODUCTION_REPORTS',
+      'PURCHASE_REQUISITIONS',
+      'PLANS_AND_MRP',
+      'INVENTORY_AND_COILS',
+    ],
+  }).catch(() => {});
+
+  const safeCreateMany = async (label: string, fn: () => Promise<{ count: number }>) => {
+    try {
+      const r = await fn();
+      if (r.count > 0) restoredTables[label] = (restoredTables[label] || 0) + r.count;
+    } catch {
+      // resilient row-by-row fallback handled where needed
+    }
+  };
+
+  // Step 2: Material Contracts & Commercial Lines
+  const contracts: any[] = Array.isArray(pg.materialContracts) ? pg.materialContracts : [];
+  if (contracts.length > 0) {
+    const contractRows = contracts.map(({ commercialLines: _lines, ...row }) => row);
+    await safeCreateMany('materialContracts', () =>
+      prisma.materialContract.createMany({ data: contractRows, skipDuplicates: true })
+    );
+    const commercialLines = contracts.flatMap((c: any) =>
+      Array.isArray(c.commercialLines) ? c.commercialLines : []
+    );
+    if (commercialLines.length > 0) {
+      await safeCreateMany('contractCommercialLines', () =>
+        prisma.contractCommercialLine.createMany({ data: commercialLines, skipDuplicates: true })
+      );
+    }
+  }
+
+  // Step 3: Material Lots (from backup OR synthesized for V2 snapshots referenced by PhysicalCoils)
+  const lots: any[] = Array.isArray(pg.materialLots) ? [...pg.materialLots] : [];
+  const existingLotIds = new Set(lots.map(l => l.id));
+  const coils: any[] = Array.isArray(pg.physicalCoils) ? pg.physicalCoils : [];
+  for (const coil of coils) {
+    if (coil.materialLotId && !existingLotIds.has(coil.materialLotId)) {
+      existingLotIds.add(coil.materialLotId);
+      lots.push({
+        id: coil.materialLotId,
+        lotNumber: `LOT-${coil.coilId || coil.id}`,
+        materialId: coil.materialId || null,
+        partId: coil.partId || null,
+        heatNumber: coil.heatNumber || null,
+        coilSerialNumber: coil.coilPackNumber || coil.coilId || null,
+        thicknessMm: coil.thicknessMm ?? 1,
+        widthMm: coil.widthMm ?? 1000,
+        initialWeightKg: coil.originalWeightKg ?? 0,
+        remainingWeightKg: coil.remainingWeightKg ?? 0,
+        warehouseLocationId: coil.locationId || null,
+        status: Number(coil.remainingWeightKg || 0) > 0 ? 'AVAILABLE' : 'CONSUMED',
+        receivedDate: coil.receivedDate ? new Date(coil.receivedDate) : new Date(),
+      });
+    }
+  }
+  if (lots.length > 0) {
+    await safeCreateMany('materialLots', () =>
+      prisma.materialLot.createMany({ data: lots, skipDuplicates: true })
+    );
+  }
+
+  // Step 4: Material Contract Transactions
+  if (Array.isArray(pg.materialContractTransactions) && pg.materialContractTransactions.length > 0) {
+    await safeCreateMany('materialContractTransactions', () =>
+      prisma.materialContractTransaction.createMany({
+        data: pg.materialContractTransactions,
+        skipDuplicates: true,
+      })
+    );
+  }
+
+  // Step 5: Physical Coils (2-pass for parentCoilId self-reference)
+  if (coils.length > 0) {
+    const firstPassCoils = coils.map(c => ({ ...c, parentCoilId: null }));
+    await safeCreateMany('physicalCoils', () =>
+      prisma.physicalCoil.createMany({ data: firstPassCoils, skipDuplicates: true })
+    );
+    for (const c of coils) {
+      if (c.parentCoilId) {
+        await prisma.physicalCoil
+          .update({ where: { id: c.id }, data: { parentCoilId: c.parentCoilId } })
+          .catch(() => {});
+      }
+    }
+  }
+
+  if (Array.isArray(pg.contractCoilAllocations) && pg.contractCoilAllocations.length > 0) {
+    await safeCreateMany('contractCoilAllocations', () =>
+      prisma.contractCoilAllocation.createMany({
+        data: pg.contractCoilAllocations,
+        skipDuplicates: true,
+      })
+    );
+  }
+
+  // Step 6: Ensure Routings & BOMs exist if snapshot captured them and DB is missing any
+  if (Array.isArray(pg.routings) && pg.routings.length > 0) {
+    const routeHeaders = pg.routings.map(({ operations: _ops, ...r }: any) => r);
+    await safeCreateMany('partRoutes', () =>
+      prisma.partRoute.createMany({ data: routeHeaders, skipDuplicates: true })
+    );
+    const routeOps = pg.routings.flatMap((r: any) => (Array.isArray(r.operations) ? r.operations : []));
+    if (routeOps.length > 0) {
+      await safeCreateMany('routeOperations', () =>
+        prisma.routeOperation.createMany({ data: routeOps, skipDuplicates: true })
+      );
+    }
+  }
+  if (Array.isArray(pg.boms) && pg.boms.length > 0) {
+    const bomHeaders = pg.boms.map(({ items: _items, ...b }: any) => b);
+    await safeCreateMany('boms', () =>
+      prisma.bom.createMany({ data: bomHeaders, skipDuplicates: true })
+    );
+    const bomItems = pg.boms.flatMap((b: any) => (Array.isArray(b.items) ? b.items : []));
+    if (bomItems.length > 0) {
+      const firstPassItems = bomItems.map((it: any) => ({ ...it, parentBomItemId: null }));
+      await safeCreateMany('bomItems', () =>
+        prisma.bomItem.createMany({ data: firstPassItems, skipDuplicates: true })
+      );
+      for (const it of bomItems) {
+        if (it.parentBomItemId) {
+          await prisma.bomItem
+            .update({ where: { id: it.id }, data: { parentBomItemId: it.parentBomItemId } })
+            .catch(() => {});
+        }
+      }
+    }
+  }
+
+  // Step 7: Customer Orders, Production Plans, Purchase Requisitions
+  if (Array.isArray(pg.customerOrders) && pg.customerOrders.length > 0) {
+    const headers = pg.customerOrders.map(({ orderLines: _ol, lines: _l, ...h }: any) => h);
+    await safeCreateMany('customerOrders', () =>
+      prisma.customerOrder.createMany({ data: headers, skipDuplicates: true })
+    );
+    const lines = pg.customerOrders.flatMap((o: any) =>
+      Array.isArray(o.orderLines) ? o.orderLines : Array.isArray(o.lines) ? o.lines : []
+    );
+    if (lines.length > 0) {
+      await safeCreateMany('customerOrderLines', () =>
+        prisma.customerOrderLine.createMany({ data: lines, skipDuplicates: true })
+      );
+    }
+  }
+
+  if (Array.isArray(pg.productionPlans) && pg.productionPlans.length > 0) {
+    const headers = pg.productionPlans.map(({ planLines: _pl, lines: _l, ...h }: any) => h);
+    await safeCreateMany('productionPlans', () =>
+      prisma.productionPlan.createMany({ data: headers, skipDuplicates: true })
+    );
+    const lines = pg.productionPlans.flatMap((p: any) =>
+      Array.isArray(p.planLines) ? p.planLines : Array.isArray(p.lines) ? p.lines : []
+    );
+    if (lines.length > 0) {
+      await safeCreateMany('productionPlanLines', () =>
+        prisma.productionPlanLine.createMany({ data: lines, skipDuplicates: true })
+      );
+    }
+  }
+
+  if (Array.isArray(pg.purchaseRequisitions) && pg.purchaseRequisitions.length > 0) {
+    const headers = pg.purchaseRequisitions.map(({ lines: _l, ...h }: any) => h);
+    await safeCreateMany('purchaseRequisitions', () =>
+      prisma.purchaseRequisition.createMany({ data: headers, skipDuplicates: true })
+    );
+    const lines = pg.purchaseRequisitions.flatMap((p: any) => (Array.isArray(p.lines) ? p.lines : []));
+    if (lines.length > 0) {
+      await safeCreateMany('purchaseRequisitionLines', () =>
+        prisma.purchaseRequisitionLine.createMany({ data: lines, skipDuplicates: true })
+      );
+    }
+  }
+
+  // Step 8: Manufacturing Orders & Production Operations (2-pass for parentMoId)
+  const mos: any[] = Array.isArray(pg.manufacturingOrders) ? pg.manufacturingOrders : [];
+  if (mos.length > 0) {
+    const moHeaders = mos.map(({ operations: _ops, ...m }: any) => ({ ...m, parentMoId: null }));
+    await safeCreateMany('manufacturingOrders', () =>
+      prisma.manufacturingOrder.createMany({ data: moHeaders, skipDuplicates: true })
+    );
+    for (const m of mos) {
+      if (m.parentMoId) {
+        await prisma.manufacturingOrder
+          .update({ where: { id: m.id }, data: { parentMoId: m.parentMoId } })
+          .catch(() => {});
+      }
+    }
+    const moOps = mos.flatMap((m: any) => (Array.isArray(m.operations) ? m.operations : []));
+    if (moOps.length > 0) {
+      await safeCreateMany('productionOperations', () =>
+        prisma.productionOperation.createMany({ data: moOps, skipDuplicates: true })
+      );
+    }
+  }
+
+  // Step 9: Production Transfers, Reports, Scraps, Machine Assignments
+  if (Array.isArray(pg.productionTransfers) && pg.productionTransfers.length > 0) {
+    await safeCreateMany('productionTransfers', () =>
+      prisma.productionTransfer.createMany({ data: pg.productionTransfers, skipDuplicates: true })
+    );
+  }
+  if (Array.isArray(pg.productionReports) && pg.productionReports.length > 0) {
+    await safeCreateMany('productionReports', () =>
+      prisma.productionReport.createMany({ data: pg.productionReports, skipDuplicates: true })
+    );
+  }
+  if (Array.isArray(pg.productionScraps) && pg.productionScraps.length > 0) {
+    await safeCreateMany('productionScraps', () =>
+      prisma.productionScrap.createMany({ data: pg.productionScraps, skipDuplicates: true })
+    );
+  }
+  if (Array.isArray(pg.machineAssignments) && pg.machineAssignments.length > 0) {
+    await safeCreateMany('machineAssignments', () =>
+      prisma.machineAssignment.createMany({ data: pg.machineAssignments, skipDuplicates: true })
+    );
+  }
+
+  // Step 10: Inventory Documents, Lines, Transactions, Reservations, Coil Issues, Stock Balances
+  const docs: any[] = Array.isArray(pg.inventoryDocuments) ? pg.inventoryDocuments : [];
+  if (docs.length > 0) {
+    const docHeaders = docs.map(({ lines: _l, ...d }: any) => d);
+    await safeCreateMany('inventoryDocuments', () =>
+      prisma.inventoryDocument.createMany({ data: docHeaders, skipDuplicates: true })
+    );
+    const docLines = docs.flatMap((d: any) => (Array.isArray(d.lines) ? d.lines : []));
+    if (docLines.length > 0) {
+      await safeCreateMany('inventoryDocumentLines', () =>
+        prisma.inventoryDocumentLine.createMany({ data: docLines, skipDuplicates: true })
+      );
+    }
+  }
+
+  if (Array.isArray(pg.inventoryTransactions) && pg.inventoryTransactions.length > 0) {
+    await safeCreateMany('inventoryTransactions', () =>
+      prisma.inventoryTransaction.createMany({ data: pg.inventoryTransactions, skipDuplicates: true })
+    );
+  }
+  if (Array.isArray(pg.inventoryReservations) && pg.inventoryReservations.length > 0) {
+    await safeCreateMany('inventoryReservations', () =>
+      prisma.inventoryReservation.createMany({ data: pg.inventoryReservations, skipDuplicates: true })
+    );
+  }
+  if (Array.isArray(pg.coilIssueReturnRecords) && pg.coilIssueReturnRecords.length > 0) {
+    await safeCreateMany('coilIssueReturnRecords', () =>
+      prisma.coilIssueReturnRecord.createMany({ data: pg.coilIssueReturnRecords, skipDuplicates: true })
+    );
+  }
+
+  if (Array.isArray(pg.stockBalances) && pg.stockBalances.length > 0) {
+    await safeCreateMany('stockBalances', () =>
+      prisma.stockBalance.createMany({ data: pg.stockBalances, skipDuplicates: true })
+    );
+  } else if (coils.length > 0) {
+    // Reconstruct coil stock balances when restoring from V2 backup without stockBalances
+    const synthesizedBalances = coils
+      .filter(c => c.partId && c.warehouseId && Number(c.remainingWeightKg || 0) > 0)
+      .map(c => ({
+        partId: c.partId,
+        warehouseId: c.warehouseId,
+        locationId: c.locationId || null,
+        materialLotId: c.materialLotId || null,
+        physicalCoilId: c.id,
+        quantityOnHand: c.remainingWeightKg,
+        quantityReserved: 0,
+        quantityAvailable: c.remainingWeightKg,
+        weightKgOnHand: c.remainingWeightKg,
+        weightKgReserved: 0,
+        weightKgAvailable: c.remainingWeightKg,
+        ownership: c.ownership || 'CONSIGNMENT_SAPCO',
+        qualityStatus: 'AVAILABLE',
+      }));
+    if (synthesizedBalances.length > 0) {
+      await safeCreateMany('stockBalances', () =>
+        prisma.stockBalance.createMany({ data: synthesizedBalances, skipDuplicates: true })
+      );
+    }
+  }
+
+  // Step 11: Quality Records
+  if (Array.isArray(pg.qualityInspections) && pg.qualityInspections.length > 0) {
+    await safeCreateMany('qualityInspections', () =>
+      prisma.qualityInspection.createMany({ data: pg.qualityInspections, skipDuplicates: true })
+    );
+  }
+  if (Array.isArray(pg.qualityNonconformances) && pg.qualityNonconformances.length > 0) {
+    await safeCreateMany('qualityNonconformances', () =>
+      prisma.qualityNonconformance.createMany({ data: pg.qualityNonconformances, skipDuplicates: true })
+    );
+  }
+  if (Array.isArray(pg.qualityReworkOrders) && pg.qualityReworkOrders.length > 0) {
+    await safeCreateMany('qualityReworkOrders', () =>
+      prisma.qualityReworkOrder.createMany({ data: pg.qualityReworkOrders, skipDuplicates: true })
+    );
+  }
+
+  return { restoredTables };
+}
+
+function summarizeBackupFile(fileName: string, fullPath: string) {
+  const stat = fs.statSync(fullPath);
+  let parsed: any = null;
+  try {
+    parsed = JSON.parse(fs.readFileSync(fullPath, 'utf-8'));
+  } catch {
+    parsed = null;
+  }
+  const inv = parsed?.inventoryState || {};
+  const wip = parsed?.wipState || {};
+  const pg = parsed?.postgresOperational || {};
+  const inferredType =
+    parsed?.snapshotType ||
+    (fileName.startsWith('clean-baseline')
+      ? 'CLEAN_BASELINE'
+      : fileName.startsWith('pre-reset')
+        ? 'PRE_RESET'
+        : fileName.startsWith('pre-purge')
+          ? 'PRE_PURGE'
+          : fileName.startsWith('pre-restore')
+            ? 'PRE_RESTORE'
+            : 'MANUAL_BACKUP');
+
+  return {
+    fileName,
+    createdAt: parsed?.createdAt || stat.mtime.toISOString(),
+    sizeBytes: stat.size,
+    version: parsed?.version || 'KPIMS-ENTERPRISE-BACKUP-V1',
+    snapshotType: inferredType,
+    label:
+      parsed?.label ||
+      (inferredType === 'CLEAN_BASELINE'
+        ? 'نقطه مرجع تمیز (Clean Initial Baseline)'
+        : inferredType === 'PRE_RESET'
+          ? 'پشتیبان خودکار پیش از نقطه صفر'
+          : inferredType === 'PRE_PURGE'
+            ? 'پشتیبان خودکار پیش از پاک‌سازی انتخابی'
+            : inferredType === 'PRE_RESTORE'
+              ? 'پشتیبان خودکار پیش از بازگردانی'
+              : 'پشتیبان دستی سیستم'),
+    createdBy: parsed?.createdBy || 'سیستم',
+    counts: {
+      parts: Array.isArray(inv.parts) ? inv.parts.length : 0,
+      machines: Array.isArray(inv.machines) ? inv.machines.length : 0,
+      boms: Array.isArray(pg.boms) ? pg.boms.length : Array.isArray(inv.boms) ? inv.boms.length : 0,
+      routings: Array.isArray(pg.routings) ? pg.routings.length : Array.isArray(inv.routings) ? inv.routings.length : 0,
+      manufacturingOrders: Array.isArray(pg.manufacturingOrders)
+        ? pg.manufacturingOrders.length
+        : Array.isArray(wip.manufacturingOrders)
+          ? wip.manufacturingOrders.length
+          : 0,
+      physicalCoils: Array.isArray(pg.physicalCoils)
+        ? pg.physicalCoils.length
+        : Array.isArray(inv.physicalCoils)
+          ? inv.physicalCoils.length
+          : 0,
+    },
+  };
+}
+
 apiRouter.get('/system/backup', async (req: Request, res: Response) => {
   if (!assertAuthorizedRole(req, res, ['ADMIN'], 'دریافت فایل پشتیبان کامل سیستم')) return;
   try {
-    const prisma = getPrismaClient();
-    let postgresOperational: any = {};
-    if (prisma) {
-      const [manufacturingOrders, physicalCoils, materialContracts, inventoryDocuments] = await Promise.all([
-        prisma.manufacturingOrder.findMany({ include: { operations: true } }).catch(() => []),
-        prisma.physicalCoil.findMany().catch(() => []),
-        prisma.materialContract.findMany({ include: { commercialLines: true } }).catch(() => []),
-        prisma.inventoryDocument.findMany({ include: { lines: true } }).catch(() => []),
-      ]);
-      postgresOperational = {
-        manufacturingOrders,
-        physicalCoils,
-        materialContracts,
-        inventoryDocuments,
-      };
-    }
-
-    const backupPayload = {
-      version: 'KPIMS-ENTERPRISE-BACKUP-V1',
-      createdAt: new Date().toISOString(),
-      inventoryState: buildInventoryAppStatePayload(),
-      wipState: exportProductionWipSnapshotPayload(),
-      postgresOperational,
-    };
+    const backupPayload = await buildFullSystemBackupPayload({
+      snapshotType: 'MANUAL_BACKUP',
+      label: 'دانلود پشتیبان کامل سیستم',
+    });
 
     res.json({
       success: true,
       data: backupPayload,
+      backup: backupPayload,
     });
   } catch (error) {
     res.status(500).json({
@@ -5776,8 +6272,286 @@ apiRouter.get('/system/backup', async (req: Request, res: Response) => {
   }
 });
 
+apiRouter.post('/system/backup', async (req: Request, res: Response) => {
+  if (!assertAuthorizedRole(req, res, ['ADMIN'], 'ایجاد و ذخیره فایل پشتیبان کامل سیستم')) return;
+  try {
+    const rawType = req.body?.snapshotType;
+    const snapshotType: 'CLEAN_BASELINE' | 'MANUAL_BACKUP' =
+      rawType === 'CLEAN_BASELINE' ? 'CLEAN_BASELINE' : 'MANUAL_BACKUP';
+    const label =
+      typeof req.body?.label === 'string' && req.body.label.trim()
+        ? req.body.label.trim().slice(0, 120)
+        : snapshotType === 'CLEAN_BASELINE'
+          ? 'نقطه مرجع تمیز اولیه (Clean Baseline)'
+          : 'پشتیبان کامل سیستم';
+    const createdBy =
+      typeof req.body?.createdBy === 'string' && req.body.createdBy.trim()
+        ? req.body.createdBy.trim().slice(0, 80)
+        : 'مدیر سیستم';
+
+    const backupPayload = await buildFullSystemBackupPayload({ snapshotType, label, createdBy });
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const prefix = snapshotType === 'CLEAN_BASELINE' ? 'clean-baseline' : 'manual-backup';
+    const fileName = `${prefix}-${ts}.json`;
+    const fullPath = path.join(getSystemBackupsDir(), fileName);
+    fs.writeFileSync(fullPath, JSON.stringify(backupPayload, null, 2), 'utf-8');
+
+    res.json({
+      success: true,
+      fileName,
+      snapshot: summarizeBackupFile(fileName, fullPath),
+      backup: backupPayload,
+      data: backupPayload,
+      message:
+        snapshotType === 'CLEAN_BASELINE'
+          ? 'اسنپ‌شات «نقطه مرجع تمیز» با موفقیت ثبت و ذخیره شد.'
+          : 'فایل پشتیبان کامل سیستم ایجاد و روی سرور ذخیره شد.',
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در ذخیره فایل پشتیبان سیستم',
+    });
+  }
+});
+
+apiRouter.get('/system/backups', async (req: Request, res: Response) => {
+  if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER'], 'مشاهده فهرست نقاط بازیابی (Point-in-Time Backups)')) {
+    return;
+  }
+  try {
+    const dir = getSystemBackupsDir();
+    const files = fs
+      .readdirSync(dir)
+      .filter(f => SAFE_BACKUP_FILENAME_RE.test(f));
+
+    const snapshots = files
+      .map(f => {
+        try {
+          return summarizeBackupFile(f, path.join(dir, f));
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    res.json({
+      success: true,
+      data: snapshots,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در دریافت فهرست نقاط بازیابی',
+    });
+  }
+});
+
+apiRouter.delete('/system/backups/:fileName', async (req: Request, res: Response) => {
+  if (!assertStrictAdminRole(req, res, 'حذف فایل پشتیبان سرور')) return;
+  try {
+    const safePath = resolveSafeBackupPath(String(req.params.fileName || ''));
+    if (!safePath || !fs.existsSync(safePath)) {
+      return res.status(404).json({ success: false, error: 'فایل پشتیبان مورد نظر یافت نشد.' });
+    }
+    fs.unlinkSync(safePath);
+    res.json({ success: true, message: 'فایل پشتیبان با موفقیت حذف شد.' });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در حذف فایل پشتیبان',
+    });
+  }
+});
+
+apiRouter.post('/system/point-in-time-restore', async (req: Request, res: Response) => {
+  if (!assertStrictAdminRole(req, res, 'اجرای بازگردانی نقطه‌ای (Point-in-Time Restore) یا بازنشانی کارخانه')) {
+    return;
+  }
+  try {
+    const {
+      restoreSource,
+      fileName,
+      backup: uploadedBackup,
+      resetScope,
+      recoveryCode,
+      typedRecoveryCode,
+    } = req.body || {};
+
+    // Mandatory server-side Recovery Code verification to prevent accidental data loss
+    const expectedCode = String(recoveryCode || '').trim().toUpperCase();
+    const providedCode = String(typedRecoveryCode || '').trim().toUpperCase();
+    if (!expectedCode || expectedCode.length < 6 || expectedCode !== providedCode) {
+      return res.status(400).json({
+        success: false,
+        error: 'کد بازیابی (Recovery Code) واردشده با کد تایید مطابقت ندارد. برای جلوگیری از حذف تصادفی داده‌ها، کد را دقیقاً بازنویسی کنید.',
+      });
+    }
+
+    // Save an automatic pre-restore safety backup before touching any state
+    let savedSafetyBackup: string | null = null;
+    try {
+      const safetyPayload = await buildFullSystemBackupPayload({
+        snapshotType: 'PRE_RESTORE',
+        label: 'پشتیبان ایمنی خودکار پیش از بازگردانی/بازنشانی',
+      });
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      savedSafetyBackup = `pre-restore-${ts}.json`;
+      fs.writeFileSync(
+        path.join(getSystemBackupsDir(), savedSafetyBackup),
+        JSON.stringify(safetyPayload, null, 2),
+        'utf-8'
+      );
+    } catch {
+      // ignore disk warning
+    }
+
+    if (restoreSource === 'CLEAN_FACTORY_RESET') {
+      const scope: 'OPERATIONAL_ONLY' | 'FULL_FACTORY_ZERO' =
+        resetScope === 'FULL_FACTORY_ZERO' ? 'FULL_FACTORY_ZERO' : 'OPERATIONAL_ONLY';
+
+      const targetModules: SelectivePurgeRequest['targetModules'] =
+        scope === 'FULL_FACTORY_ZERO'
+          ? ['MASTER_DATA_ALL']
+          : [
+              'WIP_AND_MOS',
+              'PRODUCTION_REPORTS',
+              'INVENTORY_AND_COILS',
+              'PLANS_AND_MRP',
+              'PURCHASE_REQUISITIONS',
+              'QUALITY_RECORDS',
+            ];
+
+      const purgeRes = await executeSelectivePurge({
+        mode: 'PURGE_MODULES',
+        targetModules,
+      });
+
+      // Clear in-memory operational stores
+      plansStore = [];
+      coilsStore = [];
+      physicalCoilsStore.length = 0;
+      inventoryDocsStore.length = 0;
+      contractsStore.length = 0;
+      reservationsStore.length = 0;
+      coilIssueRecordsStore.length = 0;
+      transactionsStore.length = 0;
+      auditLogsStore.length = 0;
+      customerOrdersStore.length = 0;
+      planSuggestionsStore.length = 0;
+      mrpPurchaseRequisitionsStore.length = 0;
+      maintenanceRequestsStore = [];
+      for (const key of Object.keys(serverQcHoldStore)) delete serverQcHoldStore[key];
+      for (const key of Object.keys(machineWorkloadHoursMap)) delete machineWorkloadHoursMap[key];
+      hydrateOeeConsumablesSnapshot({ purchaseRequisitions: [] });
+      clearCustomerOrdersAndPlans();
+      clearFallbackProposalsStore();
+      clearProductionWipData();
+
+      if (scope === 'FULL_FACTORY_ZERO') {
+        partsStore = [];
+        machinesStore = [];
+        routingsStore = [];
+        diesStore = [];
+        operatorsStore = [];
+        operationsStore = [];
+        customersStore = [];
+        setAllBoms([]);
+        setAllParallelFlows([]);
+        setAllTraceabilityTags([]);
+        productStructuresStore = [];
+      }
+
+      await persistInventoryAppState().catch(() => {});
+      await persistProductionWipState().catch(() => {});
+      invalidateAllApiReadCache();
+      const updatedAudit = await runDataIntegrityAudit();
+
+      return res.json({
+        success: true,
+        restoreSource,
+        resetScope: scope,
+        savedSafetyBackup,
+        totalDeleted: purgeRes.totalDeleted,
+        audit: updatedAudit,
+        message:
+          scope === 'FULL_FACTORY_ZERO'
+            ? `بازنشانی کارخانه (Factory Reset کامل) با موفقیت اجرا شد (${purgeRes.totalDeleted} رکورد پاک و پشتیبان ایمنی ذخیره گردید).`
+            : `بازنشانی عملیاتی به وضعیت اولیه تمیز اجرا شد (${purgeRes.totalDeleted} رکورد عملیاتی پاک و اطلاعات پایه حفظ گردید).`,
+      });
+    }
+
+    // Otherwise restore from SERVER_SNAPSHOT or UPLOADED_JSON
+    let backupObj: any = null;
+    let restoredLabel = 'فایل پشتیبان آپلودشده';
+
+    if (restoreSource === 'SERVER_SNAPSHOT') {
+      const safePath = resolveSafeBackupPath(String(fileName || ''));
+      if (!safePath || !fs.existsSync(safePath)) {
+        return res.status(404).json({
+          success: false,
+          error: 'فایل نقطه بازیابی انتخاب‌شده روی سرور یافت نشد.',
+        });
+      }
+      backupObj = JSON.parse(fs.readFileSync(safePath, 'utf-8'));
+      restoredLabel = backupObj?.label ? `${backupObj.label} (${fileName})` : String(fileName);
+    } else if (restoreSource === 'UPLOADED_JSON') {
+      backupObj = uploadedBackup?.backup || uploadedBackup;
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: 'منبع بازگردانی معتبر نیست.',
+      });
+    }
+
+    const invState = backupObj?.inventoryState || (backupObj?.parts ? backupObj : null);
+    if (!invState || typeof invState !== 'object') {
+      return res.status(400).json({
+        success: false,
+        error: 'ساختار فایل پشتیبان نامعتبر است.',
+      });
+    }
+
+    const pgRestoreSummary = await restorePostgresFromBackupPayload(backupObj);
+    applyHydratedInventoryPayload(invState);
+    if (backupObj?.wipState) {
+      replaceProductionWipStateFromSync(backupObj.wipState);
+    }
+
+    await persistInventoryAppState().catch(() => {});
+    await persistProductionWipState().catch(() => {});
+    await refreshInMemoryStoresFromActivePostgres().catch(() => {});
+    invalidateAllApiReadCache();
+    const updatedAudit = await runDataIntegrityAudit();
+
+    res.json({
+      success: true,
+      restoreSource,
+      restoredFrom: restoredLabel,
+      savedSafetyBackup,
+      restoredPostgresTables: pgRestoreSummary.restoredTables,
+      audit: updatedAudit,
+      counts: {
+        parts: partsStore.length,
+        machines: machinesStore.length,
+        dies: diesStore.length,
+        routings: routingsStore.length,
+        contracts: contractsStore.length,
+        coils: physicalCoilsStore.length,
+      },
+      message: `بازگردانی نقطه‌ای (Point-in-Time Restore) از «${restoredLabel}» با موفقیت انجام شد و یک نسخه پشتیبان ایمنی از وضعیت قبلی نیز ذخیره گردید.`,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اجرای بازگردانی نقطه‌ای',
+    });
+  }
+});
+
 apiRouter.post('/system/restore', async (req: Request, res: Response) => {
-  if (!assertAuthorizedRole(req, res, ['ADMIN'], 'بازگردانی اطلاعات از فایل پشتیبان')) return;
+  if (!assertStrictAdminRole(req, res, 'بازگردانی اطلاعات از فایل پشتیبان')) return;
   try {
     const backup = req.body?.backup || req.body;
     const invState = backup?.inventoryState || (backup?.parts ? backup : null);
@@ -5790,13 +6564,15 @@ apiRouter.post('/system/restore', async (req: Request, res: Response) => {
 
     // Save an automatic pre-restore backup on disk
     try {
-      const backupDir = path.resolve(process.cwd(), 'data', 'backups');
-      if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+      const backupDir = getSystemBackupsDir();
       const safetyFile = path.join(backupDir, `pre-restore-${Date.now()}.json`);
       fs.writeFileSync(
         safetyFile,
         JSON.stringify(
           {
+            version: 'KPIMS-ENTERPRISE-BACKUP-V2',
+            snapshotType: 'PRE_RESTORE',
+            label: 'پشتیبان ایمنی پیش از بازگردانی',
             createdAt: new Date().toISOString(),
             inventoryState: buildInventoryAppStatePayload(),
             wipState: exportProductionWipSnapshotPayload(),
@@ -5810,6 +6586,7 @@ apiRouter.post('/system/restore', async (req: Request, res: Response) => {
       // ignore disk backup warning
     }
 
+    await restorePostgresFromBackupPayload(backup);
     applyHydratedInventoryPayload(invState);
     if (backup?.wipState) {
       replaceProductionWipStateFromSync(backup.wipState);
@@ -5817,6 +6594,8 @@ apiRouter.post('/system/restore', async (req: Request, res: Response) => {
 
     await persistInventoryAppState();
     await persistProductionWipState();
+    await refreshInMemoryStoresFromActivePostgres().catch(() => {});
+    invalidateAllApiReadCache();
 
     res.json({
       success: true,

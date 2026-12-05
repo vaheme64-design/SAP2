@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   ShieldAlert,
   ShieldCheck,
@@ -11,6 +11,9 @@ import {
   XCircle,
   Info,
   Download,
+  Upload,
+  History,
+  BookmarkPlus,
   ChevronDown,
   ChevronUp,
   RotateCcw,
@@ -18,9 +21,12 @@ import {
   CheckSquare,
   Square,
   Lock,
+  KeyRound,
+  HardDrive,
 } from 'lucide-react';
 import { UserRoleProfile } from '../../types/inventory';
 import { toPersianDigits } from '../../utils/formatters';
+import { formatToJalali } from '../../utils/jalali';
 import { clearAllClientDemoAndOperationalCaches } from '../../utils/systemResetStorage';
 import { FioriMessageStrip, FioriObjectStatus, FioriDialog } from '../fiori/ui';
 
@@ -106,6 +112,45 @@ interface DataIntegrityAuditReport {
   categories: IntegrityCategoryReport[];
 }
 
+interface BackupSnapshotSummary {
+  fileName: string;
+  createdAt: string;
+  sizeBytes: number;
+  version: string;
+  snapshotType: 'CLEAN_BASELINE' | 'MANUAL_BACKUP' | 'PRE_RESET' | 'PRE_PURGE' | 'PRE_RESTORE' | string;
+  label: string;
+  createdBy: string;
+  counts: {
+    parts: number;
+    machines: number;
+    boms: number;
+    routings: number;
+    manufacturingOrders: number;
+    physicalCoils: number;
+  };
+}
+
+type PendingRecoveryAction =
+  | {
+      kind: 'SERVER_SNAPSHOT';
+      snapshot: BackupSnapshotSummary;
+      title: string;
+      description: string;
+    }
+  | {
+      kind: 'UPLOADED_JSON';
+      fileName: string;
+      backupPayload: any;
+      title: string;
+      description: string;
+    }
+  | {
+      kind: 'CLEAN_FACTORY_RESET';
+      resetScope: 'OPERATIONAL_ONLY' | 'FULL_FACTORY_ZERO';
+      title: string;
+      description: string;
+    };
+
 interface DataIntegrityDashboardViewProps {
   currentUser: UserRoleProfile;
   onAfterCleanup?: () => Promise<void> | void;
@@ -163,14 +208,40 @@ const MODULE_PURGE_OPTIONS: Array<{
   },
 ];
 
+/** Generates a human-readable, unpredictable one-time Recovery Code (e.g. KP-7M4K-92RX). */
+function generateRecoveryCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(8);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const part1 = Array.from(bytes.slice(0, 4))
+    .map(b => alphabet[b % alphabet.length])
+    .join('');
+  const part2 = Array.from(bytes.slice(4, 8))
+    .map(b => alphabet[b % alphabet.length])
+    .join('');
+  return `KP-${part1}-${part2}`;
+}
+
+function formatFileSizeKb(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${toPersianDigits(bytes || 0)} بایت`;
+  if (bytes < 1024 * 1024) return `${toPersianDigits((bytes / 1024).toFixed(1))} کیلوبایت`;
+  return `${toPersianDigits((bytes / (1024 * 1024)).toFixed(2))} مگابایت`;
+}
+
 export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProps> = ({
   currentUser,
   onAfterCleanup,
 }) => {
   const isAdmin = currentUser.role === 'ADMIN';
-  const [activeSection, setActiveSection] = useState<'SCANNER' | 'SELECTIVE_PURGE' | 'ZERO_RESET'>('SCANNER');
+  const [activeSection, setActiveSection] = useState<'SCANNER' | 'SELECTIVE_PURGE' | 'FACTORY_RESET'>('SCANNER');
   const [audit, setAudit] = useState<DataIntegrityAuditReport | null>(null);
+  const [backups, setBackups] = useState<BackupSnapshotSummary[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadingBackups, setLoadingBackups] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'warning' | 'info'; text: string } | null>(null);
 
@@ -182,10 +253,28 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
   const [selectedModules, setSelectedModules] = useState<SelectivePurgeModuleKey[]>([]);
   const [purgeConfirmOpen, setPurgeConfirmOpen] = useState<'INVALID_RECORDS' | 'MODULES' | null>(null);
 
-  // Full / Operational Zero Reset state
-  const [resetMode, setResetMode] = useState<'OPERATIONAL_ONLY' | 'FULL_FACTORY_ZERO'>('OPERATIONAL_ONLY');
-  const [resetConfirmPhrase, setResetConfirmPhrase] = useState('');
-  const [resetDialogOpen, setResetDialogOpen] = useState(false);
+  // System Factory Reset & Point-in-Time Restore state
+  const [baselineLabel, setBaselineLabel] = useState('نقطه مرجع تمیز پس از تنظیم اطلاعات پایه');
+  const [resetScope, setResetScope] = useState<'OPERATIONAL_ONLY' | 'FULL_FACTORY_ZERO'>('OPERATIONAL_ONLY');
+  const [pendingRecovery, setPendingRecovery] = useState<PendingRecoveryAction | null>(null);
+  const [recoveryCode, setRecoveryCode] = useState<string>('');
+  const [typedRecoveryCode, setTypedRecoveryCode] = useState<string>('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadBackups = useCallback(async () => {
+    setLoadingBackups(true);
+    try {
+      const res = await fetch('/api/system/backups');
+      const json = await res.json();
+      if (res.ok && json.success && Array.isArray(json.data)) {
+        setBackups(json.data);
+      }
+    } catch {
+      // keep existing list
+    } finally {
+      setLoadingBackups(false);
+    }
+  }, []);
 
   const runScan = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -197,7 +286,6 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
       }
       const report: DataIntegrityAuditReport = json.data;
       setAudit(report);
-      // Auto-expand categories that actually have issues
       const autoExpanded: Record<string, boolean> = {};
       for (const cat of report.categories) {
         if (cat.count > 0) autoExpanded[cat.categoryKey] = true;
@@ -216,7 +304,8 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
 
   useEffect(() => {
     void runScan();
-  }, [runScan]);
+    void loadBackups();
+  }, [runScan, loadBackups]);
 
   const selectedRecordList = useMemo(() => Object.values(selectedRecords), [selectedRecords]);
 
@@ -256,27 +345,154 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
     setSelectedRecords(next);
   };
 
-  const handleDownloadBackup = async () => {
-    setBusyAction('BACKUP');
+  const handleDownloadBackup = async (snapshotType: 'MANUAL_BACKUP' | 'CLEAN_BASELINE' = 'MANUAL_BACKUP') => {
+    if (!isAdmin) return;
+    setBusyAction(snapshotType === 'CLEAN_BASELINE' ? 'CREATE_BASELINE' : 'BACKUP');
     setFeedback(null);
     try {
-      const res = await fetch('/api/system/backup', { method: 'POST' });
+      const res = await fetch('/api/system/backup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          snapshotType,
+          label:
+            snapshotType === 'CLEAN_BASELINE'
+              ? baselineLabel.trim() || 'نقطه مرجع تمیز اولیه (Clean Baseline)'
+              : 'پشتیبان کامل سیستم (دانلود دستی)',
+          createdBy: currentUser.displayName,
+        }),
+      });
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'خطا در تهیه نسخه پشتیبان');
       }
-      const blob = new Blob([JSON.stringify(data.backup, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = data.fileName || `kpims-backup-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      setFeedback({ type: 'success', text: 'نسخه پشتیبان کامل پایگاه داده دانلود و روی سرور نیز ذخیره شد.' });
+
+      if (snapshotType === 'MANUAL_BACKUP' && data.backup) {
+        const blob = new Blob([JSON.stringify(data.backup, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = data.fileName || `kpims-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
+
+      await loadBackups();
+      setFeedback({
+        type: 'success',
+        text:
+          snapshotType === 'CLEAN_BASELINE'
+            ? `اسنپ‌شات نقطه مرجع تمیز با فایل «${data.fileName}» ثبت شد و اکنون در فهرست بازگردانی نقطه‌ای در دسترس است.`
+            : `نسخه پشتیبان کامل سیستم دانلود و با نام «${data.fileName}» در نقاط بازیابی سرور ذخیره شد.`,
+      });
     } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'خطا در دانلود پشتیبان' });
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'خطا در تهیه نسخه پشتیبان' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteBackupFile = async (fileName: string) => {
+    if (!isAdmin) return;
+    setBusyAction(`DEL_${fileName}`);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/system/backups/${encodeURIComponent(fileName)}`, { method: 'DELETE' });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'خطا در حذف فایل پشتیبان');
+      }
+      await loadBackups();
+      setFeedback({ type: 'info', text: `فایل پشتیبان «${fileName}» از سرور حذف شد.` });
+    } catch (err) {
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'خطا در حذف فایل پشتیبان' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const openRecoveryConfirmation = (action: PendingRecoveryAction) => {
+    if (!isAdmin) return;
+    setRecoveryCode(generateRecoveryCode());
+    setTypedRecoveryCode('');
+    setPendingRecovery(action);
+  };
+
+  const handleBackupUploadChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || '{}'));
+        if (!parsed || (!parsed.inventoryState && !parsed.parts)) {
+          throw new Error('فایل انتخاب‌شده ساختار معتبر پشتیبان KPIMS ندارد.');
+        }
+        openRecoveryConfirmation({
+          kind: 'UPLOADED_JSON',
+          fileName: file.name,
+          backupPayload: parsed,
+          title: 'تایید بازگردانی نقطه‌ای از فایل پشتیبان آپلودشده',
+          description: `کلیه وضعیت فعلی نرم‌افزار با محتوای فایل «${file.name}» جایگزین خواهد شد. پیش از اعمال، یک پشتیبان ایمنی خودکار از وضعیت فعلی ذخیره می‌شود.`,
+        });
+      } catch (err) {
+        setFeedback({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'خطا در خواندن فایل JSON پشتیبان',
+        });
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleExecuteRecoveryAction = async () => {
+    if (!isAdmin || !pendingRecovery) return;
+    if (typedRecoveryCode.trim().toUpperCase() !== recoveryCode.trim().toUpperCase()) return;
+
+    setBusyAction('POINT_IN_TIME_RESTORE');
+    setFeedback(null);
+    try {
+      const payload: Record<string, any> = {
+        restoreSource: pendingRecovery.kind,
+        recoveryCode,
+        typedRecoveryCode: typedRecoveryCode.trim().toUpperCase(),
+      };
+      if (pendingRecovery.kind === 'SERVER_SNAPSHOT') {
+        payload.fileName = pendingRecovery.snapshot.fileName;
+      } else if (pendingRecovery.kind === 'UPLOADED_JSON') {
+        payload.backup = pendingRecovery.backupPayload;
+      } else if (pendingRecovery.kind === 'CLEAN_FACTORY_RESET') {
+        payload.resetScope = pendingRecovery.resetScope;
+      }
+
+      const res = await fetch('/api/system/point-in-time-restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'خطا در اجرای بازگردانی نقطه‌ای / بازنشانی کارخانه');
+      }
+
+      clearAllClientDemoAndOperationalCaches();
+      setPendingRecovery(null);
+      setTypedRecoveryCode('');
+      if (json.audit) setAudit(json.audit);
+      await loadBackups();
+      setFeedback({
+        type: 'success',
+        text: `${json.message}${json.savedSafetyBackup ? ` (پشتیبان ایمنی خودکار: ${json.savedSafetyBackup})` : ''}`,
+      });
+      await onAfterCleanup?.();
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'خطا در اجرای عملیات بازیابی',
+      });
     } finally {
       setBusyAction(null);
     }
@@ -297,6 +513,7 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
         throw new Error(json.error || 'خطا در اصلاح وضعیت دستورات ساخت');
       }
       if (json.audit) setAudit(json.audit);
+      await loadBackups();
       setFeedback({ type: 'success', text: json.message || 'وضعیت دستورات ساخت همگام‌سازی شد.' });
       await onAfterCleanup?.();
     } catch (err) {
@@ -326,6 +543,7 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
       setPurgeConfirmOpen(null);
       setSelectedRecords({});
       if (json.audit) setAudit(json.audit);
+      await loadBackups();
       setFeedback({
         type: 'success',
         text: `${json.message}${json.savedBackupFile ? ` (پشتیبان خودکار: ${json.savedBackupFile})` : ''}`,
@@ -359,6 +577,7 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
       setPurgeConfirmOpen(null);
       setSelectedModules([]);
       if (json.audit) setAudit(json.audit);
+      await loadBackups();
       setFeedback({
         type: 'success',
         text: `${json.message}${json.savedBackupFile ? ` (پشتیبان خودکار: ${json.savedBackupFile})` : ''}`,
@@ -366,41 +585,6 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
       await onAfterCleanup?.();
     } catch (err) {
       setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'خطا در پاک‌سازی ماژول‌ها' });
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const expectedResetPhrase = resetMode === 'FULL_FACTORY_ZERO' ? 'DELETE-ALL' : 'ZERO-RESET';
-
-  const handleExecuteZeroReset = async () => {
-    if (!isAdmin || resetConfirmPhrase.trim().toUpperCase() !== expectedResetPhrase) return;
-    setBusyAction('ZERO_RESET');
-    setFeedback(null);
-    try {
-      const res = await fetch('/api/system/zero-point-reset', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: resetMode,
-          confirmationPhrase: 'ZERO-RESET',
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || 'خطا در اجرای بازگشت به نقطه صفر');
-      }
-      clearAllClientDemoAndOperationalCaches();
-      setResetDialogOpen(false);
-      setResetConfirmPhrase('');
-      setFeedback({
-        type: 'success',
-        text: `${json.message}${json.savedBackupFile ? ` (فایل پشتیبان خودکار: ${json.savedBackupFile})` : ''}`,
-      });
-      await runScan(true);
-      await onAfterCleanup?.();
-    } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'خطا در بازگشت به نقطه صفر' });
     } finally {
       setBusyAction(null);
     }
@@ -427,6 +611,9 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
       .reduce((sum, c) => sum + c.count, 0);
   }, [audit]);
 
+  const isRecoveryCodeMatched =
+    Boolean(recoveryCode) && typedRecoveryCode.trim().toUpperCase() === recoveryCode.trim().toUpperCase();
+
   return (
     <div className="space-y-4">
       {/* Header Action Bar */}
@@ -437,10 +624,10 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
           </div>
           <div>
             <h3 className="text-sm font-bold text-[#333333]">
-              داشبورد یکپارچگی داده‌ها، تشخیص رکوردهای یتیم و پاک‌سازی سیستم (Data Integrity & Cleanup)
+              داشبورد یکپارچگی داده‌ها، پاک‌سازی و بازنشانی کارخانه (Data Integrity & Factory Reset)
             </h3>
             <p className="text-xs text-[#666666] mt-0.5">
-              پایش جامع جداول PostgreSQL در تمامی ماژول‌ها (WIP، BOM، مسیرها، گزارش‌های شیفت، کلاف‌ها و MRP) همراه با ابزار پاک‌سازی انتخابی و بازگشت به نقطه صفر
+              اسکن جامع پایگاه داده، پاک‌سازی انتخابی، بازگردانی نقطه‌ای (Point-in-Time Restore) و بازنشانی کارخانه با کد بازیابی امنیتی
             </p>
           </div>
         </div>
@@ -448,16 +635,19 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
-            onClick={handleDownloadBackup}
-            disabled={busyAction !== null}
+            onClick={() => void handleDownloadBackup('MANUAL_BACKUP')}
+            disabled={!isAdmin || busyAction !== null}
             className="px-3 py-1.5 rounded-sm text-xs font-semibold bg-white border border-[#d9d9d9] text-[#333333] hover:bg-[#f5f5f5] transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5 text-[#007cc0]" />
-            دریافت پشتیبان کامل (JSON)
+            دریافت و ذخیره پشتیبان کامل (JSON)
           </button>
           <button
             type="button"
-            onClick={() => void runScan()}
+            onClick={() => {
+              void runScan();
+              void loadBackups();
+            }}
             disabled={loading || busyAction !== null}
             className="px-3.5 py-1.5 rounded-sm text-xs font-bold bg-[#007cc0] text-white hover:bg-[#00649e] transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
@@ -469,7 +659,7 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
 
       {!isAdmin && (
         <FioriMessageStrip tone="warning" title="دسترسی مشاهده (فقط‌خواندنی)">
-          شما می‌توانید گزارش کامل یکپارچگی داده‌ها را مشاهده کنید، اما اجرای عملیات پاک‌سازی، اصلاح وضعیت یا بازگشت به نقطه صفر تنها برای نقش «مدیر سیستم (ADMIN)» مجاز است.
+          شما می‌توانید گزارش یکپارچگی داده‌ها و فهرست نقاط بازیابی را مشاهده کنید، اما اجرای عملیات پاک‌سازی، بازگردانی نقطه‌ای یا بازنشانی کارخانه تنها برای نقش «مدیر سیستم (ADMIN)» مجاز است.
         </FioriMessageStrip>
       )}
 
@@ -545,15 +735,13 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
 
         <div className="sap-card p-3.5">
           <div className="text-[11px] font-semibold text-[#666666] flex items-center justify-between">
-            <span>کل رکوردهای فعال PostgreSQL</span>
-            <Layers className="w-4 h-4 text-[#007cc0]" />
+            <span>نقاط بازیابی ذخیره‌شده (Restore Points)</span>
+            <History className="w-4 h-4 text-[#007cc0]" />
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-black text-[#333333]">
-              {toPersianDigits(audit?.totalDatabaseRecords ?? 0)}
-            </span>
+            <span className="text-2xl font-black text-[#333333]">{toPersianDigits(backups.length)}</span>
             <span className="text-[11px] text-[#666666]">
-              ({toPersianDigits(audit?.moduleCounts.parts ?? 0)} قطعه • {toPersianDigits(audit?.moduleCounts.manufacturingOrders ?? 0)} MO)
+              ({toPersianDigits(audit?.totalDatabaseRecords ?? 0)} رکورد فعال DB)
             </span>
           </div>
         </div>
@@ -594,22 +782,21 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
 
         <button
           type="button"
-          onClick={() => setActiveSection('ZERO_RESET')}
+          onClick={() => setActiveSection('FACTORY_RESET')}
           className={`px-3 py-1.5 rounded-sm text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
-            activeSection === 'ZERO_RESET'
+            activeSection === 'FACTORY_RESET'
               ? 'bg-[#ffecec] text-[#bb0000] border border-[#bb0000]'
               : 'bg-white text-[#333333] border border-[#d9d9d9] hover:bg-[#f5f5f5]'
           }`}
         >
           <RotateCcw className="w-3.5 h-3.5" />
-          ۳. حذف کامل داده‌ها و نقطه صفر (Delete All Data)
+          ۳. بازنشانی کارخانه و بازگردانی نقطه‌ای (System Factory Reset & Point-in-Time Restore)
         </button>
       </div>
 
       {/* SECTION 1: INTEGRITY SCANNER */}
       {activeSection === 'SCANNER' && (
         <div className="space-y-3">
-          {/* Quick Action Strip for Scanner */}
           {audit && (totalPurgeableIssues > 0 || (statusDriftCategory?.count ?? 0) > 0) && (
             <div className="sap-card p-3 flex flex-wrap items-center justify-between gap-3 bg-[#f9fafb]">
               <div className="flex items-center gap-2 flex-wrap">
@@ -889,71 +1076,287 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
         </div>
       )}
 
-      {/* SECTION 3: DELETE ALL DATA / ZERO-POINT RESET */}
-      {activeSection === 'ZERO_RESET' && (
-        <div className="space-y-3">
-          <FioriMessageStrip tone="error" title="منطقه حساس: بازنشانی کلی پایگاه داده به نقطه صفر (Delete All Data)">
-            از این ابزار زمانی استفاده کنید که قصد شروع پاک از ابتدا را دارید. پیش از حذف، یک فایل پشتیبان کامل به‌صورت خودکار در مسیر data/backups ذخیره می‌شود؛ با این حال توصیه می‌کنیم ابتدا دکمه «دریافت پشتیبان کامل (JSON)» را نیز بزنید.
+      {/* SECTION 3: SYSTEM FACTORY RESET & POINT-IN-TIME RESTORE */}
+      {activeSection === 'FACTORY_RESET' && (
+        <div className="space-y-4">
+          <FioriMessageStrip
+            tone="error"
+            title="ماژول بازنشانی کارخانه و بازگردانی نقطه‌ای (System Factory Reset & Point-in-Time Restore)"
+          >
+            این ماژول صرفاً برای مدیر سیستم (ADMIN) فعال است. برای جلوگیری از حذف یا بازنویسی تصادفی اطلاعات، تمام عملیات بازگردانی و بازنشانی نیازمند <strong>تایپ مجدد کد بازیابی یک‌بارمصرف (Recovery Code)</strong> هستند و پیش از اعمال هر تغییر، یک نسخه پشتیبان ایمنی به‌صورت خودکار ذخیره می‌شود.
           </FioriMessageStrip>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div
-              onClick={() => setResetMode('OPERATIONAL_ONLY')}
-              className={`sap-card p-4 cursor-pointer border-2 transition ${
-                resetMode === 'OPERATIONAL_ONLY' ? 'border-[#e9730c] bg-[#fffaf2]' : 'border-transparent hover:border-[#d9d9d9]'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[#333333]">۱. نقطه صفر عملیاتی (پیشنهادی)</span>
-                <FioriObjectStatus tone="critical" label="حفظ اطلاعات پایه" />
+          {/* 3A. Create Clean Initial Baseline Snapshot */}
+          <div className="sap-card p-4 space-y-3">
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div className="flex items-start gap-2.5">
+                <div className="w-8 h-8 rounded-sm bg-[#ebf7ef] border border-[#a9dfbf] text-[#107e3e] flex items-center justify-center shrink-0">
+                  <BookmarkPlus className="w-4 h-4" />
+                </div>
+                <div>
+                  <h4 className="text-xs font-bold text-[#333333]">
+                    ثبت اسنپ‌شات نقطه مرجع تمیز (Create Clean Initial Baseline)
+                  </h4>
+                  <p className="text-[11px] text-[#666666] mt-0.5">
+                    وضعیت فعلی سیستم (کاتالوگ، BOMها، مسیرها و داده‌های سالم) را به‌عنوان یک نقطه مرجع قابل بازگشت ذخیره کنید تا در آینده با یک کلیک به همین وضعیت برگردید.
+                  </p>
+                </div>
               </div>
-              <p className="text-[11px] text-[#666666] mt-2 leading-relaxed">
-                کلیه دستورات ساخت (MO)، موجودی پای خط (WIP)، گزارش‌های تولید، کلاف‌های ورق، اسناد انبار، قراردادها، برنامه‌های MPS و درخواست‌های خرید پاک می‌شوند؛ اما{' '}
-                <strong className="text-[#333333]">کاتالوگ قطعات، ماشین‌آلات، قالب‌ها، درخت‌های محصول (BOM) و مسیرهای تولید</strong>{' '}
-                شما حفظ خواهند شد.
-              </p>
             </div>
 
-            <div
-              onClick={() => setResetMode('FULL_FACTORY_ZERO')}
-              className={`sap-card p-4 cursor-pointer border-2 transition ${
-                resetMode === 'FULL_FACTORY_ZERO' ? 'border-[#bb0000] bg-[#fff5f5]' : 'border-transparent hover:border-[#d9d9d9]'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[#bb0000]">۲. حذف کامل تمامی داده‌ها (Full Factory Zero)</span>
-                <FioriObjectStatus tone="negative" label="پاک‌سازی ۱۰۰٪" />
-              </div>
-              <p className="text-[11px] text-[#666666] mt-2 leading-relaxed">
-                علاوه بر تمام داده‌های عملیاتی، کلیه اطلاعات پایه شامل{' '}
-                <strong className="text-[#bb0000]">قطعات، ماشین‌آلات، قالب‌ها، BOMها، مسیرها و مشتریان</strong>{' '}
-                نیز به‌طور کامل حذف شده و سیستم به وضعیت کاملاً خالی بازمی‌گردد.
-              </p>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <input
+                type="text"
+                value={baselineLabel}
+                onChange={e => setBaselineLabel(e.target.value)}
+                placeholder="عنوان نقطه مرجع (مثلاً: وضعیت تمیز پس از تعریف قطعات و مسیرها)"
+                className="flex-1 px-3 py-1.5 rounded-sm border border-[#d9d9d9] text-xs focus:outline-none focus:border-[#007cc0]"
+              />
+              <button
+                type="button"
+                disabled={!isAdmin || busyAction !== null}
+                onClick={() => void handleDownloadBackup('CLEAN_BASELINE')}
+                className="px-3.5 py-1.5 rounded-sm text-xs font-bold bg-[#107e3e] text-white hover:bg-[#0d6933] transition flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" />
+                {busyAction === 'CREATE_BASELINE' ? 'در حال ثبت...' : 'ثبت نقطه مرجع تمیز روی سرور'}
+              </button>
             </div>
           </div>
 
-          <div className="sap-card p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-xs text-[#666666]">
-              <Lock className="w-4 h-4 text-[#bb0000]" />
-              <span>
-                حالت انتخاب‌شده:{' '}
-                <strong className="text-[#333333]">
-                  {resetMode === 'FULL_FACTORY_ZERO' ? 'حذف کامل همه داده‌ها (عملیاتی + پایه)' : 'نقطه صفر عملیاتی (حفظ اطلاعات پایه)'}
-                </strong>
-              </span>
+          {/* 3B. Point-in-Time Restore Table (Server Snapshots + Local JSON Upload) */}
+          <div className="sap-card overflow-hidden">
+            <div className="p-3.5 border-b border-[#e8e8e8] flex flex-wrap items-center justify-between gap-3 bg-[#fafafa]">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-[#007cc0]" />
+                <div>
+                  <h4 className="text-xs font-bold text-[#333333]">
+                    بازگردانی نقطه‌ای در زمان (Point-in-Time Restore)
+                  </h4>
+                  <p className="text-[11px] text-[#666666]">
+                    انتخاب یکی از اسنپ‌شات‌های ذخیره‌شده روی سرور یا آپلود مستقیم فایل پشتیبان JSON
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleBackupUploadChange}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={!isAdmin || busyAction !== null}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-3 py-1.5 rounded-sm text-xs font-semibold bg-white border border-[#007cc0] text-[#007cc0] hover:bg-[#e5f3fa] transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  بازگردانی از فایل JSON محلی
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void loadBackups()}
+                  disabled={loadingBackups}
+                  className="px-2.5 py-1.5 rounded-sm text-xs font-semibold bg-white border border-[#d9d9d9] text-[#333333] hover:bg-[#f5f5f5] cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingBackups ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              disabled={!isAdmin || busyAction !== null}
-              onClick={() => {
-                setResetConfirmPhrase('');
-                setResetDialogOpen(true);
-              }}
-              className="px-4 py-2 rounded-sm text-xs font-bold bg-[#bb0000] text-white hover:bg-[#990000] transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              اجرای بازنشانی انتخاب‌شده
-            </button>
+
+            {backups.length === 0 ? (
+              <div className="p-6 text-center text-xs text-[#666666] space-y-2">
+                <HardDrive className="w-7 h-7 text-[#999999] mx-auto" />
+                <div>هنوز هیچ اسنپ‌شات یا پشتیبان نقطه‌ای روی سرور ثبت نشده است.</div>
+                <div className="text-[11px] text-[#888888]">
+                  با کلیک روی «ثبت نقطه مرجع تمیز روی سرور» در کادر بالا اولین نقطه بازیابی خود را ایجاد کنید.
+                </div>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-right border-collapse">
+                  <thead>
+                    <tr className="bg-[#f5f5f5] text-[11px] text-[#666666] border-b border-[#e5e5e5]">
+                      <th className="py-2 px-3">نوع و عنوان نقطه بازیابی</th>
+                      <th className="py-2 px-3">تاریخ و زمان</th>
+                      <th className="py-2 px-3">محتوای اسنپ‌شات</th>
+                      <th className="py-2 px-3">حجم</th>
+                      <th className="py-2 px-3 text-left">عملیات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#eeeeee] text-xs">
+                    {backups.map(snap => {
+                      const tone =
+                        snap.snapshotType === 'CLEAN_BASELINE'
+                          ? 'positive'
+                          : snap.snapshotType === 'MANUAL_BACKUP'
+                            ? 'info'
+                            : 'critical';
+                      const typeLabel =
+                        snap.snapshotType === 'CLEAN_BASELINE'
+                          ? 'نقطه مرجع تمیز'
+                          : snap.snapshotType === 'MANUAL_BACKUP'
+                            ? 'پشتیبان دستی'
+                            : snap.snapshotType === 'PRE_RESTORE'
+                              ? 'پشتیبان پیش از بازگردانی'
+                              : snap.snapshotType === 'PRE_PURGE'
+                                ? 'پشتیبان پیش از پاک‌سازی'
+                                : 'پشتیبان پیش از بازنشانی';
+
+                      return (
+                        <tr key={snap.fileName} className="hover:bg-[#fafafa]">
+                          <td className="py-2.5 px-3">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <FioriObjectStatus tone={tone} label={typeLabel} size="sm" />
+                              <span className="font-bold text-[#333333]">{snap.label}</span>
+                            </div>
+                            <div className="text-[10px] font-mono text-[#777777] mt-0.5">{snap.fileName}</div>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap text-[11px] text-[#555555]">
+                            <div>{toPersianDigits(formatToJalali(snap.createdAt))}</div>
+                            <div className="text-[10px] text-[#888888] font-mono">
+                              {new Date(snap.createdAt).toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-[11px] text-[#555555]">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span>{toPersianDigits(snap.counts.parts)} قطعه</span>
+                              <span>•</span>
+                              <span>{toPersianDigits(snap.counts.boms)} BOM</span>
+                              <span>•</span>
+                              <span>{toPersianDigits(snap.counts.routings)} مسیر</span>
+                              <span>•</span>
+                              <span>{toPersianDigits(snap.counts.manufacturingOrders)} MO</span>
+                              <span>•</span>
+                              <span>{toPersianDigits(snap.counts.physicalCoils)} کلاف</span>
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap text-[11px] text-[#666666]">
+                            {formatFileSizeKb(snap.sizeBytes)}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                disabled={!isAdmin || busyAction !== null}
+                                onClick={() =>
+                                  openRecoveryConfirmation({
+                                    kind: 'SERVER_SNAPSHOT',
+                                    snapshot: snap,
+                                    title: 'تایید بازگردانی نقطه‌ای (Point-in-Time Restore)',
+                                    description: `آیا از بازگردانی کامل وضعیت نرم‌افزار به نقطه زمانی «${snap.label}» (${snap.fileName}) اطمینان دارید؟ پیش از بازگردانی، یک پشتیبان ایمنی از وضعیت فعلی ذخیره می‌شود.`,
+                                  })
+                                }
+                                className="px-2.5 py-1 rounded-sm text-[11px] font-bold bg-[#e5f3fa] text-[#007cc0] border border-[#b3ddf2] hover:bg-[#cde8f7] transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                بازگردانی به این نقطه
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!isAdmin || busyAction !== null}
+                                onClick={() => void handleDeleteBackupFile(snap.fileName)}
+                                title="حذف این فایل پشتیبان"
+                                className="p-1.5 rounded-sm text-[#bb0000] hover:bg-[#ffecec] transition cursor-pointer disabled:opacity-40"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* 3C. Clean Factory Reset */}
+          <div className="sap-card p-4 space-y-3">
+            <div className="flex items-center gap-2">
+              <RotateCcw className="w-4 h-4 text-[#bb0000]" />
+              <h4 className="text-xs font-bold text-[#333333]">
+                بازنشانی کارخانه به وضعیت اولیه تمیز (Clean Initial Factory Reset)
+              </h4>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div
+                onClick={() => setResetScope('OPERATIONAL_ONLY')}
+                className={`p-3.5 rounded-sm cursor-pointer border-2 transition ${
+                  resetScope === 'OPERATIONAL_ONLY'
+                    ? 'border-[#e9730c] bg-[#fffaf2]'
+                    : 'border-[#e5e5e5] bg-white hover:border-[#cccccc]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#333333]">۱. بازنشانی عملیاتی (Clean Operational State)</span>
+                  <FioriObjectStatus tone="critical" label="حفظ اطلاعات پایه" size="sm" />
+                </div>
+                <p className="text-[11px] text-[#666666] mt-1.5 leading-relaxed">
+                  کلیه دستورات ساخت (MO)، موجودی پای خط (WIP)، گزارش‌های شیفت، کلاف‌ها، اسناد انبار، قراردادها، برنامه‌ها و درخواست‌های خرید پاک می‌شوند؛ اما{' '}
+                  <strong className="text-[#333333]">قطعات، ماشین‌آلات، قالب‌ها، BOMها و مسیرهای تولید</strong> حفظ می‌گردند.
+                </p>
+              </div>
+
+              <div
+                onClick={() => setResetScope('FULL_FACTORY_ZERO')}
+                className={`p-3.5 rounded-sm cursor-pointer border-2 transition ${
+                  resetScope === 'FULL_FACTORY_ZERO'
+                    ? 'border-[#bb0000] bg-[#fff5f5]'
+                    : 'border-[#e5e5e5] bg-white hover:border-[#cccccc]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#bb0000]">۲. بازنشانی کامل کارخانه (Full Factory Reset)</span>
+                  <FioriObjectStatus tone="negative" label="پاک‌سازی ۱۰۰٪" size="sm" />
+                </div>
+                <p className="text-[11px] text-[#666666] mt-1.5 leading-relaxed">
+                  علاوه بر تمام داده‌های عملیاتی، کلیه اطلاعات پایه شامل{' '}
+                  <strong className="text-[#bb0000]">قطعات، ماشین‌آلات، قالب‌ها، BOMها، مسیرها و مشتریان</strong> نیز به‌طور کامل حذف شده و سیستم به وضعیت خام اولیه بازمی‌گردد.
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-[#eeeeee] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-[#666666]">
+                <Lock className="w-4 h-4 text-[#bb0000]" />
+                <span>
+                  حالت انتخاب‌شده:{' '}
+                  <strong className="text-[#333333]">
+                    {resetScope === 'FULL_FACTORY_ZERO'
+                      ? 'بازنشانی کامل کارخانه (عملیاتی + اطلاعات پایه)'
+                      : 'بازنشانی عملیاتی (حفظ اطلاعات پایه)'}
+                  </strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={!isAdmin || busyAction !== null}
+                onClick={() =>
+                  openRecoveryConfirmation({
+                    kind: 'CLEAN_FACTORY_RESET',
+                    resetScope,
+                    title:
+                      resetScope === 'FULL_FACTORY_ZERO'
+                        ? 'تایید نهایی بازنشانی کامل کارخانه (Full Factory Reset)'
+                        : 'تایید نهایی بازنشانی عملیاتی به وضعیت تمیز',
+                    description:
+                      resetScope === 'FULL_FACTORY_ZERO'
+                        ? 'کلیه اطلاعات عملیاتی و اطلاعات پایه (قطعات، BOMها، مسیرها، ماشین‌آلات، کلاف‌ها و دستورات ساخت) به‌طور کامل پاک خواهند شد. پیش از حذف، یک پشتیبان ایمنی خودکار ذخیره می‌شود.'
+                        : 'کلیه دستورات ساخت، WIP، گزارش‌های تولید، کلاف‌ها و تراکنش‌های انبار پاک می‌شوند و فقط اطلاعات پایه حفظ خواهد شد. پیش از حذف، یک پشتیبان ایمنی خودکار ذخیره می‌شود.',
+                  })
+                }
+                className="px-4 py-2 rounded-sm text-xs font-bold bg-[#bb0000] text-white hover:bg-[#990000] transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                شروع بازنشانی با کد بازیابی امنیتی
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1015,53 +1418,110 @@ export const DataIntegrityDashboardView: React.FC<DataIntegrityDashboardViewProp
         </div>
       </FioriDialog>
 
-      {/* Confirmation Dialog for Zero-Point Reset */}
+      {/* Mandatory Re-Type Recovery Code Confirmation Dialog */}
       <FioriDialog
-        isOpen={resetDialogOpen}
-        onClose={() => setResetDialogOpen(false)}
+        isOpen={pendingRecovery !== null}
+        onClose={() => {
+          if (busyAction === 'POINT_IN_TIME_RESTORE') return;
+          setPendingRecovery(null);
+          setTypedRecoveryCode('');
+        }}
         tone="danger"
-        title={
-          resetMode === 'FULL_FACTORY_ZERO'
-            ? 'تایید نهایی حذف کامل تمامی داده‌ها'
-            : 'تایید نهایی بازگشت به نقطه صفر عملیاتی'
-        }
-        size="sm"
+        title={pendingRecovery?.title || 'تایید امنیتی عملیات بازیابی'}
+        subtitle="احراز هویت دو مرحله‌ای جلوگیری از حذف تصادفی داده‌ها (Recovery Code)"
+        icon={<KeyRound className="w-4 h-4" />}
+        size="md"
         footer={
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
-              onClick={() => setResetDialogOpen(false)}
-              className="px-3 py-1.5 rounded-sm text-xs font-semibold bg-white border border-[#d9d9d9] text-[#333333] hover:bg-[#f5f5f5] cursor-pointer"
+              disabled={busyAction === 'POINT_IN_TIME_RESTORE'}
+              onClick={() => {
+                setPendingRecovery(null);
+                setTypedRecoveryCode('');
+              }}
+              className="px-3 py-1.5 rounded-sm text-xs font-semibold bg-white border border-[#d9d9d9] text-[#333333] hover:bg-[#f5f5f5] cursor-pointer disabled:opacity-50"
             >
               انصراف
             </button>
             <button
               type="button"
-              disabled={busyAction !== null || resetConfirmPhrase.trim().toUpperCase() !== expectedResetPhrase}
-              onClick={handleExecuteZeroReset}
-              className="px-3.5 py-1.5 rounded-sm text-xs font-bold bg-[#bb0000] text-white hover:bg-[#990000] disabled:opacity-40 cursor-pointer"
+              disabled={busyAction !== null || !isRecoveryCodeMatched}
+              onClick={handleExecuteRecoveryAction}
+              className="px-4 py-1.5 rounded-sm text-xs font-bold bg-[#bb0000] text-white hover:bg-[#990000] disabled:opacity-40 cursor-pointer flex items-center gap-1.5"
             >
-              {busyAction === 'ZERO_RESET' ? 'در حال بازنشانی...' : 'اجرای قطعی بازنشانی'}
+              <RotateCcw className="w-3.5 h-3.5" />
+              {busyAction === 'POINT_IN_TIME_RESTORE' ? 'در حال اجرا...' : 'تایید کد بازیابی و اجرای قطعی'}
             </button>
           </div>
         }
       >
-        <div className="space-y-3 text-xs text-[#333333] leading-relaxed">
-          <p>
-            برای تایید نهایی این عملیات غیرقابل بازگشت، عبارت{' '}
-            <code className="px-1.5 py-0.5 rounded bg-[#ffecec] text-[#bb0000] font-mono font-bold">
-              {expectedResetPhrase}
-            </code>{' '}
-            را در کادر زیر وارد کنید:
-          </p>
-          <input
-            type="text"
-            dir="ltr"
-            value={resetConfirmPhrase}
-            onChange={e => setResetConfirmPhrase(e.target.value)}
-            placeholder={expectedResetPhrase}
-            className="w-full px-3 py-2 rounded-sm border border-[#cccccc] font-mono text-sm text-center focus:outline-none focus:border-[#bb0000]"
-          />
+        <div className="space-y-4 text-xs text-[#333333] leading-relaxed">
+          <p>{pendingRecovery?.description}</p>
+
+          <div className="p-3.5 rounded-sm bg-[#fff5f5] border border-[#f5b7b1] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-[#bb0000] flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5" />
+                کد بازیابی امنیتی یک‌بارمصرف (Recovery Code):
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setRecoveryCode(generateRecoveryCode());
+                  setTypedRecoveryCode('');
+                }}
+                className="text-[10px] font-semibold text-[#007cc0] hover:underline cursor-pointer"
+              >
+                تولید کد جدید
+              </button>
+            </div>
+
+            <div
+              dir="ltr"
+              className="py-2.5 px-3 rounded-sm bg-white border border-dashed border-[#bb0000] text-center font-mono text-lg font-black tracking-[0.22em] text-[#bb0000] select-none"
+            >
+              {recoveryCode}
+            </div>
+
+            <p className="text-[11px] text-[#666666]">
+              برای تایید نهایی و فعال شدن دکمه اجرا، کد بازیابی بالا را دقیقاً (به‌صورت دستی) در کادر زیر تایپ کنید:
+            </p>
+
+            <input
+              type="text"
+              dir="ltr"
+              autoComplete="off"
+              spellCheck={false}
+              value={typedRecoveryCode}
+              onChange={e => setTypedRecoveryCode(e.target.value.toUpperCase())}
+              onPaste={e => e.preventDefault()}
+              placeholder="KP-XXXX-XXXX"
+              className={`w-full px-3 py-2 rounded-sm border font-mono text-sm font-bold text-center tracking-widest focus:outline-none ${
+                typedRecoveryCode.length === 0
+                  ? 'border-[#cccccc] focus:border-[#007cc0]'
+                  : isRecoveryCodeMatched
+                    ? 'border-[#107e3e] bg-[#ebf7ef] text-[#107e3e]'
+                    : 'border-[#bb0000] bg-[#fff8f8] text-[#bb0000]'
+              }`}
+            />
+
+            {typedRecoveryCode.length > 0 && (
+              <div className={`text-[11px] font-bold flex items-center gap-1 ${isRecoveryCodeMatched ? 'text-[#107e3e]' : 'text-[#bb0000]'}`}>
+                {isRecoveryCodeMatched ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    کد بازیابی منطبق است؛ اکنون می‌توانید عملیات را تایید کنید.
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="w-3.5 h-3.5" />
+                    کد واردشده هنوز با کد بازیابی بالا مطابقت ندارد.
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </FioriDialog>
     </div>

@@ -27,7 +27,7 @@ import {
   ClipboardList,
   Warehouse,
 } from 'lucide-react';
-import { Part, Routing } from '../../types/inventory';
+import { Part, Routing, OperationStep, PROCESS_DEFINITIONS } from '../../types/inventory';
 import {
   AdvancedBomDefinition,
   BomComponentItem,
@@ -106,9 +106,9 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
   const [compGross, setCompGross] = useState(0.5);
   const [compNet, setCompNet] = useState(0.4);
   const [compScrap, setCompScrap] = useState(20);
-  const [compJoining, setCompJoining] = useState<JoiningProcessType>('SPOT_WELD');
-  const [compSubMo, setCompSubMo] = useState(true);
-  const [compStepJoined, setCompStepJoined] = useState(30);
+  const [compJoining, setCompJoining] = useState<JoiningProcessType>('BLANKING');
+  const [compSubMo, setCompSubMo] = useState(false);
+  const [compStepJoined, setCompStepJoined] = useState<number>(0);
   const [compSupplier, setCompSupplier] = useState<'SAPCO_CONSIGNMENT' | 'INTERNAL_FABRICATED' | 'PURCHASED_MARKET'>('INTERNAL_FABRICATED');
 
   const loadBoms = async () => {
@@ -168,16 +168,34 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     }
   };
 
+  const resolvePartRouting = (partId?: string, partCode?: string): Routing | undefined => {
+    const codeUpper = String(partCode || '').trim().toUpperCase();
+    return routings.find(
+      r =>
+        (partId && r.partId === partId) ||
+        (codeUpper && String(r.partCode || '').trim().toUpperCase() === codeUpper),
+    );
+  };
+
   const resolveComponentRouting = (comp: BomComponentItem): Routing | undefined => {
-    const codeUpper = String(comp.componentPartCode || '').trim().toUpperCase();
     return (
       (comp.subRoutingId ? routings.find(r => r.id === comp.subRoutingId) : undefined) ||
-      routings.find(
-        r =>
-          r.partId === comp.componentPartId ||
-          String(r.partCode || '').trim().toUpperCase() === codeUpper,
-      )
+      resolvePartRouting(comp.componentPartId, comp.componentPartCode)
     );
+  };
+
+  const getProcessPersianLabel = (procCode?: string): string => {
+    if (!procCode) return 'نامشخص';
+    const def = PROCESS_DEFINITIONS.find(d => d.code === procCode);
+    if (def) return def.name;
+    const legacyLabels: Record<string, string> = {
+      FASTENING: 'پیچ و مهره‌کاری',
+      HEMMING: 'همبربندی هیدرولیک',
+      RIVET: 'پرچ‌کاری فشاری',
+      PRESS_FIT: 'جا زدن فشاری بوش',
+      NONE: 'بدون فرآیند مجزا',
+    };
+    return legacyLabels[procCode] || procCode;
   };
 
   useEffect(() => {
@@ -229,6 +247,30 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
 
   const activeBom = filteredBoms.find(b => b.id === selectedBomId) || filteredBoms[0] || (bomSearchQuery.trim() ? undefined : boms[0]);
 
+  const activeAssemblyRouting: Routing | undefined = activeBom
+    ? resolvePartRouting(activeBom.assemblyPartId, activeBom.assemblyPartCode)
+    : undefined;
+
+  const activeRoutingSteps: OperationStep[] = activeAssemblyRouting?.operations
+    ? [...activeAssemblyRouting.operations].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber))
+    : [];
+
+  // Routing applicable to the Component Modal (if attached to a sub-assembly that has its own Routing, use that; otherwise use active assembly Routing)
+  const modalParentComponent = compParentId && activeBom
+    ? activeBom.components.find(c => c.id === compParentId || c.componentPartCode === compParentId)
+    : undefined;
+  const modalTargetRouting: Routing | undefined =
+    (modalParentComponent ? resolveComponentRouting(modalParentComponent) : undefined) || activeAssemblyRouting;
+  const modalTargetPartCode = modalParentComponent && resolveComponentRouting(modalParentComponent)
+    ? modalParentComponent.componentPartCode
+    : activeBom?.assemblyPartCode || '';
+  const modalTargetSteps: OperationStep[] = modalTargetRouting?.operations
+    ? [...modalTargetRouting.operations].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber))
+    : [];
+  const selectedModalStep: OperationStep | undefined = modalTargetSteps.find(
+    s => Number(s.stepNumber) === Number(compStepJoined),
+  );
+
   // Create New BOM
   const handleCreateNewBom = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -238,6 +280,11 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     }
     const part = parts.find(p => p.id === newBomPartId);
     if (!part) return;
+
+    const partRouting = resolvePartRouting(part.id, part.code);
+    const firstStep = partRouting?.operations
+      ? [...partRouting.operations].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber))[0]
+      : undefined;
 
     const initialComponents: BomComponentItem[] = [];
     if (newBomInitCompPartId) {
@@ -264,9 +311,9 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
           grossWeightKg: Math.max(grossW, netW),
           netWeightKg: netW,
           scrapAllowancePercent: grossW > 0 && netW > 0 ? Math.round(((grossW - netW) / grossW) * 1000) / 10 : 0,
-          joiningProcess: 'SPOT_WELD',
+          joiningProcess: (firstStep?.processType as JoiningProcessType) || 'NONE',
           subMoRequired: initComp.category === 'WIP_PART',
-          stageJoinedStepNumber: 10,
+          stageJoinedStepNumber: firstStep ? Number(firstStep.stepNumber) : undefined,
           supplierSource: initComp.category === 'RAW_MATERIAL' ? 'SAPCO_CONSIGNMENT' : 'INTERNAL_FABRICATED',
         });
       }
@@ -384,8 +431,16 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
   };
 
   // Open Add Component Modal
-  // Open Add Component Modal
   const handleOpenAddComponent = (parentId?: string) => {
+    const parentComp = parentId && activeBom
+      ? activeBom.components.find(c => c.id === parentId || c.componentPartCode === parentId)
+      : undefined;
+    const rtg = (parentComp ? resolveComponentRouting(parentComp) : undefined) || activeAssemblyRouting;
+    const sortedSteps = rtg?.operations
+      ? [...rtg.operations].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber))
+      : [];
+    const defaultStep = sortedSteps[0];
+
     setEditingCompId(null);
     setCompParentId(parentId || '');
     setCompPartId('');
@@ -397,15 +452,24 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     setCompGross(1.0);
     setCompNet(0.85);
     setCompScrap(15);
-    setCompJoining('SPOT_WELD');
-    setCompSubMo(true);
-    setCompStepJoined(30);
+    setCompJoining((defaultStep?.processType as JoiningProcessType) || 'NONE');
+    setCompSubMo(false);
+    setCompStepJoined(defaultStep ? Number(defaultStep.stepNumber) : 0);
     setCompSupplier('INTERNAL_FABRICATED');
     setIsComponentModalOpen(true);
   };
 
   // Open Edit Component Modal
   const handleOpenEditComponent = (comp: BomComponentItem) => {
+    const parentComp = comp.parentId && activeBom
+      ? activeBom.components.find(c => c.id === comp.parentId)
+      : undefined;
+    const rtg = (parentComp ? resolveComponentRouting(parentComp) : undefined) || activeAssemblyRouting;
+    const sortedSteps = rtg?.operations
+      ? [...rtg.operations].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber))
+      : [];
+    const matchedStep = sortedSteps.find(s => Number(s.stepNumber) === Number(comp.stageJoinedStepNumber));
+
     setEditingCompId(comp.id);
     setCompParentId(comp.parentId || '');
     setCompPartId(comp.componentPartId || comp.componentPartCode);
@@ -417,9 +481,9 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     setCompGross(comp.grossWeightKg);
     setCompNet(comp.netWeightKg);
     setCompScrap(comp.scrapAllowancePercent);
-    setCompJoining(comp.joiningProcess || 'SPOT_WELD');
-    setCompSubMo(comp.subMoRequired ?? true);
-    setCompStepJoined(comp.stageJoinedStepNumber || 30);
+    setCompJoining((matchedStep?.processType as JoiningProcessType) || comp.joiningProcess || 'NONE');
+    setCompSubMo(comp.subMoRequired ?? false);
+    setCompStepJoined(comp.stageJoinedStepNumber ? Number(comp.stageJoinedStepNumber) : sortedSteps[0]?.stepNumber || 0);
     setCompSupplier(comp.supplierSource || 'INTERNAL_FABRICATED');
     setIsComponentModalOpen(true);
   };
@@ -468,9 +532,28 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     e.preventDefault();
     if (!activeBom) return;
 
+    if (modalTargetSteps.length === 0) {
+      showUndoToast({
+        title: `برای قطعه [${modalTargetPartCode}] هنوز مسیر تولید (Routing) تعریف نشده است. ابتدا مراحل ساخت را در مسیر تولید تعریف کنید.`,
+        variant: 'warning',
+      });
+      return;
+    }
+
+    const boundStep = modalTargetSteps.find(s => Number(s.stepNumber) === Number(compStepJoined));
+    if (!boundStep) {
+      showUndoToast({
+        title: 'لطفاً یک مرحله واقعی از مسیر تولید قطعه برای ورود/اتصال این جزء انتخاب کنید.',
+        variant: 'warning',
+      });
+      return;
+    }
+
     const parentItem = compParentId
       ? activeBom.components.find(c => c.id === compParentId || c.componentPartCode === compParentId)
       : undefined;
+
+    const derivedJoiningProcess: JoiningProcessType = (boundStep.processType as JoiningProcessType) || compJoining || 'NONE';
 
     const compData: BomComponentItem = {
       id: editingCompId || `CMP-${Date.now()}`,
@@ -489,9 +572,9 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
       grossWeightKg: Number(compGross),
       netWeightKg: Number(compNet),
       scrapAllowancePercent: Number(compScrap),
-      joiningProcess: compJoining,
+      joiningProcess: derivedJoiningProcess,
       subMoRequired: compSubMo,
-      stageJoinedStepNumber: Number(compStepJoined),
+      stageJoinedStepNumber: Number(boundStep.stepNumber),
       supplierSource: compSupplier,
     };
 
@@ -1062,18 +1145,44 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                           )}
                         </td>
 
-                        {/* Joining Operation */}
-                        <td className="whitespace-nowrap text-[11px]">
-                          <span className="font-bold text-[var(--fiori-text-primary)] block tabular-nums">
-                            مرحله {toPersianDigits(comp.stageJoinedStepNumber || 30)}
-                          </span>
-                          <span className="text-[10px] text-[var(--fiori-text-secondary)] block">
-                            {comp.joiningProcess === 'SPOT_WELD' && 'پرس‌جوش مقاومتی'}
-                            {comp.joiningProcess === 'CO2_WELD' && 'جوش تحت گاز CO2'}
-                            {comp.joiningProcess === 'FASTENING' && 'بستن پیچ با ترک‌رنچ'}
-                            {comp.joiningProcess === 'HEMMING' && 'همبربندی هیدرولیک'}
-                            {comp.joiningProcess === 'PRESS_FIT' && 'جا زدن فشاری بوش'}
-                          </span>
+                        {/* Joining Operation (Bound to Assembly Routing) */}
+                        <td className="text-[11px] max-w-[240px]">
+                          {(() => {
+                            const parentComp = comp.parentId
+                              ? activeBom.components.find(c => c.id === comp.parentId)
+                              : undefined;
+                            const rowRouting =
+                              (parentComp ? resolveComponentRouting(parentComp) : undefined) || activeAssemblyRouting;
+                            const matchedStep = rowRouting?.operations?.find(
+                              op => Number(op.stepNumber) === Number(comp.stageJoinedStepNumber),
+                            );
+                            if (matchedStep) {
+                              return (
+                                <div className="space-y-0.5">
+                                  <span className="font-bold text-[var(--fiori-text-primary)] block tabular-nums">
+                                    گام {toPersianDigits(matchedStep.stepNumber)} ({matchedStep.operationCode})
+                                  </span>
+                                  <span className="text-[10px] text-[var(--fiori-text-secondary)] block truncate" title={matchedStep.operationName}>
+                                    {matchedStep.operationName}
+                                  </span>
+                                  <span className="inline-block text-[9px] font-semibold px-1.5 py-0.5 rounded-sm bg-[#e5f3fa] text-[#007cc0] border border-[#b3ddf2]">
+                                    {getProcessPersianLabel(matchedStep.processType)}
+                                  </span>
+                                </div>
+                              );
+                            }
+                            return (
+                              <div className="space-y-0.5">
+                                <span className="font-bold text-[#e9730c] block tabular-nums">
+                                  گام {toPersianDigits(comp.stageJoinedStepNumber || 0)}
+                                </span>
+                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#e9730c] bg-[#fff4e5] border border-[#f9d6a7] px-1.5 py-0.5 rounded-sm">
+                                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                                  عدم انطباق با مسیر تولید
+                                </span>
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         {/* Sub-MO Required & Live Routing Readiness */}
@@ -1436,7 +1545,8 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
             <button
               type="submit"
               form="adv-bom-comp-form"
-              className="sap-btn-emphasized px-5 py-1.5 text-xs cursor-pointer"
+              disabled={modalTargetSteps.length === 0 || !selectedModalStep}
+              className="sap-btn-emphasized px-5 py-1.5 text-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {editingCompId ? 'ثبت تغییرات جزء' : 'افزودن به درخت محصول'}
             </button>
@@ -1451,7 +1561,21 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
             </label>
             <select
               value={compParentId}
-              onChange={e => setCompParentId(e.target.value)}
+              onChange={e => {
+                const nextParentId = e.target.value;
+                setCompParentId(nextParentId);
+                const nextParent = nextParentId && activeBom
+                  ? activeBom.components.find(c => c.id === nextParentId || c.componentPartCode === nextParentId)
+                  : undefined;
+                const nextRtg = (nextParent ? resolveComponentRouting(nextParent) : undefined) || activeAssemblyRouting;
+                const nextSteps = nextRtg?.operations
+                  ? [...nextRtg.operations].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber))
+                  : [];
+                if (nextSteps.length > 0 && !nextSteps.some(s => Number(s.stepNumber) === Number(compStepJoined))) {
+                  setCompStepJoined(Number(nextSteps[0].stepNumber));
+                  setCompJoining((nextSteps[0].processType as JoiningProcessType) || 'NONE');
+                }
+              }}
               className="fiori-input w-full px-3 py-1.5 font-semibold cursor-pointer"
             >
               <option value="">
@@ -1482,8 +1606,15 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                 if (found) {
                   setCompPartCode(found.code);
                   setCompPartName(found.name);
-                  if (found.category === 'RAW_MATERIAL') setCompType('RAW_SHEET');
-                  else if (found.category === 'WIP_PART') setCompType('WIP_SUB_PART');
+                  if (found.category === 'RAW_MATERIAL') {
+                    setCompType('RAW_SHEET');
+                    setCompSubMo(false);
+                  } else if (found.category === 'WIP_PART') {
+                    setCompType('WIP_SUB_PART');
+                    setCompSubMo(true);
+                  } else {
+                    setCompSubMo(false);
+                  }
                   setCompNet(found.weightPerUnitKg || 0.5);
                   setCompGross(Math.round((found.weightPerUnitKg || 0.5) * 1.15 * 100) / 100);
                 }
@@ -1523,6 +1654,7 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                 <option value="WIP_SUB_PART">قطعه نیمه‌ساخته پرسی</option>
                 <option value="FASTENER_HARDWARE">پیچ / مهره جوشی / خار</option>
                 <option value="RUBBER_SEAL">بوش / دمپر لاستیکی</option>
+                <option value="CHEMICAL_CONSUMABLE">رنگ / چسب / مواد مصرفی شیمیایی</option>
               </select>
             </div>
           </div>
@@ -1537,6 +1669,120 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
               placeholder="شرح دقیق جزء متشکله"
               className="fiori-input w-full px-3 py-1.5"
             />
+          </div>
+
+          {/* Strictly Routing-Bound Stage & Process Section (Zero Floating Manual Values) */}
+          <div className="p-3 rounded-[var(--fiori-radius-sm)] border border-[#b3ddf2] bg-[#f5fafd] space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="font-bold text-[#007cc0] flex items-center gap-1.5">
+                <Link2 className="w-3.5 h-3.5" />
+                اتصال مستقیم به مسیر تولید (Routing) قطعه [{modalTargetPartCode}]
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsComponentModalOpen(false);
+                  navigate({
+                    tab: 'master_data',
+                    masterSubSection: 'ROUTINGS',
+                    docQuery: modalTargetPartCode,
+                  });
+                }}
+                className="text-[11px] font-bold text-[#007cc0] hover:underline flex items-center gap-1 cursor-pointer"
+              >
+                <Wrench className="w-3 h-3" />
+                مدیریت / افزودن مراحل در مسیر تولید
+              </button>
+            </div>
+
+            {modalTargetSteps.length === 0 ? (
+              <FioriMessageStrip
+                tone="warning"
+                title={`مسیر تولیدی برای قطعه [${modalTargetPartCode}] تعریف نشده است`}
+                actions={
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsComponentModalOpen(false);
+                      navigate({
+                        tab: 'master_data',
+                        masterSubSection: 'ROUTINGS',
+                        docQuery: modalTargetPartCode,
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded-sm bg-[#e9730c] text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    تعریف مسیر تولید [{modalTargetPartCode}]
+                  </button>
+                }
+              >
+                برای جلوگیری از ثبت مرحله و فرآیند روی هوا، ابتدا مراحل ساخت قطعه را در بخش «مسیرهای تولید (Routing)» ثبت کنید تا هر جزء BOM دقیقاً به یک گام واقعی متصل شود.
+              </FioriMessageStrip>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                    مرحله ورود / اتصال در مسیر تولید (از Routing قطعه) *
+                  </label>
+                  <select
+                    required
+                    value={selectedModalStep ? String(selectedModalStep.stepNumber) : ''}
+                    onChange={e => {
+                      const chosenNum = Number(e.target.value);
+                      setCompStepJoined(chosenNum);
+                      const chosenOp = modalTargetSteps.find(s => Number(s.stepNumber) === chosenNum);
+                      if (chosenOp) {
+                        setCompJoining((chosenOp.processType as JoiningProcessType) || 'NONE');
+                      }
+                    }}
+                    className="fiori-input w-full px-3 py-1.5 font-semibold cursor-pointer bg-white"
+                  >
+                    {!selectedModalStep && (
+                      <option value="">
+                        {compStepJoined
+                          ? `⚠️ گام قبلی (${toPersianDigits(compStepJoined)}) در مسیر فعلی نیست — انتخاب گام معتبر...`
+                          : 'انتخاب مرحله واقعی از مسیر تولید...'}
+                      </option>
+                    )}
+                    {modalTargetSteps.map(step => (
+                      <option key={`${step.id}-${step.stepNumber}`} value={String(step.stepNumber)}>
+                        گام {toPersianDigits(step.stepNumber)} ({step.operationCode}) — {step.operationName} [{getProcessPersianLabel(step.processType)}]
+                      </option>
+                    ))}
+                  </select>
+                  {modalTargetSteps.length === 1 && (
+                    <span className="text-[10px] text-[#666666] block mt-1">
+                      نکته: اگر این جزء در مرحله بعدی (مثل نقطه‌جوش، رنگ یا مونتاژ) وارد می‌شود، ابتدا آن مرحله را از لینک بالا به مسیر تولید قطعه اضافه کنید.
+                    </span>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                    فرآیند / روش اتصال در خط (خودکار از گام انتخاب‌شده)
+                  </label>
+                  <div className="w-full px-3 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[#d9d9d9] bg-[#f5f5f5] text-xs flex items-center justify-between gap-2 min-h-[34px]">
+                    {selectedModalStep ? (
+                      <>
+                        <span className="font-bold text-[#333333] truncate">
+                          {getProcessPersianLabel(selectedModalStep.processType)}
+                        </span>
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm bg-[#e5f3fa] text-[#007cc0] border border-[#b3ddf2] shrink-0">
+                          {selectedModalStep.processType}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-[#e9730c] font-semibold">
+                        ابتدا یک مرحله معتبر از مسیر تولید انتخاب کنید
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[10px] text-[#666666] block mt-1">
+                    این مقدار مستقیماً از نوع فرآیند تعریف‌شده در مسیر تولید خوانده می‌شود و دستی/جداگانه نیست.
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-3 gap-3">
@@ -1565,17 +1811,15 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
               </select>
             </div>
             <div>
-              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">روش اتصال در خط</label>
+              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">منبع تأمین</label>
               <select
-                value={compJoining}
-                onChange={e => setCompJoining(e.target.value as any)}
+                value={compSupplier}
+                onChange={e => setCompSupplier(e.target.value as any)}
                 className="fiori-input w-full px-3 py-1.5"
               >
-                <option value="SPOT_WELD">پرس‌جوش مقاومتی</option>
-                <option value="CO2_WELD">جوش تحت گاز CO2</option>
-                <option value="FASTENING">پیچ و مهره‌کاری</option>
-                <option value="HEMMING">همبربندی هیدرولیک</option>
-                <option value="PRESS_FIT">جا زدن فشاری بوش</option>
+                <option value="INTERNAL_FABRICATED">تولید داخل کارخانه</option>
+                <option value="SAPCO_CONSIGNMENT">امانی ساپکو</option>
+                <option value="PURCHASED_MARKET">خرید از بازار</option>
               </select>
             </div>
           </div>
@@ -1610,31 +1854,6 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                 onChange={e => setCompScrap(Number(e.target.value))}
                 className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
               />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">مرحله اتصال (شماره گام)</label>
-              <input
-                type="number"
-                step={10}
-                value={compStepJoined}
-                onChange={e => setCompStepJoined(Number(e.target.value))}
-                className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">منبع تأمین</label>
-              <select
-                value={compSupplier}
-                onChange={e => setCompSupplier(e.target.value as any)}
-                className="fiori-input w-full px-3 py-1.5"
-              >
-                <option value="INTERNAL_FABRICATED">تولید داخل کارخانه</option>
-                <option value="SAPCO_CONSIGNMENT">امانی ساپکو</option>
-                <option value="PURCHASED_MARKET">خرید از بازار</option>
-              </select>
             </div>
           </div>
 
