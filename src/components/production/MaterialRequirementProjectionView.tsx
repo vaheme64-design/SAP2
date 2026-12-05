@@ -216,14 +216,23 @@ export const MaterialRequirementProjectionView: React.FC<MaterialRequirementProj
       if (p.code) partByCode.set(String(p.code).trim().toLowerCase(), p);
     });
 
-    // Index active BOMs by parent partId and parent partCode
+    // Index active BOMs by parent partId and parent partCode (supports both bom.components and legacy bom.items)
+    const getBomComponents = (bom: any): any[] => {
+      if (Array.isArray(bom?.components) && bom.components.length > 0) return bom.components;
+      if (Array.isArray(bom?.items) && bom.items.length > 0) return bom.items;
+      return [];
+    };
+
     const bomByPartId = new Map<string, any>();
     const bomByPartCode = new Map<string, any>();
     liveBoms.forEach(bom => {
-      const items = Array.isArray(bom.items) ? bom.items : [];
-      if (items.length === 0) return;
-      const pId = bom.assemblyPartId || bom.parentPartId;
-      const pCode = String(bom.assemblyPartCode || bom.parentPartCode || '').trim().toLowerCase();
+      if (bom?.isActive === false) return;
+      const comps = getBomComponents(bom);
+      if (comps.length === 0) return;
+      const pId = bom.assemblyPartId || bom.parentPartId || bom.finishedPartId;
+      const pCode = String(bom.assemblyPartCode || bom.parentPartCode || bom.finishedPartCode || '')
+        .trim()
+        .toLowerCase();
       if (pId && !bomByPartId.has(pId)) bomByPartId.set(pId, bom);
       if (pCode && !bomByPartCode.has(pCode)) bomByPartCode.set(pCode, bom);
     });
@@ -302,62 +311,174 @@ export const MaterialRequirementProjectionView: React.FC<MaterialRequirementProj
       const endDateIso = String((mo as any).plannedEndDate || mo.dueDate || startDateIso).slice(0, 10);
       const scheduleRef = scheduleByMoId.get(mo.id) || scheduleByMoNum.get(mo.moNumber);
 
-      if (bom && Array.isArray(bom.items) && bom.items.length > 0) {
+      const bomComponents = bom ? getBomComponents(bom) : [];
+      if (bom && bomComponents.length > 0) {
         let emittedAny = false;
-        bom.items.forEach((item: any) => {
-          const qtyPerParent = Number(item.quantityPerParent ?? item.quantity ?? 0);
-          if (qtyPerParent <= 0) return;
-          const scrapPct = Math.max(0, Number(item.scrapFactorPercent ?? item.scrapRatePercent ?? 0));
-          const grossQty = Math.round(remainingQty * qtyPerParent * (1 + scrapPct / 100) * 1000) / 1000;
-          if (grossQty <= 0) return;
 
-          const compCode = String(item.componentPartCode || item.partCode || item.componentPartId || '').trim();
-          const compPart =
-            partById.get(item.componentPartId) ||
-            (compCode ? partByCode.get(compCode.toLowerCase()) : undefined);
+        const explodeComponents = (
+          componentsList: any[],
+          parentMultiplierQty: number,
+          bomLabel: string,
+          visitedKeys: Set<string>,
+          depth: number
+        ) => {
+          if (depth > 8) return;
+          componentsList.forEach((item: any) => {
+            const rawQtyPerParent = Number(
+              item.quantityPerAssembly ?? item.quantityPerParent ?? item.quantity ?? 0
+            );
+            const grossWeightKgPerUnit = Number(item.grossWeightKg ?? 0);
+            const netWeightKgPerUnit = Number(item.netWeightKg ?? 0);
+            if (rawQtyPerParent <= 0 && grossWeightKgPerUnit <= 0) return;
 
-          const unit = normalizeUnit(item.unit || compPart?.unit || (compPart?.category === 'RAW_MATERIAL' ? 'KG' : 'PCS'));
-          const code = compPart?.code || compCode || `CMP-${item.id}`;
-          const name = compPart?.name || item.componentPartName || item.partName || code;
-          const grade = compPart?.materialGrade || item.materialGrade || '—';
-          const thicknessMm = Number(compPart?.thicknessMm || item.thicknessMm || 0);
-          const widthMm = Number((compPart as any)?.widthMm || item.widthMm || 0);
-          const safetyStockQty = Number(compPart?.minStock || 0);
-          const matKey = `PART::${code.toUpperCase()}`;
+            const scrapPct = Math.max(
+              0,
+              Number(item.scrapAllowancePercent ?? item.scrapFactorPercent ?? item.scrapRatePercent ?? 0)
+            );
+            const compCode = String(
+              item.componentPartCode || item.partCode || item.componentPartId || ''
+            ).trim();
+            const compCodeLower = compCode.toLowerCase();
+            const compPart =
+              partById.get(item.componentPartId) ||
+              (compCodeLower ? partByCode.get(compCodeLower) : undefined);
 
-          addDemandLine(
-            matKey,
-            {
-              code,
-              name,
-              grade,
-              thicknessMm,
-              widthMm,
-              unitCode: unit.code,
-              unitLabel: unit.label,
-              partId: compPart?.id || item.componentPartId,
-              isCatalogPart: Boolean(compPart),
-              safetyStockQty,
-            },
-            {
-              moId: mo.id,
-              moNumber: mo.moNumber,
-              partCode: mo.partCode,
-              partName: mo.partName,
-              remainingMoQty: remainingQty,
-              targetMoQty: Number(mo.targetQuantity || 0),
-              qtyPerParent,
-              scrapFactorPct: scrapPct,
-              grossRequiredQty: grossQty,
-              sourceType: 'BOM',
-              bomCode: bom.bomCode || bom.code || 'BOM',
-              startDateIso,
-              endDateIso,
-              scheduleItemRef: scheduleRef,
+            const visitKey = String(item.componentPartId || compCodeLower || item.id);
+
+            // Multi-level BOM explosion: inline children OR separate child BOM in liveBoms
+            const inlineChildren = Array.isArray(item.children) ? item.children : [];
+            const linkedChildBom =
+              (item.componentPartId ? bomByPartId.get(item.componentPartId) : undefined) ||
+              (compCodeLower ? bomByPartCode.get(compCodeLower) : undefined);
+            const linkedChildComps = linkedChildBom ? getBomComponents(linkedChildBom) : [];
+
+            const effectiveSubQty =
+              parentMultiplierQty * (rawQtyPerParent > 0 ? rawQtyPerParent : 1) * (1 + scrapPct / 100);
+
+            if (inlineChildren.length > 0 && !visitedKeys.has(visitKey)) {
+              const nextVisited = new Set(visitedKeys);
+              nextVisited.add(visitKey);
+              explodeComponents(inlineChildren, effectiveSubQty, bomLabel, nextVisited, depth + 1);
+              return;
             }
-          );
-          emittedAny = true;
-        });
+            if (
+              (item.isSubAssembly || item.componentType === 'SUB_ASSEMBLY' || linkedChildComps.length > 0) &&
+              linkedChildComps.length > 0 &&
+              !visitedKeys.has(visitKey)
+            ) {
+              const nextVisited = new Set(visitedKeys);
+              nextVisited.add(visitKey);
+              explodeComponents(
+                linkedChildComps,
+                effectiveSubQty,
+                `${bomLabel} ← ${compCode || linkedChildBom.assemblyPartCode || 'زیرمجموعه'}`,
+                nextVisited,
+                depth + 1
+              );
+              return;
+            }
+
+            // Leaf material / purchased component calculation
+            const compType = String(item.componentType || '').toUpperCase();
+            const rawUnit = normalizeUnit(item.unit);
+            const partUnit = compPart?.unit ? normalizeUnit(compPart.unit) : null;
+            const isSheetOrKgMaterial =
+              compType === 'RAW_SHEET' ||
+              compPart?.category === 'RAW_MATERIAL' ||
+              partUnit?.code === 'KG' ||
+              rawUnit.code === 'KG';
+
+            let unit = rawUnit;
+            let effectivePerParent = rawQtyPerParent;
+            let grossQty = 0;
+
+            if (isSheetOrKgMaterial && (partUnit?.code === 'KG' || rawUnit.code === 'KG')) {
+              unit = { code: 'KG', label: 'کیلوگرم' };
+              if (rawUnit.code === 'KG') {
+                // If user entered KG directly (e.g., 0.775 kg net + 22.5% scrap or grossWeightKg = 1 kg)
+                const perUnitKg =
+                  grossWeightKgPerUnit > 0 && grossWeightKgPerUnit >= rawQtyPerParent
+                    ? grossWeightKgPerUnit
+                    : rawQtyPerParent * (1 + scrapPct / 100);
+                effectivePerParent = Math.round(perUnitKg * 10000) / 10000;
+                grossQty = Math.round(parentMultiplierQty * perUnitKg * 1000) / 1000;
+              } else {
+                // User entered unit='PCS' on a KG raw coil (e.g. 1 blank per piece with grossWeightKg = 1 kg)
+                const perBlankKg =
+                  grossWeightKgPerUnit > 0
+                    ? grossWeightKgPerUnit
+                    : netWeightKgPerUnit > 0
+                      ? netWeightKgPerUnit * (1 + scrapPct / 100)
+                      : Number(compPart?.weightPerUnitKg || 0);
+                if (perBlankKg > 0) {
+                  effectivePerParent = Math.round(rawQtyPerParent * perBlankKg * 10000) / 10000;
+                  grossQty = Math.round(parentMultiplierQty * rawQtyPerParent * perBlankKg * 1000) / 1000;
+                } else {
+                  unit = rawUnit;
+                  effectivePerParent = rawQtyPerParent;
+                  grossQty = Math.round(parentMultiplierQty * rawQtyPerParent * (1 + scrapPct / 100) * 1000) / 1000;
+                }
+              }
+            } else {
+              unit = partUnit || rawUnit;
+              effectivePerParent = rawQtyPerParent;
+              grossQty = Math.round(parentMultiplierQty * rawQtyPerParent * (1 + scrapPct / 100) * 1000) / 1000;
+            }
+
+            if (grossQty <= 0) return;
+
+            const code = compPart?.code || compCode || `CMP-${item.id}`;
+            const name = compPart?.name || item.componentPartName || item.partName || code;
+            const grade = compPart?.materialGrade || item.materialGrade || '—';
+            const thicknessMm = Number(compPart?.thicknessMm || item.thicknessMm || 0);
+            const widthMm = Number((compPart as any)?.widthMm || item.widthMm || 0);
+            const safetyStockQty = Number(compPart?.minStock || 0);
+            const matKey = `PART::${code.toUpperCase()}`;
+            const stageTag = item.stageJoinedStepNumber ? ` · OP${item.stageJoinedStepNumber}` : '';
+
+            addDemandLine(
+              matKey,
+              {
+                code,
+                name,
+                grade,
+                thicknessMm,
+                widthMm,
+                unitCode: unit.code,
+                unitLabel: unit.label,
+                partId: compPart?.id || item.componentPartId,
+                isCatalogPart: Boolean(compPart),
+                safetyStockQty,
+              },
+              {
+                moId: mo.id,
+                moNumber: mo.moNumber,
+                partCode: mo.partCode,
+                partName: mo.partName,
+                remainingMoQty: remainingQty,
+                targetMoQty: Number(mo.targetQuantity || 0),
+                qtyPerParent: effectivePerParent,
+                scrapFactorPct: scrapPct,
+                grossRequiredQty: grossQty,
+                sourceType: 'BOM',
+                bomCode: `${bomLabel}${stageTag}`,
+                startDateIso,
+                endDateIso,
+                scheduleItemRef: scheduleRef,
+              }
+            );
+            emittedAny = true;
+          });
+        };
+
+        const rootVisited = new Set<string>([String(mo.partId || partCodeLower)]);
+        explodeComponents(
+          bomComponents,
+          remainingQty,
+          bom.version ? `BOM ${bom.version}` : bom.bomCode || 'BOM',
+          rootVisited,
+          0
+        );
 
         if (emittedAny) return;
       }

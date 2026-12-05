@@ -88,6 +88,11 @@ import {
 } from './services/machineCapabilityValidationService';
 import { apiReadCacheMiddleware, invalidateAllApiReadCache } from './services/apiReadCache';
 import {
+  runDataIntegrityAudit,
+  executeSelectivePurge,
+  type SelectivePurgeRequest,
+} from './services/dataIntegrityService';
+import {
   updateOperationScheduleDb,
   getUnifiedMpsScheduleDb,
   createMpsPlanDb,
@@ -5956,9 +5961,19 @@ apiRouter.post('/system/zero-point-reset', async (req: Request, res: Response) =
         await prisma.materialLot.deleteMany({}).catch(() => {});
         await prisma.stockBalance.deleteMany({}).catch(() => {});
 
+        await prisma.purchaseRequisitionLine.deleteMany({}).catch(() => {});
+        await prisma.purchaseRequisition.deleteMany({}).catch(() => {});
+        await prisma.qualityReworkOrder.deleteMany({}).catch(() => {});
+        await prisma.qualityNonconformance.deleteMany({}).catch(() => {});
+        await prisma.qualityInspection.deleteMany({}).catch(() => {});
+
         if (mode === 'FULL_FACTORY_ZERO') {
           await prisma.routeOperation.deleteMany({}).catch(() => {});
+          await prisma.partRoute.deleteMany({}).catch(() => {});
           await prisma.bomItem.deleteMany({}).catch(() => {});
+          await prisma.bom.deleteMany({}).catch(() => {});
+          await prisma.machineDieCompatibility.deleteMany({}).catch(() => {});
+          await prisma.machineCapability.deleteMany({}).catch(() => {});
           await prisma.die.deleteMany({}).catch(() => {});
           await prisma.machine.deleteMany({}).catch(() => {});
           await prisma.part.deleteMany({}).catch(() => {});
@@ -5987,6 +6002,7 @@ apiRouter.post('/system/zero-point-reset', async (req: Request, res: Response) =
 
     await persistInventoryAppState();
     await persistProductionWipState();
+    invalidateAllApiReadCache();
 
     res.json({
       success: true,
@@ -6001,6 +6017,171 @@ apiRouter.post('/system/zero-point-reset', async (req: Request, res: Response) =
     res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در اجرای بازگشت به نقطه صفر',
+    });
+  }
+});
+
+/**
+ * 12B. Data Integrity Audit Scanner (اسکن یکپارچگی داده‌ها در تمامی ماژول‌ها)
+ */
+apiRouter.get('/system/integrity-audit', async (req: Request, res: Response) => {
+  try {
+    if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER', 'WAREHOUSE_MANAGER'], 'مشاهده گزارش یکپارچگی داده‌ها')) {
+      return;
+    }
+    const report = await runDataIntegrityAudit();
+    res.json({
+      success: true,
+      data: report,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اجرای اسکن یکپارچگی داده‌ها',
+    });
+  }
+});
+
+/**
+ * 12C. Selective Data Purge & Planned-Status Repair (پاک‌سازی انتخابی و اصلاح خودکار)
+ */
+apiRouter.post('/system/selective-purge', async (req: Request, res: Response) => {
+  try {
+    if (!assertAuthorizedRole(req, res, ['ADMIN'], 'اجرای پاک‌سازی انتخابی یا اصلاح داده‌های سیستم')) {
+      return;
+    }
+    const body = req.body as Partial<SelectivePurgeRequest> & { confirmationPhrase?: string };
+    const mode = body?.mode;
+    if (
+      mode !== 'PURGE_INVALID_RECORDS' &&
+      mode !== 'REPAIR_PLANNED_STATUS' &&
+      mode !== 'PURGE_MODULES'
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'نوع عملیات پاک‌سازی معتبر نیست.',
+      });
+    }
+
+    if (mode === 'PURGE_MODULES') {
+      const targetModules = Array.isArray(body.targetModules) ? body.targetModules : [];
+      if (targetModules.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'حداقل یک ماژول برای پاک‌سازی انتخاب کنید.',
+        });
+      }
+      if (targetModules.includes('MASTER_DATA_ALL') && body.confirmationPhrase !== 'DELETE-ALL') {
+        return res.status(400).json({
+          success: false,
+          error: 'برای حذف کامل اطلاعات پایه، عبارت تایید DELETE-ALL الزامی است.',
+        });
+      }
+    }
+
+    // Automatic pre-purge safety backup
+    let savedBackupFile: string | null = null;
+    try {
+      const backupsDir = path.resolve(process.cwd(), 'data', 'backups');
+      fs.mkdirSync(backupsDir, { recursive: true });
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      savedBackupFile = `pre-purge-${mode.toLowerCase()}-${ts}.json`;
+      fs.writeFileSync(
+        path.join(backupsDir, savedBackupFile),
+        JSON.stringify(
+          {
+            version: 'KPIMS-ENTERPRISE-BACKUP-V1',
+            createdAt: new Date().toISOString(),
+            purgeMode: mode,
+            inventoryState: buildInventoryAppStatePayload(),
+            wipState: exportProductionWipSnapshotPayload(),
+          },
+          null,
+          2
+        ),
+        'utf-8'
+      );
+    } catch {
+      // ignore disk warning
+    }
+
+    const result = await executeSelectivePurge({
+      mode,
+      records: Array.isArray(body.records) ? body.records : undefined,
+      targetModules: Array.isArray(body.targetModules) ? body.targetModules : undefined,
+    });
+
+    // Synchronize in-memory stores based on affected modules
+    const affected = new Set(result.affectedModules);
+    if (mode === 'PURGE_MODULES') {
+      if (affected.has('WIP_AND_MOS')) {
+        clearProductionWipData();
+        for (const key of Object.keys(machineWorkloadHoursMap)) delete machineWorkloadHoursMap[key];
+      }
+      if (affected.has('INVENTORY_AND_COILS')) {
+        coilsStore = [];
+        physicalCoilsStore.length = 0;
+        inventoryDocsStore.length = 0;
+        contractsStore.length = 0;
+        reservationsStore.length = 0;
+        coilIssueRecordsStore.length = 0;
+        transactionsStore.length = 0;
+      }
+      if (affected.has('PLANS_AND_MRP')) {
+        plansStore = [];
+        customerOrdersStore.length = 0;
+        planSuggestionsStore.length = 0;
+        clearCustomerOrdersAndPlans();
+        clearFallbackProposalsStore();
+      }
+      if (affected.has('PURCHASE_REQUISITIONS')) {
+        mrpPurchaseRequisitionsStore.length = 0;
+        hydrateOeeConsumablesSnapshot({ purchaseRequisitions: [] });
+      }
+      if (affected.has('BOMS_AND_ROUTINGS')) {
+        routingsStore = [];
+        setAllBoms([]);
+        setAllParallelFlows([]);
+        productStructuresStore = [];
+      }
+      if (affected.has('MASTER_DATA_ALL')) {
+        partsStore = [];
+        machinesStore = [];
+        diesStore = [];
+        operatorsStore = [];
+        operationsStore = [];
+        customersStore = [];
+        setAllTraceabilityTags([]);
+      }
+    } else if (affected.has('BOMS_AND_ROUTINGS') || affected.has('WIP_AND_MOS') || affected.has('INVENTORY_AND_COILS')) {
+      // Refresh mirrors cleanly from PostgreSQL after surgical invalid-record cleanup
+      await refreshInMemoryStoresFromActivePostgres().catch(() => {});
+    }
+
+    await persistInventoryAppState().catch(() => {});
+    await persistProductionWipState().catch(() => {});
+    invalidateAllApiReadCache();
+
+    const updatedAudit = await runDataIntegrityAudit();
+
+    res.json({
+      success: true,
+      data: result,
+      audit: updatedAudit,
+      savedBackupFile,
+      message:
+        mode === 'REPAIR_PLANNED_STATUS'
+          ? result.repairedCount > 0
+            ? `وضعیت ${result.repairedCount} دستور ساخت بر اساس تاریخ برنامه و کارکرد واقعی اصلاح شد.`
+            : 'تمام دستورات ساخت دارای وضعیت همگام و صحیح بودند.'
+          : mode === 'PURGE_INVALID_RECORDS'
+            ? `عملیات پاک‌سازی انجام شد: ${result.totalDeleted} رکورد نامعتبر حذف و ${result.repairedCount} ارجاع اصلاح گردید.`
+            : `پاک‌سازی انتخابی ماژول‌ها با موفقیت انجام شد (${result.totalDeleted} رکورد حذف و نسخه پشتیبان خودکار ذخیره گردید).`,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اجرای پاک‌سازی انتخابی داده‌ها',
     });
   }
 });

@@ -94,6 +94,11 @@ export interface ManufacturingOrder {
   actualStartDate?: string | null;
   actualEndDate?: string | null;
   closedAt?: string;
+  hasBom?: boolean;
+  hasValidCycle?: boolean;
+  cycleValidationIssues?: string[];
+  isFutureScheduled?: boolean;
+  isOverdue?: boolean;
   operations: ManufacturingOperation[];
   notes?: string;
   version?: number;
@@ -180,6 +185,7 @@ export interface WipDashboardMetrics {
     agingHoursAvg: number;
   }[];
   pendingTransfersCount: number;
+  ignoredInvalidMoCount?: number;
 }
 
 export interface MoReconciliationReport {

@@ -329,7 +329,10 @@ export function mapScrapReasonEnum(text?: string | null):
   return 'OTHER';
 }
 
-export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & { version: number } {
+export function mapRelationalMoToWipDto(
+  moRow: any,
+  activeBomByPartId?: Map<string, string>,
+): WipManufacturingOrderDto & { version: number } {
   const opsSorted = [...(moRow.operations || [])].sort(
     (a: any, b: any) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
   );
@@ -458,15 +461,100 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
     };
   });
 
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const rawStartValid =
+    Boolean(moRow.scheduledStartDate) && !Number.isNaN(new Date(moRow.scheduledStartDate).getTime());
+  const rawEndValid =
+    Boolean(moRow.scheduledEndDate) && !Number.isNaN(new Date(moRow.scheduledEndDate).getTime());
+  const startDateIso = toIsoSafe(moRow.scheduledStartDate || moRow.createdAt).slice(0, 10);
+  const dueDateIso = toIsoSafe(moRow.scheduledEndDate || moRow.scheduledStartDate || moRow.createdAt).slice(0, 10);
+
+  const targetQuantity = num(moRow.targetQty);
+  const initialInputQuantity = num(moRow.initialInputQty);
+  const completedQuantity = num(moRow.completedQty);
+
+  const hasAnyExecutionActivity =
+    Boolean(moRow.actualStartDate) ||
+    completedQuantity > 0 ||
+    operations.some(
+      op =>
+        op.inProgressQty > 0 ||
+        op.goodOutputQty > 0 ||
+        op.scrapQty > 0 ||
+        op.reworkQty > 0 ||
+        op.rejectedQty > 0 ||
+        op.readyForTransferQty > 0 ||
+        op.transferredQty > 0,
+    );
+  const hasAnyMaterialLoaded =
+    initialInputQuantity > 0 ||
+    totalIssuedMaterialKg > 0 ||
+    operations.some(op => op.waitingInputQty > 0);
+
+  // Derive accurate effective MO status respecting order dates and real production progress
+  const rawMappedStatus = mapMoStatusToDto(moRow.status);
+  let effectiveStatus: ManufacturingOrderStatus = rawMappedStatus;
+  if (rawMappedStatus !== 'CANCELLED') {
+    if (rawMappedStatus === 'COMPLETED' || (targetQuantity > 0 && completedQuantity >= targetQuantity)) {
+      effectiveStatus = 'COMPLETED';
+    } else if (hasAnyExecutionActivity) {
+      // Never falsely flag an order with real production/in-progress work as PLANNED
+      effectiveStatus = 'IN_PROGRESS';
+    } else if (rawStartValid && startDateIso > todayIso && !hasAnyMaterialLoaded) {
+      // Future-scheduled order with no material loaded yet is genuinely PLANNED
+      effectiveStatus = 'PLANNED';
+    } else if (rawMappedStatus === 'PLANNED' && (!rawStartValid || startDateIso <= todayIso) && hasAnyMaterialLoaded) {
+      // Material already loaded and scheduled start reached -> RELEASED, not stuck in PLANNED
+      effectiveStatus = 'RELEASED';
+    }
+  }
+
+  const resolvedBomId = moRow.bomId || activeBomByPartId?.get(moRow.partId) || undefined;
+  const hasBom = Boolean(resolvedBomId);
+  const cycleValidationIssues: string[] = [];
+  if (!moRow.partId || !moRow.part?.partNumber) {
+    cycleValidationIssues.push('قطعه مرتبط با دستور کار در پایگاه داده یافت نشد');
+  }
+  if (!hasBom && activeBomByPartId) {
+    cycleValidationIssues.push('فاقد ساختار درخت محصول (BOM) فعال');
+  }
+  if (operations.length === 0) {
+    cycleValidationIssues.push('فاقد مسیر عملیات و چرخه تولید (Routing Operations)');
+  }
+  if (targetQuantity <= 0) {
+    cycleValidationIssues.push('تعداد هدف دستور تولید نامعتبر (صفر یا منفی) است');
+  }
+  if (!rawStartValid || !rawEndValid || startDateIso > dueDateIso) {
+    cycleValidationIssues.push('بازه تاریخ شروع و پایان دستور تولید نامعتبر است');
+  }
+  const hasValidCycle =
+    Boolean(moRow.partId && moRow.part?.partNumber) &&
+    operations.length > 0 &&
+    targetQuantity > 0 &&
+    rawStartValid &&
+    rawEndValid &&
+    startDateIso <= dueDateIso;
+
+  const isFutureScheduled =
+    effectiveStatus !== 'COMPLETED' &&
+    effectiveStatus !== 'CANCELLED' &&
+    rawStartValid &&
+    startDateIso > todayIso;
+  const isOverdue =
+    effectiveStatus !== 'COMPLETED' &&
+    effectiveStatus !== 'CANCELLED' &&
+    rawEndValid &&
+    dueDateIso < todayIso;
+
   return {
     id: moRow.id,
     moNumber: moRow.moNumber,
     partId: moRow.partId,
     partCode: moRow.part?.partNumber || '',
     partName: moRow.part?.name || '',
-    targetQuantity: num(moRow.targetQty),
-    initialInputQuantity: num(moRow.initialInputQty),
-    completedQuantity: num(moRow.completedQty),
+    targetQuantity,
+    initialInputQuantity,
+    completedQuantity,
     totalScrapQuantity: num(moRow.scrapQty),
     totalReworkQuantity: num(moRow.totalReworkQty),
     totalRejectedQuantity: num(moRow.totalRejectedQty),
@@ -480,15 +568,20 @@ export function mapRelationalMoToWipDto(moRow: any): WipManufacturingOrderDto & 
     routingVersion: moRow.route?.version || 'V1.0',
     parentMoId: moRow.parentMoId || undefined,
     parentMoNumber: moRow.parentMo?.moNumber || undefined,
-    bomId: moRow.bomId || undefined,
+    bomId: resolvedBomId,
+    hasBom,
+    hasValidCycle,
+    cycleValidationIssues,
+    isFutureScheduled,
+    isOverdue,
     planId: moRow.planId || null,
     planNumber: moRow.plan?.planNumber || null,
     planTitle: moRow.plan?.title || null,
     planLineId: moRow.planLineId || null,
     planSource: moRow.planId ? 'MPS_PLAN' : 'STANDALONE_MO',
-    status: mapMoStatusToDto(moRow.status),
-    startDate: toIsoSafe(moRow.scheduledStartDate || moRow.createdAt).slice(0, 10),
-    dueDate: toIsoSafe(moRow.scheduledEndDate || moRow.createdAt).slice(0, 10),
+    status: effectiveStatus,
+    startDate: startDateIso,
+    dueDate: dueDateIso,
     actualStartDate: moRow.actualStartDate ? toIsoSafe(moRow.actualStartDate).slice(0, 10) : null,
     actualEndDate: moRow.actualEndDate ? toIsoSafe(moRow.actualEndDate).slice(0, 10) : null,
     closedAt: moRow.closedAt ? toIsoSafe(moRow.closedAt) : undefined,
@@ -918,10 +1011,33 @@ async function fetchAllManufacturingOrderRows(prisma: any): Promise<any[]> {
   );
 }
 
+async function fetchActiveBomByPartIdMap(prisma: any): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  try {
+    if (typeof prisma?.bom?.findMany === 'function') {
+      const boms = await prisma.bom.findMany({
+        where: { isActive: true, items: { some: {} } },
+        select: { id: true, assemblyPartId: true },
+      });
+      for (const b of boms) {
+        if (b.assemblyPartId && !map.has(b.assemblyPartId)) {
+          map.set(b.assemblyPartId, b.id);
+        }
+      }
+    }
+  } catch {
+    // non-fatal if bom table not initialized
+  }
+  return map;
+}
+
 export async function listManufacturingOrdersDb(): Promise<Array<WipManufacturingOrderDto & { version: number }>> {
   const prisma = getWipPrisma();
-  const rows = await fetchAllManufacturingOrderRows(prisma);
-  return rows.map(mapRelationalMoToWipDto);
+  const [rows, activeBomByPartId] = await Promise.all([
+    fetchAllManufacturingOrderRows(prisma),
+    fetchActiveBomByPartIdMap(prisma),
+  ]);
+  return rows.map(row => mapRelationalMoToWipDto(row, activeBomByPartId));
 }
 
 export async function getManufacturingOrderByIdDb(idOrNumber: string) {
@@ -1037,9 +1153,10 @@ export async function calculateMoReconciliationDb(moIdOrNumber: string): Promise
 
 export async function getWipDashboardMetricsDb(): Promise<WipDashboardMetrics> {
   const prisma = getWipPrisma();
-  const [moRows, pendingTransfers] = await Promise.all([
+  const [moRows, pendingTransfers, activeBomByPartId] = await Promise.all([
     fetchAllManufacturingOrderRows(prisma),
     prisma.productionTransfer.findMany({ where: { status: 'DISPATCHED' } }),
+    fetchActiveBomByPartIdMap(prisma),
   ]);
 
   let totalWaitingQty = 0;
@@ -1049,6 +1166,7 @@ export async function getWipDashboardMetricsDb(): Promise<WipDashboardMetrics> {
   let totalScrapQty = 0;
   let totalReworkQty = 0;
   let totalRejectedQty = 0;
+  let ignoredInvalidMoCount = 0;
 
   const opStatsMap = new Map<string, {
     operationName: string;
@@ -1062,8 +1180,17 @@ export async function getWipDashboardMetricsDb(): Promise<WipDashboardMetrics> {
 
   const nowMs = Date.now();
   let allConserved = true;
+  const validDtos: Array<WipManufacturingOrderDto & { version: number }> = [];
 
   for (const mo of moRows) {
+    const dto = mapRelationalMoToWipDto(mo, activeBomByPartId);
+    // Ignore records without an associated BOM or without a valid production cycle in active WIP KPIs
+    if (!dto.hasBom || !dto.hasValidCycle || dto.status === 'CANCELLED') {
+      ignoredInvalidMoCount += 1;
+      continue;
+    }
+    validDtos.push(dto);
+
     totalCompletedQty += num(mo.completedQty);
     totalScrapQty += num(mo.scrapQty);
     totalReworkQty += num(mo.totalReworkQty);
@@ -1102,7 +1229,9 @@ export async function getWipDashboardMetricsDb(): Promise<WipDashboardMetrics> {
     }
   }
 
-  const totalInTransitQty = pendingTransfers.reduce((sum: number, t: any) => sum + num(t.quantity), 0);
+  const validMoIds = new Set(validDtos.map(m => m.id));
+  const validPendingTransfers = pendingTransfers.filter((t: any) => validMoIds.has(t.manufacturingOrderId));
+  const totalInTransitQty = validPendingTransfers.reduce((sum: number, t: any) => sum + num(t.quantity), 0);
   const bottleneckOperations = Array.from(opStatsMap.values())
     .map(stat => ({
       operationName: stat.operationName,
@@ -1115,8 +1244,8 @@ export async function getWipDashboardMetricsDb(): Promise<WipDashboardMetrics> {
     .sort((a, b) => (b.waitingQty + b.inProgressQty) - (a.waitingQty + a.inProgressQty));
 
   return {
-    totalMoCount: moRows.length,
-    activeMoCount: moRows.filter((m: any) => m.status === 'IN_PROGRESS' || m.status === 'RELEASED').length,
+    totalMoCount: validDtos.length,
+    activeMoCount: validDtos.filter(m => m.status === 'IN_PROGRESS' || m.status === 'RELEASED').length,
     totalWaitingQty,
     totalInProgressQty,
     totalReadyForTransferQty,
@@ -1127,7 +1256,8 @@ export async function getWipDashboardMetricsDb(): Promise<WipDashboardMetrics> {
     totalRejectedQty,
     overallConservationIntegrity: allConserved,
     bottleneckOperations,
-    pendingTransfersCount: pendingTransfers.length,
+    pendingTransfersCount: validPendingTransfers.length,
+    ignoredInvalidMoCount,
   };
 }
 
@@ -2332,6 +2462,13 @@ export async function createManufacturingOrderDb(params: {
           });
         }
 
+        const todayIsoForStatus = now.toISOString().slice(0, 10);
+        const startIsoForStatus = scheduledStartDate.toISOString().slice(0, 10);
+        const initialMoStatus =
+          startIsoForStatus > todayIsoForStatus && !(initialInputQty > 0 && params.sourceStockBalanceId)
+            ? 'PLANNED'
+            : 'RELEASED';
+
         const mo = await tx.manufacturingOrder.create({
           data: {
             moNumber,
@@ -2352,7 +2489,7 @@ export async function createManufacturingOrderDb(params: {
             scheduledStartDate,
             scheduledEndDate,
             priority: 1,
-            status: 'RELEASED',
+            status: initialMoStatus,
             notes: params.notes || null,
             createdByName: params.createdBy || 'مدیر برنامه‌ریزی تولید',
             operations: { create: opCreates },
@@ -5021,7 +5158,7 @@ async function analyzeMoRollbackImpactInTx(tx: any, moIdOrNumber: string, cascad
     root,
     tree,
     rootMo: mapRelationalMoToWipDto(root),
-    treeDtos: tree.map(mapRelationalMoToWipDto),
+    treeDtos: tree.map(row => mapRelationalMoToWipDto(row)),
     moIds,
     moNumbers,
     opIds,

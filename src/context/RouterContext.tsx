@@ -20,7 +20,7 @@ export interface RouteState {
   wipSubTab?: WipSubTabKey;
   contractsSubTab?: 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS';
   masterSubSection?: MasterSubSection;
-  settingsSubTab?: 'rbac' | 'db_architecture';
+  settingsSubTab?: 'rbac' | 'db_architecture' | 'data_integrity';
   reportSubTab?: string;
   moId: string | null;
   drawerTab: DrawerTabKey | null;
@@ -41,7 +41,7 @@ export interface RouteNavigateParams {
   wipSubTab?: WipSubTabKey;
   contractsSubTab?: 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS';
   masterSubSection?: MasterSubSection;
-  settingsSubTab?: 'rbac' | 'db_architecture';
+  settingsSubTab?: 'rbac' | 'db_architecture' | 'data_integrity';
   reportSubTab?: string;
   moId?: string | null;
   drawerTab?: DrawerTabKey | null;
@@ -331,7 +331,12 @@ function parseUrlToRoute(): RouteState {
   const contractsSubTab: 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS' =
     rawContractsSubTab === 'CUSTOMER_ORDERS' ? 'CUSTOMER_ORDERS' : 'CONTRACTS_QUOTAS';
   const rawSettingsSubTab = searchParams.get('settingsTab');
-  const settingsSubTab: 'rbac' | 'db_architecture' = rawSettingsSubTab === 'db_architecture' ? 'db_architecture' : 'rbac';
+  const settingsSubTab: 'rbac' | 'db_architecture' | 'data_integrity' =
+    rawSettingsSubTab === 'db_architecture'
+      ? 'db_architecture'
+      : rawSettingsSubTab === 'data_integrity'
+        ? 'data_integrity'
+        : 'rbac';
   const reportSubTab = searchParams.get('reportTab') || 'plan_vs_actual';
 
   return {
@@ -558,9 +563,9 @@ export function formatRouteLabel(state: RouteState): string {
     return 'سفارشات تحویل به مشتری';
   }
   if (state.tab === 'settings') {
-    return state.settingsSubTab === 'db_architecture'
-      ? 'تنظیمات دو پایگاه داده و همگام‌سازی'
-      : 'کاربران و سطوح دسترسی (RBAC)';
+    if (state.settingsSubTab === 'db_architecture') return 'تنظیمات دو پایگاه داده و همگام‌سازی';
+    if (state.settingsSubTab === 'data_integrity') return 'یکپارچگی داده‌ها و پاک‌سازی سیستم';
+    return 'کاربران و سطوح دسترسی (RBAC)';
   }
   return tabLabel;
 }

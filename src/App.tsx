@@ -97,7 +97,7 @@ function AppContent() {
   const [activeMasterSubSection, setActiveMasterSubSection] = useState<MasterSubSection>(
     router.route.masterSubSection || 'PARTS'
   );
-  const [activeSettingsSubTab, setActiveSettingsSubTab] = useState<'rbac' | 'db_architecture'>(
+  const [activeSettingsSubTab, setActiveSettingsSubTab] = useState<'rbac' | 'db_architecture' | 'data_integrity'>(
     router.route.settingsSubTab || 'rbac'
   );
   const [activeReportSubTab, setActiveReportSubTab] = useState<string>(
@@ -1060,8 +1060,12 @@ function AppContent() {
       router.navigate({ tab: 'planning', planningSubTab: 'mrp', docQuery: docQuery ?? null, moId: null });
     } else if (tab === 'users' || tab === 'settings') {
       resolvedTab = 'settings';
-      const settingsTarget: 'rbac' | 'db_architecture' =
-        rawSub === 'db_architecture' || rawSub === 'db' ? 'db_architecture' : 'rbac';
+      const settingsTarget: 'rbac' | 'db_architecture' | 'data_integrity' =
+        rawSub === 'db_architecture' || rawSub === 'db'
+          ? 'db_architecture'
+          : rawSub === 'data_integrity' || rawSub === 'integrity' || rawSub === 'cleanup'
+            ? 'data_integrity'
+            : 'rbac';
       setActiveTab('settings');
       setActiveSettingsSubTab(settingsTarget);
       router.navigate({ tab: 'settings', settingsSubTab: settingsTarget, moId: null });

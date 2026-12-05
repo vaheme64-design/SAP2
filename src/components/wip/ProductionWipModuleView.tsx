@@ -46,6 +46,7 @@ import {
   WipDashboardMetrics,
 } from '../../types/productionWip';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
+import { formatToJalali } from '../../utils/jalali';
 import { WipDashboardView } from './WipDashboardView';
 import { ManufacturingOrdersView } from './ManufacturingOrdersView';
 import { InterOperationTransfersView } from './InterOperationTransfersView';
@@ -176,11 +177,13 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
   const [orders, setOrders] = useState<ManufacturingOrder[]>([]);
   const [transfers, setTransfers] = useState<WipTransfer[]>([]);
   const [routings, setRoutings] = useState<Routing[]>([]);
+  const [boms, setBoms] = useState<any[]>([]);
 
   // Unified Search & Filters
   const [searchQuery, setSearchQuery] = useState(initialTraceQuery || '');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [onlyActiveQueue, setOnlyActiveQueue] = useState(false);
+  const [onlyValidBomAndCycle, setOnlyValidBomAndCycle] = useState(true);
   const {
     map: expandedGroups,
     toggle: toggleGroup,
@@ -260,11 +263,12 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
     setLoading(true);
     setLoadError(null);
     try {
-      const [metricsRes, mosRes, transfersRes, routingsRes] = await Promise.all([
+      const [metricsRes, mosRes, transfersRes, routingsRes, bomsRes] = await Promise.all([
         fetch('/api/wip/dashboard').then(r => r.json()).catch(() => ({ success: false })),
         fetch('/api/wip/manufacturing-orders').then(r => r.json()).catch(() => ({ success: false })),
         fetch('/api/wip/transfers').then(r => r.json()).catch(() => ({ success: false })),
         fetch('/api/routings').then(r => r.json()).catch(() => ({ success: false })),
+        fetch('/api/production/boms').then(r => r.json()).catch(() => ({ success: false })),
       ]);
 
       if (metricsRes.success) setMetrics(metricsRes.data);
@@ -276,6 +280,9 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
       }
       if (routingsRes.success && Array.isArray(routingsRes.data)) {
         setRoutings(routingsRes.data);
+      }
+      if (bomsRes.success && Array.isArray(bomsRes.data)) {
+        setBoms(bomsRes.data);
       }
 
       if (!metricsRes.success && !mosRes.success) {
@@ -428,13 +435,17 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
             routingByPartId.get(sb.partId) ||
             routingByPartCode.get((sb.partCode || '').toUpperCase());
 
-          let matchedOp = routing?.operations?.find(
+          // Ignore stage balances that have no valid routing/production cycle
+          if (!routing || !Array.isArray(routing.operations) || routing.operations.length === 0) {
+            return null;
+          }
+
+          let matchedOp = routing.operations.find(
             op =>
               mappedProcs.includes(op.processType) ||
               (sb.processType && op.processType === sb.processType),
           );
-          if (!matchedOp && routing?.operations?.length) {
-            // Fallback to mean of the part's routing operations when stage ID isn't explicitly mapped
+          if (!matchedOp) {
             const opsCount = routing.operations.length;
             const avgCyc = routing.operations.reduce((s, o) => s + (o.standardCycleTimeSec || 15), 0) / opsCount;
             const avgSet = routing.operations.reduce((s, o) => s + (o.setupTimeMin || 15), 0) / opsCount;
@@ -475,6 +486,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
             hasExactRouting: Boolean(routing),
           };
         })
+        .filter((row): row is NonNullable<typeof row> => row !== null)
         .sort((a, b) => b.throughputHours - a.throughputHours);
 
       const roundedThroughputHours = Number(throughputHours.toFixed(1));
@@ -768,7 +780,66 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
     }
   };
 
-  const filteredOrders = orders.filter(mo => {
+  const bomPartKeys = React.useMemo(() => {
+    const ids = new Set<string>();
+    const codes = new Set<string>();
+    boms.forEach(b => {
+      if (b?.isActive === false) return;
+      const comps = Array.isArray(b?.components) ? b.components : Array.isArray(b?.items) ? b.items : [];
+      if (comps.length === 0) return;
+      if (b.assemblyPartId) ids.add(String(b.assemblyPartId));
+      if (b.assemblyPartCode) codes.add(String(b.assemblyPartCode).trim().toLowerCase());
+    });
+    return { ids, codes };
+  }, [boms]);
+
+  const enrichedOrders = React.useMemo(() => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    return orders.map(mo => {
+      const hasBom =
+        mo.hasBom !== undefined
+          ? mo.hasBom
+          : Boolean(
+              mo.bomId ||
+                bomPartKeys.ids.has(mo.partId) ||
+                bomPartKeys.codes.has(String(mo.partCode || '').trim().toLowerCase())
+            );
+      const startIso = String(mo.startDate || '').slice(0, 10);
+      const dueIso = String(mo.dueDate || '').slice(0, 10);
+      const hasValidDates = Boolean(startIso && dueIso && startIso <= dueIso);
+      const hasValidCycle =
+        mo.hasValidCycle !== undefined
+          ? mo.hasValidCycle
+          : Boolean(mo.operations && mo.operations.length > 0 && mo.targetQuantity > 0 && hasValidDates);
+      const isFutureScheduled =
+        mo.isFutureScheduled !== undefined
+          ? mo.isFutureScheduled
+          : mo.status !== 'COMPLETED' && mo.status !== 'CANCELLED' && Boolean(startIso && startIso > todayIso);
+      const isOverdue =
+        mo.isOverdue !== undefined
+          ? mo.isOverdue
+          : mo.status !== 'COMPLETED' && mo.status !== 'CANCELLED' && Boolean(dueIso && dueIso < todayIso);
+      return {
+        ...mo,
+        hasBom,
+        hasValidCycle,
+        isFutureScheduled,
+        isOverdue,
+      };
+    });
+  }, [orders, bomPartKeys]);
+
+  const invalidOrdersCount = React.useMemo(
+    () => enrichedOrders.filter(mo => !mo.hasBom || !mo.hasValidCycle).length,
+    [enrichedOrders]
+  );
+
+  const visibleBaseOrders = React.useMemo(
+    () => (onlyValidBomAndCycle ? enrichedOrders.filter(mo => mo.hasBom && mo.hasValidCycle) : enrichedOrders),
+    [enrichedOrders, onlyValidBomAndCycle]
+  );
+
+  const filteredOrders = visibleBaseOrders.filter(mo => {
     if (statusFilter !== 'ALL' && mo.status !== statusFilter) return false;
     if (onlyActiveQueue) {
       const hasActive = mo.operations.some(
@@ -1089,26 +1160,26 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
             onSearchChange={setSearchQuery}
             searchPlaceholder="جستجوی شماره دستور کار (MO)، کد قطعه، نام قطعه یا ایستگاه کاری..."
             segments={[
-              { id: 'ALL', label: 'همه', count: orders.length },
+              { id: 'ALL', label: 'همه', count: visibleBaseOrders.length },
               {
                 id: 'IN_PROGRESS',
                 label: 'در جریان ساخت',
-                count: orders.filter(o => o.status === 'IN_PROGRESS').length,
+                count: visibleBaseOrders.filter(o => o.status === 'IN_PROGRESS').length,
               },
               {
                 id: 'RELEASED',
-                label: 'صادرشده',
-                count: orders.filter(o => o.status === 'RELEASED').length,
+                label: 'صادرشده (آماده اجرا)',
+                count: visibleBaseOrders.filter(o => o.status === 'RELEASED').length,
               },
               {
                 id: 'PLANNED',
-                label: 'متوقف / منتظر',
-                count: orders.filter(o => o.status === 'PLANNED').length,
+                label: 'برنامه‌ریزی‌شده (آتی)',
+                count: visibleBaseOrders.filter(o => o.status === 'PLANNED').length,
               },
               {
                 id: 'COMPLETED',
                 label: 'تکمیل‌شده',
-                count: orders.filter(o => o.status === 'COMPLETED').length,
+                count: visibleBaseOrders.filter(o => o.status === 'COMPLETED').length,
               },
             ]}
             activeSegment={statusFilter}
@@ -1116,20 +1187,58 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
             hasActiveFilters={activeFiltersCount > 0}
             onReset={resetMoFilters}
             extraControls={
-              <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-surface)] text-xs text-[var(--fiori-text-primary)] cursor-pointer select-none hover:bg-[var(--fiori-bg-hover)] whitespace-nowrap">
-                <input
-                  type="checkbox"
-                  checked={onlyActiveQueue}
-                  onChange={e => setOnlyActiveQueue(e.target.checked)}
-                  className="rounded border-[var(--fiori-border-input)] text-[var(--fiori-brand)] focus:ring-0"
-                />
-                <span>فقط دارای موجودی در صف</span>
-              </label>
+              <div className="flex items-center gap-2 flex-wrap">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-surface)] text-xs text-[var(--fiori-text-primary)] cursor-pointer select-none hover:bg-[var(--fiori-bg-hover)] whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={onlyValidBomAndCycle}
+                    onChange={e => setOnlyValidBomAndCycle(e.target.checked)}
+                    className="rounded border-[var(--fiori-border-input)] text-[var(--fiori-brand)] focus:ring-0"
+                  />
+                  <span>فقط دارای BOM و چرخه معتبر</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-surface)] text-xs text-[var(--fiori-text-primary)] cursor-pointer select-none hover:bg-[var(--fiori-bg-hover)] whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={onlyActiveQueue}
+                    onChange={e => setOnlyActiveQueue(e.target.checked)}
+                    className="rounded border-[var(--fiori-border-input)] text-[var(--fiori-brand)] focus:ring-0"
+                  />
+                  <span>فقط دارای موجودی در صف</span>
+                </label>
+              </div>
             }
           />
         ) : undefined
       }
     >
+      {/* Invalid / Missing-BOM WIP Records Notice */}
+      {invalidOrdersCount > 0 && onlyValidBomAndCycle && (
+        <FioriMessageStrip
+          tone="warning"
+          title={`${toPersianDigits(invalidOrdersCount)} دستور کار فاقد BOM یا چرخه تولید معتبر از نمای WIP کنار گذاشته شد`}
+          actions={
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setOnlyValidBomAndCycle(false)}
+                className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer"
+              >
+                نمایش همه ({toPersianDigits(enrichedOrders.length)})
+              </button>
+              <button
+                type="button"
+                onClick={() => router.navigate({ tab: 'settings', settingsSubTab: 'data_integrity' })}
+                className="sap-btn-emphasized px-2.5 py-1 text-[11px] cursor-pointer"
+              >
+                بررسی و پاک‌سازی در داشبورد یکپارچگی
+              </button>
+            </div>
+          }
+        >
+          برای جلوگیری از خطای محاسبات WIP، دستورات بدون درخت محصول (BOM) یا فاقد مسیر عملیات/تاریخ معتبر نادیده گرفته می‌شوند.
+        </FioriMessageStrip>
+      )}
       {/* Persistent Load Error Banner */}
       {loadError && (
         <FioriMessageStrip
@@ -1851,10 +1960,29 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
                                         : mo.status === 'COMPLETED'
                                         ? 'تکمیل‌شده'
                                         : mo.status === 'PLANNED'
-                                        ? 'برنامه‌ریزی‌شده'
+                                        ? 'برنامه‌ریزی‌شده (آتی)'
                                         : 'صادرشده'
                                     }
                                   />
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] text-[10px] font-mono text-[var(--fiori-text-secondary)]">
+                                    <Clock className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      {formatToJalali(mo.startDate)} تا {formatToJalali(mo.dueDate)}
+                                    </span>
+                                  </span>
+                                  {mo.isFutureScheduled && (
+                                    <FioriObjectStatus size="sm" tone="info" label="زمان‌بندی آتی" />
+                                  )}
+                                  {mo.isOverdue && (
+                                    <FioriObjectStatus size="sm" tone="negative" label="دارای تأخیر زمانی" />
+                                  )}
+                                  {(!mo.hasBom || !mo.hasValidCycle) && (
+                                    <FioriObjectStatus
+                                      size="sm"
+                                      tone="critical"
+                                      label={!mo.hasBom ? 'فاقد BOM' : 'چرخه نامعتبر'}
+                                    />
+                                  )}
                                   {activeOp && (
                                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] text-[11px] text-[var(--fiori-text-primary)] flex-wrap">
                                       <MapPin className="w-3 h-3 text-[var(--fiori-brand)] shrink-0" />

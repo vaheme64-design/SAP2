@@ -237,31 +237,44 @@ export const D3MaterialFlowDiagram: React.FC<D3MaterialFlowDiagramProps> = ({
       });
     }
 
-    // 2. Match engineering BOM from /api/production/boms
+    // 2. Match engineering BOM from /api/production/boms (supports assemblyPartId/assemblyPartCode + components[])
     const matchedBom = boms.find(b => {
-      const bPartId = b.finishedPartId || b.parentPartId || b.partId;
-      const bPartCode = String(b.finishedPartCode || b.parentPartCode || b.partCode || '')
+      const bPartId = b.assemblyPartId || b.finishedPartId || b.parentPartId || b.partId;
+      const bPartCode = String(b.assemblyPartCode || b.finishedPartCode || b.parentPartCode || b.partCode || '')
         .trim()
         .toUpperCase();
       return bPartId === selectedMo.partId || (bPartCode && bPartCode === partCodeUpper);
     });
 
-    if (matchedBom && Array.isArray(matchedBom.items)) {
-      matchedBom.items.forEach((item: any, idx: number) => {
-        const coeff = Number(item.consumptionCoefficient || item.quantity || 1);
+    const bomItems = Array.isArray(matchedBom?.components)
+      ? matchedBom.components
+      : Array.isArray(matchedBom?.items)
+        ? matchedBom.items
+        : [];
+
+    if (matchedBom && bomItems.length > 0) {
+      const pushComponent = (item: any, idx: number, depthLevel: number) => {
+        const coeff = Number(
+          item.quantityPerAssembly ?? item.consumptionCoefficient ?? item.quantity ?? 1
+        );
         const unit = String(item.unit || 'PCS').toUpperCase();
+        const stageText = item.stageJoinedStepNumber ? ` · ورود در OP${item.stageJoinedStepNumber}` : '';
         rows.push({
-          id: `BOM-LINE-${item.id || idx}`,
-          level: Number(item.level || 1),
+          id: `BOM-LINE-${item.id || `${depthLevel}-${idx}`}`,
+          level: Number(item.level || depthLevel),
           itemCode: item.componentPartCode || item.partCode || `CMP-${idx + 1}`,
           itemName: item.componentPartName || item.partName || 'جزء درخت محصول (BOM)',
-          itemType: item.componentCategory || (unit === 'KG' ? 'RAW_MATERIAL' : 'WIP_PART'),
+          itemType: item.componentType || item.componentCategory || (unit === 'KG' ? 'RAW_MATERIAL' : 'WIP_PART'),
           unit,
           quantityPerParent: coeff,
           totalRequired: Math.round(coeff * targetQty * 100) / 100,
-          sourceLabel: 'درخت محصول (BOM)',
+          sourceLabel: `درخت محصول (BOM)${stageText}`,
         });
-      });
+        if (Array.isArray(item.children) && item.children.length > 0) {
+          item.children.forEach((child: any, cIdx: number) => pushComponent(child, cIdx, depthLevel + 1));
+        }
+      };
+      bomItems.forEach((item: any, idx: number) => pushComponent(item, idx, 1));
     }
 
     return rows;

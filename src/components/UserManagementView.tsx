@@ -53,14 +53,15 @@ import {
   setActiveFactoryUser,
   upsertCustomUser,
 } from '../utils/userDirectoryStorage';
+import { DataIntegrityDashboardView } from './settings/DataIntegrityDashboardView';
 
 interface UserManagementViewProps {
   currentUser: UserRoleProfile;
   onRoleChange: (role: UserRoleProfile['role']) => void;
   onSelectUser?: (uid: string) => void;
   firebaseUser: any;
-  initialSubTab?: 'rbac' | 'db_architecture';
-  onSubTabChange?: (sub: 'rbac' | 'db_architecture') => void;
+  initialSubTab?: 'rbac' | 'db_architecture' | 'data_integrity';
+  onSubTabChange?: (sub: 'rbac' | 'db_architecture' | 'data_integrity') => void;
   cloudSyncCheck?: CloudSyncCheckResult | null;
   autoCheckCloudUpdates?: boolean;
   cloudCheckIntervalSec?: number;
@@ -90,7 +91,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   onRefreshData,
 }) => {
   const { requestConfirm } = useEnterpriseUx();
-  const [activeSubTab, setActiveSubTab] = useState<'rbac' | 'db_architecture'>(initialSubTab);
+  const [activeSubTab, setActiveSubTab] = useState<'rbac' | 'db_architecture' | 'data_integrity'>(initialSubTab);
   const [dbStatus, setDbStatus] = useState<any>(null);
   const [loadingDb, setLoadingDb] = useState<boolean>(true);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
@@ -161,7 +162,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     setCheckIntervalPref(cloudCheckIntervalSec);
   }, [cloudCheckIntervalSec]);
 
-  const selectSubTab = (sub: 'rbac' | 'db_architecture') => {
+  const selectSubTab = (sub: 'rbac' | 'db_architecture' | 'data_integrity') => {
     setActiveSubTab(sub);
     onSubTabChange?.(sub);
     if (sub === 'db_architecture') {
@@ -683,15 +684,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               </span>
               <select
                 value={activeSubTab}
-                onChange={e => selectSubTab(e.target.value as 'rbac' | 'db_architecture')}
+                onChange={e => selectSubTab(e.target.value as 'rbac' | 'db_architecture' | 'data_integrity')}
                 className="bg-transparent text-xs font-bold text-[#333333] focus:outline-none cursor-pointer pr-1 pl-4 py-0.5"
               >
                 <option value="rbac">۱. کاربران و سطوح دسترسی کارخانه (RBAC)</option>
                 <option value="db_architecture">۲. تنظیمات اتصال دو پایگاه داده (محلی + ابری) & Prisma</option>
+                <option value="data_integrity">۳. یکپارچگی داده‌ها، تشخیص رکوردهای یتیم و پاک‌سازی سیستم</option>
               </select>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 onClick={() => selectSubTab('rbac')}
                 className={`px-2.5 py-1 rounded-sm text-[11px] font-semibold transition cursor-pointer ${
@@ -712,12 +714,24 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               >
                 لینک دو پایگاه داده (محلی و ابری) & Prisma
               </button>
+              <button
+                onClick={() => selectSubTab('data_integrity')}
+                className={`px-2.5 py-1 rounded-sm text-[11px] font-semibold transition cursor-pointer ${
+                  activeSubTab === 'data_integrity'
+                    ? 'bg-[#e5f3fa] text-[#007cc0] border border-[#007cc0]'
+                    : 'bg-[#ffffff] text-[#333333] border border-[#d9d9d9] hover:bg-[#f5f5f5]'
+                }`}
+              >
+                یکپارچگی داده‌ها و پاک‌سازی سیستم
+              </button>
             </div>
           </div>
         </div>
       </div>
 
-      {activeSubTab === 'rbac' ? (
+      {activeSubTab === 'data_integrity' ? (
+        <DataIntegrityDashboardView currentUser={currentUser} onAfterCleanup={onRefreshData} />
+      ) : activeSubTab === 'rbac' ? (
         <div className="space-y-4">
           {/* Active Profile Bar */}
           <div className="sap-card p-4 flex flex-wrap items-center justify-between gap-3">
