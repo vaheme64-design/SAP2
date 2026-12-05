@@ -515,20 +515,60 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
     const partsById = new Map(parts.map(p => [p.id, p]));
     const partsByCode = new Map(parts.map(p => [normalizeCode(p.code), p]));
 
+    const physById = new Map<string, PhysicalCoil>();
     const physByCoilId = new Map<string, PhysicalCoil>();
     const physByPackNumber = new Map<string, PhysicalCoil>();
     for (const pc of physicalCoils) {
+      if (pc.id) physById.set(normalizeCode(pc.id), pc);
       if (pc.coilId) physByCoilId.set(normalizeCode(pc.coilId), pc);
       if (pc.coilPackNumber) physByPackNumber.set(normalizeCode(pc.coilPackNumber), pc);
     }
 
-    return sanitizedCoils.map(coil => {
+    // Merge sanitizedCoils with any live warehouse physicalCoils not yet present in props
+    const mergedCoils: SapcoCoilReceipt[] = [...sanitizedCoils];
+    const seenCoilKeys = new Set<string>();
+    for (const c of sanitizedCoils) {
+      if (c.id) seenCoilKeys.add(normalizeCode(c.id));
+      if (c.coilNumber) seenCoilKeys.add(normalizeCode(c.coilNumber));
+    }
+    for (const pc of physicalCoils) {
+      const k1 = normalizeCode(pc.id);
+      const k2 = normalizeCode(pc.coilId);
+      const k3 = normalizeCode(pc.coilPackNumber);
+      if ((k1 && seenCoilKeys.has(k1)) || (k2 && seenCoilKeys.has(k2)) || (k3 && seenCoilKeys.has(k3))) {
+        continue;
+      }
+      const origKg = Number(pc.originalWeightKg || 0);
+      const remKg = Math.max(0, Number(pc.remainingWeightKg || 0));
+      const consumedKg = Math.max(0, Number((origKg - remKg).toFixed(3)));
+      mergedCoils.push({
+        id: pc.id,
+        receiptNumber: pc.coilId || pc.coilPackNumber || pc.id,
+        coilNumber: pc.coilPackNumber || pc.coilId || pc.id,
+        partId: pc.partId || '',
+        partCode: pc.partCode || '',
+        partName: pc.partName || '',
+        materialGrade: pc.materialGrade || 'DC01A',
+        thicknessMm: Number(pc.thicknessMm || 0),
+        widthMm: Number(pc.widthMm || 0),
+        receivedWeightKg: origKg,
+        consumedWeightKg: consumedKg,
+        heatNumber: pc.heatNumber || '',
+        receiptDate: pc.receiptDate || new Date().toISOString(),
+        status: remKg <= 0.01 ? 'DEPLETED' : consumedKg > 0.01 ? 'IN_CUTTING' : 'IN_STOCK',
+        isDemo: false,
+      });
+    }
+
+    return mergedCoils.map(coil => {
       const liveCoilPart =
         (coil.partId ? partsById.get(coil.partId) : undefined) ||
         (coil.partCode ? partsByCode.get(normalizeCode(coil.partCode)) : undefined);
 
       const matchedPhysical =
+        physById.get(normalizeCode(coil.id)) ||
         physByCoilId.get(normalizeCode(coil.id)) ||
+        physByCoilId.get(normalizeCode(coil.coilNumber)) ||
         physByPackNumber.get(normalizeCode(coil.coilNumber));
 
       const verifiedHeat =
@@ -850,6 +890,25 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
               {coil.receiptNumber}
             </button>
           </div>
+          <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+            {coil.ownership && (
+              <span
+                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-sm border ${
+                  coil.ownership === 'SAPCO_SUPPLIER_OWNED'
+                    ? 'bg-[#e5f3fa] text-[#007cc0] border-[#b3ddf2]'
+                    : 'bg-[#f5f5f5] text-[#555555] border-[#d9d9d9]'
+                }`}
+              >
+                {coil.ownership === 'SAPCO_SUPPLIER_OWNED' ? 'امانی ساپکو' : 'ملکی کارخانه'}
+              </span>
+            )}
+            {coil.warehouseName && (
+              <span className="text-[10px] text-[var(--fiori-text-secondary)]">
+                {coil.warehouseName}
+                {coil.warehouseLocationCode ? ` (${coil.warehouseLocationCode})` : ''}
+              </span>
+            )}
+          </div>
         </div>
       ),
     },
@@ -1034,8 +1093,8 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
   return (
     <FioriDynamicPage
       embedded={embedded}
-      title="کلاف‌های ساپکو، شماره ذوب و ردیابی مصرف تولید"
-      subtitle="نمایش داده‌های ثبت‌شده کلاف‌های ساپکو و اسناد حواله مصرف تأییدشده (۲۶۱) در پایگاه داده"
+      title="کلاف‌های انبار، مواد امانی ساپکو و ردیابی مصرف تولید"
+      subtitle="متصل مستقیم به موجودی کلاف‌های فیزیکی انبار ورق (Physical Coils) و اسناد حواله مصرف تأییدشده (۲۶۱) در پایگاه داده"
       status={
         coilsFetchStatus === 'error' ? (
           <FioriObjectStatus tone="negative" size="sm" label="خطا در دریافت کلاف‌ها" />

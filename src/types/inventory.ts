@@ -4,7 +4,19 @@
  */
 
 export type PartCategory = 'RAW_MATERIAL' | 'WIP_PART' | 'FINISHED_GOOD';
-export type UnitOfMeasure = 'KG' | 'PCS';
+export type UnitOfMeasure =
+  | 'KG'
+  | 'PCS'
+  | 'G'
+  | 'M'
+  | 'CM'
+  | 'MM'
+  | 'ROLL'
+  | 'SET'
+  | 'LITER'
+  | 'SHEET'
+  | 'COIL'
+  | 'PALLET';
 
 export type ProcessType =
   | 'SHEARING'          // برش و نواربری ورق

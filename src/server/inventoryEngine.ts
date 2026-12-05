@@ -17,6 +17,7 @@ import {
   SapcoContractLedgerEntry,
   InventoryDashboardMetrics,
   Part,
+  UnitOfMeasure,
   Machine,
   MachineStatus,
   ProcessType,
@@ -39,6 +40,7 @@ import {
   saveDraftDocumentInDbTransaction as saveDraftInDbTransaction,
   PostDocumentDbOptions,
 } from './services/inventoryLedgerService';
+import { normalizeUomCode } from '../utils/uomConversion';
 
 export interface AuditRecord {
   id: string;
@@ -1788,13 +1790,54 @@ export function normalizePartCategory(
   return 'RAW_MATERIAL';
 }
 
+const CANONICAL_UOM_SET = new Set<UnitOfMeasure>([
+  'KG',
+  'PCS',
+  'G',
+  'M',
+  'CM',
+  'MM',
+  'ROLL',
+  'SET',
+  'LITER',
+  'SHEET',
+  'COIL',
+  'PALLET',
+]);
+
 export function normalizePartUnit(
   raw: any,
   category?: 'RAW_MATERIAL' | 'WIP_PART' | 'FINISHED_GOOD'
-): 'KG' | 'PCS' {
-  const s = normalizeExcelDigits(raw).toUpperCase();
-  if (s === 'KG' || s === 'KILOGRAM' || s === 'COIL' || s === 'ROLL' || s.includes('کیلو') || s.includes('کيلو') || s.includes('رول') || s.includes('کلاف')) return 'KG';
-  if (s === 'PCS' || s === 'PC' || s === 'PIECE' || s === 'EA' || s === 'SHEET' || s === 'PALLET' || s.includes('عدد') || s.includes('قطعه') || s.includes('شیت') || s.includes('برگ') || s.includes('پالت')) return 'PCS';
+): UnitOfMeasure {
+  const cleaned = normalizeExcelDigits(raw).trim();
+  if (!cleaned) {
+    return category === 'RAW_MATERIAL' ? 'KG' : 'PCS';
+  }
+  const s = cleaned.toUpperCase();
+  if (s === 'PC' || s === 'PIECE' || s === 'EA' || s === 'UNIT' || s === 'NOS') return 'PCS';
+  if (s === 'KGS' || s === 'KILOGRAM' || s === 'KILOGRAMS') return 'KG';
+  if (s === 'GR' || s === 'GRAM' || s === 'GRAMS') return 'G';
+  if (s === 'METRE' || s === 'METRES' || s === 'METERS') return 'M';
+  if (s === 'CENTIMETRE' || s === 'CENTIMETERS') return 'CM';
+  if (s === 'MILLIMETRE' || s === 'MILLIMETERS') return 'MM';
+  if (s === 'LITRE' || s === 'LITERS' || s === 'LITRES') return 'LITER';
+  if (s.includes('کیلو') || s.includes('کيلو')) return 'KG';
+  if (s.includes('سانتی') || s.includes('سانتي')) return 'CM';
+  if (s.includes('میلی') || s.includes('ميلي')) return 'MM';
+  if (s.includes('متر')) return 'M';
+  if (s.includes('حلقه') || s.includes('رول')) return 'ROLL';
+  if (s.includes('کلاف')) return 'COIL';
+  if (s.includes('شیت') || s.includes('شيت') || s.includes('برگ')) return 'SHEET';
+  if (s.includes('پالت')) return 'PALLET';
+  if (s.includes('لیتر') || s.includes('ليتر')) return 'LITER';
+  if (s.includes('گرم')) return 'G';
+  if (s.includes('ست') || s.includes('دست')) return 'SET';
+  if (s.includes('عدد') || s.includes('قطعه')) return 'PCS';
+
+  const mapped = normalizeUomCode(cleaned) as UnitOfMeasure;
+  if (CANONICAL_UOM_SET.has(mapped)) {
+    return mapped;
+  }
   return category === 'RAW_MATERIAL' ? 'KG' : 'PCS';
 }
 

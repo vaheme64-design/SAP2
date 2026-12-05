@@ -94,7 +94,7 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
       partName: string;
       contractQty: number;
       contractWeightKg: number;
-      unit: 'KG' | 'PCS';
+      unit: string;
       notes?: string;
     }>
   >([]);

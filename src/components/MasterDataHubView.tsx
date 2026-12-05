@@ -47,7 +47,9 @@ import {
   ShiftDefinition,
   CarModel,
   OperationDefinition,
+  UnitOfMeasure,
 } from '../types/inventory';
+import { normalizeUomCode } from '../utils/uomConversion';
 import { ErpColorTheme, ErpLayoutTemplate } from '../types/theme';
 import { PartsView } from './PartsView';
 import { RoutingsView } from './RoutingsView';
@@ -1291,7 +1293,7 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
       const pCodeUpper = String(p.code || '').trim().toUpperCase();
       return (oldCodeUpper && pCodeUpper === oldCodeUpper) || pCodeUpper === normalizedCodeUpper;
     });
-    const resolvedUnit = normalizedSpec.unit === 'عدد' || normalizedSpec.unit === 'برگ' ? 'PCS' : 'KG';
+    const resolvedUnit = normalizeUomCode(normalizedSpec.unit || 'KG') as UnitOfMeasure;
 
     try {
       const syncResult = await onSavePart({
@@ -3096,9 +3098,15 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
                 className="fiori-input w-full px-2.5 py-1.5 cursor-pointer"
               >
                 <option value="کیلوگرم">کیلوگرم (KG)</option>
-                <option value="برگ">برگ / شیت (PCS)</option>
-                <option value="عدد">عدد (PCS)</option>
+                <option value="حلقه">حلقه / رول (ROLL)</option>
                 <option value="متر">متر (M)</option>
+                <option value="سانتی‌متر">سانتی‌متر (CM)</option>
+                <option value="میلی‌متر">میلی‌متر (MM)</option>
+                <option value="برگ">برگ / شیت (SHEET)</option>
+                <option value="عدد">عدد (PCS)</option>
+                <option value="گرم">گرم (G)</option>
+                <option value="لیتر">لیتر (LITER)</option>
+                <option value="ست">ست (SET)</option>
               </select>
             </div>
             <div>

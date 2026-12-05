@@ -36,6 +36,7 @@ import {
   inferFactoryLineFromMachine,
   PRESS_PROCESS_TYPES,
 } from '../utils/factoryLineStandards';
+import { getUomFullLabelFa } from '../utils/uomConversion';
 import {
   checkDatabaseConnection,
   getPrismaClient,
@@ -667,13 +668,22 @@ registerOeeRuntimeProvider(() => ({
 // Dynamic Master Data Stores (CRUD Supported)
 let warehousesStore: WarehouseDefinition[] = [...WAREHOUSES_LIST];
 
-let unitsStore: UnitDefinition[] = [
+const CANONICAL_DEFAULT_UNITS: UnitDefinition[] = [
   { id: 'UNIT-KG', symbol: 'KG', title: 'کیلوگرم (وزن ورق و کویل)', description: 'واحد پایه رول ورق، کویل‌پک و پرت ضایعات', conversionFactorToKg: 1, isBaseUnit: true },
+  { id: 'UNIT-G', symbol: 'G', title: 'گرم (G)', description: 'مواد مصرفی کم‌وزن، چسب و پودر رنگ', conversionFactorToKg: 0.001 },
   { id: 'UNIT-PCS', symbol: 'PCS', title: 'عدد (قطعه شمارشی)', description: 'واحد پایه قطعات پرسی، پرچ، پیچ، مهره و لاستیک', isBaseUnit: true },
+  { id: 'UNIT-M', symbol: 'M', title: 'متر (M)', description: 'واحد طول نوار لاستیکی، پروفیل، شلنگ و سیم متری', isBaseUnit: true },
+  { id: 'UNIT-CM', symbol: 'CM', title: 'سانتی‌متر (CM)', description: 'واحد طول برش لاستیک، نوار آب‌بندی و لبه در BOM' },
+  { id: 'UNIT-MM', symbol: 'MM', title: 'میلی‌متر (MM)', description: 'واحد طول برش دقیق میلی‌متری' },
+  { id: 'UNIT-ROLL', symbol: 'ROLL', title: 'حلقه / رول (ROLL)', description: 'حلقه یا رول لاستیک و نوار (مثلاً حلقه‌های ۳۰ یا ۵۰ متری)' },
+  { id: 'UNIT-SET', symbol: 'SET', title: 'ست / دست (SET)', description: 'مجموعه یا ست قطعات جفتی و مونتاژی' },
+  { id: 'UNIT-LITER', symbol: 'LITER', title: 'لیتر (LITER)', description: 'رنگ مایع، تینر، روغن و مواد شیمیایی' },
   { id: 'UNIT-SHEET', symbol: 'SHEET', title: 'برگ ورق (Sheet)', description: 'ورق شیت برش‌خورده قابل تبدیل به کیلوگرم' },
   { id: 'UNIT-COIL', symbol: 'COIL', title: 'رول / کلاف (Coil Pack)', description: 'رهگیری فیزیکی کلاف با شماره کویل‌پک یکتا' },
   { id: 'UNIT-PALLET', symbol: 'PALLET', title: 'باکس پالت ساپکو', description: 'واحد بسته‌بندی و ارسال محصول نهایی' },
 ];
+
+let unitsStore: UnitDefinition[] = [...CANONICAL_DEFAULT_UNITS];
 
 let customersStore: CustomerDefinition[] = [
   { id: 'CUST-SAPCO', code: 'CUST-SAPCO', name: 'شرکت طراحی مهندسی و تامین قطعات ایران‌خودرو (ساپکو)', contractType: 'قراردادهای ورق امانی و خرید قطعه', phone: '۰۲۱-۴۸۹۰۱۰۰۰', isDefault: true },
@@ -974,9 +984,9 @@ export async function syncPartsToPostgres(
           create: {
             id: `UNIT-${normUom}`,
             code: normUom,
-            name: normUom === 'KG' ? 'کیلوگرم' : 'عدد (قطعه)',
+            name: getUomFullLabelFa(normUom),
             symbol: normUom,
-            isBase: true,
+            isBase: normUom === 'KG' || normUom === 'PCS' || normUom === 'M',
             active: true,
           },
           update: {},
@@ -5190,6 +5200,13 @@ apiRouter.delete('/warehouses/:id', async (req: Request, res: Response) => {
  * 11.2. Units of Measure Master Data (واحدهای سنجش و تبدیل)
  */
 apiRouter.get('/units', (_req: Request, res: Response) => {
+  const existingSymbols = new Set(unitsStore.map(u => String(u.symbol || '').trim().toUpperCase()));
+  for (const def of CANONICAL_DEFAULT_UNITS) {
+    if (!existingSymbols.has(def.symbol.toUpperCase())) {
+      unitsStore.push({ ...def });
+      existingSymbols.add(def.symbol.toUpperCase());
+    }
+  }
   res.json({ success: true, count: unitsStore.length, data: unitsStore });
 });
 
@@ -7593,16 +7610,17 @@ async function writeFullSnapshotBundleToPgUrl(
             uNames.push(String(u?.title || u?.name || `واحد ${code}`));
             uIsBase.push(Boolean(u?.isBaseUnit ?? (code === 'KG' || code === 'PCS')));
           }
-          for (const reqCode of ['PCS', 'KG']) {
+          for (const def of CANONICAL_DEFAULT_UNITS) {
+            const reqCode = def.symbol.toUpperCase();
             if (!seenUomCodes.has(reqCode)) {
               seenUomCodes.add(reqCode);
-              const targetUomId = uomByCode.get(reqCode) || (!claimedUomIds.has(`UNIT-${reqCode}`) ? `UNIT-${reqCode}` : `UNIT-${reqCode}-${crypto.randomUUID().slice(0, 6)}`);
+              const targetUomId = uomByCode.get(reqCode) || (!claimedUomIds.has(def.id) ? def.id : `UNIT-${reqCode}-${crypto.randomUUID().slice(0, 6)}`);
               uomByCode.set(reqCode, targetUomId);
               claimedUomIds.add(targetUomId);
               uIds.push(targetUomId);
               uCodes.push(reqCode);
-              uNames.push(reqCode === 'KG' ? 'کیلوگرم' : 'عدد (قطعه)');
-              uIsBase.push(true);
+              uNames.push(def.title);
+              uIsBase.push(Boolean(def.isBaseUnit ?? (reqCode === 'KG' || reqCode === 'PCS' || reqCode === 'M')));
             }
           }
           if (uCodes.length > 0) {
@@ -7748,7 +7766,26 @@ async function writeFullSnapshotBundleToPgUrl(
 
                 const normCat = normalizePartCategory(p.category, partNumber);
                 const normUom = normalizePartUnit(p.unit, normCat);
-                const uomId = uomMap.get(normUom) || fallbackUomId;
+                let resolvedUomId = uomMap.get(normUom);
+                if (!resolvedUomId) {
+                  const uomInsertRes = await pgClient.query(
+                    `INSERT INTO "units_of_measure" ("id", "code", "name", "symbol", "isBase", "active", "createdAt")
+                     VALUES ($1, $2, $3, $2, $4, true, CURRENT_TIMESTAMP)
+                     ON CONFLICT ("code") DO UPDATE SET "active" = true
+                     RETURNING "id"`,
+                    [
+                      `UNIT-${normUom}`,
+                      normUom,
+                      getUomFullLabelFa(normUom),
+                      normUom === 'KG' || normUom === 'PCS' || normUom === 'M',
+                    ],
+                  );
+                  resolvedUomId = uomInsertRes.rows?.[0]?.id as string | undefined;
+                  if (resolvedUomId) {
+                    uomMap.set(normUom, resolvedUomId);
+                  }
+                }
+                const uomId = resolvedUomId || fallbackUomId;
 
                 let materialId: string | null = null;
                 const gradeStr = String(p.materialGrade || '').trim().toUpperCase();
@@ -8457,8 +8494,126 @@ apiRouter.post('/planning', async (req: Request, res: Response) => {
 /**
  * 15. SAPCO Raw Material Coils & Quota Endpoints
  */
-apiRouter.get('/sapco/coils', (_req: Request, res: Response) => {
-  res.json({ success: true, count: coilsStore.length, data: coilsStore });
+apiRouter.get('/sapco/coils', async (_req: Request, res: Response) => {
+  try {
+    const unified: SapcoCoilReceipt[] = [];
+    const seenKeys = new Set<string>();
+    const norm = (v?: string | null) => String(v || '').trim().toUpperCase();
+
+    if (isDatabaseUrlConfigured()) {
+      const prisma = getPrismaClient();
+      const [rows, receiptLines] = await Promise.all([
+        prisma.physicalCoil.findMany({
+          include: {
+            part: { select: { id: true, partNumber: true, name: true } },
+            material: { select: { grade: true } },
+            warehouse: { select: { id: true, code: true, name: true } },
+            warehouseLocation: { select: { code: true } },
+            contractAllocations: {
+              include: { contract: { select: { id: true, contractNumber: true } } },
+              orderBy: { createdAt: 'asc' },
+            },
+          },
+          orderBy: { receiptDate: 'desc' },
+        }),
+        prisma.inventoryDocumentLine
+          .findMany({
+            where: {
+              physicalCoilId: { not: null },
+              document: { documentType: 'RECEIPT' },
+            },
+            select: {
+              physicalCoilId: true,
+              document: { select: { documentNumber: true } },
+            },
+          })
+          .catch(() => []),
+      ]);
+
+      const receiptDocByCoilId = new Map<string, string>();
+      for (const rl of receiptLines as any[]) {
+        if (rl.physicalCoilId && rl.document?.documentNumber) {
+          receiptDocByCoilId.set(String(rl.physicalCoilId), String(rl.document.documentNumber));
+        }
+      }
+
+      for (const row of rows as any[]) {
+        const appPart = partsStore.find(p => p.id === row.partId || p.code === row.part?.partNumber);
+        const origKg = Number(row.originalWeightKg || 0);
+        const remKg = Math.max(0, Number(row.remainingWeightKg || 0));
+        const consumedKg = Math.max(0, Number((origKg - remKg).toFixed(3)));
+        const coilSerial = String(row.coilPackNumber || row.coilId || row.id);
+        const mappedStatus: SapcoCoilReceipt['status'] =
+          remKg <= 0.01
+            ? 'DEPLETED'
+            : consumedKg > 0.01 || row.physicalStatus === 'IN_SLITTING' || row.physicalStatus === 'ISSUED_TO_PRESS'
+              ? 'IN_CUTTING'
+              : 'IN_STOCK';
+
+        unified.push({
+          id: String(row.id),
+          receiptNumber: receiptDocByCoilId.get(String(row.id)) || String(row.coilId || coilSerial),
+          coilNumber: coilSerial,
+          partId: appPart?.id || String(row.partId || ''),
+          partCode: row.part?.partNumber || appPart?.code || '',
+          partName: row.part?.name || appPart?.name || '',
+          materialGrade: row.material?.grade || appPart?.materialGrade || 'DC01A',
+          thicknessMm: Number(row.thicknessMm || appPart?.thicknessMm || 0),
+          widthMm: Number(row.widthMm || 0),
+          receivedWeightKg: origKg,
+          consumedWeightKg: consumedKg,
+          heatNumber: row.heatNumber || '',
+          receiptDate: row.receiptDate ? row.receiptDate.toISOString() : new Date().toISOString(),
+          status: mappedStatus,
+          isDemo: false,
+        });
+
+        seenKeys.add(norm(row.id));
+        seenKeys.add(norm(row.coilId));
+        seenKeys.add(norm(row.coilPackNumber));
+      }
+    } else {
+      for (const pc of physicalCoilsStore) {
+        const origKg = Number(pc.originalWeightKg || 0);
+        const remKg = Math.max(0, Number(pc.remainingWeightKg || 0));
+        const consumedKg = Math.max(0, Number((origKg - remKg).toFixed(3)));
+        const coilSerial = String(pc.coilPackNumber || pc.coilId || pc.id);
+        unified.push({
+          id: pc.id,
+          receiptNumber: pc.coilId || coilSerial,
+          coilNumber: coilSerial,
+          partId: pc.partId || '',
+          partCode: pc.partCode || '',
+          partName: pc.partName || '',
+          materialGrade: pc.materialGrade || 'DC01A',
+          thicknessMm: Number(pc.thicknessMm || 0),
+          widthMm: Number(pc.widthMm || 0),
+          receivedWeightKg: origKg,
+          consumedWeightKg: consumedKg,
+          heatNumber: pc.heatNumber || '',
+          receiptDate: pc.receiptDate || new Date().toISOString(),
+          status: remKg <= 0.01 ? 'DEPLETED' : consumedKg > 0.01 ? 'IN_CUTTING' : 'IN_STOCK',
+          isDemo: false,
+        });
+        seenKeys.add(norm(pc.id));
+        seenKeys.add(norm(pc.coilId));
+        seenKeys.add(norm(pc.coilPackNumber));
+      }
+    }
+
+    // Merge any standalone legacy coilsStore entries not yet represented in physical_coils
+    for (const legacy of coilsStore) {
+      if (seenKeys.has(norm(legacy.id)) || seenKeys.has(norm(legacy.coilNumber))) continue;
+      unified.push(legacy);
+    }
+
+    res.json({ success: true, count: unified.length, data: unified });
+  } catch (err) {
+    res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در خواندن کلاف‌های انبار و ساپکو',
+    });
+  }
 });
 
 apiRouter.post('/sapco/coils', async (req: Request, res: Response) => {
@@ -8523,6 +8678,7 @@ apiRouter.post('/sapco/coils', async (req: Request, res: Response) => {
 
   transactionsStore.unshift(receiptTx);
   await persistInventoryAppState();
+  invalidateAllApiReadCache();
 
   res.status(201).json({
     success: true,

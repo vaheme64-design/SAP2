@@ -34,6 +34,13 @@ import {
   reconcilePrLinesWithTrackingContext,
   syncAffectedPrLinesForInventoryTargetsInTx,
 } from './prReceiptReconciliation';
+import {
+  getUomFullLabelFa,
+  normalizeUomCode,
+  STANDARD_UOM_OPTIONS,
+} from '../../utils/uomConversion';
+
+const CANONICAL_STANDARD_UOM_CODES = new Set<string>(STANDARD_UOM_OPTIONS.map(u => u.code));
 
 const EPS = 1e-6;
 const round6 = (val: number): number => Math.round(val * 1_000_000) / 1_000_000;
@@ -1845,7 +1852,22 @@ export async function postInventoryDocumentInTransaction(
           }
           touchedPartIds.add(part.id);
 
-          const unit = await tx.unitOfMeasure.findUnique({ where: { code: line.unit } });
+          const normalizedLineUnit = normalizeUomCode(line.unit);
+          let unit = await tx.unitOfMeasure.findUnique({ where: { code: normalizedLineUnit } });
+          if (!unit && CANONICAL_STANDARD_UOM_CODES.has(normalizedLineUnit)) {
+            unit = await tx.unitOfMeasure.upsert({
+              where: { code: normalizedLineUnit },
+              create: {
+                id: `UNIT-${normalizedLineUnit}`,
+                code: normalizedLineUnit,
+                name: getUomFullLabelFa(normalizedLineUnit),
+                symbol: normalizedLineUnit,
+                isBase: normalizedLineUnit === 'KG' || normalizedLineUnit === 'PCS' || normalizedLineUnit === 'M',
+                active: true,
+              },
+              update: { active: true },
+            });
+          }
           if (!unit) {
             throw new InventoryPostingError(
               'UNIT_NOT_FOUND',
@@ -6346,7 +6368,7 @@ export async function queryStageInventorySummaryFromDb(
       partId: string;
       partCode: string;
       partName: string;
-      unit: 'KG' | 'PCS';
+      unit: Part['unit'];
       totalQty: number;
       reservedQty: number;
       usableQty: number;

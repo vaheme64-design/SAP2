@@ -39,8 +39,13 @@ export interface BomComponentItem {
   componentPartCode: string;
   componentPartName: string;
   componentType: BomComponentType;
-  quantityPerAssembly: number;       // ضریب مصرف عددی یا وزنی در سطح والد
-  unit: 'PCS' | 'KG' | 'SET' | string;
+  quantityPerAssembly: number;       // ضریب مصرف در واحد BOM (مثلاً 45 سانتی‌متر یا 1 عدد یا 0.8 کیلوگرم)
+  unit: 'PCS' | 'KG' | 'G' | 'M' | 'CM' | 'MM' | 'ROLL' | 'SET' | 'LITER' | 'SHEET' | 'COIL' | string;
+  stockUnit?: string;                // واحد نگهداری/رسید در انبار (مثلاً ROLL حلقه، M متر، KG کیلوگرم، PCS عدد)
+  packSizeValue?: number;            // مقدار داخل هر حلقه/بسته (مثلاً 30 یا 50 متر در هر حلقه)
+  packSizeUnit?: string;             // واحد اندازه هر حلقه/بسته (مثلاً M یا CM یا KG)
+  uomConversionFactor?: number;      // ضریب تبدیل خودکار واحد مصرف BOM به واحد انبار (stockQty = bomQty * factor)
+  consumptionFlowMode?: 'DIRECT_WITH_UOM_CONVERSION' | 'INTERMEDIATE_CUT_OPERATION';
   grossWeightKg: number;             // وزن ناخالص مصرفی (شامل پرت برش و پانچ)
   netWeightKg: number;               // وزن خالص درون مجموعه مونتاژی نهایی
   scrapAllowancePercent: number;     // درصد پرت استاندارد فرآیند

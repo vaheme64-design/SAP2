@@ -836,6 +836,14 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
                 >
                   <option value="PCS">عدد (PCS)</option>
                   <option value="KG">کیلوگرم (KG)</option>
+                  <option value="G">گرم (G)</option>
+                  <option value="M">متر (M)</option>
+                  <option value="CM">سانتی‌متر (CM)</option>
+                  <option value="MM">میلی‌متر (MM)</option>
+                  <option value="ROLL">حلقه / رول (ROLL)</option>
+                  <option value="SET">ست / دست (SET)</option>
+                  <option value="LITER">لیتر (LITER)</option>
+                  <option value="SHEET">برگ ورق (SHEET)</option>
                 </select>
               </div>
 

@@ -7,6 +7,13 @@ import type {
   BomComponentType,
   JoiningProcessType,
 } from '../../types/bomAndParallelFlow';
+import {
+  computeBomToStockConversion,
+  decodeBomUomMetaFromNotes,
+  encodeBomUomMetaIntoNotes,
+  getUomFullLabelFa,
+  normalizeUomCode,
+} from '../../utils/uomConversion';
 
 export class EngineeringMasterDataError extends Error {
   statusCode: number;
@@ -364,16 +371,16 @@ async function resolveOrSyncPartInTx(
         (rawCode && (p.code === rawCode || p.id === rawCode))
     );
     if (matched) {
-      const uomCode = String(matched.unit || identifier.unit || 'PCS').toUpperCase();
+      const uomCode = normalizeUomCode(matched.unit || identifier.unit || 'PCS');
       let uom = await tx.unitOfMeasure.findFirst({ where: { code: uomCode } });
       if (!uom) {
         uom = await tx.unitOfMeasure.create({
           data: {
-            id: `UOM-${uomCode}`,
+            id: `UNIT-${uomCode}`,
             code: uomCode,
-            name: uomCode === 'KG' ? 'کیلوگرم' : 'عدد',
-            symbol: uomCode.toLowerCase(),
-            isBase: true,
+            name: getUomFullLabelFa(uomCode),
+            symbol: uomCode,
+            isBase: uomCode === 'KG' || uomCode === 'PCS' || uomCode === 'M',
             active: true,
           },
         });
@@ -1111,6 +1118,17 @@ export function mapDbBomToAdvancedBom(bomRow: any): AdvancedBomDefinition {
     const compCode = String(compPart.partNumber || row.componentPartCode || row.componentCode || row.componentPartId);
     const compName = String(compPart.name || row.componentPartName || row.componentName || '');
 
+    const { plainNotes, meta: uomMeta } = decodeBomUomMetaFromNotes(row.notes ? String(row.notes) : null);
+    const normalizedUnit = normalizeUomCode(row.unit || 'PCS');
+    const resolvedStockUnit = uomMeta?.stockUnit || normalizeUomCode(compPart?.unit?.code || normalizedUnit);
+    const computedConv = computeBomToStockConversion({
+      consumptionUnit: normalizedUnit,
+      stockUnit: resolvedStockUnit,
+      packSizeValue: uomMeta?.packSizeValue,
+      packSizeUnit: uomMeta?.packSizeUnit,
+      explicitFactor: uomMeta?.uomConversionFactor,
+    });
+
     const mappedItem: BomComponentItem = {
       id: String(row.id),
       bomId: String(bomRow.id),
@@ -1122,7 +1140,14 @@ export function mapDbBomToAdvancedBom(bomRow: any): AdvancedBomDefinition {
       componentPartName: compName,
       componentType: (row.componentType || 'WIP_SUB_PART') as BomComponentType,
       quantityPerAssembly: Number(row.quantityPerAssembly || 0),
-      unit: String(row.unit || 'PCS'),
+      unit: normalizedUnit,
+      stockUnit: resolvedStockUnit,
+      packSizeValue: uomMeta?.packSizeValue,
+      packSizeUnit: uomMeta?.packSizeUnit,
+      uomConversionFactor: computedConv.factorToStockUnit,
+      consumptionFlowMode:
+        uomMeta?.consumptionFlowMode ||
+        (row.subMoRequired ? 'INTERMEDIATE_CUT_OPERATION' : 'DIRECT_WITH_UOM_CONVERSION'),
       grossWeightKg: Number(row.grossWeightKg ?? 0),
       netWeightKg: Number(row.netWeightKg ?? 0),
       scrapAllowancePercent: Number(row.scrapAllowancePercent ?? 0),
@@ -1134,7 +1159,7 @@ export function mapDbBomToAdvancedBom(bomRow: any): AdvancedBomDefinition {
           ? Number(row.stageJoinedStepNumber)
           : undefined,
       supplierSource: row.supplierSource ? (String(row.supplierSource) as any) : undefined,
-      notes: row.notes ? String(row.notes) : undefined,
+      notes: plainNotes || undefined,
       children: [],
     };
     itemMap.set(mappedItem.id, mappedItem);
@@ -1191,7 +1216,9 @@ export async function listBomsFromDb(
       assemblyPart: true,
       items: {
         include: {
-          componentPart: true,
+          componentPart: {
+            include: { unit: true },
+          },
         },
         orderBy: [{ level: 'asc' }, { createdAt: 'asc' }],
       },
@@ -1469,6 +1496,28 @@ export async function upsertBomInDb(
             : `${bomHeader.id}-${rawItemId}`
           : `BITM-${bomHeader.id}-${createdItemIdsByTempId.size + 1}`;
 
+      const normalizedCompUnit = normalizeUomCode(c.unit || 'PCS');
+      const normalizedStockUnit = normalizeUomCode(c.stockUnit || normalizedCompUnit);
+      const encodedNotes = encodeBomUomMetaIntoNotes(c.notes ? String(c.notes) : null, {
+        stockUnit: normalizedStockUnit,
+        packSizeValue:
+          c.packSizeValue !== undefined && Number(c.packSizeValue) > 0 ? Number(c.packSizeValue) : undefined,
+        packSizeUnit: c.packSizeUnit ? normalizeUomCode(c.packSizeUnit) : undefined,
+        uomConversionFactor:
+          c.uomConversionFactor !== undefined && Number(c.uomConversionFactor) > 0
+            ? Number(c.uomConversionFactor)
+            : computeBomToStockConversion({
+                consumptionUnit: normalizedCompUnit,
+                stockUnit: normalizedStockUnit,
+                packSizeValue: c.packSizeValue,
+                packSizeUnit: c.packSizeUnit,
+              }).factorToStockUnit,
+        consumptionFlowMode:
+          c.consumptionFlowMode === 'INTERMEDIATE_CUT_OPERATION'
+            ? 'INTERMEDIATE_CUT_OPERATION'
+            : 'DIRECT_WITH_UOM_CONVERSION',
+      });
+
       const createdItem = await tx.bomItem.create({
         data: {
           id: itemId,
@@ -1477,7 +1526,7 @@ export async function upsertBomInDb(
           componentPartId: compPart.id,
           componentType: String(c.componentType || 'WIP_SUB_PART'),
           quantityPerAssembly: Number(c.quantityPerAssembly),
-          unit: String(c.unit || 'PCS'),
+          unit: normalizedCompUnit,
           grossWeightKg: Number(c.grossWeightKg ?? 0),
           netWeightKg: Number(c.netWeightKg ?? 0),
           scrapAllowancePercent: Number(c.scrapAllowancePercent ?? 0),
@@ -1491,7 +1540,7 @@ export async function upsertBomInDb(
           supplierSource: c.supplierSource ? String(c.supplierSource) : null,
           level: flat.level,
           isSubAssembly: Boolean(c.isSubAssembly),
-          notes: c.notes ? String(c.notes) : null,
+          notes: encodedNotes,
         },
       });
 
@@ -1504,7 +1553,9 @@ export async function upsertBomInDb(
         assemblyPart: true,
         items: {
           include: {
-            componentPart: true,
+            componentPart: {
+              include: { unit: true },
+            },
           },
           orderBy: [{ level: 'asc' }, { createdAt: 'asc' }],
         },

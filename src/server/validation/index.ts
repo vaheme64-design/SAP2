@@ -6,7 +6,20 @@ import { z } from 'zod';
  */
 
 export const PartCategoryEnum = z.enum(['RAW_MATERIAL', 'WIP_PART', 'FINISHED_GOOD']);
-export const UnitOfMeasureEnum = z.enum(['KG', 'PCS']);
+export const UnitOfMeasureEnum = z.enum([
+  'KG',
+  'PCS',
+  'G',
+  'M',
+  'CM',
+  'MM',
+  'ROLL',
+  'SET',
+  'LITER',
+  'SHEET',
+  'COIL',
+  'PALLET',
+]);
 export const ProcessTypeEnum = z.enum([
   'SHEARING',
   'BLANKING',

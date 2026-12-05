@@ -35,6 +35,15 @@ import {
   JoiningProcessType,
 } from '../../types/bomAndParallelFlow';
 import { toPersianDigits, formatNumber } from '../../utils/formatters';
+import {
+  STANDARD_UOM_OPTIONS,
+  BomConsumptionFlowMode,
+  computeBomToStockConversion,
+  getUomShortLabelFa,
+  isLengthUnit,
+  isPackBasedUnit,
+  normalizeUomCode,
+} from '../../utils/uomConversion';
 import { MasterDataDifferenceGuideModal } from '../common/MasterDataDifferenceGuideModal';
 import { SearchableSelect } from '../common/SearchableSelect';
 import { EmptyState } from '../common/EmptyState';
@@ -52,6 +61,22 @@ interface AdvancedBomModuleViewProps {
   onOpenTraceabilityModal?: (partCode: string) => void;
   onNavigateToParallelFlow?: () => void;
 }
+
+type OperationStepWithAliases = OperationStep & {
+  id?: string;
+  operationCode?: string;
+  operationName?: string;
+};
+
+const getRoutingStepCode = (step: OperationStep): string => {
+  const s = step as OperationStepWithAliases;
+  return s.stepCode || s.operationCode || `OP${step.stepNumber}`;
+};
+
+const getRoutingStepName = (step: OperationStep): string => {
+  const s = step as OperationStepWithAliases;
+  return s.stepName || s.operationName || `عملیات گام ${step.stepNumber}`;
+};
 
 export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
   parts,
@@ -102,7 +127,12 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
   const [compPartName, setCompPartName] = useState('');
   const [compType, setCompType] = useState<BomComponentType>('RAW_SHEET');
   const [compQty, setCompQty] = useState(1);
-  const [compUnit, setCompUnit] = useState<'PCS' | 'KG' | 'SET'>('PCS');
+  const [compUnit, setCompUnit] = useState<string>('PCS');
+  const [compStockUnit, setCompStockUnit] = useState<string>('PCS');
+  const [compPackSizeValue, setCompPackSizeValue] = useState<number>(50);
+  const [compPackSizeUnit, setCompPackSizeUnit] = useState<string>('M');
+  const [compCustomFactor, setCompCustomFactor] = useState<number>(1);
+  const [compFlowMode, setCompFlowMode] = useState<BomConsumptionFlowMode>('DIRECT_WITH_UOM_CONVERSION');
   const [compGross, setCompGross] = useState(0.5);
   const [compNet, setCompNet] = useState(0.4);
   const [compScrap, setCompScrap] = useState(20);
@@ -271,6 +301,14 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     s => Number(s.stepNumber) === Number(compStepJoined),
   );
 
+  const modalUomConversion = computeBomToStockConversion({
+    consumptionUnit: compUnit,
+    stockUnit: compStockUnit,
+    packSizeValue: isPackBasedUnit(compStockUnit) ? compPackSizeValue : undefined,
+    packSizeUnit: isPackBasedUnit(compStockUnit) ? compPackSizeUnit : undefined,
+    explicitFactor: !isPackBasedUnit(compStockUnit) ? compCustomFactor : undefined,
+  });
+
   // Create New BOM
   const handleCreateNewBom = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -307,7 +345,10 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
               ? 'WIP_SUB_PART'
               : 'FASTENER_HARDWARE',
           quantityPerAssembly: Math.max(0.0001, Number(newBomInitCompQty) || 1),
-          unit: initComp.unit === 'KG' ? 'KG' : 'PCS',
+          unit: normalizeUomCode(initComp.unit || 'PCS'),
+          stockUnit: normalizeUomCode(initComp.unit || 'PCS'),
+          uomConversionFactor: 1,
+          consumptionFlowMode: 'DIRECT_WITH_UOM_CONVERSION',
           grossWeightKg: Math.max(grossW, netW),
           netWeightKg: netW,
           scrapAllowancePercent: grossW > 0 && netW > 0 ? Math.round(((grossW - netW) / grossW) * 1000) / 10 : 0,
@@ -449,6 +490,11 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     setCompType('RAW_SHEET');
     setCompQty(1);
     setCompUnit('PCS');
+    setCompStockUnit('PCS');
+    setCompPackSizeValue(50);
+    setCompPackSizeUnit('M');
+    setCompCustomFactor(1);
+    setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
     setCompGross(1.0);
     setCompNet(0.85);
     setCompScrap(15);
@@ -469,6 +515,11 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
       ? [...rtg.operations].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber))
       : [];
     const matchedStep = sortedSteps.find(s => Number(s.stepNumber) === Number(comp.stageJoinedStepNumber));
+    const liveCatalogPart = parts.find(
+      p => p.id === comp.componentPartId || p.code === comp.componentPartCode,
+    );
+    const normalizedUnit = normalizeUomCode(comp.unit || 'PCS');
+    const normalizedStockUnit = normalizeUomCode(comp.stockUnit || liveCatalogPart?.unit || normalizedUnit);
 
     setEditingCompId(comp.id);
     setCompParentId(comp.parentId || '');
@@ -477,7 +528,14 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     setCompPartName(comp.componentPartName);
     setCompType(comp.componentType);
     setCompQty(comp.quantityPerAssembly);
-    setCompUnit((comp.unit as any) || 'PCS');
+    setCompUnit(normalizedUnit);
+    setCompStockUnit(normalizedStockUnit);
+    setCompPackSizeValue(comp.packSizeValue && comp.packSizeValue > 0 ? comp.packSizeValue : 50);
+    setCompPackSizeUnit(normalizeUomCode(comp.packSizeUnit || (isLengthUnit(normalizedUnit) ? 'M' : normalizedUnit)));
+    setCompCustomFactor(comp.uomConversionFactor && comp.uomConversionFactor > 0 ? comp.uomConversionFactor : 1);
+    setCompFlowMode(
+      comp.consumptionFlowMode || (comp.subMoRequired ? 'INTERMEDIATE_CUT_OPERATION' : 'DIRECT_WITH_UOM_CONVERSION'),
+    );
     setCompGross(comp.grossWeightKg);
     setCompNet(comp.netWeightKg);
     setCompScrap(comp.scrapAllowancePercent);
@@ -549,11 +607,21 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
       return;
     }
 
+    if (modalUomConversion.needsPackSize) {
+      showUndoToast({
+        title: `برای تبدیل «${getUomShortLabelFa(compUnit)}» به واحد انبار «${getUomShortLabelFa(compStockUnit)}»، مقدار داخل هر ${getUomShortLabelFa(compStockUnit)} (مثلاً ۳۰ یا ۵۰ متر) یا ضریب تبدیل معتبر را وارد کنید.`,
+        variant: 'warning',
+      });
+      return;
+    }
+
     const parentItem = compParentId
       ? activeBom.components.find(c => c.id === compParentId || c.componentPartCode === compParentId)
       : undefined;
 
     const derivedJoiningProcess: JoiningProcessType = (boundStep.processType as JoiningProcessType) || compJoining || 'NONE';
+    const normalizedUnit = normalizeUomCode(compUnit);
+    const normalizedStockUnit = normalizeUomCode(compStockUnit || normalizedUnit);
 
     const compData: BomComponentItem = {
       id: editingCompId || `CMP-${Date.now()}`,
@@ -568,10 +636,21 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
       componentPartName: compPartName || 'جزء مجموعه',
       componentType: compType,
       quantityPerAssembly: Number(compQty),
-      unit: compUnit,
-      grossWeightKg: Number(compGross),
-      netWeightKg: Number(compNet),
-      scrapAllowancePercent: Number(compScrap),
+      unit: normalizedUnit,
+      stockUnit: normalizedStockUnit,
+      packSizeValue:
+        isPackBasedUnit(normalizedStockUnit) && Number(compPackSizeValue) > 0
+          ? Number(compPackSizeValue)
+          : undefined,
+      packSizeUnit:
+        isPackBasedUnit(normalizedStockUnit) && Number(compPackSizeValue) > 0
+          ? normalizeUomCode(compPackSizeUnit)
+          : undefined,
+      uomConversionFactor: modalUomConversion.factorToStockUnit,
+      consumptionFlowMode: compFlowMode,
+      grossWeightKg: Math.max(0, Number(compGross) || 0),
+      netWeightKg: Math.max(0, Number(compNet) || 0),
+      scrapAllowancePercent: Math.max(0, Number(compScrap) || 0),
       joiningProcess: derivedJoiningProcess,
       subMoRequired: compSubMo,
       stageJoinedStepNumber: Number(boundStep.stepNumber),
@@ -1117,14 +1196,47 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                           </div>
                         </td>
 
-                        {/* Quantity */}
-                        <td className="whitespace-nowrap text-center tabular-nums">
-                          <span className="font-bold text-[var(--fiori-text-primary)] font-mono text-xs">
-                            {toPersianDigits(comp.quantityPerAssembly)}
-                          </span>{' '}
-                          <span className="text-[11px] text-[var(--fiori-text-secondary)]">
-                            {comp.unit === 'PCS' ? 'عدد' : comp.unit === 'KG' ? 'کیلوگرم' : 'ست'}
-                          </span>
+                        {/* Quantity & Live Stock Unit Conversion */}
+                        <td className="text-center tabular-nums">
+                          {(() => {
+                            const cUnit = normalizeUomCode(comp.unit || 'PCS');
+                            const sUnit = normalizeUomCode(comp.stockUnit || cUnit);
+                            const conv = computeBomToStockConversion({
+                              consumptionUnit: cUnit,
+                              stockUnit: sUnit,
+                              packSizeValue: comp.packSizeValue,
+                              packSizeUnit: comp.packSizeUnit,
+                              explicitFactor: comp.uomConversionFactor,
+                            });
+                            const stockEq = Number((Number(comp.quantityPerAssembly || 0) * conv.factorToStockUnit).toFixed(5));
+                            return (
+                              <div className="space-y-0.5">
+                                <div className="whitespace-nowrap">
+                                  <span className="font-bold text-[var(--fiori-text-primary)] font-mono text-xs">
+                                    {toPersianDigits(comp.quantityPerAssembly)}
+                                  </span>{' '}
+                                  <span className="text-[11px] font-semibold text-[var(--fiori-text-secondary)]">
+                                    {getUomShortLabelFa(cUnit)}
+                                  </span>
+                                </div>
+                                {!conv.isSameUnit && (
+                                  <div
+                                    className="inline-flex flex-col items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-sm bg-[#eef7fc] text-[#005a8d] border border-[#c3e2f5]"
+                                    title={conv.formulaFa}
+                                  >
+                                    <span className="font-mono font-bold tabular-nums">
+                                      ⇄ {toPersianDigits(stockEq)} {getUomShortLabelFa(sUnit)}
+                                    </span>
+                                    {comp.packSizeValue && comp.packSizeUnit && (
+                                      <span className="text-[9px] text-[#356c8d]">
+                                        هر {getUomShortLabelFa(sUnit)} {toPersianDigits(comp.packSizeValue)} {getUomShortLabelFa(comp.packSizeUnit)}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         {/* Weights */}
@@ -1157,13 +1269,15 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                               op => Number(op.stepNumber) === Number(comp.stageJoinedStepNumber),
                             );
                             if (matchedStep) {
+                              const stepCode = getRoutingStepCode(matchedStep);
+                              const stepName = getRoutingStepName(matchedStep);
                               return (
                                 <div className="space-y-0.5">
                                   <span className="font-bold text-[var(--fiori-text-primary)] block tabular-nums">
-                                    گام {toPersianDigits(matchedStep.stepNumber)} ({matchedStep.operationCode})
+                                    گام {toPersianDigits(matchedStep.stepNumber)} ({stepCode})
                                   </span>
-                                  <span className="text-[10px] text-[var(--fiori-text-secondary)] block truncate" title={matchedStep.operationName}>
-                                    {matchedStep.operationName}
+                                  <span className="text-[10px] text-[var(--fiori-text-secondary)] block truncate" title={stepName}>
+                                    {stepName}
                                   </span>
                                   <span className="inline-block text-[9px] font-semibold px-1.5 py-0.5 rounded-sm bg-[#e5f3fa] text-[#007cc0] border border-[#b3ddf2]">
                                     {getProcessPersianLabel(matchedStep.processType)}
@@ -1606,25 +1720,49 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                 if (found) {
                   setCompPartCode(found.code);
                   setCompPartName(found.name);
-                  if (found.category === 'RAW_MATERIAL') {
-                    setCompType('RAW_SHEET');
+                  const partStockUom = normalizeUomCode(found.unit || 'PCS');
+                  const looksLikeRubberOrStrip = /لاستیک|نوار|درزگیر|گردگیر|شلنگ|پروفیل|rubber|seal|strip/i.test(
+                    `${found.name} ${found.code}`,
+                  );
+                  setCompStockUnit(looksLikeRubberOrStrip && partStockUom === 'PCS' ? 'ROLL' : partStockUom);
+                  if (looksLikeRubberOrStrip) {
+                    setCompType('RUBBER_SEAL');
+                    setCompUnit('CM');
+                    setCompPackSizeValue(50);
+                    setCompPackSizeUnit('M');
+                    setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
                     setCompSubMo(false);
+                    setCompNet(found.weightPerUnitKg || 0);
+                    setCompGross(found.weightPerUnitKg || 0);
+                  } else if (found.category === 'RAW_MATERIAL') {
+                    setCompType('RAW_SHEET');
+                    setCompUnit(partStockUom === 'ROLL' || partStockUom === 'M' ? 'CM' : partStockUom);
+                    setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
+                    setCompSubMo(false);
+                    setCompNet(found.weightPerUnitKg || 0.5);
+                    setCompGross(Math.round((found.weightPerUnitKg || 0.5) * 1.15 * 100) / 100);
                   } else if (found.category === 'WIP_PART') {
                     setCompType('WIP_SUB_PART');
+                    setCompUnit(partStockUom);
+                    setCompFlowMode('INTERMEDIATE_CUT_OPERATION');
                     setCompSubMo(true);
+                    setCompNet(found.weightPerUnitKg || 0.5);
+                    setCompGross(Math.round((found.weightPerUnitKg || 0.5) * 1.15 * 100) / 100);
                   } else {
+                    setCompUnit(partStockUom);
+                    setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
                     setCompSubMo(false);
+                    setCompNet(found.weightPerUnitKg || 0);
+                    setCompGross(found.weightPerUnitKg || 0);
                   }
-                  setCompNet(found.weightPerUnitKg || 0.5);
-                  setCompGross(Math.round((found.weightPerUnitKg || 0.5) * 1.15 * 100) / 100);
                 }
               }}
-              placeholder="جستجو و انتخاب کالا / ورق / اتصال..."
+              placeholder="جستجو و انتخاب کالا / ورق / لاستیک / اتصال..."
               searchPlaceholder="جستجوی کد یا نام جزء..."
               options={parts.map(p => ({
                 value: p.code,
                 label: p.name,
-                sublabel: `${p.code} • ${p.weightPerUnitKg || 0}kg`,
+                sublabel: `${p.code} • واحد انبار: ${getUomShortLabelFa(p.unit)} (${p.unit})${p.weightPerUnitKg ? ` • ${p.weightPerUnitKg}kg` : ''}`,
                 badge: p.category === 'RAW_MATERIAL' ? 'ماده اولیه' : p.category === 'WIP_PART' ? 'نیمه‌ساخته' : 'محصول',
               }))}
               required
@@ -1744,11 +1882,15 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                           : 'انتخاب مرحله واقعی از مسیر تولید...'}
                       </option>
                     )}
-                    {modalTargetSteps.map(step => (
-                      <option key={`${step.id}-${step.stepNumber}`} value={String(step.stepNumber)}>
-                        گام {toPersianDigits(step.stepNumber)} ({step.operationCode}) — {step.operationName} [{getProcessPersianLabel(step.processType)}]
-                      </option>
-                    ))}
+                    {modalTargetSteps.map((step, idx) => {
+                      const stepCode = getRoutingStepCode(step);
+                      const stepName = getRoutingStepName(step);
+                      return (
+                        <option key={`${stepCode}-${step.stepNumber}-${idx}`} value={String(step.stepNumber)}>
+                          گام {toPersianDigits(step.stepNumber)} ({stepCode}) — {stepName} [{getProcessPersianLabel(step.processType)}]
+                        </option>
+                      );
+                    })}
                   </select>
                   {modalTargetSteps.length === 1 && (
                     <span className="text-[10px] text-[#666666] block mt-1">
@@ -1785,31 +1927,228 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
-              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">ضریب مصرف (تعداد) *</label>
+              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">
+                مقدار مصرف (در هر ۱ محصول) *
+              </label>
               <input
                 type="number"
                 step="any"
-                min={0.001}
+                min={0.0001}
                 required
                 value={compQty}
                 onChange={e => setCompQty(Number(e.target.value))}
+                placeholder="مثلاً 45 (سانتی‌متر) یا 1 (عدد)"
                 className="fiori-input w-full px-3 py-1.5 font-mono font-bold tabular-nums"
               />
             </div>
             <div>
-              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">واحد سنجش</label>
+              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">
+                واحد مصرف در BOM *
+              </label>
               <select
                 value={compUnit}
-                onChange={e => setCompUnit(e.target.value as any)}
-                className="fiori-input w-full px-3 py-1.5"
+                onChange={e => setCompUnit(e.target.value)}
+                className="fiori-input w-full px-3 py-1.5 cursor-pointer"
               >
-                <option value="PCS">عدد (PCS)</option>
-                <option value="KG">کیلوگرم (KG)</option>
-                <option value="SET">ست (SET)</option>
+                {STANDARD_UOM_OPTIONS.map(u => (
+                  <option key={u.code} value={u.code}>
+                    {u.labelFa}
+                  </option>
+                ))}
               </select>
             </div>
+            <div>
+              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">
+                واحد رسید و نگهداری در انبار *
+              </label>
+              <select
+                value={compStockUnit}
+                onChange={e => setCompStockUnit(e.target.value)}
+                className="fiori-input w-full px-3 py-1.5 cursor-pointer"
+              >
+                {STANDARD_UOM_OPTIONS.map(u => (
+                  <option key={u.code} value={u.code}>
+                    {u.labelFa}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Smart Unit Conversion & Dual Consumption Flow Panel (e.g., 30m/50m ROLL in Warehouse -> CM in BOM) */}
+          {(normalizeUomCode(compUnit) !== normalizeUomCode(compStockUnit) ||
+            isPackBasedUnit(compStockUnit) ||
+            isLengthUnit(compUnit) ||
+            compType === 'RUBBER_SEAL') && (
+            <div className="p-3 rounded-[var(--fiori-radius-sm)] border border-[#b7dfc5] bg-[#f4fbf6] space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="font-bold text-[#107e3e] flex items-center gap-1.5 text-xs">
+                  <Scale className="w-3.5 h-3.5" />
+                  تبدیل واحد انبار به BOM ({getUomShortLabelFa(compStockUnit)} ⇄ {getUomShortLabelFa(compUnit)})
+                </div>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-sm bg-white border border-[#b7dfc5] text-[#107e3e]">
+                  {modalUomConversion.formulaFa}
+                </span>
+              </div>
+
+              {isPackBasedUnit(compStockUnit) && normalizeUomCode(compUnit) !== normalizeUomCode(compStockUnit) && (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#333333] mb-1">
+                        مقدار داخل هر ۱ {getUomShortLabelFa(compStockUnit)} (مثلاً ۳۰ یا ۵۰ متر) *
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        min={0.001}
+                        value={compPackSizeValue}
+                        onChange={e => setCompPackSizeValue(Number(e.target.value))}
+                        className="fiori-input w-full px-2.5 py-1.5 font-mono font-bold bg-white tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#333333] mb-1">
+                        واحد اندازه هر {getUomShortLabelFa(compStockUnit)}
+                      </label>
+                      <select
+                        value={compPackSizeUnit}
+                        onChange={e => setCompPackSizeUnit(e.target.value)}
+                        className="fiori-input w-full px-2.5 py-1.5 bg-white cursor-pointer"
+                      >
+                        <option value="M">متر (M)</option>
+                        <option value="CM">سانتی‌متر (CM)</option>
+                        <option value="MM">میلی‌متر (MM)</option>
+                        <option value="KG">کیلوگرم (KG)</option>
+                        <option value="G">گرم (G)</option>
+                        <option value="PCS">عدد (PCS)</option>
+                        <option value="LITER">لیتر (LITER)</option>
+                      </select>
+                    </div>
+                  </div>
+                  {isLengthUnit(compUnit) && (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[10px] text-[#555555] font-medium">انتخاب سریع طول حلقه:</span>
+                      {[30, 50, 100].map(meters => (
+                        <button
+                          key={meters}
+                          type="button"
+                          onClick={() => {
+                            setCompPackSizeValue(meters);
+                            setCompPackSizeUnit('M');
+                          }}
+                          className={`px-2 py-0.5 rounded-sm text-[10px] font-bold border cursor-pointer transition-colors ${
+                            compPackSizeValue === meters && compPackSizeUnit === 'M'
+                              ? 'bg-[#107e3e] text-white border-[#107e3e]'
+                              : 'bg-white text-[#107e3e] border-[#b7dfc5] hover:bg-[#e8f6ee]'
+                          }`}
+                        >
+                          حلقه {toPersianDigits(meters)} متری
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!isPackBasedUnit(compStockUnit) &&
+                !modalUomConversion.isSameUnit &&
+                !modalUomConversion.isAutoMetric && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#333333] mb-1">
+                      ضریب تبدیل دستی (هر ۱ {getUomShortLabelFa(compUnit)} معادل چند {getUomShortLabelFa(compStockUnit)} است؟)
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min={0.000001}
+                      value={compCustomFactor}
+                      onChange={e => setCompCustomFactor(Number(e.target.value))}
+                      className="fiori-input w-full px-2.5 py-1.5 font-mono bg-white tabular-nums"
+                    />
+                  </div>
+                )}
+
+              {/* Live Calculation Preview */}
+              {!modalUomConversion.isSameUnit && !modalUomConversion.needsPackSize && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] bg-white border border-[#d6ecde] rounded-sm p-2">
+                  <div>
+                    <span className="text-[#666666] block text-[10px]">معادل مصرف هر ۱ محصول از انبار:</span>
+                    <span className="font-bold text-[#107e3e] font-mono tabular-nums">
+                      {toPersianDigits(compQty || 0)} {getUomShortLabelFa(compUnit)} ⇄{' '}
+                      {toPersianDigits(Number(((compQty || 0) * modalUomConversion.factorToStockUnit).toFixed(5)))}{' '}
+                      {getUomShortLabelFa(compStockUnit)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#666666] block text-[10px]">
+                      برآورد برای ۱,۰۰۰ محصول (با {toPersianDigits(compScrap || 0)}٪ پرت):
+                    </span>
+                    <span className="font-bold text-[#007cc0] font-mono tabular-nums">
+                      {toPersianDigits(
+                        Number(
+                          (
+                            1000 *
+                            (compQty || 0) *
+                            (1 + (Number(compScrap) || 0) / 100) *
+                            modalUomConversion.factorToStockUnit
+                          ).toFixed(2),
+                        ),
+                      )}{' '}
+                      {getUomShortLabelFa(compStockUnit)}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Two Real Factory Workflow Options */}
+              <div className="space-y-1.5 pt-1 border-t border-[#d6ecde]">
+                <label className="block text-[11px] font-bold text-[#333333]">
+                  الگوی جریان تبدیل در تولید و انبار (انتخاب یکی از دو روش):
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
+                      setCompSubMo(false);
+                    }}
+                    className={`text-right p-2 rounded-sm border text-[11px] cursor-pointer transition-colors ${
+                      compFlowMode === 'DIRECT_WITH_UOM_CONVERSION'
+                        ? 'bg-[#e8f6ee] border-[#107e3e] text-[#0b5e2e]'
+                        : 'bg-white border-[#d9d9d9] text-[#555555] hover:bg-[#fafafa]'
+                    }`}
+                  >
+                    <div className="font-bold">۱. مصرف مستقیم با تبدیل واحد خودکار (پیشنهادی)</div>
+                    <div className="text-[10px] opacity-85 mt-0.5 leading-relaxed">
+                      بدون پیچیدگی اضافی؛ در MRP و حواله انبار، {getUomShortLabelFa(compUnit)} مصرفی به‌طور خودکار به {getUomShortLabelFa(compStockUnit)} انبار تبدیل می‌شود.
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCompFlowMode('INTERMEDIATE_CUT_OPERATION');
+                      setCompSubMo(true);
+                    }}
+                    className={`text-right p-2 rounded-sm border text-[11px] cursor-pointer transition-colors ${
+                      compFlowMode === 'INTERMEDIATE_CUT_OPERATION'
+                        ? 'bg-[#e5f3fa] border-[#007cc0] text-[#005a8d]'
+                        : 'bg-white border-[#d9d9d9] text-[#555555] hover:bg-[#fafafa]'
+                    }`}
+                  >
+                    <div className="font-bold">۲. برش/آماده‌سازی میانی (دستور کار فرعی Sub-MO)</div>
+                    <div className="text-[10px] opacity-85 mt-0.5 leading-relaxed">
+                      تبدیل {getUomShortLabelFa(compStockUnit)} به قطعات برش‌خورده {getUomShortLabelFa(compUnit)} به‌عنوان یک مرحله مستقل با دستور کار فرعی کنترل می‌شود.
+                    </div>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
             <div>
               <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">منبع تأمین</label>
               <select
@@ -1822,24 +2161,23 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                 <option value="PURCHASED_MARKET">خرید از بازار</option>
               </select>
             </div>
-          </div>
-
-          <div className="grid grid-cols-3 gap-3">
             <div>
-              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">وزن خالص (kg)</label>
+              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">وزن خالص (kg) — اختیاری</label>
               <input
                 type="number"
                 step="any"
+                min={0}
                 value={compNet}
                 onChange={e => setCompNet(Number(e.target.value))}
                 className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
               />
             </div>
             <div>
-              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">وزن ناخالص (kg)</label>
+              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">وزن ناخالص (kg) — اختیاری</label>
               <input
                 type="number"
                 step="any"
+                min={0}
                 value={compGross}
                 onChange={e => setCompGross(Number(e.target.value))}
                 className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
@@ -1850,6 +2188,8 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
               <input
                 type="number"
                 step="any"
+                min={0}
+                max={100}
                 value={compScrap}
                 onChange={e => setCompScrap(Number(e.target.value))}
                 className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
@@ -1862,11 +2202,14 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
               type="checkbox"
               id="subMoCheck"
               checked={compSubMo}
-              onChange={e => setCompSubMo(e.target.checked)}
+              onChange={e => {
+                setCompSubMo(e.target.checked);
+                setCompFlowMode(e.target.checked ? 'INTERMEDIATE_CUT_OPERATION' : 'DIRECT_WITH_UOM_CONVERSION');
+              }}
               className="rounded-sm accent-[var(--fiori-brand)] w-4 h-4 cursor-pointer"
             />
             <label htmlFor="subMoCheck" className="text-xs text-[var(--fiori-text-primary)] cursor-pointer font-medium">
-              نیاز به صدور دستور ساخت فرعی مجزا (Sub-MO) در سالن پرس دارد
+              نیاز به صدور دستور ساخت فرعی مجزا (Sub-MO) در سالن تولید دارد
             </label>
           </div>
         </form>

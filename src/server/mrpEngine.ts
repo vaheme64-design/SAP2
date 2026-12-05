@@ -17,6 +17,7 @@ import {
   MrpPurchaseRequisitionLineSnapshot,
 } from '../types/mrp';
 import { INITIAL_PARTS, INITIAL_SAPCO_COILS, INITIAL_ROUTINGS } from './sampleData';
+import { convertBomQuantityToStockQuantity, normalizeUomCode } from '../utils/uomConversion';
 import { customerOrdersStore } from './productionPlanningEngine';
 import { manufacturingOrdersStore, wipTransfersStore } from './productionWipEngine';
 import {
@@ -1798,7 +1799,18 @@ export function runFullMrp(options?: {
       bom.components.forEach(cmp => {
         const cmpPart = parts.find(p => p.id === cmp.componentPartId || p.code === cmp.componentPartCode);
         const demandCalc = calculateBomComponentDemand(cmp, netQty, cmpPart);
-        const componentQty = Math.round(netQty * (Number(cmp.quantityPerAssembly) || 0) * 1000) / 1000;
+        const rawBomQty = netQty * (Number(cmp.quantityPerAssembly) || 0);
+        const scrapMult = 1 + Math.max(0, Number(cmp.scrapAllowancePercent || 0)) / 100;
+        const bomConsumptionUnit = normalizeUomCode(cmp.unit || 'PCS');
+        const warehouseStockUnit = normalizeUomCode(cmp.stockUnit || cmpPart?.unit || bomConsumptionUnit);
+        const convertedStock = convertBomQuantityToStockQuantity(rawBomQty * scrapMult, {
+          consumptionUnit: bomConsumptionUnit,
+          stockUnit: warehouseStockUnit,
+          packSizeValue: cmp.packSizeValue,
+          packSizeUnit: cmp.packSizeUnit,
+          explicitFactor: cmp.uomConversionFactor,
+        });
+        const componentQty = Math.round(convertedStock.stockQty * 1000) / 1000;
         const grossWeightKg = demandCalc.requiredWeightKg;
 
         let materialKey = cmp.componentPartCode;
@@ -1826,14 +1838,15 @@ export function runFullMrp(options?: {
           width = 0;
         }
 
-        const isWeightBased = cmp.unit === 'KG' || cmp.componentType === 'RAW_SHEET';
+        const isWeightBased = bomConsumptionUnit === 'KG' || cmp.componentType === 'RAW_SHEET';
+        const resolvedUnitCode = isWeightBased ? 'KG' : warehouseStockUnit;
         const existing = rawMap.get(materialKey) || {
           materialCode: materialKey,
           materialName,
           grade,
           thicknessMm: thickness,
           widthMm: width,
-          unitCode: isWeightBased ? 'KG' : 'PCS',
+          unitCode: resolvedUnitCode,
           totalQuantity: 0,
           totalWeightKg: 0,
           demandedByParts: [],
