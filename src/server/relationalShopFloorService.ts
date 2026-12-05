@@ -135,7 +135,6 @@ const SHOP_FLOOR_MO_INCLUDE = {
       location: true,
       assignments: {
         include: {
-          machine: { select: { id: true, code: true, name: true, status: true, tonnageCapacity: true } },
           shift: { select: { id: true, code: true, name: true, startTime: true, endTime: true, productiveHours: true } },
           assignedOperator: { select: { id: true, fullName: true, personnelCode: true } },
         },
@@ -176,7 +175,6 @@ export async function getRelationalShopFloorBoard(filters?: {
       include: {
         manufacturingOrder: { select: { id: true, moNumber: true, part: { select: { partNumber: true, name: true } } } },
         productionOperation: { select: { id: true, stepNumber: true, stepCode: true, stepName: true } },
-        machine: { select: { id: true, code: true, name: true } },
         shift: { select: { id: true, code: true, name: true } },
         operatorUser: { select: { id: true, fullName: true, personnelCode: true } },
       },
@@ -611,6 +609,7 @@ export async function getRelationalShopFloorBoard(filters?: {
   // Recent production reports
   const recentReports = reportsRaw.map((r: any) => {
     const auditExtra = reportAuditByReportId.get(r.id)?.newValues || null;
+    const reportMachine = r.machineId ? machineById.get(r.machineId) : null;
     return {
       id: r.id,
       reportNumber: r.reportNumber,
@@ -622,8 +621,8 @@ export async function getRelationalShopFloorBoard(filters?: {
       stepCode: r.productionOperation?.stepCode || `OP${r.productionOperation?.stepNumber || ''}`,
       stepName: r.productionOperation?.stepName || '',
       machineId: r.machineId,
-      machineCode: r.machine?.code || '',
-      machineName: r.machine?.name || '',
+      machineCode: reportMachine?.code || r.machineId || '',
+      machineName: reportMachine?.name || reportMachine?.code || 'ماشین ایستگاه',
       shiftId: r.shiftId,
       shiftName: r.shift?.name || '',
       operatorUserId: r.operatorUserId || null,

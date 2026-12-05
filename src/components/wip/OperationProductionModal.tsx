@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import { ManufacturingOperation } from '../../types/productionWip';
 import { DynamicSelect } from '../common/DynamicSelect';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { formatNumber } from '../../utils/formatters';
 import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
 
@@ -36,6 +37,7 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
   const [shiftId, setShiftId] = useState('');
   const [createdByUserId, setCreatedByUserId] = useState('');
   const [relationalMachineId, setRelationalMachineId] = useState('');
+  const [productionDate, setProductionDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [idempotencyKey, setIdempotencyKey] = useState('');
 
   useEffect(() => {
@@ -91,6 +93,7 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
       setOperatorName('');
       setRunTimeMinutes('60');
       setDowntimeMinutes('0');
+      setProductionDate(new Date().toISOString().slice(0, 10));
     }
   }, [isOpen]);
 
@@ -212,6 +215,7 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
         shiftId,
         createdByUserId,
         relationalMachineId: relationalMachineId || undefined,
+        reportDate: productionDate ? `${productionDate}T12:00:00.000Z` : undefined,
         idempotencyKey: submissionKey,
         expectedVersion: operation.version,
       });
@@ -375,6 +379,20 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
                 </option>
               ))}
             </select>
+          </div>
+          <div className="space-y-1">
+            <JalaliDatePicker
+              label="تاریخ انجام واقعی تولید (امکان ثبت معوق)"
+              value={productionDate}
+              onChange={(_jalali, iso) => {
+                if (iso) setProductionDate(iso);
+              }}
+              disabled={isSubmitting}
+              required
+            />
+            <span className="text-[10px] text-[var(--fiori-text-secondary)] block">
+              تولید در این تاریخ در OEE و کاردکس ثبت می‌شود (نه تاریخ امروز ثبت سند).
+            </span>
           </div>
           <div className="space-y-1 sm:col-span-2">
             <label className="font-semibold text-[var(--fiori-text-primary)] block">

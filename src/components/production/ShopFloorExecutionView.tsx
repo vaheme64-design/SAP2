@@ -29,6 +29,7 @@ import {
   type FioriTableColumn,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 
 interface ShopFloorOperationDto {
   id: string;
@@ -396,6 +397,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
   const [reportOperatorId, setReportOperatorId] = useState<string>('');
   const [reportAllowOverproduction, setReportAllowOverproduction] = useState<boolean>(false);
   const [reportNotes, setReportNotes] = useState<string>('');
+  const [reportProductionDate, setReportProductionDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [reportKey, setReportKey] = useState<string>('');
 
   // Standalone Downtime modal
@@ -558,6 +560,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     setReportMachineId(op.machineId || op.eligibleMachineIds[0] || '');
     setReportShiftId(op.shiftId || masterShifts[0]?.id || '');
     setReportOperatorId(op.assignedOperatorId || '');
+    setReportProductionDate(new Date().toISOString().slice(0, 10));
     setReportAllowOverproduction(false);
     setReportNotes('');
     setReportKey(makeKey('SF-RPT'));
@@ -739,6 +742,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
             reportStrokeEnd.trim() !== '' ? Number(reportStrokeEnd) : undefined,
           allowOverproduction: reportAllowOverproduction,
           notes: reportNotes.trim() || undefined,
+          reportDate: reportProductionDate ? `${reportProductionDate}T12:00:00.000Z` : undefined,
           expectedVersion: reportTarget.version,
         }),
       });
@@ -2207,6 +2211,19 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       >
         {reportTarget && (
           <form id="sf-report-form" onSubmit={submitReport} className="space-y-3 text-xs">
+            <div className="p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+              <JalaliDatePicker
+                label="تاریخ انجام واقعی تولید (قابل تنظیم برای ثبت معوق)"
+                value={reportProductionDate}
+                onChange={(_jalali, iso) => {
+                  if (iso) setReportProductionDate(iso);
+                }}
+                required
+              />
+              <div className="text-[11px] text-[var(--fiori-text-secondary)] leading-relaxed">
+                اگر این تولید مربوط به روزها یا هفته‌های گذشته است، تاریخ واقعی انجام تولید را انتخاب کنید؛ آمار OEE، کاردکس و گزارش‌های روزانه دقیقاً در تاریخ انتخابی ثبت می‌شوند (نه تاریخ امروز ثبت سند).
+              </div>
+            </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div>
                 <label className="block font-semibold text-[var(--fiori-positive)] mb-1">تعداد سالم (Good)</label>

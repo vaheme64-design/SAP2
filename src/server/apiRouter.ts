@@ -5681,13 +5681,19 @@ apiRouter.post('/demo-data/clean', async (req: Request, res: Response) => {
         })
         .catch(() => {});
 
-      // Check which machines are referenced by PostgreSQL MachineAssignment or RouteOperation
-      const dbAssigns = await prisma.machineAssignment.findMany({ select: { machineId: true } }).catch(() => []);
-      const dbRouteOps = await prisma.routeOperation.findMany({ select: { machineId: true } }).catch(() => []);
+      // Check ALL referencing tables in PostgreSQL before removing any seeded machine
+      const [dbAssigns, dbRouteOps, dbReports, dbProdOps] = await Promise.all([
+        prisma.machineAssignment.findMany({ select: { machineId: true } }).catch(() => []),
+        prisma.routeOperation.findMany({ select: { machineId: true } }).catch(() => []),
+        prisma.productionReport.findMany({ select: { machineId: true } }).catch(() => []),
+        prisma.productionOperation.findMany({ select: { plannedMachineId: true } }).catch(() => []),
+      ]);
       const dbRefMachines = new Set<string>([
         ...Array.from(referencedMachineIds),
         ...dbAssigns.map((o: any) => o.machineId).filter(Boolean),
         ...dbRouteOps.map((o: any) => o.machineId).filter(Boolean),
+        ...dbReports.map((o: any) => o.machineId).filter(Boolean),
+        ...dbProdOps.map((o: any) => o.plannedMachineId).filter(Boolean),
       ]);
       const unreferencedDemoMachineIds = Array.from(KNOWN_SEEDED_MACHINE_IDS).filter(id => !dbRefMachines.has(id));
       if (unreferencedDemoMachineIds.length > 0) {
@@ -5696,6 +5702,14 @@ apiRouter.post('/demo-data/clean', async (req: Request, res: Response) => {
             where: { id: { in: unreferencedDemoMachineIds } },
           })
           .catch(() => {});
+      }
+      // Also ensure machinesStore keeps any machine still referenced in PostgreSQL
+      const keptMachineIds = new Set(machinesStore.map(m => m.id));
+      for (const refId of dbRefMachines) {
+        if (!keptMachineIds.has(refId)) {
+          const fromInitial = INITIAL_MACHINES.find(m => m.id === refId);
+          if (fromInitial) machinesStore.push(fromInitial);
+        }
       }
     }
   } catch (dbErr) {

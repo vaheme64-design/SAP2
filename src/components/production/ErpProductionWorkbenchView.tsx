@@ -879,6 +879,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [workbenchOperators, setWorkbenchOperators] = useState<Array<{ id: string; fullName: string; personnelCode?: string; active?: boolean }>>([]);
   const [logMachineCode, setLogMachineCode] = useState<string>('');
   const [logShiftName, setLogShiftName] = useState<string>('شیفت صبح');
+  const [logProductionDate, setLogProductionDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [logIdempotencyKey, setLogIdempotencyKey] = useState<string>('');
   const [rollForwardToDay, setRollForwardToDay] = useState<number>(2);
   const [isPostingReceipt, setIsPostingReceipt] = useState<boolean>(false);
@@ -1812,6 +1813,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     setLogOperatorName('');
     setLogMachineCode(op.machineCode && op.machineCode !== '—' ? op.machineCode : (machines[0]?.code || ''));
     setLogShiftName(op.shiftName || 'شیفت صبح');
+    setLogProductionDate(selectedCalendarDate || new Date().toISOString().slice(0, 10));
     setLogIdempotencyKey('');
     setRollForwardToDay(Math.min(6, op.scheduledDayIndex + 1));
   };
@@ -1956,6 +1958,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               runTimeMinutes: logRunTimeMinutes.trim() !== '' ? Math.max(0, Number(logRunTimeMinutes) || 0) : undefined,
               downtimeMinutes: logDowntimeMinutes.trim() !== '' ? Math.max(0, Number(logDowntimeMinutes) || 0) : undefined,
               operatorName: logOperatorName.trim() || resolvedOperatorName || undefined,
+              reportDate: logProductionDate ? `${logProductionDate}T12:00:00.000Z` : undefined,
               scrapReason: deltaScrapQty > 0 ? 'ضایعات ثبت‌شده در برنامه مراحل تولید / برگه کار روزانه' : undefined,
               notes: `ثبت عملکرد مرحله ${opStep.opCode} از میز کار برنامه‌ریزی و کنترل تولید`,
             }),
@@ -5737,6 +5740,20 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                         />
                       </div>
                     )}
+
+                    <div className="p-2.5 rounded-sm bg-[#f7f9fb] border border-[#d9d9d9] grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+                      <JalaliDatePicker
+                        label="تاریخ انجام واقعی تولید (امکان ثبت تاریخ گذشته/معوق)"
+                        value={logProductionDate}
+                        onChange={(_jalali, iso) => {
+                          if (iso) setLogProductionDate(iso);
+                        }}
+                        required
+                      />
+                      <div className="text-[11px] text-[#556b82] leading-relaxed">
+                        اگر گزارش تولید با تأخیر ثبت می‌شود، تاریخ واقعی انجام تولید را انتخاب کنید تا در شاخص‌های OEE و گزارش بازه زمانی، به همان روز واقعی اختصاص یابد.
+                      </div>
+                    </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                       <div>

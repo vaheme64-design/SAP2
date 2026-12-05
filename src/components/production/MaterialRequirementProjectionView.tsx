@@ -1,24 +1,24 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Boxes,
   AlertTriangle,
   CheckCircle2,
   Clock,
-  Truck,
   ShoppingCart,
   Download,
   Printer,
   Search,
-  Filter,
   SlidersHorizontal,
   ChevronDown,
   ChevronRight,
   Layers,
-  Sparkles,
-  Plus,
+  RefreshCw,
+  Info,
+  ExternalLink,
 } from 'lucide-react';
 import { MultiPartScheduleItem, WORK_DAYS } from './ErpProductionWorkbenchView';
 import { formatNumber, toPersianDigits, exportToCsv } from '../../utils/formatters';
+import { formatToJalali } from '../../utils/jalali';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { useErpRouter } from '../../context/RouterContext';
 import {
@@ -29,1282 +29,1368 @@ import {
   FioriToolbar,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import { ManufacturingOrder } from '../../types/productionWip';
+import { Part, PhysicalCoil, StageInventorySummary } from '../../types/inventory';
 
 interface MaterialRequirementProjectionViewProps {
   scheduleItems: MultiPartScheduleItem[];
   onOpenOrderTimeline?: (order: MultiPartScheduleItem) => void;
 }
 
-interface RawMaterialConfig {
+interface DemandLine {
+  moId: string;
+  moNumber: string;
+  partCode: string;
+  partName: string;
+  remainingMoQty: number;
+  targetMoQty: number;
+  qtyPerParent: number;
+  scrapFactorPct: number;
+  grossRequiredQty: number;
+  sourceType: 'BOM' | 'PART_SPEC';
+  bomCode?: string;
+  startDateIso: string;
+  endDateIso: string;
+  scheduleItemRef?: MultiPartScheduleItem;
+}
+
+interface OpenPrInfo {
+  prNumber: string;
+  status: string;
+  requestedQty: number;
+  requiredDate: string;
+}
+
+interface RealMaterialProjection {
+  materialKey: string;
   code: string;
   name: string;
   grade: string;
   thicknessMm: number;
   widthMm: number;
-  unit: string;
-  supplierName: string;
-  leadTimeDays: number;
-  safetyStockKg: number;
-  initialStockKg: number;
-  inboundPipeline: Array<{
-    poNumber: string;
+  unitCode: string; // 'KG' | 'PCS' | ...
+  unitLabel: string; // 'کیلوگرم' | 'عدد' | ...
+  partId?: string;
+  isCatalogPart: boolean;
+  onHandQty: number;
+  physicalCoilCount: number;
+  openPrQty: number;
+  openPrs: OpenPrInfo[];
+  safetyStockQty: number;
+  baseRequiredQty: number;
+  simulatedRequiredQty: number;
+  projectedBalanceQty: number;
+  netShortageQty: number;
+  recommendedPrQty: number;
+  riskCategory: 'CRITICAL' | 'WARNING' | 'HEALTHY';
+  demandLines: DemandLine[];
+  dailyTimelineBalances: Array<{
     dayIndex: number;
-    expectedDate: string;
-    qtyKg: number;
-    supplier: string;
+    dayLabel: string;
+    dailyDemand: number;
+    endingBalance: number;
+    isDeficit: boolean;
+    isBelowSafety: boolean;
   }>;
+  stockoutDayIndex: number | null;
 }
 
-// Master configuration for raw materials used across automotive stamped parts (ECU Bracket family)
-const DEFAULT_RAW_MATERIALS: RawMaterialConfig[] = [
-  {
-    code: 'RM-COIL-DC01A-2.0-1140',
-    name: 'رول ورق DC01A روغنی ضخامت ۲.۰ عرض ۱۱۴۰ میلیمتر',
-    grade: 'DC01A روغنی',
-    thicknessMm: 2.0,
-    widthMm: 1140,
-    unit: 'کیلوگرم',
-    supplierName: 'فولاد مبارکه اصفهان',
-    leadTimeDays: 7,
-    safetyStockKg: 5000,
-    initialStockKg: 14200,
-    inboundPipeline: [
-      { poNumber: 'PO-ECU-MBK-01', dayIndex: 3, expectedDate: '۱۴۰۴/۰۲/۲۲ (دوشنبه)', qtyKg: 10000, supplier: 'فولاد مبارکه' },
-    ],
-  },
-  {
-    code: 'RM-SHT-DC01A-2.0-1000',
-    name: 'شیت ورق روغنی DC01A ضخامت 2.0 ابعاد 1000x2000 (جایگزین)',
-    grade: 'DC01A روغنی شیت',
-    thicknessMm: 2.0,
-    widthMm: 1000,
-    unit: 'کیلوگرم',
-    supplierName: 'تامین انحصاری ساپکو',
-    leadTimeDays: 4,
-    safetyStockKg: 2000,
-    initialStockKg: 6500,
-    inboundPipeline: [],
-  },
-  {
-    code: 'FST-NUT-WELD-M6',
-    name: 'مهره جوشی چهارگوش M6 گرید ۸.۸ (DIN 928)',
-    grade: 'فولاد سخت‌کاری M6',
-    thicknessMm: 6.0,
-    widthMm: 0,
-    unit: 'عدد',
-    supplierName: 'مهره‌سازان پارس',
-    leadTimeDays: 3,
-    safetyStockKg: 10000,
-    initialStockKg: 45000,
-    inboundPipeline: [
-      { poNumber: 'PO-ECU-NUT-02', dayIndex: 2, expectedDate: '۱۴۰۴/۰۲/۲۱ (یکشنبه)', qtyKg: 30000, supplier: 'مهره‌سازان پارس' },
-    ],
-  },
-  {
-    code: 'FST-BOLT-WELD-M6-20',
-    name: 'پیچ جوشی پایه M6 طول 20 میلیمتر گرید ۸.۸',
-    grade: 'پیچ جوشی M6*20',
-    thicknessMm: 6.0,
-    widthMm: 20,
-    unit: 'عدد',
-    supplierName: 'پیچ‌سازان صنعت خودرو',
-    leadTimeDays: 4,
-    safetyStockKg: 5000,
-    initialStockKg: 12000,
-    inboundPipeline: [],
-  },
-];
+function normalizeUnit(u?: string | null): { code: string; label: string } {
+  const raw = String(u || '').trim().toUpperCase();
+  if (raw === 'KG' || raw === 'کیلوگرم' || raw === 'KILOGRAM') {
+    return { code: 'KG', label: 'کیلوگرم' };
+  }
+  if (raw === 'M' || raw === 'METER' || raw === 'متر') {
+    return { code: 'M', label: 'متر' };
+  }
+  if (raw === 'L' || raw === 'LITER' || raw === 'لیتر') {
+    return { code: 'L', label: 'لیتر' };
+  }
+  if (raw === 'SET' || raw === 'دست' || raw === 'ست') {
+    return { code: 'SET', label: 'ست' };
+  }
+  return { code: 'PCS', label: 'عدد' };
+}
 
-const STORAGE_KEY_MRP_PROJECTION = 'kpims_mrp_projection_configs_v3';
-const STORAGE_KEY_ISSUED_PRS = 'kpims_purchase_requisitions_list';
+function getWorkDayIndexFromIso(iso?: string | null): number {
+  if (!iso) return 1;
+  const d = new Date(`${String(iso).slice(0, 10)}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return 1;
+  const jsDay = d.getDay(); // Sat=6 -> 1, Sun=0 -> 2, Mon=1 -> 3, Tue=2 -> 4, Wed=3 -> 5, Thu=4 -> 6, Fri=5 -> 1
+  if (jsDay === 6) return 1;
+  if (jsDay === 0) return 2;
+  if (jsDay === 1) return 3;
+  if (jsDay === 2) return 4;
+  if (jsDay === 3) return 5;
+  if (jsDay === 4) return 6;
+  return 1;
+}
 
 export const MaterialRequirementProjectionView: React.FC<MaterialRequirementProjectionViewProps> = ({
   scheduleItems,
   onOpenOrderTimeline,
 }) => {
-  const { traceDocument } = useErpRouter();
-  // Material configs state (customizable and persistent)
-  const [materialConfigs, setMaterialConfigs] = useState<RawMaterialConfig[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY_MRP_PROJECTION);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // ignore
-    }
-    return DEFAULT_RAW_MATERIALS;
-  });
+  const { traceDocument, navigate } = useErpRouter();
 
-  // What-If Simulation Parameters
-  const [demandSurgePercent, setDemandSurgePercent] = useState<number>(0); // 0% to +50%
-  const [supplierDelayDays, setSupplierDelayDays] = useState<number>(0); // 0 to 5 days
-  const [scrapSurgePercent, setScrapSurgePercent] = useState<number>(0); // 0% to 10%
+  // Live Real ERP Data from PostgreSQL APIs
+  const [liveOrders, setLiveOrders] = useState<ManufacturingOrder[]>([]);
+  const [liveBoms, setLiveBoms] = useState<any[]>([]);
+  const [liveParts, setLiveParts] = useState<Part[]>([]);
+  const [liveInventory, setLiveInventory] = useState<StageInventorySummary[]>([]);
+  const [liveCoils, setLiveCoils] = useState<PhysicalCoil[]>([]);
+  const [livePrs, setLivePrs] = useState<any[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string>('');
+
+  // What-If Simulation Parameters (applied strictly to real demand)
+  const [demandSurgePercent, setDemandSurgePercent] = useState<number>(0);
+  const [scrapSurgePercent, setScrapSurgePercent] = useState<number>(0);
   const [isSimulationOpen, setIsSimulationOpen] = useState<boolean>(false);
 
   // Filters & Search
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [selectedRiskFilter, setSelectedRiskFilter] = useState<'ALL' | 'CRITICAL' | 'WARNING' | 'HEALTHY'>('ALL');
-  const [selectedSupplierFilter, setSelectedSupplierFilter] = useState<string>('ALL');
+  const [selectedUnitFilter, setSelectedUnitFilter] = useState<'ALL' | 'KG' | 'PCS'>('ALL');
 
-  // PR Creation Modal State
-  const [selectedMaterialForPr, setSelectedMaterialForPr] = useState<{
-    material: RawMaterialConfig;
-    suggestedQty: number;
-    deficitDay: string;
-  } | null>(null);
-  const [prPriority, setPrPriority] = useState<'URGENT' | 'HIGH' | 'NORMAL'>('URGENT');
+  // Row expand state
+  const [expandedMaterialKey, setExpandedMaterialKey] = useState<string | null>(null);
+
+  // Real PR Issuance Modal
+  const [selectedForPr, setSelectedForPr] = useState<RealMaterialProjection | null>(null);
   const [prCustomQty, setPrCustomQty] = useState<string>('');
   const [prNote, setPrNote] = useState<string>('');
-  const [prToast, setPrToast] = useState<{ show: boolean; msg: string; prCode: string } | null>(null);
+  const [isSubmittingPr, setIsSubmittingPr] = useState<boolean>(false);
+  const [prFeedback, setPrFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Detailed Row Expand State
-  const [expandedMaterialCode, setExpandedMaterialCode] = useState<string | null>(null);
+  const loadLiveProjectionData = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [moRes, bomRes, partsRes, invRes, coilsRes, prRes] = await Promise.all([
+        fetch('/api/wip/manufacturing-orders').then(r => r.json()).catch(() => ({ success: false, data: [] })),
+        fetch('/api/production/boms').then(r => r.json()).catch(() => ({ success: false, data: [] })),
+        fetch('/api/parts').then(r => r.json()).catch(() => ({ success: false, data: [] })),
+        fetch('/api/inventory/summary').then(r => r.json()).catch(() => ({ success: false, data: [] })),
+        fetch('/api/inventory/coils').then(r => r.json()).catch(() => ({ success: false, data: [] })),
+        fetch('/api/mrp/purchase-requisitions').then(r => r.json()).catch(() => ({ success: false, data: [] })),
+      ]);
 
-  // Extract all unique suppliers for filtering
-  const allSuppliers = useMemo(() => {
-    const set = new Set<string>();
-    materialConfigs.forEach(m => set.add(m.supplierName));
-    return Array.from(set);
-  }, [materialConfigs]);
+      setLiveOrders(Array.isArray(moRes?.data) ? moRes.data : []);
+      setLiveBoms(Array.isArray(bomRes?.data) ? bomRes.data : []);
+      setLiveParts(Array.isArray(partsRes?.data) ? partsRes.data : []);
+      setLiveInventory(Array.isArray(invRes?.data) ? invRes.data : []);
+      setLiveCoils(Array.isArray(coilsRes?.data) ? coilsRes.data : []);
+      setLivePrs(Array.isArray(prRes?.data) ? prRes.data : []);
+      setLastSyncedAt(new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'خطا در بارگذاری داده‌های واقعی پیش‌بینی مواد');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
-  // Main Calculation Engine: Group scheduled parts by raw material and calculate daily demand & projected balances
-  const projections = useMemo(() => {
+  useEffect(() => {
+    loadLiveProjectionData();
+    const onSync = () => {
+      void loadLiveProjectionData();
+    };
+    window.addEventListener('kpims-wip-updated', onSync);
+    window.addEventListener('kpims-master-data-updated', onSync);
+    return () => {
+      window.removeEventListener('kpims-wip-updated', onSync);
+      window.removeEventListener('kpims-master-data-updated', onSync);
+    };
+  }, [loadLiveProjectionData]);
+
+  // Core 100% Real Material Requirement Explosion Engine
+  const { projections, unmappedOrders, activeOrderCount } = useMemo(() => {
     const demandMultiplier = 1 + demandSurgePercent / 100 + scrapSurgePercent / 100;
+    const todayIso = new Date().toISOString().slice(0, 10);
 
-    return materialConfigs.map(mat => {
-      // Find all parts in scheduleItems consuming this material
-      const matchedParts = scheduleItems.filter(
-        item => item.rawMaterialCode === mat.code || item.rawMaterialName.includes(mat.grade)
-      );
+    // Index parts by id and code
+    const partById = new Map<string, Part>();
+    const partByCode = new Map<string, Part>();
+    liveParts.forEach(p => {
+      if (p.id) partById.set(p.id, p);
+      if (p.code) partByCode.set(String(p.code).trim().toLowerCase(), p);
+    });
 
-      // Calculate daily consumption for Day 1 to Day 6
-      const dailyConsumption = [1, 2, 3, 4, 5, 6].map(dayIndex => {
-        let totalDayKg = 0;
-        const consumingParts: Array<{
-          partCode: string;
-          partName: string;
-          orderCode: string;
-          carModel: string;
-          opCode: string;
-          opTitle: string;
-          targetQty: number;
-          requiredKg: number;
-        }> = [];
+    // Index active BOMs by parent partId and parent partCode
+    const bomByPartId = new Map<string, any>();
+    const bomByPartCode = new Map<string, any>();
+    liveBoms.forEach(bom => {
+      const items = Array.isArray(bom.items) ? bom.items : [];
+      if (items.length === 0) return;
+      const pId = bom.assemblyPartId || bom.parentPartId;
+      const pCode = String(bom.assemblyPartCode || bom.parentPartCode || '').trim().toLowerCase();
+      if (pId && !bomByPartId.has(pId)) bomByPartId.set(pId, bom);
+      if (pCode && !bomByPartCode.has(pCode)) bomByPartCode.set(pCode, bom);
+    });
 
-        matchedParts.forEach(item => {
-          // Check if part has an operation on this day
-          // For raw material consumption, typically OP10 (slitting/blanking) consumes the raw sheet,
-          // or if OP10 is on that day, it pulls the full material weight.
-          // If no OP10, any primary operation scheduled on that day consumes proportion.
-          const opsOnDay = item.ops.filter(o => o.scheduledDayIndex === dayIndex);
-          if (opsOnDay.length > 0) {
-            // First OP of the part on this day initiates raw material consumption
-            const primaryOp = opsOnDay[0];
-            const baseOpQty = primaryOp.effectiveTargetQty;
-            const weightForOp = Math.round(baseOpQty * item.unitWeightKg * demandMultiplier);
-            totalDayKg += weightForOp;
+    // Index scheduleItems by moId and moNumber for timeline links
+    const scheduleByMoId = new Map<string, MultiPartScheduleItem>();
+    const scheduleByMoNum = new Map<string, MultiPartScheduleItem>();
+    scheduleItems.forEach(item => {
+      if (item.moId) scheduleByMoId.set(item.moId, item);
+      if (item.orderCode) scheduleByMoNum.set(item.orderCode, item);
+    });
 
-            consumingParts.push({
-              partCode: item.partCode,
-              partName: item.partName,
-              orderCode: item.orderCode,
-              carModel: item.carModel,
-              opCode: primaryOp.opCode,
-              opTitle: primaryOp.opTitle,
-              targetQty: baseOpQty,
-              requiredKg: weightForOp,
-            });
-          }
+    // Collect real active MOs (remaining > 0 and not completed/closed/cancelled)
+    const activeOrders = liveOrders.filter(mo => {
+      const st = String(mo.status || '').toUpperCase();
+      if (st === 'COMPLETED' || st === 'CLOSED' || st === 'CANCELLED') return false;
+      const remaining = Math.max(0, Number(mo.targetQuantity || 0) - Number(mo.completedQuantity || 0));
+      return remaining > 0;
+    });
+
+    // Map of materialKey -> accumulated demand & metadata
+    const demandMap = new Map<
+      string,
+      {
+        code: string;
+        name: string;
+        grade: string;
+        thicknessMm: number;
+        widthMm: number;
+        unitCode: string;
+        unitLabel: string;
+        partId?: string;
+        isCatalogPart: boolean;
+        safetyStockQty: number;
+        demandLines: DemandLine[];
+      }
+    >();
+
+    const unmapped: Array<{ moNumber: string; partCode: string; partName: string; remainingQty: number }> = [];
+
+    const addDemandLine = (
+      matKey: string,
+      meta: {
+        code: string;
+        name: string;
+        grade: string;
+        thicknessMm: number;
+        widthMm: number;
+        unitCode: string;
+        unitLabel: string;
+        partId?: string;
+        isCatalogPart: boolean;
+        safetyStockQty: number;
+      },
+      line: DemandLine
+    ) => {
+      let bucket = demandMap.get(matKey);
+      if (!bucket) {
+        bucket = {
+          ...meta,
+          demandLines: [],
+        };
+        demandMap.set(matKey, bucket);
+      }
+      bucket.demandLines.push(line);
+    };
+
+    activeOrders.forEach(mo => {
+      const remainingQty = Math.max(0, Number(mo.targetQuantity || 0) - Number(mo.completedQuantity || 0));
+      if (remainingQty <= 0) return;
+
+      const partCodeLower = String(mo.partCode || '').trim().toLowerCase();
+      const parentPart = partById.get(mo.partId) || partByCode.get(partCodeLower);
+      const bom = bomByPartId.get(mo.partId) || bomByPartCode.get(partCodeLower);
+      const startDateIso = String((mo as any).plannedStartDate || mo.startDate || mo.createdAt || todayIso).slice(0, 10);
+      const endDateIso = String((mo as any).plannedEndDate || mo.dueDate || startDateIso).slice(0, 10);
+      const scheduleRef = scheduleByMoId.get(mo.id) || scheduleByMoNum.get(mo.moNumber);
+
+      if (bom && Array.isArray(bom.items) && bom.items.length > 0) {
+        let emittedAny = false;
+        bom.items.forEach((item: any) => {
+          const qtyPerParent = Number(item.quantityPerParent ?? item.quantity ?? 0);
+          if (qtyPerParent <= 0) return;
+          const scrapPct = Math.max(0, Number(item.scrapFactorPercent ?? item.scrapRatePercent ?? 0));
+          const grossQty = Math.round(remainingQty * qtyPerParent * (1 + scrapPct / 100) * 1000) / 1000;
+          if (grossQty <= 0) return;
+
+          const compCode = String(item.componentPartCode || item.partCode || item.componentPartId || '').trim();
+          const compPart =
+            partById.get(item.componentPartId) ||
+            (compCode ? partByCode.get(compCode.toLowerCase()) : undefined);
+
+          const unit = normalizeUnit(item.unit || compPart?.unit || (compPart?.category === 'RAW_MATERIAL' ? 'KG' : 'PCS'));
+          const code = compPart?.code || compCode || `CMP-${item.id}`;
+          const name = compPart?.name || item.componentPartName || item.partName || code;
+          const grade = compPart?.materialGrade || item.materialGrade || '—';
+          const thicknessMm = Number(compPart?.thicknessMm || item.thicknessMm || 0);
+          const widthMm = Number((compPart as any)?.widthMm || item.widthMm || 0);
+          const safetyStockQty = Number(compPart?.minStock || 0);
+          const matKey = `PART::${code.toUpperCase()}`;
+
+          addDemandLine(
+            matKey,
+            {
+              code,
+              name,
+              grade,
+              thicknessMm,
+              widthMm,
+              unitCode: unit.code,
+              unitLabel: unit.label,
+              partId: compPart?.id || item.componentPartId,
+              isCatalogPart: Boolean(compPart),
+              safetyStockQty,
+            },
+            {
+              moId: mo.id,
+              moNumber: mo.moNumber,
+              partCode: mo.partCode,
+              partName: mo.partName,
+              remainingMoQty: remainingQty,
+              targetMoQty: Number(mo.targetQuantity || 0),
+              qtyPerParent,
+              scrapFactorPct: scrapPct,
+              grossRequiredQty: grossQty,
+              sourceType: 'BOM',
+              bomCode: bom.bomCode || bom.code || 'BOM',
+              startDateIso,
+              endDateIso,
+              scheduleItemRef: scheduleRef,
+            }
+          );
+          emittedAny = true;
         });
 
-        // If no parts specifically matched by exact code, estimate from parts referencing sheet
-        if (totalDayKg === 0 && matchedParts.length === 0) {
-          // Fallback baseline consumption for standalone raw materials
-          const syntheticFactor = mat.thicknessMm >= 2.0 ? 1800 : 1200;
-          totalDayKg = Math.round(syntheticFactor * demandMultiplier);
-        }
-
-        return {
-          dayIndex,
-          dayObj: WORK_DAYS.find(d => d.index === dayIndex) || WORK_DAYS[dayIndex - 1],
-          consumedKg: totalDayKg,
-          consumingParts,
-        };
-      });
-
-      const totalWeeklyDemand = dailyConsumption.reduce((sum, d) => sum + d.consumedKg, 0);
-
-      // Simulate day-by-day projected stock balance
-      let currentRunningBalance = mat.initialStockKg;
-      let stockoutDayIndex: number | null = null;
-      let belowSafetyDayIndex: number | null = null;
-      let firstDeficitAmountKg = 0;
-
-      const dailyTimelineBalances = dailyConsumption.map(d => {
-        // Add inbound arriving on this day (adjusting for simulated supplier delay)
-        const adjustedDayIndex = d.dayIndex - supplierDelayDays;
-        const arrivingInbound = mat.inboundPipeline
-          .filter(p => p.dayIndex === adjustedDayIndex)
-          .reduce((sum, p) => sum + p.qtyKg, 0);
-
-        currentRunningBalance = currentRunningBalance - d.consumedKg + arrivingInbound;
-
-        if (currentRunningBalance < mat.safetyStockKg && belowSafetyDayIndex === null) {
-          belowSafetyDayIndex = d.dayIndex;
-        }
-
-        if (currentRunningBalance < 0 && stockoutDayIndex === null) {
-          stockoutDayIndex = d.dayIndex;
-          firstDeficitAmountKg = Math.abs(currentRunningBalance);
-        }
-
-        return {
-          dayIndex: d.dayIndex,
-          dayName: d.dayObj.name,
-          date: d.dayObj.date,
-          consumedKg: d.consumedKg,
-          inboundArrivedKg: arrivingInbound,
-          endingBalanceKg: currentRunningBalance,
-          isNegative: currentRunningBalance < 0,
-          isBelowSafety: currentRunningBalance < mat.safetyStockKg && currentRunningBalance >= 0,
-        };
-      });
-
-      // Calculate Days of Inventory remaining (DOI)
-      const avgDailyDemand = totalWeeklyDemand > 0 ? totalWeeklyDemand / 6 : 1;
-      const daysOfInventory = (mat.initialStockKg / avgDailyDemand).toFixed(1);
-
-      // Determine risk category
-      let riskCategory: 'CRITICAL' | 'WARNING' | 'HEALTHY' = 'HEALTHY';
-      let riskReason = 'موجودی پایدار و بیش از نقطه سفارش';
-
-      // Effective lead time including simulated supplier delay
-      const effectiveLeadTime = mat.leadTimeDays + supplierDelayDays;
-
-      if (stockoutDayIndex !== null) {
-        riskCategory = 'CRITICAL';
-        const dayName = WORK_DAYS.find(w => w.index === stockoutDayIndex)?.shortName || 'آخر هفته';
-        riskReason = `توقف خط به دلیل اتمام کامل موجودی در روز ${dayName} (${stockoutDayIndex} روز دیگر)! زمان تامین ${effectiveLeadTime} روز است.`;
-      } else if (belowSafetyDayIndex !== null) {
-        riskCategory = 'WARNING';
-        const dayName = WORK_DAYS.find(w => w.index === belowSafetyDayIndex)?.shortName || 'طی هفته';
-        riskReason = `افت موجودی به زیر ذخیره اطمینان در روز ${dayName} (${formatNumber(mat.safetyStockKg)} kg)`;
-      } else if (parseFloat(daysOfInventory) < effectiveLeadTime) {
-        riskCategory = 'WARNING';
-        riskReason = `پوشش موجودی (${toPersianDigits(daysOfInventory)} روز) کمتر از زمان تامین (${toPersianDigits(effectiveLeadTime)} روز) است`;
+        if (emittedAny) return;
       }
 
-      // Suggested re-order PR quantity
-      const recommendedPrQty = stockoutDayIndex !== null
-        ? Math.ceil((firstDeficitAmountKg + mat.safetyStockKg + avgDailyDemand * effectiveLeadTime) / 500) * 500
-        : Math.ceil(mat.safetyStockKg * 1.5 / 500) * 500;
+      // Fallback ONLY when MO part has real raw-material spec & weightPerUnitKg defined in master data
+      const unitWeightKg = Number(parentPart?.weightPerUnitKg || 0);
+      const grade = String(parentPart?.materialGrade || '').trim();
+      const thk = Number(parentPart?.thicknessMm || 0);
+      const width = Number((parentPart as any)?.widthMm || 0);
 
-      return {
-        material: mat,
-        matchedParts,
-        dailyConsumption,
-        totalWeeklyDemand,
+      if (unitWeightKg > 0 && (grade || thk > 0)) {
+        // Try to match an existing raw-material Part in catalog with same grade + thickness
+        const matchedSheetPart = liveParts.find(
+          p =>
+            p.category === 'RAW_MATERIAL' &&
+            (!grade || String(p.materialGrade || '').trim().toLowerCase() === grade.toLowerCase()) &&
+            (!thk || Math.abs(Number(p.thicknessMm || 0) - thk) < 0.05)
+        );
+        const grossKg = Math.round(remainingQty * unitWeightKg * 100) / 100;
+        const code = matchedSheetPart?.code || `SPEC-${grade || 'STEEL'}-${thk || 0}MM`;
+        const name =
+          matchedSheetPart?.name ||
+          `ورق ${grade || 'فولادی'}${thk > 0 ? ` ضخامت ${toPersianDigits(thk)}mm` : ''}${width > 0 ? ` عرض ${toPersianDigits(width)}mm` : ''}`;
+        const matKey = matchedSheetPart ? `PART::${matchedSheetPart.code.toUpperCase()}` : `SPEC::${code.toUpperCase()}`;
+
+        addDemandLine(
+          matKey,
+          {
+            code,
+            name,
+            grade: matchedSheetPart?.materialGrade || grade || '—',
+            thicknessMm: Number(matchedSheetPart?.thicknessMm || thk || 0),
+            widthMm: Number((matchedSheetPart as any)?.widthMm || width || 0),
+            unitCode: 'KG',
+            unitLabel: 'کیلوگرم',
+            partId: matchedSheetPart?.id,
+            isCatalogPart: Boolean(matchedSheetPart),
+            safetyStockQty: Number(matchedSheetPart?.minStock || 0),
+          },
+          {
+            moId: mo.id,
+            moNumber: mo.moNumber,
+            partCode: mo.partCode,
+            partName: mo.partName,
+            remainingMoQty: remainingQty,
+            targetMoQty: Number(mo.targetQuantity || 0),
+            qtyPerParent: unitWeightKg,
+            scrapFactorPct: 0,
+            grossRequiredQty: grossKg,
+            sourceType: 'PART_SPEC',
+            startDateIso,
+            endDateIso,
+            scheduleItemRef: scheduleRef,
+          }
+        );
+      } else {
+        unmapped.push({
+          moNumber: mo.moNumber,
+          partCode: mo.partCode,
+          partName: mo.partName,
+          remainingQty,
+        });
+      }
+    });
+
+    // Build real open PRs index by partCode / partId
+    const openPrStatuses = new Set(['DRAFT', 'SUBMITTED', 'APPROVED', 'ORDERED', 'OPEN', 'PARTIALLY_RECEIVED']);
+    const openPrsByCode = new Map<string, OpenPrInfo[]>();
+    livePrs.forEach(pr => {
+      const status = String(pr.status || '').toUpperCase();
+      if (!openPrStatuses.has(status)) return;
+      const lines = Array.isArray(pr.lines) && pr.lines.length > 0 ? pr.lines : [pr];
+      lines.forEach((ln: any) => {
+        const lineCode = String(ln.part?.partNumber || ln.partCode || ln.materialCode || '').trim().toUpperCase();
+        if (!lineCode) return;
+        const reqQty = Number(ln.requestedQty ?? ln.quantity ?? 0);
+        const recQty = Number(ln.receivedQty ?? 0);
+        const openQty = Math.max(0, reqQty - recQty);
+        if (openQty <= 0) return;
+        const arr = openPrsByCode.get(lineCode) || [];
+        arr.push({
+          prNumber: pr.prNumber || pr.code || pr.id,
+          status,
+          requestedQty: openQty,
+          requiredDate: ln.requiredDate || pr.requiredDate || pr.createdAt || '',
+        });
+        openPrsByCode.set(lineCode, arr);
+      });
+    });
+
+    // Compute final projections with REAL warehouse stock (Physical Coils + Inventory Ledger)
+    const results: RealMaterialProjection[] = [];
+
+    demandMap.forEach((bucket, matKey) => {
+      const codeUpper = bucket.code.toUpperCase();
+
+      // 1. Real Stock Resolution
+      let onHandQty = 0;
+      let physicalCoilCount = 0;
+
+      if (bucket.unitCode === 'KG') {
+        const matchingCoils = liveCoils.filter(c => {
+          const rawCoil = c as any;
+          const physSt = String(rawCoil.physicalStatus || rawCoil.status || '').toUpperCase();
+          if (physSt === 'CONSUMED' || physSt === 'SCRAPPED' || physSt === 'CLOSED') return false;
+          const availKg = Number(rawCoil.remainingWeightKg ?? rawCoil.usableWeightKg ?? rawCoil.currentWeightKg ?? 0);
+          if (availKg <= 0) return false;
+          if (String(c.partCode || '').trim().toUpperCase() === codeUpper) return true;
+          if (bucket.partId && c.partId === bucket.partId) return true;
+          // Also match by exact grade + thickness (same real coil pool rule)
+          const cGrade = String(c.materialGrade || '').trim().toLowerCase();
+          const bGrade = String(bucket.grade || '').trim().toLowerCase();
+          const gradeOk = Boolean(bGrade && bGrade !== '—' && cGrade && cGrade === bGrade);
+          const thkOk =
+            bucket.thicknessMm > 0 &&
+            Number(c.thicknessMm || 0) > 0 &&
+            Math.abs(Number(c.thicknessMm) - bucket.thicknessMm) < 0.05;
+          return gradeOk && thkOk;
+        });
+
+        physicalCoilCount = matchingCoils.length;
+        const coilKg = matchingCoils.reduce((sum, c) => {
+          const rawCoil = c as any;
+          return sum + Math.max(0, Number(rawCoil.remainingWeightKg ?? rawCoil.usableWeightKg ?? rawCoil.currentWeightKg ?? 0));
+        }, 0);
+
+        // Also check ledger inventory if no physical coils matched
+        const ledgerKg = liveInventory
+          .filter(
+            inv =>
+              String(inv.partCode || '').trim().toUpperCase() === codeUpper ||
+              (bucket.partId && inv.partId === bucket.partId)
+          )
+          .reduce((sum, inv) => sum + Math.max(0, Number(inv.totalKg || inv.usableQty || 0)), 0);
+
+        onHandQty = Math.round((coilKg > 0 ? coilKg : ledgerKg) * 100) / 100;
+      } else {
+        onHandQty = Math.round(
+          liveInventory
+            .filter(
+              inv =>
+                String(inv.partCode || '').trim().toUpperCase() === codeUpper ||
+                (bucket.partId && inv.partId === bucket.partId)
+            )
+            .reduce((sum, inv) => sum + Math.max(0, Number(inv.usableQty ?? inv.totalQty ?? 0)), 0) * 100
+        ) / 100;
+      }
+
+      // 2. Open PRs in pipeline
+      const openPrs = openPrsByCode.get(codeUpper) || [];
+      const openPrQty = Math.round(openPrs.reduce((s, p) => s + p.requestedQty, 0) * 100) / 100;
+
+      // 3. Total Required (Base & What-If Simulated)
+      const baseRequiredQty =
+        Math.round(bucket.demandLines.reduce((s, l) => s + l.grossRequiredQty, 0) * 100) / 100;
+      const simulatedRequiredQty = Math.round(baseRequiredQty * demandMultiplier * 100) / 100;
+
+      // 4. Daily distribution across WORK_DAYS based on each MO's real start/end dates
+      const dailyDemands: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
+      bucket.demandLines.forEach(line => {
+        const startDay = getWorkDayIndexFromIso(line.startDateIso);
+        const endDay = Math.max(startDay, getWorkDayIndexFromIso(line.endDateIso));
+        const span = Math.max(1, endDay - startDay + 1);
+        const perDay = (line.grossRequiredQty * demandMultiplier) / span;
+        for (let d = startDay; d <= endDay && d <= 6; d++) {
+          dailyDemands[d] = (dailyDemands[d] || 0) + perDay;
+        }
+      });
+
+      let runningBal = onHandQty;
+      let stockoutDayIndex: number | null = null;
+      const dailyTimelineBalances = WORK_DAYS.map(wd => {
+        const dayDemand = Math.round((dailyDemands[wd.index] || 0) * 100) / 100;
+        runningBal = Math.round((runningBal - dayDemand) * 100) / 100;
+        const isDeficit = runningBal < 0;
+        const isBelowSafety = runningBal < bucket.safetyStockQty;
+        if (isDeficit && stockoutDayIndex === null) {
+          stockoutDayIndex = wd.index;
+        }
+        return {
+          dayIndex: wd.index,
+          dayLabel: wd.shortName,
+          dailyDemand: dayDemand,
+          endingBalance: runningBal,
+          isDeficit,
+          isBelowSafety,
+        };
+      });
+
+      const projectedBalanceQty = Math.round((onHandQty + openPrQty - simulatedRequiredQty) * 100) / 100;
+      const netShortageQty = projectedBalanceQty < 0 ? Math.abs(projectedBalanceQty) : 0;
+      const safetyTargetShortage = Math.max(0, simulatedRequiredQty + bucket.safetyStockQty - (onHandQty + openPrQty));
+      const recommendedPrQty = Math.ceil(safetyTargetShortage);
+
+      let riskCategory: 'CRITICAL' | 'WARNING' | 'HEALTHY' = 'HEALTHY';
+      if (netShortageQty > 0) {
+        riskCategory = 'CRITICAL';
+      } else if (bucket.safetyStockQty > 0 && projectedBalanceQty < bucket.safetyStockQty) {
+        riskCategory = 'WARNING';
+      }
+
+      results.push({
+        materialKey: matKey,
+        code: bucket.code,
+        name: bucket.name,
+        grade: bucket.grade,
+        thicknessMm: bucket.thicknessMm,
+        widthMm: bucket.widthMm,
+        unitCode: bucket.unitCode,
+        unitLabel: bucket.unitLabel,
+        partId: bucket.partId,
+        isCatalogPart: bucket.isCatalogPart,
+        onHandQty,
+        physicalCoilCount,
+        openPrQty,
+        openPrs,
+        safetyStockQty: bucket.safetyStockQty,
+        baseRequiredQty,
+        simulatedRequiredQty,
+        projectedBalanceQty,
+        netShortageQty,
+        recommendedPrQty,
+        riskCategory,
+        demandLines: bucket.demandLines,
         dailyTimelineBalances,
         stockoutDayIndex,
-        belowSafetyDayIndex,
-        firstDeficitAmountKg,
-        daysOfInventory,
-        effectiveLeadTime,
-        riskCategory,
-        riskReason,
-        recommendedPrQty,
-      };
+      });
     });
-  }, [materialConfigs, scheduleItems, demandSurgePercent, supplierDelayDays, scrapSurgePercent]);
 
-  // Overall KPI Cards
-  const kpiSummary = useMemo(() => {
+    // Sort: CRITICAL first, then WARNING, then HEALTHY, then highest demand
+    const riskWeight = { CRITICAL: 0, WARNING: 1, HEALTHY: 2 };
+    results.sort((a, b) => {
+      if (riskWeight[a.riskCategory] !== riskWeight[b.riskCategory]) {
+        return riskWeight[a.riskCategory] - riskWeight[b.riskCategory];
+      }
+      return b.simulatedRequiredQty - a.simulatedRequiredQty;
+    });
+
+    return {
+      projections: results,
+      unmappedOrders: unmapped,
+      activeOrderCount: activeOrders.length,
+    };
+  }, [liveOrders, liveBoms, liveParts, liveInventory, liveCoils, livePrs, scheduleItems, demandSurgePercent, scrapSurgePercent]);
+
+  // Summary KPIs
+  const summaryStats = useMemo(() => {
     const totalMaterials = projections.length;
     const criticalCount = projections.filter(p => p.riskCategory === 'CRITICAL').length;
     const warningCount = projections.filter(p => p.riskCategory === 'WARNING').length;
     const healthyCount = projections.filter(p => p.riskCategory === 'HEALTHY').length;
-
-    const totalWeeklyDemandKg = projections.reduce((sum, p) => sum + p.totalWeeklyDemand, 0);
-    const totalStartingStockKg = projections.reduce((sum, p) => sum + p.material.initialStockKg, 0);
-    const totalInboundKg = projections.reduce(
-      (sum, p) => sum + p.material.inboundPipeline.reduce((s, b) => s + b.qtyKg, 0),
-      0
-    );
-
+    const totalDemandKg = projections.filter(p => p.unitCode === 'KG').reduce((s, p) => s + p.simulatedRequiredQty, 0);
+    const totalStockKg = projections.filter(p => p.unitCode === 'KG').reduce((s, p) => s + p.onHandQty, 0);
+    const totalShortageKg = projections.filter(p => p.unitCode === 'KG').reduce((s, p) => s + p.netShortageQty, 0);
     return {
       totalMaterials,
       criticalCount,
       warningCount,
       healthyCount,
-      totalWeeklyDemandTons: (totalWeeklyDemandKg / 1000).toFixed(1),
-      totalStartingStockTons: (totalStartingStockKg / 1000).toFixed(1),
-      totalInboundTons: (totalInboundKg / 1000).toFixed(1),
+      totalDemandKg: Math.round(totalDemandKg * 10) / 10,
+      totalStockKg: Math.round(totalStockKg * 10) / 10,
+      totalShortageKg: Math.round(totalShortageKg * 10) / 10,
     };
   }, [projections]);
 
-  // Filtered Projections List
+  // Filtered rows
   const filteredProjections = useMemo(() => {
     return projections.filter(p => {
       if (selectedRiskFilter !== 'ALL' && p.riskCategory !== selectedRiskFilter) return false;
-      if (selectedSupplierFilter !== 'ALL' && p.material.supplierName !== selectedSupplierFilter) return false;
-
+      if (selectedUnitFilter === 'KG' && p.unitCode !== 'KG') return false;
+      if (selectedUnitFilter === 'PCS' && p.unitCode === 'KG') return false;
       if (searchTerm.trim()) {
-        const q = searchTerm.toLowerCase();
-        const m = p.material;
-        const matchCode = m.code.toLowerCase().includes(q);
-        const matchName = m.name.toLowerCase().includes(q);
-        const matchGrade = m.grade.toLowerCase().includes(q);
-        const matchSupplier = m.supplierName.toLowerCase().includes(q);
-        const matchParts = p.matchedParts.some(
-          part => part.partName.toLowerCase().includes(q) || part.partCode.toLowerCase().includes(q)
-        );
-        return matchCode || matchName || matchGrade || matchSupplier || matchParts;
+        const q = searchTerm.trim().toLowerCase();
+        const hit =
+          p.code.toLowerCase().includes(q) ||
+          p.name.toLowerCase().includes(q) ||
+          p.grade.toLowerCase().includes(q) ||
+          p.demandLines.some(
+            l =>
+              l.moNumber.toLowerCase().includes(q) ||
+              l.partCode.toLowerCase().includes(q) ||
+              l.partName.toLowerCase().includes(q)
+          );
+        if (!hit) return false;
       }
       return true;
     });
-  }, [projections, selectedRiskFilter, selectedSupplierFilter, searchTerm]);
+  }, [projections, selectedRiskFilter, selectedUnitFilter, searchTerm]);
 
-  // Handle PR Creation and Storage
-  const handleOpenPrModal = (proj: (typeof projections)[0]) => {
-    setSelectedMaterialForPr({
-      material: proj.material,
-      suggestedQty: proj.recommendedPrQty,
-      deficitDay: proj.stockoutDayIndex
-        ? WORK_DAYS.find(w => w.index === proj.stockoutDayIndex)?.name || 'طی هفته'
-        : 'نقطه سفارش',
-    });
-    setPrCustomQty(proj.recommendedPrQty.toString());
-    setPrPriority(proj.riskCategory === 'CRITICAL' ? 'URGENT' : 'HIGH');
-    setPrNote(`درخواست خرید اضطراری جهت پوشش کسری احتمالی خط در روز ${proj.stockoutDayIndex || 3}`);
+  const handleOpenPrModal = (proj: RealMaterialProjection) => {
+    setSelectedForPr(proj);
+    setPrCustomQty(String(Math.max(1, proj.recommendedPrQty || Math.ceil(proj.simulatedRequiredQty))));
+    const mos = proj.demandLines.map(l => l.moNumber).slice(0, 4).join('، ');
+    setPrNote(`تأمین کسری مواد برای دستورات ساخت فعال: ${mos}`);
+    setPrFeedback(null);
   };
 
-  const handleConfirmIssuePr = () => {
-    if (!selectedMaterialForPr) return;
-
-    const prQty = parseInt(prCustomQty.replace(/,/g, ''), 10) || selectedMaterialForPr.suggestedQty;
-    const prCode = `PR-1404-COIL-${Math.floor(1000 + Math.random() * 9000)}`;
-
-    const prPayload = {
-      prCode,
-      materialCode: selectedMaterialForPr.material.code,
-      materialName: selectedMaterialForPr.material.name,
-      supplierName: selectedMaterialForPr.material.supplierName,
-      quantityKg: prQty,
-      priority: prPriority,
-      note: prNote,
-      requestedBy: getActiveFactoryUser().displayName,
-      issueDate: '۱۴۰۴/۰۲/۲۰',
-      status: 'ISSUED_PENDING_APPROVAL',
-      createdAt: new Date().toISOString(),
-    };
-
-    try {
-      const existing = localStorage.getItem(STORAGE_KEY_ISSUED_PRS);
-      const prList = existing ? JSON.parse(existing) : [];
-      prList.unshift(prPayload);
-      localStorage.setItem(STORAGE_KEY_ISSUED_PRS, JSON.stringify(prList));
-    } catch {
-      // ignore
+  const handleConfirmIssuePr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedForPr) return;
+    const qty = Number(prCustomQty.replace(/,/g, ''));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      setPrFeedback({ type: 'error', text: 'مقدار درخواست خرید باید بزرگ‌تر از صفر باشد.' });
+      return;
     }
 
-    setPrToast({
-      show: true,
-      msg: `درخواست خرید ${prCode} با موفقیت در سیستم تدارکات ثبت شد.`,
-      prCode,
-    });
-
-    setSelectedMaterialForPr(null);
-    setTimeout(() => setPrToast(null), 5000);
+    setIsSubmittingPr(true);
+    setPrFeedback(null);
+    try {
+      const res = await fetch('/api/mrp/purchase-requisitions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          materialCode: selectedForPr.code,
+          materialName: selectedForPr.name,
+          materialGrade: selectedForPr.grade !== '—' ? selectedForPr.grade : undefined,
+          quantity: qty,
+          unit: selectedForPr.unitCode,
+          requiredDate: new Date().toISOString(),
+          supplySource: 'MARKET_PURCHASE',
+          requestedBy: getActiveFactoryUser().displayName,
+          notes: prNote.trim() || undefined,
+          idempotencyKey: `MRP-PROJ-${selectedForPr.code}-${qty}-${Date.now()}`,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'خطا در ثبت درخواست خرید در پایگاه داده');
+      }
+      setPrFeedback({
+        type: 'success',
+        text: json.message || `درخواست خرید «${json.data?.prNumber || ''}» با موفقیت ثبت شد.`,
+      });
+      setSelectedForPr(null);
+      await loadLiveProjectionData();
+      window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+    } catch (err) {
+      setPrFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'خطای ارتباط با سرور هنگام ثبت درخواست خرید',
+      });
+    } finally {
+      setIsSubmittingPr(false);
+    }
   };
 
-  // Export CSV
   const handleExportCsv = () => {
     const headers = [
-      'کد ماده اولیه',
-      'نام ماده / رول ورق',
-      'گرید فولادی',
+      'کد ماده / قطعه',
+      'شرح ماده اولیه / جزء BOM',
+      'واحد',
+      'گرید',
       'ضخامت (mm)',
-      'تامین‌کننده',
-      'زمان تامین (روز)',
-      'موجودی فعلی (kg)',
-      'ذخیره اطمینان (kg)',
-      'تقاضای هفتگی (kg)',
-      'پوشش روزانه (روز)',
-      ...WORK_DAYS.map(w => `مانده ${w.shortName}`),
-      'وضعیت ریسک',
-      'پیشنهاد خرید (kg)',
+      'موجودی فعلی انبار',
+      'درخواست خرید باز (PR)',
+      'نیاز کل دستورات فعال (MO)',
+      'مانده پیش‌بینی‌شده',
+      'کسری خالص',
+      'وضعیت',
+      'دستورات ساخت مصرف‌کننده',
     ];
-
     const rows = projections.map(p => [
-      p.material.code,
-      p.material.name,
-      p.material.grade,
-      p.material.thicknessMm,
-      p.material.supplierName,
-      p.effectiveLeadTime,
-      p.material.initialStockKg,
-      p.material.safetyStockKg,
-      p.totalWeeklyDemand,
-      p.daysOfInventory,
-      ...p.dailyTimelineBalances.map(d => d.endingBalanceKg),
-      p.riskCategory === 'CRITICAL' ? 'بحرانی' : p.riskCategory === 'WARNING' ? 'هشدار' : 'نرمال',
-      p.recommendedPrQty,
+      p.code,
+      p.name,
+      p.unitLabel,
+      p.grade,
+      p.thicknessMm || '',
+      p.onHandQty,
+      p.openPrQty,
+      p.simulatedRequiredQty,
+      p.projectedBalanceQty,
+      p.netShortageQty,
+      p.riskCategory === 'CRITICAL' ? 'کسری بحرانی' : p.riskCategory === 'WARNING' ? 'زیر نقطه اطمینان' : 'موجودی کافی',
+      p.demandLines.map(l => `${l.moNumber} (${l.partCode})`).join(' | '),
     ]);
-
-    exportToCsv(`Material_Requirement_Projection_${Date.now()}`, headers, rows);
+    exportToCsv(`Real_Material_Projection_${new Date().toISOString().slice(0, 10)}`, headers, rows);
   };
 
-  // Official Print Report
   const handlePrintReport = () => {
-    const content = `
-      <!DOCTYPE html>
-      <html lang="fa" dir="rtl">
-      <head>
-        <meta charset="UTF-8" />
-        <title>گزارش ماتریس پیش‌بینی کسری ورق و مواد اولیه</title>
-        <style>
-          body { font-family: Tahoma, Arial, sans-serif; padding: 20px; color: #111; direction: rtl; font-size: 11px; }
-          h2 { font-size: 16px; margin-bottom: 4px; border-bottom: 2px solid #333; padding-bottom: 8px; }
-          .summary { display: flex; gap: 16px; margin-bottom: 16px; }
-          .summary div { border: 1px solid #ccc; padding: 8px; flex: 1; text-align: center; background: #fafafa; }
-          table { width: 100%; border-collapse: collapse; margin-top: 12px; }
-          th, td { border: 1px solid #ccc; padding: 6px; text-align: center; }
-          th { background: #e5e5e5; }
-          .critical { background: #ffe4e6; color: #9f1239; font-weight: bold; }
-          .warning { background: #fef3c7; color: #92400e; }
-        </style>
-      </head>
-      <body>
-        <h2>ماتریس پیش‌بینی کسری کلاف ورق و مواد اولیه (Material Requirement Projection)</h2>
-        <p>تاریخ استخراج: ۱۴۰۴/۰۲/۲۰ | افق برنامه‌ریزی: هفتگی ۶ روزه | ماژول APS / MRP پیشخوان کارخانه</p>
-        <div class="summary">
-          <div>کل اقلام: <strong>${toPersianDigits(kpiSummary.totalMaterials)}</strong></div>
-          <div>اقلام دارای ریسک توقف: <strong style="color:red;">${toPersianDigits(kpiSummary.criticalCount)}</strong></div>
-          <div>کل تقاضای هفتگی: <strong>${toPersianDigits(kpiSummary.totalWeeklyDemandTons)} تن</strong></div>
-          <div>موجودی کلاف در انبار: <strong>${toPersianDigits(kpiSummary.totalStartingStockTons)} تن</strong></div>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>ردیف</th>
-              <th>کد و گرید ورق</th>
-              <th>تامین‌کننده</th>
-              <th>زمان تامین</th>
-              <th>موجودی فعلی</th>
-              <th>ذخیره اطمینان</th>
-              ${WORK_DAYS.map(w => `<th>${w.shortName}</th>`).join('')}
-              <th>وضعیت ریسک</th>
-              <th>اقدام پیشنهادی</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${projections
-              .map(
-                (p, idx) => `
-              <tr class="${p.riskCategory === 'CRITICAL' ? 'critical' : p.riskCategory === 'WARNING' ? 'warning' : ''}">
-                <td>${toPersianDigits(idx + 1)}</td>
-                <td style="text-align: right;"><strong>${p.material.name}</strong></td>
-                <td>${p.material.supplierName}</td>
-                <td>${toPersianDigits(p.effectiveLeadTime)} روز</td>
-                <td>${formatNumber(p.material.initialStockKg)} kg</td>
-                <td>${formatNumber(p.material.safetyStockKg)} kg</td>
-                ${p.dailyTimelineBalances
-                  .map(
-                    d =>
-                      `<td>${d.endingBalanceKg < 0 ? `(${formatNumber(Math.abs(d.endingBalanceKg))}-)` : formatNumber(d.endingBalanceKg)}</td>`
-                  )
-                  .join('')}
-                <td>${p.riskCategory === 'CRITICAL' ? 'کسری قطعی' : p.riskCategory === 'WARNING' ? 'هشدار نقطه سفارش' : 'موجودی ایمن'}</td>
-                <td>${p.riskCategory === 'CRITICAL' ? `صدور PR فوری (${formatNumber(p.recommendedPrQty)} kg)` : '-'}</td>
-              </tr>
-            `
-              )
-              .join('')}
-          </tbody>
-        </table>
-      </body>
-      </html>
-    `;
-
-    const frame = document.createElement('iframe');
-    frame.style.position = 'fixed';
-    frame.style.width = '0';
-    frame.style.height = '0';
-    frame.style.border = '0';
-    document.body.appendChild(frame);
-    const doc = frame.contentWindow?.document;
-    if (!doc) return;
-    doc.open();
-    doc.write(content);
-    doc.close();
-    setTimeout(() => {
-      frame.contentWindow?.focus();
-      frame.contentWindow?.print();
-      frame.remove();
-    }, 400);
+    window.print();
   };
-
-  const activeFiltersCount =
-    (selectedRiskFilter !== 'ALL' ? 1 : 0) +
-    (selectedSupplierFilter !== 'ALL' ? 1 : 0) +
-    (searchTerm.trim() ? 1 : 0);
-
-  const hasActiveStressTest = demandSurgePercent > 0 || supplierDelayDays > 0 || scrapSurgePercent > 0;
 
   return (
     <FioriDynamicPage
-      title="پیش‌بینی کسری ورق و مواد اولیه"
-      subtitle="محاسبه دینامیک مصرف رول‌های ورق با احتساب تقاضای برنامه‌ریزی تولید، موجودی کلاف، سفارشات در راه (PO) و زمان تحویل تامین‌کننده (Lead Time)"
-      status={
-        kpiSummary.criticalCount > 0 ? (
-          <FioriObjectStatus
-            tone="negative"
-            label={`${toPersianDigits(kpiSummary.criticalCount)} گرید بحرانی`}
-            size="sm"
-          />
-        ) : (
-          <FioriObjectStatus tone="positive" label="تامین پایدار" size="sm" />
-        )
-      }
+      title="پیش‌بینی واقعی کسری ورق و مواد اولیه (متصل به MO، BOM و موجودی انبار)"
+      subtitle="محاسبه خالص نیاز مواد صرفاً از روی دستورات ساخت فعال (MO)، درخت محصول مصوب (BOM)، موجودی فیزیکی کلاف‌ها و درخواست‌های خرید باز (PR)"
+      breadcrumbs={[
+        { label: 'برنامه‌ریزی و کنترل تولید' },
+        { label: 'پیش‌بینی کسری ورق و مواد اولیه' },
+      ]}
       headerActions={
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
-            onClick={() => setIsSimulationOpen(!isSimulationOpen)}
-            className={`px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-semibold transition cursor-pointer flex items-center gap-1.5 border ${
-              isSimulationOpen || hasActiveStressTest
-                ? 'bg-[var(--fiori-warning)] text-white border-[var(--fiori-warning)]'
-                : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-input)] hover:bg-[var(--fiori-bg-hover)]'
+            onClick={() => void loadLiveProjectionData()}
+            disabled={loading}
+            className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>بروزرسانی زنده</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsSimulationOpen(v => !v)}
+            className={`px-2.5 py-1.5 text-xs rounded-[var(--fiori-radius-sm)] border inline-flex items-center gap-1.5 cursor-pointer ${
+              isSimulationOpen || demandSurgePercent > 0 || scrapSurgePercent > 0
+                ? 'bg-[var(--fiori-brand-bg)] border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] font-semibold'
+                : 'sap-btn-standard'
             }`}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>شبیه‌ساز سناریوی ریسک (What-If)</span>
-            {hasActiveStressTest && <span className="w-2 h-2 rounded-full bg-white animate-pulse" />}
+            <span>شبیه‌سازی حساسیت (What-If)</span>
           </button>
-
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={projections.length === 0}
+            className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>اکسل CSV</span>
+          </button>
           <button
             type="button"
             onClick={handlePrintReport}
-            className="sap-btn-standard px-3 py-1.5 text-xs flex items-center gap-1.5"
-            title="چاپ ماتریس پیش‌بینی کسری"
+            disabled={filteredProjections.length === 0}
+            className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <Printer className="w-3.5 h-3.5" />
             <span>چاپ گزارش</span>
           </button>
-
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            className="sap-btn-standard px-3 py-1.5 text-xs flex items-center gap-1.5"
-            title="خروجی فایل اکسل"
-          >
-            <Download className="w-3.5 h-3.5 text-[var(--fiori-positive)]" />
-            <span>خروجی اکسل</span>
-          </button>
         </div>
       }
       kpiStrip={
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3.5 shadow-[var(--fiori-shadow-card)]">
-            <div className="flex items-center justify-between text-[var(--fiori-text-secondary)] text-xs">
-              <span>کل تقاضای هفتگی ورق</span>
-              <Boxes className="w-4 h-4 text-[var(--fiori-brand)]" />
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs tabular-nums">
+          <div className="p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)]">
+            <div className="text-[11px] text-[var(--fiori-text-secondary)]">دستورات ساخت فعال (MO)</div>
+            <div className="text-lg font-mono font-bold text-[var(--fiori-brand)] mt-0.5">
+              {toPersianDigits(activeOrderCount)}
             </div>
-            <div className="text-xl font-bold text-[var(--fiori-text-primary)] mt-1.5 font-mono tabular-nums">
-              {toPersianDigits(kpiSummary.totalWeeklyDemandTons)}{' '}
-              <span className="text-xs font-sans font-normal text-[var(--fiori-text-secondary)]">تُن خالص</span>
+            <div className="text-[10px] text-[var(--fiori-text-muted)]">
+              {lastSyncedAt ? `آخرین همگام‌سازی: ${lastSyncedAt}` : 'متصل به پایگاه داده'}
             </div>
-            <span className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 block">
-              تقاضای ۲۰ دستور کار برنامه‌ریزی‌شده در افق ۶ روزه
-            </span>
           </div>
-
-          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3.5 shadow-[var(--fiori-shadow-card)]">
-            <div className="flex items-center justify-between text-[var(--fiori-text-secondary)] text-xs">
-              <span>موجودی اولیه کلاف در انبار</span>
-              <Layers className="w-4 h-4 text-[var(--fiori-positive)]" />
+          <div className="p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)]">
+            <div className="text-[11px] text-[var(--fiori-text-secondary)]">اقلام ماده اولیه درگیر</div>
+            <div className="text-lg font-mono font-bold text-[var(--fiori-text-primary)] mt-0.5">
+              {toPersianDigits(summaryStats.totalMaterials)}
             </div>
-            <div className="text-xl font-bold text-[var(--fiori-text-primary)] mt-1.5 font-mono tabular-nums">
-              {toPersianDigits(kpiSummary.totalStartingStockTons)}{' '}
-              <span className="text-xs font-sans font-normal text-[var(--fiori-text-secondary)]">تُن</span>
+            <div className="text-[10px] text-[var(--fiori-text-muted)]">
+              کافی: {toPersianDigits(summaryStats.healthyCount)} · هشدار: {toPersianDigits(summaryStats.warningCount)}
             </div>
-            <span className="text-[11px] text-[var(--fiori-positive)] mt-0.5 block">
-              +{toPersianDigits(kpiSummary.totalInboundTons)} تُن سفارش خرید در راه (PO)
-            </span>
           </div>
-
-          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3.5 shadow-[var(--fiori-shadow-card)]">
-            <div className="flex items-center justify-between text-[var(--fiori-text-secondary)] text-xs">
-              <span>اقلام با کسری قطعی (توقف خط)</span>
-              <AlertTriangle className="w-4 h-4 text-[var(--fiori-negative)]" />
-            </div>
-            <div className="text-xl font-bold text-[var(--fiori-negative)] mt-1.5 flex items-center justify-between font-mono tabular-nums">
-              <span>{toPersianDigits(kpiSummary.criticalCount)} گرید</span>
-              <FioriObjectStatus tone="negative" label="نیاز به PR فوری" size="sm" />
-            </div>
-            <span className="text-[11px] text-[var(--fiori-negative)] mt-0.5 block">
-              اتمام موجودی قبل از زمان تحویل تامین‌کننده
-            </span>
-          </div>
-
-          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3.5 shadow-[var(--fiori-shadow-card)]">
-            <div className="flex items-center justify-between text-[var(--fiori-text-secondary)] text-xs">
-              <span>اقلام در آستانه نقطه سفارش</span>
-              <Clock className="w-4 h-4 text-[var(--fiori-warning)]" />
-            </div>
-            <div className="text-xl font-bold text-[var(--fiori-warning)] mt-1.5 flex items-center justify-between font-mono tabular-nums">
-              <span>{toPersianDigits(kpiSummary.warningCount)} گرید</span>
-              <FioriObjectStatus tone="critical" label="هشدار Safety Stock" size="sm" />
-            </div>
-            <span className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 block">
-              {toPersianDigits(kpiSummary.healthyCount)} گرید در حاشیه امن پایدار
-            </span>
-          </div>
-        </div>
-      }
-      filterBar={
-        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[var(--fiori-text-secondary)] font-medium flex items-center gap-1">
-              <Filter className="w-3.5 h-3.5" /> وضعیت ریسک:
-            </span>
-            <div className="inline-flex rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] p-0.5 bg-[var(--fiori-bg-subtle)]">
-              <button
-                type="button"
-                onClick={() => setSelectedRiskFilter('ALL')}
-                className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] transition cursor-pointer ${
-                  selectedRiskFilter === 'ALL'
-                    ? 'bg-[var(--fiori-bg-surface)] font-bold text-[var(--fiori-text-primary)] border border-[var(--fiori-border-default)]'
-                    : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
-                }`}
-              >
-                همه ({toPersianDigits(projections.length)})
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedRiskFilter('CRITICAL')}
-                className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] transition cursor-pointer ${
-                  selectedRiskFilter === 'CRITICAL'
-                    ? 'bg-[var(--fiori-negative)] text-white font-bold'
-                    : 'text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)]'
-                }`}
-              >
-                کسری بحرانی ({toPersianDigits(kpiSummary.criticalCount)})
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedRiskFilter('WARNING')}
-                className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] transition cursor-pointer ${
-                  selectedRiskFilter === 'WARNING'
-                    ? 'bg-[var(--fiori-warning)] text-white font-bold'
-                    : 'text-[var(--fiori-warning)] hover:bg-[var(--fiori-warning-bg)]'
-                }`}
-              >
-                هشدار نقطه سفارش ({toPersianDigits(kpiSummary.warningCount)})
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedRiskFilter('HEALTHY')}
-                className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] transition cursor-pointer ${
-                  selectedRiskFilter === 'HEALTHY'
-                    ? 'bg-[var(--fiori-positive)] text-white font-bold'
-                    : 'text-[var(--fiori-positive)] hover:bg-[var(--fiori-positive-bg)]'
-                }`}
-              >
-                ایمن ({toPersianDigits(kpiSummary.healthyCount)})
-              </button>
-            </div>
-
-            <select
-              value={selectedSupplierFilter}
-              onChange={e => setSelectedSupplierFilter(e.target.value)}
-              className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] text-[var(--fiori-text-primary)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1 text-xs focus:outline-none focus:border-[var(--fiori-brand)] cursor-pointer"
+          <div className="p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)]">
+            <div className="text-[11px] text-[var(--fiori-text-secondary)]">اقلام دارای کسری قطعی</div>
+            <div
+              className={`text-lg font-mono font-bold mt-0.5 ${
+                summaryStats.criticalCount > 0 ? 'text-[var(--fiori-negative)]' : 'text-[var(--fiori-positive)]'
+              }`}
             >
-              <option value="ALL">همه تامین‌کنندگان</option>
-              {allSuppliers.map(s => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
-              ))}
-            </select>
+              {toPersianDigits(summaryStats.criticalCount)}
+            </div>
+            <div className="text-[10px] text-[var(--fiori-text-muted)]">
+              {summaryStats.totalShortageKg > 0
+                ? `کسری ورق: ${formatNumber(summaryStats.totalShortageKg)} کیلوگرم`
+                : 'بدون کسری وزنی'}
+            </div>
           </div>
-
-          <div className="relative w-72">
-            <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchTerm}
-              onChange={e => setSearchTerm(e.target.value)}
-              placeholder="جستجو بر اساس گرید، کد کلاف، قطعه..."
-              className="w-full pl-3 pr-8 py-1.5 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
-            />
+          <div className="p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)]">
+            <div className="text-[11px] text-[var(--fiori-text-secondary)]">موجودی ورق در برابر نیاز</div>
+            <div
+              className={`text-lg font-mono font-bold mt-0.5 ${
+                summaryStats.totalStockKg >= summaryStats.totalDemandKg
+                  ? 'text-[var(--fiori-positive)]'
+                  : 'text-[var(--fiori-critical)]'
+              }`}
+            >
+              {formatNumber(summaryStats.totalStockKg)} kg
+            </div>
+            <div className="text-[10px] text-[var(--fiori-text-muted)]">
+              کل نیاز ورق MOها: {formatNumber(summaryStats.totalDemandKg)} کیلوگرم
+            </div>
           </div>
         </div>
       }
-      activeFiltersCount={activeFiltersCount}
-      onResetFilters={() => {
-        setSelectedRiskFilter('ALL');
-        setSelectedSupplierFilter('ALL');
-        setSearchTerm('');
-      }}
     >
-      <div className="space-y-4">
-        {/* Toast for PR Issue */}
-        {prToast && (
-          <FioriMessageStrip
-            tone="success"
-            title={prToast.msg}
-            onClose={() => setPrToast(null)}
-          >
-            <span>
-              کد پیگیری: <strong className="fiori-ltr-code font-mono">{prToast.prCode}</strong> — در ماژول MRP و کارتابل تدارکات قابل مشاهده است.
-            </span>
+      <div className="space-y-3" dir="rtl">
+        {loadError && (
+          <FioriMessageStrip tone="error" onClose={() => setLoadError(null)}>
+            {loadError}
           </FioriMessageStrip>
         )}
 
-        {/* What-If Scenario Drawer / Panel */}
-        {isSimulationOpen && (
-          <div className="bg-[var(--fiori-warning-bg)] border border-[var(--fiori-warning-border)] rounded-[var(--fiori-radius-md)] p-4">
-            <div className="flex items-center justify-between pb-2.5 border-b border-[var(--fiori-warning-border)]">
-              <div className="flex items-center gap-2 text-[var(--fiori-warning)] font-bold text-sm">
-                <Sparkles className="w-4 h-4 text-[var(--fiori-warning)]" />
-                <span>موتور شبیه‌سازی سناریوهای بحران تامین (Supply Stress Testing)</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setDemandSurgePercent(0);
-                  setSupplierDelayDays(0);
-                  setScrapSurgePercent(0);
-                }}
-                className="text-xs text-[var(--fiori-warning)] hover:underline cursor-pointer font-semibold"
-              >
-                بازنشانی به حالت پایه
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 mt-3">
-              <div>
-                <div className="flex items-center justify-between text-xs font-semibold text-[var(--fiori-text-primary)] mb-1.5">
-                  <span>افزایش جهشی تیراژ تولید:</span>
-                  <span className="font-mono text-[var(--fiori-warning)] tabular-nums">+{toPersianDigits(demandSurgePercent)}٪</span>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="50"
-                  step="5"
-                  value={demandSurgePercent}
-                  onChange={e => setDemandSurgePercent(parseInt(e.target.value, 10))}
-                  className="w-full accent-[var(--fiori-warning)] cursor-pointer"
-                />
-                <span className="text-[10px] text-[var(--fiori-text-secondary)] block mt-1">
-                  افزایش تقاضای خودروساز (ایران‌خودرو / سایپا)
-                </span>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between text-xs font-semibold text-[var(--fiori-text-primary)] mb-1.5">
-                  <span>تاخیر تحویل تامین‌کننده (Mobarakeh/Sapco):</span>
-                  <span className="font-mono text-[var(--fiori-warning)] tabular-nums">+{toPersianDigits(supplierDelayDays)} روز کاری</span>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="7"
-                  step="1"
-                  value={supplierDelayDays}
-                  onChange={e => setSupplierDelayDays(parseInt(e.target.value, 10))}
-                  className="w-full accent-[var(--fiori-warning)] cursor-pointer"
-                />
-                <span className="text-[10px] text-[var(--fiori-text-secondary)] block mt-1">
-                  تاخیر ناشی از بارگیری ریلی / ترافیک انبار ساپکو
-                </span>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between text-xs font-semibold text-[var(--fiori-text-primary)] mb-1.5">
-                  <span>ضریب ریسک ضایعات قالب و تنظیمات:</span>
-                  <span className="font-mono text-[var(--fiori-warning)] tabular-nums">+{toPersianDigits(scrapSurgePercent)}٪</span>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="10"
-                  step="1"
-                  value={scrapSurgePercent}
-                  onChange={e => setScrapSurgePercent(parseInt(e.target.value, 10))}
-                  className="w-full accent-[var(--fiori-warning)] cursor-pointer"
-                />
-                <span className="text-[10px] text-[var(--fiori-text-secondary)] block mt-1">
-                  ضایعات ناشی از تغییر قالب جدید یا پلیسه ورق
-                </span>
-              </div>
-            </div>
-          </div>
+        {prFeedback && (
+          <FioriMessageStrip
+            tone={prFeedback.type === 'success' ? 'success' : 'error'}
+            onClose={() => setPrFeedback(null)}
+          >
+            {prFeedback.text}
+          </FioriMessageStrip>
         )}
 
-        {/* Main Material Projection Matrix Table */}
-        <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
-          <FioriToolbar
-            variant="table"
-            title="ماتریس پیش‌بینی مصرف روزانه کلاف و مواد اولیه"
-            count={filteredProjections.length}
-            countLabel="گرید"
-          />
-          {filteredProjections.length === 0 ? (
-            <div className="p-6">
-              <EmptyState
-                title="ماده اولیه‌ای با فیلترهای انتخابی یافت نشد"
-                description="عبارت جستجو یا فیلتر وضعیت ریسک را تغییر دهید."
-                actionLabel="بازنشانی فیلترها"
-                onAction={() => {
-                  setSelectedRiskFilter('ALL');
-                  setSelectedSupplierFilter('ALL');
-                  setSearchTerm('');
-                }}
-              />
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="sap-table-compact w-full text-right text-xs">
-            <thead>
-              <tr>
-                <th className="text-center w-10">ردیف</th>
-                <th>مشخصات رول ورق و ماده اولیه</th>
-                <th>تامین‌کننده و زمان تحویل</th>
-                <th className="text-center">موجودی فعلی (kg)</th>
-                <th className="text-center">ذخیره اطمینان</th>
-                {WORK_DAYS.map(w => (
-                  <th key={w.index} className="text-center border-r border-[var(--fiori-border-default)] font-mono text-[11px]">
-                    <div>{w.shortName}</div>
-                    <div className="text-[9px] text-[var(--fiori-text-secondary)] font-normal">{w.date.slice(5)}</div>
-                  </th>
-                ))}
-                <th className="text-center">پوشش موجودی</th>
-                <th className="text-center">وضعیت ریسک</th>
-                <th className="text-center">اقدام سریع</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--fiori-border-subtle)]">
-              {filteredProjections.map((proj, idx) => {
-                const isExpanded = expandedMaterialCode === proj.material.code;
-                const mat = proj.material;
-
-                let rowBg = 'hover:bg-[var(--fiori-bg-hover)] transition';
-                if (proj.riskCategory === 'CRITICAL') {
-                  rowBg = 'bg-[var(--fiori-negative-bg)]/40 hover:bg-[var(--fiori-negative-bg)]/70 transition';
-                } else if (proj.riskCategory === 'WARNING') {
-                  rowBg = 'bg-[var(--fiori-warning-bg)]/40 hover:bg-[var(--fiori-warning-bg)]/70 transition';
-                }
-
-                return (
-                  <React.Fragment key={mat.code}>
-                    <tr className={rowBg}>
-                      <td className="text-center text-[var(--fiori-text-secondary)] font-mono tabular-nums">
-                        {toPersianDigits(idx + 1)}
-                      </td>
-
-                      <td>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setExpandedMaterialCode(isExpanded ? null : mat.code)}
-                            className="p-1 hover:bg-[var(--fiori-bg-hover)] rounded-[var(--fiori-radius-sm)] text-[var(--fiori-text-secondary)] transition cursor-pointer"
-                            title="مشاهده قطعات مصرف‌کننده و سفارشات در راه"
-                          >
-                            {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                          </button>
-                          <div>
-                            <div className="font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
-                              <span>{mat.name}</span>
-                              <FioriObjectStatus tone="neutral" label={mat.grade} size="sm" ltrCode />
-                            </div>
-                            <div className="text-[10px] text-[var(--fiori-text-secondary)] font-mono mt-0.5 flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => traceDocument(mat.code, 'INVENTORY_LEDGER')}
-                                className="sap-doc-link fiori-ltr-code font-mono"
-                              >
-                                {mat.code}
-                              </button>
-                              <span>| ضخامت: {mat.thicknessMm}mm</span>
-                              {mat.widthMm > 0 && <span>| عرض: {mat.widthMm}mm</span>}
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-
-                      <td>
-                        <div className="font-semibold text-[var(--fiori-text-primary)]">{mat.supplierName}</div>
-                        <div className="text-[10px] text-[var(--fiori-text-secondary)] flex items-center gap-1 mt-0.5">
-                          <Truck className="w-3 h-3 text-[var(--fiori-text-muted)]" />
-                          <span>زمان تامین (Lead Time):</span>
-                          <strong className="font-mono text-[var(--fiori-text-primary)] tabular-nums">
-                            {toPersianDigits(proj.effectiveLeadTime)} روز
-                          </strong>
-                        </div>
-                      </td>
-
-                      <td className="text-center font-bold text-[var(--fiori-text-primary)] font-mono tabular-nums">
-                        {formatNumber(mat.initialStockKg)}
-                        <span className="text-[10px] text-[var(--fiori-text-secondary)] font-normal mr-1">{mat.unit}</span>
-                      </td>
-
-                      <td className="text-center font-mono text-[var(--fiori-text-secondary)] text-[11px] tabular-nums">
-                        {formatNumber(mat.safetyStockKg)}
-                      </td>
-
-                      {/* Day 1 to Day 6 Projected Balance Cells */}
-                      {proj.dailyTimelineBalances.map(bal => {
-                        let cellStyle = 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)]';
-                        if (bal.isNegative) {
-                          cellStyle = 'bg-[var(--fiori-negative-bg)] text-[var(--fiori-negative)] font-bold border border-[var(--fiori-negative-border)]';
-                        } else if (bal.isBelowSafety) {
-                          cellStyle = 'bg-[var(--fiori-warning-bg)] text-[var(--fiori-warning)] font-bold border border-[var(--fiori-warning-border)]';
-                        }
-
-                        return (
-                          <td
-                            key={bal.dayIndex}
-                            className="text-center border-r border-[var(--fiori-border-subtle)] font-mono text-[11px] tabular-nums"
-                          >
-                            <div className={`p-1 rounded-[var(--fiori-radius-sm)] ${cellStyle}`}>
-                              <div>
-                                {bal.endingBalanceKg < 0
-                                  ? `(${formatNumber(Math.abs(bal.endingBalanceKg))}-)`
-                                  : formatNumber(bal.endingBalanceKg)}
-                              </div>
-                              <div className="text-[9px] font-normal opacity-80 mt-0.5">
-                                مصرف: {formatNumber(bal.consumedKg)}
-                              </div>
-                              {bal.inboundArrivedKg > 0 && (
-                                <div className="text-[8px] text-[var(--fiori-positive)] font-bold">
-                                  +{formatNumber(bal.inboundArrivedKg)}
-                                </div>
-                              )}
-                            </div>
-                          </td>
-                        );
-                      })}
-
-                      <td className="text-center font-mono font-bold tabular-nums">
-                        <FioriObjectStatus
-                          tone={parseFloat(proj.daysOfInventory) < proj.effectiveLeadTime ? 'negative' : 'positive'}
-                          label={`${toPersianDigits(proj.daysOfInventory)} روز`}
-                          size="sm"
-                        />
-                      </td>
-
-                      <td className="text-center">
-                        {proj.riskCategory === 'CRITICAL' ? (
-                          <FioriObjectStatus
-                            tone="negative"
-                            label="کسری قطعی خط"
-                            size="sm"
-                            icon={<AlertTriangle className="w-3 h-3" />}
-                          />
-                        ) : proj.riskCategory === 'WARNING' ? (
-                          <FioriObjectStatus
-                            tone="critical"
-                            label="هشدار نقطه سفارش"
-                            size="sm"
-                            icon={<Clock className="w-3 h-3" />}
-                          />
-                        ) : (
-                          <FioriObjectStatus
-                            tone="positive"
-                            label="موجودی پایدار"
-                            size="sm"
-                            icon={<CheckCircle2 className="w-3 h-3" />}
-                          />
-                        )}
-                      </td>
-
-                      <td className="text-center">
-                        {proj.riskCategory === 'CRITICAL' || proj.riskCategory === 'WARNING' ? (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenPrModal(proj)}
-                            className="px-2.5 py-1 bg-[var(--fiori-negative)] hover:opacity-90 text-white rounded-[var(--fiori-radius-sm)] text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1 mx-auto"
-                          >
-                            <ShoppingCart className="w-3 h-3" />
-                            <span>صدور PR خرید</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenPrModal(proj)}
-                            className="sap-btn-standard px-2.5 py-1 text-xs flex items-center justify-center gap-1 mx-auto"
-                          >
-                            <Plus className="w-3 h-3" />
-                            <span>رزرو / خرید</span>
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-
-                    {/* Expanded Detail Tray */}
-                    {isExpanded && (
-                      <tr className="bg-[var(--fiori-bg-subtle)] border-y border-[var(--fiori-border-default)]">
-                        <td colSpan={13} className="p-4">
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            {/* Left: Consuming Parts & MOs */}
-                            <div className="bg-[var(--fiori-bg-surface)] p-3.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
-                              <h4 className="font-bold text-xs text-[var(--fiori-text-primary)] flex items-center gap-1.5 border-b border-[var(--fiori-border-subtle)] pb-2">
-                                <Boxes className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                                <span>دستور کارهای ساخت مصرف‌کننده این رول ورق:</span>
-                                <span className="text-[var(--fiori-text-secondary)] font-normal">
-                                  ({toPersianDigits(proj.matchedParts.length)} قطعه)
-                                </span>
-                              </h4>
-                              <div className="mt-2 space-y-1.5 max-h-48 overflow-y-auto">
-                                {proj.matchedParts.length > 0 ? (
-                                  proj.matchedParts.map(part => (
-                                    <div
-                                      key={part.id}
-                                      className="flex items-center justify-between text-xs p-2 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-bg-hover)] border border-[var(--fiori-border-subtle)] transition"
-                                    >
-                                      <div>
-                                        <div className="font-bold text-[var(--fiori-text-primary)]">{part.partName}</div>
-                                        <div className="text-[10px] text-[var(--fiori-text-secondary)] font-mono flex items-center gap-1.5 mt-0.5">
-                                          <button
-                                            type="button"
-                                            onClick={() => traceDocument(part.orderCode, 'WIP_TRACEABILITY')}
-                                            className="sap-doc-link fiori-ltr-code"
-                                          >
-                                            {part.orderCode}
-                                          </button>
-                                          <span>|</span>
-                                          <button
-                                            type="button"
-                                            onClick={() => traceDocument(part.partCode, 'INVENTORY_LEDGER')}
-                                            className="sap-doc-link fiori-ltr-code"
-                                          >
-                                            {part.partCode}
-                                          </button>
-                                          <span>({part.carModel})</span>
-                                        </div>
-                                      </div>
-                                      <div className="text-left flex items-center gap-2">
-                                        <div className="text-[11px] font-mono text-[var(--fiori-text-primary)] tabular-nums">
-                                          {formatNumber(part.weeklyTargetQty)} عدد
-                                        </div>
-                                        {onOpenOrderTimeline && (
-                                          <button
-                                            type="button"
-                                            onClick={() => onOpenOrderTimeline(part)}
-                                            className="p-1 text-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-subtle)] rounded-[var(--fiori-radius-sm)] cursor-pointer"
-                                            title="مشاهده تایم‌لاین این دستور ساخت"
-                                          >
-                                            <Clock className="w-3.5 h-3.5" />
-                                          </button>
-                                        )}
-                                      </div>
-                                    </div>
-                                  ))
-                                ) : (
-                                  <div className="text-xs text-[var(--fiori-text-secondary)] py-3 text-center">
-                                    هیچ قطعه فعالی در ماتریس جاری به طور اختصاصی به این گرید متصل نیست.
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-
-                            {/* Right: Inbound Shipments & Lead Time Assessment */}
-                            <div className="bg-[var(--fiori-bg-surface)] p-3.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
-                              <h4 className="font-bold text-xs text-[var(--fiori-text-primary)] flex items-center gap-1.5 border-b border-[var(--fiori-border-subtle)] pb-2">
-                                <Truck className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                                <span>سفارشات در راه (Inbound Pipeline / PO):</span>
-                              </h4>
-                              <div className="mt-2 space-y-2">
-                                {mat.inboundPipeline.length > 0 ? (
-                                  mat.inboundPipeline.map((po, pIdx) => (
-                                    <div
-                                      key={pIdx}
-                                      className="p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-info-bg)] border border-[var(--fiori-info-border)] text-xs flex items-center justify-between"
-                                    >
-                                      <div>
-                                        <button
-                                          type="button"
-                                          onClick={() => traceDocument(po.poNumber, 'INVENTORY_LEDGER')}
-                                          className="sap-doc-link fiori-ltr-code font-bold font-mono"
-                                        >
-                                          {po.poNumber}
-                                        </button>
-                                        <div className="text-[10px] text-[var(--fiori-text-primary)] mt-0.5">
-                                          تامین‌کننده: {po.supplier} | زمان ورود: {po.expectedDate}
-                                        </div>
-                                      </div>
-                                      <div className="font-bold font-mono text-[var(--fiori-brand)] text-sm tabular-nums">
-                                        +{formatNumber(po.qtyKg)} kg
-                                      </div>
-                                    </div>
-                                  ))
-                                ) : (
-                                  <div className="text-xs text-[var(--fiori-text-secondary)] py-3 text-center">
-                                    هیچ سفارش خریدی (PO) در حال حاضر در مسیر ارسال به کارخانه ثبت نشده است.
-                                  </div>
-                                )}
-
-                                <div className="mt-3 p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] text-xs">
-                                  <span className="font-bold text-[var(--fiori-text-primary)] block">ارزیابی گلوگاه تامین (Bottleneck):</span>
-                                  <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 leading-relaxed">
-                                    {proj.riskReason}
-                                  </p>
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                  </React.Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Purchase Requisition (PR) Generation Modal */}
-      <FioriDialog
-        isOpen={Boolean(selectedMaterialForPr)}
-        onClose={() => setSelectedMaterialForPr(null)}
-        title="صدور درخواست خرید کلاف (Purchase Requisition)"
-        subtitle={selectedMaterialForPr?.material.code}
-        tone="danger"
-        size="md"
-        icon={<ShoppingCart className="w-4 h-4" />}
-        footer={
-          <div className="flex items-center justify-end gap-2 text-xs">
-            <button
-              type="button"
-              onClick={() => setSelectedMaterialForPr(null)}
-              className="sap-btn-standard px-4 py-1.5"
-            >
-              انصراف
-            </button>
-            <button
-              type="button"
-              onClick={handleConfirmIssuePr}
-              className="px-5 py-1.5 bg-[var(--fiori-negative)] hover:opacity-90 text-white rounded-[var(--fiori-radius-sm)] font-bold cursor-pointer flex items-center gap-1.5"
-            >
-              <ShoppingCart className="w-3.5 h-3.5" />
-              <span>ثبت قطعی و ارسال به تدارکات (PR)</span>
-            </button>
-          </div>
-        }
-      >
-        {selectedMaterialForPr && (
-          <div className="space-y-3.5 text-xs">
-            <div className="bg-[var(--fiori-bg-subtle)] p-3 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
-              <div className="flex items-center justify-between gap-2">
-                <div className="font-bold text-[var(--fiori-text-primary)] text-sm">
-                  {selectedMaterialForPr.material.name}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => traceDocument(selectedMaterialForPr.material.code, 'INVENTORY_LEDGER')}
-                  className="sap-doc-link fiori-ltr-code text-xs font-mono"
-                >
-                  {selectedMaterialForPr.material.code}
-                </button>
+        {unmappedOrders.length > 0 && (
+          <FioriMessageStrip tone="warning">
+            <div className="space-y-1 text-xs">
+              <div className="font-bold">
+                {toPersianDigits(unmappedOrders.length)} دستور ساخت فعال فاقد درخت محصول (BOM) یا وزن واحد/مشخصات ورق هستند و در محاسبه کسری مواد لحاظ نشده‌اند:
               </div>
-              <div className="grid grid-cols-2 gap-2 mt-2 text-[var(--fiori-text-secondary)]">
-                <div>
-                  تامین‌کننده پیش‌فرض:{' '}
-                  <strong className="text-[var(--fiori-text-primary)]">
-                    {selectedMaterialForPr.material.supplierName}
-                  </strong>
-                </div>
-                <div>
-                  زمان تامین استاندارد:{' '}
-                  <strong className="text-[var(--fiori-text-primary)]">
-                    {selectedMaterialForPr.material.leadTimeDays} روز
-                  </strong>
-                </div>
-                <div>
-                  پیش‌بینی نقطه کسری:{' '}
-                  <strong className="text-[var(--fiori-negative)]">
-                    {selectedMaterialForPr.deficitDay}
-                  </strong>
-                </div>
-                <div>
-                  مقدار پیشنهادی MRP:{' '}
-                  <strong className="font-mono text-[var(--fiori-brand)] tabular-nums">
-                    {formatNumber(selectedMaterialForPr.suggestedQty)} kg
-                  </strong>
-                </div>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                تیراژ / تناژ درخواستی (کیلوگرم):
-              </label>
-              <input
-                type="text"
-                value={prCustomQty}
-                onChange={e => setPrCustomQty(e.target.value)}
-                className="w-full px-3 py-1.5 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] text-sm font-bold font-mono text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)] tabular-nums"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                اولویت تدارکات:
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                {[
-                  {
-                    id: 'URGENT' as const,
-                    label: 'فوری / توقف خط',
-                    color: 'bg-[var(--fiori-negative-bg)] border-[var(--fiori-negative-border)] text-[var(--fiori-negative)]',
-                  },
-                  {
-                    id: 'HIGH' as const,
-                    label: 'اولویت بالا',
-                    color: 'bg-[var(--fiori-warning-bg)] border-[var(--fiori-warning-border)] text-[var(--fiori-warning)]',
-                  },
-                  {
-                    id: 'NORMAL' as const,
-                    label: 'عادی',
-                    color: 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-default)] text-[var(--fiori-text-primary)]',
-                  },
-                ].map(p => (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {unmappedOrders.slice(0, 8).map(u => (
                   <button
-                    key={p.id}
+                    key={u.moNumber}
                     type="button"
-                    onClick={() => setPrPriority(p.id)}
-                    className={`p-2 rounded-[var(--fiori-radius-sm)] border text-center font-bold text-xs cursor-pointer transition ${
-                      prPriority === p.id
-                        ? `${p.color} ring-1 ring-[var(--fiori-brand)]`
-                        : 'border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)]'
-                    }`}
+                    onClick={() => traceDocument(u.moNumber, 'WIP_TRACEABILITY')}
+                    className="px-2 py-0.5 rounded bg-white border border-[var(--fiori-critical-border)] text-[11px] font-mono hover:underline cursor-pointer"
                   >
-                    {p.label}
+                    {u.moNumber} — {u.partName} ({u.partCode})
                   </button>
                 ))}
               </div>
             </div>
+          </FioriMessageStrip>
+        )}
 
+        {/* Optional What-If Simulation Drawer (applies only to real demand) */}
+        {isSimulationOpen && (
+          <div className="p-3.5 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-brand-border)] rounded-[var(--fiori-radius-sm)] grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
             <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                توضیحات و دستور اقدام به واحد تدارکات:
+              <div className="flex items-center justify-between mb-1">
+                <label className="font-semibold text-[var(--fiori-text-primary)]">افزایش احتمالی تیراژ برنامه</label>
+                <span className="font-mono font-bold text-[var(--fiori-brand)]">+{toPersianDigits(demandSurgePercent)}٪</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={50}
+                step={5}
+                value={demandSurgePercent}
+                onChange={e => setDemandSurgePercent(Number(e.target.value))}
+                className="w-full accent-[#007cc0]"
+              />
+            </div>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="font-semibold text-[var(--fiori-text-primary)]">ضریب احتیاط ضایعات اضافی</label>
+                <span className="font-mono font-bold text-[var(--fiori-critical)]">+{toPersianDigits(scrapSurgePercent)}٪</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={15}
+                step={1}
+                value={scrapSurgePercent}
+                onChange={e => setScrapSurgePercent(Number(e.target.value))}
+                className="w-full accent-[#e9730c]"
+              />
+            </div>
+            <div className="flex items-end justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setDemandSurgePercent(0);
+                  setScrapSurgePercent(0);
+                }}
+                className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
+              >
+                بازگشت به اعداد واقعی بدون شبیه‌سازی
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Filter Toolbar */}
+        <FioriToolbar
+          startContent={
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="relative min-w-[230px]">
+                <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-2" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={e => setSearchTerm(e.target.value)}
+                  placeholder="جستجوی کد ماده، نام ورق، شماره MO یا قطعه..."
+                  className="fiori-input w-full pr-8 pl-2.5 py-1.5 text-xs"
+                />
+              </div>
+
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: 'ALL', label: `همه (${toPersianDigits(summaryStats.totalMaterials)})` },
+                    { id: 'CRITICAL', label: `کسری بحرانی (${toPersianDigits(summaryStats.criticalCount)})` },
+                    { id: 'WARNING', label: `زیر ذخیره اطمینان (${toPersianDigits(summaryStats.warningCount)})` },
+                    { id: 'HEALTHY', label: `کافی (${toPersianDigits(summaryStats.healthyCount)})` },
+                  ] as const
+                ).map(btn => (
+                  <button
+                    key={btn.id}
+                    type="button"
+                    onClick={() => setSelectedRiskFilter(btn.id)}
+                    className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold border cursor-pointer transition ${
+                      selectedRiskFilter === btn.id
+                        ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
+                        : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-subtle)]'
+                    }`}
+                  >
+                    {btn.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          }
+          endContent={
+            <div className="flex items-center gap-1.5 text-xs">
+              <span className="text-[var(--fiori-text-secondary)]">واحد:</span>
+              {(
+                [
+                  { id: 'ALL', label: 'همه' },
+                  { id: 'KG', label: 'ورق / وزنی (kg)' },
+                  { id: 'PCS', label: 'قطعات / اتصالات (عدد)' },
+                ] as const
+              ).map(u => (
+                <button
+                  key={u.id}
+                  type="button"
+                  onClick={() => setSelectedUnitFilter(u.id)}
+                  className={`px-2 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] border cursor-pointer ${
+                    selectedUnitFilter === u.id
+                      ? 'bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] border-[var(--fiori-brand-border)] font-semibold'
+                      : 'bg-white text-[var(--fiori-text-secondary)] border-[var(--fiori-border-default)]'
+                  }`}
+                >
+                  {u.label}
+                </button>
+              ))}
+            </div>
+          }
+        />
+
+        {/* Main Matrix Table or Honest Empty State */}
+        {loading ? (
+          <div className="p-8 text-center text-xs text-[var(--fiori-text-secondary)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)]">
+            در حال محاسبه ماتریس نیاز مواد از روی دستورات ساخت فعال، درخت محصول (BOM) و موجودی انبار...
+          </div>
+        ) : filteredProjections.length === 0 ? (
+          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] p-6">
+            <EmptyState
+              variant="CUSTOM"
+              icon={Boxes}
+              title={
+                projections.length === 0
+                  ? 'هیچ تقاضای ماده اولیه از دستورات ساخت فعال یافت نشد'
+                  : 'ماده‌ای با این فیلتر جستجو یافت نشد'
+              }
+              description={
+                projections.length === 0
+                  ? 'برای نمایش پیش‌بینی واقعی کسری ورق و قطعات مصرفی، ابتدا یک دستور ساخت (MO) فعال صادر کنید و برای قطعه مربوطه ساختار درخت محصول (BOM) یا مشخصات وزن/ورق تعریف نمایید.'
+                  : 'فیلتر وضعیت یا عبارت جستجو را تغییر دهید.'
+              }
+              actionLabel={projections.length === 0 ? 'رفتن به بخش برنامه‌ریزی و BOM' : undefined}
+              onAction={projections.length === 0 ? () => navigate({ tab: 'planning' }) : undefined}
+            />
+          </div>
+        ) : (
+          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="sap-table-compact w-full text-right text-xs">
+                <thead className="bg-[var(--fiori-bg-subtle)] border-b border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)]">
+                  <tr>
+                    <th className="w-8"></th>
+                    <th>ماده اولیه / جزء BOM</th>
+                    <th className="w-28">موجودی انبار</th>
+                    <th className="w-28">درخواست خرید باز</th>
+                    <th className="w-28">نیاز کل MOها</th>
+                    <th className="w-32">مانده / کسری خالص</th>
+                    {WORK_DAYS.map(wd => (
+                      <th key={wd.index} className="w-20 text-center">
+                        {wd.shortName}
+                      </th>
+                    ))}
+                    <th className="w-28">وضعیت</th>
+                    <th className="w-36 text-left">اقدام تدارکات</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--fiori-border-subtle)] tabular-nums">
+                  {filteredProjections.map(proj => {
+                    const isExpanded = expandedMaterialKey === proj.materialKey;
+                    return (
+                      <React.Fragment key={proj.materialKey}>
+                        <tr className="hover:bg-[#f5faff] transition-colors">
+                          <td className="text-center">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedMaterialKey(isExpanded ? null : proj.materialKey)}
+                              className="p-1 rounded hover:bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-secondary)] cursor-pointer"
+                              title="مشاهده جزئیات دستورات ساخت مصرف‌کننده و ردیابی BOM"
+                            >
+                              {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                            </button>
+                          </td>
+
+                          <td className="min-w-[230px]">
+                            <div className="font-semibold text-[var(--fiori-text-primary)]">{proj.name}</div>
+                            <div className="flex items-center gap-2 text-[10px] text-[var(--fiori-text-secondary)] mt-0.5 flex-wrap">
+                              <span className="font-mono font-bold text-[var(--fiori-brand)]">{proj.code}</span>
+                              {proj.grade !== '—' && <span>گرید: {proj.grade}</span>}
+                              {proj.thicknessMm > 0 && <span>ضخامت: {toPersianDigits(proj.thicknessMm)}mm</span>}
+                              <span>· {toPersianDigits(proj.demandLines.length)} دستور ساخت</span>
+                            </div>
+                          </td>
+
+                          <td>
+                            <div className="font-mono font-bold text-[var(--fiori-text-primary)]">
+                              {formatNumber(proj.onHandQty)}{' '}
+                              <span className="text-[10px] font-normal text-[var(--fiori-text-muted)]">{proj.unitLabel}</span>
+                            </div>
+                            {proj.physicalCoilCount > 0 && (
+                              <div className="text-[10px] text-[var(--fiori-text-secondary)]">
+                                {toPersianDigits(proj.physicalCoilCount)} کلاف فیزیکی
+                              </div>
+                            )}
+                          </td>
+
+                          <td>
+                            {proj.openPrQty > 0 ? (
+                              <div>
+                                <div className="font-mono font-semibold text-[var(--fiori-brand)]">
+                                  +{formatNumber(proj.openPrQty)} {proj.unitLabel}
+                                </div>
+                                <div className="text-[10px] text-[var(--fiori-text-secondary)]">
+                                  {toPersianDigits(proj.openPrs.length)} فقره PR باز
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-[var(--fiori-text-muted)]">—</span>
+                            )}
+                          </td>
+
+                          <td>
+                            <div className="font-mono font-bold text-[var(--fiori-text-primary)]">
+                              {formatNumber(proj.simulatedRequiredQty)}{' '}
+                              <span className="text-[10px] font-normal text-[var(--fiori-text-muted)]">{proj.unitLabel}</span>
+                            </div>
+                            {(demandSurgePercent > 0 || scrapSurgePercent > 0) && (
+                              <div className="text-[10px] text-[var(--fiori-text-muted)]">
+                                پایه: {formatNumber(proj.baseRequiredQty)}
+                              </div>
+                            )}
+                          </td>
+
+                          <td>
+                            {proj.netShortageQty > 0 ? (
+                              <div className="font-mono font-bold text-[var(--fiori-negative)]">
+                                -{formatNumber(proj.netShortageQty)} {proj.unitLabel}
+                              </div>
+                            ) : (
+                              <div className="font-mono font-bold text-[var(--fiori-positive)]">
+                                +{formatNumber(proj.projectedBalanceQty)} {proj.unitLabel}
+                              </div>
+                            )}
+                            {proj.safetyStockQty > 0 && (
+                              <div className="text-[10px] text-[var(--fiori-text-muted)]">
+                                ذخیره اطمینان: {formatNumber(proj.safetyStockQty)}
+                              </div>
+                            )}
+                          </td>
+
+                          {proj.dailyTimelineBalances.map(day => (
+                            <td key={day.dayIndex} className="text-center font-mono text-[11px]">
+                              <div
+                                className={`px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] ${
+                                  day.isDeficit
+                                    ? 'bg-[var(--fiori-negative-bg)] text-[var(--fiori-negative)] font-bold'
+                                    : day.isBelowSafety
+                                      ? 'bg-[var(--fiori-critical-bg)] text-[var(--fiori-critical)] font-semibold'
+                                      : 'text-[var(--fiori-text-primary)]'
+                                }`}
+                                title={`مصرف ${day.dayLabel}: ${formatNumber(day.dailyDemand)} ${proj.unitLabel}`}
+                              >
+                                {formatNumber(day.endingBalance)}
+                              </div>
+                              {day.dailyDemand > 0 && (
+                                <div className="text-[9px] text-[var(--fiori-text-muted)]">
+                                  -{formatNumber(day.dailyDemand)}
+                                </div>
+                              )}
+                            </td>
+                          ))}
+
+                          <td>
+                            <FioriObjectStatus
+                              tone={
+                                proj.riskCategory === 'CRITICAL'
+                                  ? 'negative'
+                                  : proj.riskCategory === 'WARNING'
+                                    ? 'critical'
+                                    : 'positive'
+                              }
+                              label={
+                                proj.riskCategory === 'CRITICAL'
+                                  ? 'کسری قطعی'
+                                  : proj.riskCategory === 'WARNING'
+                                    ? 'زیر ذخیره اطمینان'
+                                    : 'موجودی کافی'
+                              }
+                            />
+                          </td>
+
+                          <td className="text-left">
+                            {proj.isCatalogPart ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenPrModal(proj)}
+                                className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                                  proj.riskCategory === 'CRITICAL'
+                                    ? 'bg-[var(--fiori-negative)] text-white hover:opacity-90'
+                                    : 'sap-btn-standard'
+                                }`}
+                              >
+                                <ShoppingCart className="w-3 h-3" />
+                                <span>صدور PR</span>
+                              </button>
+                            ) : (
+                              <span
+                                className="text-[10px] text-[var(--fiori-text-muted)] inline-flex items-center gap-1"
+                                title="برای صدور PR، این ورق را به عنوان قطعه ماده اولیه در اطلاعات پایه ثبت کنید"
+                              >
+                                <Info className="w-3 h-3" />
+                                <span>خارج از کاتالوگ</span>
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+
+                        {/* Expanded Real Demand Traceability Panel */}
+                        {isExpanded && (
+                          <tr className="bg-[var(--fiori-bg-subtle)]">
+                            <td colSpan={7 + WORK_DAYS.length} className="p-3.5">
+                              <div className="space-y-3">
+                                <div className="flex items-center justify-between flex-wrap gap-2">
+                                  <div className="flex items-center gap-1.5 font-bold text-xs text-[var(--fiori-text-primary)]">
+                                    <Layers className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                                    <span>منبع دقیق تقاضا — دستورات ساخت (MO) و خطوط BOM مصرف‌کننده «{proj.name}»</span>
+                                  </div>
+                                  {proj.openPrs.length > 0 && (
+                                    <div className="flex items-center gap-1.5 text-[11px]">
+                                      <Clock className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                                      <span className="text-[var(--fiori-text-secondary)]">درخواست‌های خرید باز:</span>
+                                      {proj.openPrs.map(pr => (
+                                        <span
+                                          key={pr.prNumber}
+                                          className="px-2 py-0.5 rounded bg-white border border-[var(--fiori-brand-border)] font-mono text-[var(--fiori-brand)]"
+                                        >
+                                          {pr.prNumber} ({formatNumber(pr.requestedQty)} {proj.unitLabel})
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="overflow-x-auto bg-white border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)]">
+                                  <table className="sap-table-compact w-full text-right text-[11px]">
+                                    <thead className="bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-secondary)]">
+                                      <tr>
+                                        <th>شماره دستور (MO)</th>
+                                        <th>قطعه نهایی / زیرمجموعه</th>
+                                        <th>منبع محاسبه</th>
+                                        <th>مانده تولید MO</th>
+                                        <th>ضریب مصرف</th>
+                                        <th>پرت BOM</th>
+                                        <th>نیاز کل ({proj.unitLabel})</th>
+                                        <th>بازه برنامه</th>
+                                        <th className="text-left">رهگیری</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[var(--fiori-border-subtle)] tabular-nums">
+                                      {proj.demandLines.map((line, idx) => (
+                                        <tr key={`${line.moId}-${idx}`} className="hover:bg-[#f5faff]">
+                                          <td className="font-mono font-bold text-[var(--fiori-brand)]">{line.moNumber}</td>
+                                          <td>
+                                            <span className="font-semibold text-[var(--fiori-text-primary)]">{line.partName}</span>{' '}
+                                            <span className="font-mono text-[10px] text-[var(--fiori-text-muted)]">({line.partCode})</span>
+                                          </td>
+                                          <td>
+                                            <span
+                                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                                line.sourceType === 'BOM'
+                                                  ? 'bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] border-[var(--fiori-positive-border)]'
+                                                  : 'bg-[var(--fiori-critical-bg)] text-[var(--fiori-critical)] border-[var(--fiori-critical-border)]'
+                                              }`}
+                                            >
+                                              {line.sourceType === 'BOM'
+                                                ? `BOM مصوب (${line.bomCode})`
+                                                : 'مشخصات فنی قطعه (بدون BOM)'}
+                                            </span>
+                                          </td>
+                                          <td className="font-mono">
+                                            {formatNumber(line.remainingMoQty)} / {formatNumber(line.targetMoQty)}
+                                          </td>
+                                          <td className="font-mono">{formatNumber(line.qtyPerParent)}</td>
+                                          <td className="font-mono">{toPersianDigits(line.scrapFactorPct)}٪</td>
+                                          <td className="font-mono font-bold text-[var(--fiori-text-primary)]">
+                                            {formatNumber(line.grossRequiredQty)}
+                                          </td>
+                                          <td className="font-mono text-[10px] text-[var(--fiori-text-secondary)]">
+                                            {formatToJalali(line.startDateIso)} تا {formatToJalali(line.endDateIso)}
+                                          </td>
+                                          <td className="text-left">
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                if (line.scheduleItemRef && onOpenOrderTimeline) {
+                                                  onOpenOrderTimeline(line.scheduleItemRef);
+                                                } else {
+                                                  traceDocument(line.moNumber, 'WIP_TRACEABILITY');
+                                                }
+                                              }}
+                                              className="inline-flex items-center gap-1 text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                                            >
+                                              <ExternalLink className="w-3 h-3" />
+                                              <span>پرونده MO</span>
+                                            </button>
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Real Purchase Requisition (PR) Dialog wired to POST /api/mrp/purchase-requisitions */}
+      <FioriDialog
+        isOpen={Boolean(selectedForPr)}
+        onClose={() => !isSubmittingPr && setSelectedForPr(null)}
+        title="صدور درخواست خرید واقعی (PR) در سیستم تدارکات"
+        subtitle={
+          selectedForPr
+            ? `${selectedForPr.name} (${selectedForPr.code}) — کسری خالص: ${formatNumber(selectedForPr.netShortageQty)} ${selectedForPr.unitLabel}`
+            : ''
+        }
+        icon={<ShoppingCart className="w-4 h-4" />}
+        tone={selectedForPr?.riskCategory === 'CRITICAL' ? 'danger' : 'brand'}
+        size="md"
+        disableClose={isSubmittingPr}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setSelectedForPr(null)}
+              disabled={isSubmittingPr}
+              className="sap-btn-standard px-3.5 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="real-mrp-pr-form"
+              disabled={isSubmittingPr}
+              className="sap-btn-emphasized px-4 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>{isSubmittingPr ? 'در حال ثبت در دیتابیس...' : 'ثبت قطعی درخواست خرید (PR)'}</span>
+            </button>
+          </>
+        }
+      >
+        {selectedForPr && (
+          <form id="real-mrp-pr-form" onSubmit={handleConfirmIssuePr} className="space-y-3 text-xs">
+            <div className="p-3 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] grid grid-cols-3 gap-2 tabular-nums">
+              <div>
+                <div className="text-[10px] text-[var(--fiori-text-secondary)]">موجودی فعلی انبار</div>
+                <div className="font-mono font-bold text-[var(--fiori-text-primary)]">
+                  {formatNumber(selectedForPr.onHandQty)} {selectedForPr.unitLabel}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[var(--fiori-text-secondary)]">نیاز کل MOهای فعال</div>
+                <div className="font-mono font-bold text-[var(--fiori-text-primary)]">
+                  {formatNumber(selectedForPr.simulatedRequiredQty)} {selectedForPr.unitLabel}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[var(--fiori-text-secondary)]">پیشنهاد خرید</div>
+                <div className="font-mono font-bold text-[var(--fiori-negative)]">
+                  {formatNumber(selectedForPr.recommendedPrQty)} {selectedForPr.unitLabel}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="font-semibold text-[var(--fiori-text-primary)] block">
+                مقدار درخواست خرید ({selectedForPr.unitLabel}) <span className="text-[var(--fiori-negative)]">*</span>
               </label>
+              <input
+                type="number"
+                min="1"
+                step="any"
+                required
+                value={prCustomQty}
+                onChange={e => setPrCustomQty(e.target.value)}
+                className="fiori-input w-full p-2 font-mono font-bold text-left"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="font-semibold text-[var(--fiori-text-primary)] block">توضیحات تدارکات</label>
               <textarea
                 rows={2}
                 value={prNote}
                 onChange={e => setPrNote(e.target.value)}
-                className="w-full px-3 py-1.5 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
+                className="fiori-input w-full p-2"
               />
             </div>
-          </div>
+
+            <div className="p-2.5 rounded bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] text-[11px] text-[var(--fiori-brand)] flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                این درخواست خرید مستقیماً در جدول <strong>PurchaseRequisition</strong> پایگاه داده ثبت شده و بلافاصله در ماژول تدارکات و محاسبات کسری همین صفحه به‌روزرسانی می‌شود.
+              </span>
+            </div>
+          </form>
         )}
       </FioriDialog>
     </FioriDynamicPage>

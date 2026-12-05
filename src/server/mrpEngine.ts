@@ -1907,29 +1907,7 @@ export function runFullMrp(options?: {
     }
   });
 
-  // Ensure baseline ECU Bracket raw materials stay observable in the catalog matrix when present
-  const defaultMaterialKeys = [
-    { key: 'RM-COIL-DC01A-2.0-1140', name: 'رول ورق روغنی DC01A ضخامت 2mm با عرض 1140mm (ابعاد ۲×۱۱۴۰)', grade: 'DC01A', thk: 2.0, width: 1140, unit: 'KG' },
-    { key: 'RM-SHT-DC01A-2.0-1000', name: 'ورق شیت روغنی DC01A ضخامت 2mm ابعاد ۲×۱۰۰۰ (ورق آلترناتیو)', grade: 'DC01A', thk: 2.0, width: 1000, unit: 'KG' },
-    { key: 'FST-NUT-WELD-M6', name: 'مهره جوشی چهارگوش پایه‌دار M6 استاندارد DIN 928 (۱۵ عدد در هر براکت)', grade: 'FST-NUT-M6', thk: 0, width: 0, unit: 'PCS' },
-    { key: 'FST-BOLT-WELD-M6-20', name: 'پیچ پایه جوشی مقاومتی M6x20 استاندارد خودرویی (۲ عدد در هر مکمل)', grade: 'FST-BOLT-M6', thk: 0, width: 0, unit: 'PCS' },
-  ];
-
-  defaultMaterialKeys.forEach(dm => {
-    if (!rawMap.has(dm.key)) {
-      rawMap.set(dm.key, {
-        materialCode: dm.key,
-        materialName: dm.name,
-        grade: dm.grade,
-        thicknessMm: dm.thk,
-        widthMm: dm.width,
-        unitCode: dm.unit,
-        totalQuantity: 0,
-        totalWeightKg: 0,
-        demandedByParts: [],
-      });
-    }
-  });
+  // Real-data-only policy: do not inject synthetic ECU/DC01A/DIN928 materials when not demanded by real plans/BOMs.
 
   // 4. Netting against Live On-Hand Stock (Physical Coils + Warehouse Ledger), Consignment, QC Hold,
   // Planned Purchase Requisitions (PR) & Contracts

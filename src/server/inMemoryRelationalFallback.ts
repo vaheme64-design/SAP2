@@ -1936,6 +1936,12 @@ export async function postFallbackWipOperationProduction(
       ? Number(body.actualMaterialConsumedKg)
       : null;
 
+  const parsedReportDate = body.reportDate ? new Date(body.reportDate) : null;
+  const effectiveReportDateIso =
+    parsedReportDate && !Number.isNaN(parsedReportDate.getTime())
+      ? parsedReportDate.toISOString()
+      : nowIso;
+
   const log = {
     id: `WLOG-${suffix}`,
     reportNumber: `PR-WIP-${suffix}`,
@@ -1949,7 +1955,7 @@ export async function postFallbackWipOperationProduction(
     machineId: body.relationalMachineId || body.machineId || op?.machineId || null,
     shiftId: body.shiftId || FALLBACK_SHIFTS[0].id,
     operatorName: body.operatorName || 'اپراتور خط',
-    reportDate: nowIso,
+    reportDate: effectiveReportDateIso,
     goodQty,
     scrapQty,
     reworkQty: Math.max(0, Number(body.reworkQty) || 0),

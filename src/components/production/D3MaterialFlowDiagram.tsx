@@ -14,6 +14,7 @@ import {
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { useErpRouter } from '../../context/RouterContext';
 import { ManufacturingOrder, ManufacturingOperation } from '../../types/productionWip';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
 
 interface D3MaterialFlowDiagramProps {
   onRefreshData?: () => void;
@@ -66,6 +67,7 @@ export const D3MaterialFlowDiagram: React.FC<D3MaterialFlowDiagramProps> = ({
   const [logGoodQty, setLogGoodQty] = useState<number>(100);
   const [logScrapQty, setLogScrapQty] = useState<number>(0);
   const [logDurationMin, setLogDurationMin] = useState<number>(60);
+  const [logProductionDate, setLogProductionDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [submittingLog, setSubmittingLog] = useState<boolean>(false);
   const [deletingMo, setDeletingMo] = useState<boolean>(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState<boolean>(false);
@@ -290,6 +292,7 @@ export const D3MaterialFlowDiagram: React.FC<D3MaterialFlowDiagramProps> = ({
           operatorName: (selectedOp.operation as any).operatorName || 'اپراتور ایستگاه',
           machineId: selectedOp.operation.machineId,
           shiftName: selectedOp.operation.shiftName || 'شیفت صبح',
+          reportDate: logProductionDate ? `${logProductionDate}T12:00:00.000Z` : undefined,
           autoTransferToNext: true,
           qcApprovedBy: 'تأیید ایستگاهی WIP',
           notes: `ثبت مستقیم از گراف جریان ایستگاهی مواد (${selectedOp.opCode})`,
@@ -657,6 +660,19 @@ export const D3MaterialFlowDiagram: React.FC<D3MaterialFlowDiagramProps> = ({
                   <div className="font-semibold text-[#333333] flex items-center gap-1.5">
                     <PlusCircle className="w-3.5 h-3.5 text-[#007cc0]" />
                     <span>ثبت کارکرد مرحله {selectedOp.opCode} (همگام با کارگاه و OEE):</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+                    <JalaliDatePicker
+                      label="تاریخ انجام واقعی تولید (امکان ثبت تاریخ گذشته)"
+                      value={logProductionDate}
+                      onChange={(_jalali, iso) => {
+                        if (iso) setLogProductionDate(iso);
+                      }}
+                      required
+                    />
+                    <span className="text-[10px] text-[#666666]">
+                      عملکرد ثبت‌شده در این تاریخ واقعی در OEE و کاردکس منظور می‌شود.
+                    </span>
                   </div>
                   <div className="grid grid-cols-4 gap-2 items-end">
                     <div>
