@@ -21,6 +21,9 @@ import {
   InventoryDocType,
 } from '../../types/inventory';
 import { formatNumber, formatWeightKg, toPersianDigits } from '../../utils/formatters';
+import { getUomFullLabelFa, getUomShortLabelFa, normalizeUomCode } from '../../utils/uomConversion';
+import { classifyMaterialFamily, isSteelSheetMaterial, MATERIAL_FAMILY_LABELS_FA } from '../../utils/materialClassification';
+import { SearchableOption, SearchableSelect } from '../common/SearchableSelect';
 import { ContextualHelp } from '../common/ContextualHelp';
 import { FioriDialog, FioriMessageStrip, FioriObjectStatus } from '../fiori/ui';
 
@@ -109,10 +112,11 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
   const [ownership, setOwnership] = useState<StockOwnership>('SAPCO_SUPPLIER_OWNED');
   const [qualityStatus, setQualityStatus] = useState<StockQualityStatus>('AVAILABLE');
   const [notes, setNotes] = useState<string>('');
-  // Explicit sheet-metal technical specifications (no silent DC04/0.8/1250 defaults)
+  // Explicit sheet-metal technical specifications (prefilled from catalog, editable on demand)
   const [sheetMaterialGrade, setSheetMaterialGrade] = useState<string>('');
   const [sheetThicknessMm, setSheetThicknessMm] = useState<string>('');
   const [sheetWidthMm, setSheetWidthMm] = useState<string>('');
+  const [editCatalogSpecs, setEditCatalogSpecs] = useState<boolean>(false);
   const submitIdempotencyKeyRef = useRef<string | null>(null);
 
   // Multi-Coil Consignment Entry (e.g. multiple coils arriving together — starts clean without demo values)
@@ -267,46 +271,60 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
 
   const selectedPart = localParts.find(p => p.id === selectedPartId);
 
-  // Sync sheet specifications from selected master-data part without inventing fallback values
+  // Helper to extract coil width (mm) from catalog part name like "ورق رول 2*1000" or "ورق 1.5*1250"
+  const parseSheetWidthFromPart = (p?: Part): string => {
+    if (!p) return '';
+    const explicit = Number((p as any).widthMm);
+    if (Number.isFinite(explicit) && explicit > 0) return String(explicit);
+    const text = `${p.name || ''} ${p.code || ''}`;
+    const dimMatch = text.match(/(\d+(?:[./]\d+)?)\s*[*×xX]\s*(\d{2,4})/);
+    if (dimMatch && Number(dimMatch[2]) >= 20) {
+      return dimMatch[2];
+    }
+    return '';
+  };
+
+  // Sync sheet specifications from selected master-data part without inventing unrelated defaults
   useEffect(() => {
     setEntryFormatOverride('AUTO');
+    setEditCatalogSpecs(false);
     if (selectedPart) {
-      setSheetMaterialGrade(selectedPart.materialGrade ? String(selectedPart.materialGrade) : '');
+      const autoCoil = isSteelSheetMaterial({
+        category: selectedPart.category,
+        code: selectedPart.code,
+        name: selectedPart.name,
+        unit: selectedPart.unit,
+        materialGrade: selectedPart.materialGrade,
+        thicknessMm: selectedPart.thicknessMm,
+      });
+      setSheetMaterialGrade(autoCoil && selectedPart.materialGrade ? String(selectedPart.materialGrade) : '');
       setSheetThicknessMm(
-        selectedPart.thicknessMm && Number(selectedPart.thicknessMm) > 0 ? String(selectedPart.thicknessMm) : ''
+        autoCoil && selectedPart.thicknessMm && Number(selectedPart.thicknessMm) > 0
+          ? String(selectedPart.thicknessMm)
+          : ''
       );
-      const partWidth = (selectedPart as any).widthMm;
-      setSheetWidthMm(partWidth && Number(partWidth) > 0 ? String(partWidth) : '');
+      setSheetWidthMm(autoCoil ? parseSheetWidthFromPart(selectedPart) : '');
+      if (!autoCoil && (receiptSubType === 'SUPPLIER_PURCHASE' || receiptSubType === 'OPENING_BALANCE')) {
+        setContractAllocations([]);
+      }
     } else {
       setSheetMaterialGrade('');
       setSheetThicknessMm('');
       setSheetWidthMm('');
     }
-  }, [selectedPartId, selectedPart]);
+  }, [selectedPartId, selectedPart, receiptSubType]);
 
-  // Determine if selected item is Sheet Metal / Coil / Strip (with Arabic/Persian normalization)
+  // Determine if selected item is truly a Steel Sheet / Coil (excludes rubber, fasteners, ROLL/M/CM/PCS/LITER)
   const isAutoSheetMetal = useMemo(() => {
     if (!selectedPart) return false;
-    const normalizedName = normalizeText(selectedPart.name || '');
-    const hasCoilKeyword =
-      normalizedName.includes('ورق') ||
-      normalizedName.includes('کلاف') ||
-      normalizedName.includes('رول') ||
-      normalizedName.includes('کویل') ||
-      normalizedName.includes('شیت') ||
-      normalizedName.includes('تسمه') ||
-      normalizedName.includes('نوار') ||
-      normalizedName.includes('پلیت') ||
-      normalizedName.includes('coil') ||
-      normalizedName.includes('sheet') ||
-      normalizedName.includes('roll') ||
-      normalizedName.includes('strip');
-    return (
-      selectedPart.unit === 'KG' ||
-      Boolean(selectedPart.thicknessMm && selectedPart.thicknessMm > 0) ||
-      (selectedPart.category === 'RAW_MATERIAL' && hasCoilKeyword) ||
-      hasCoilKeyword
-    );
+    return isSteelSheetMaterial({
+      category: selectedPart.category,
+      code: selectedPart.code,
+      name: selectedPart.name,
+      unit: selectedPart.unit,
+      materialGrade: selectedPart.materialGrade,
+      thicknessMm: selectedPart.thicknessMm,
+    });
   }, [selectedPart]);
 
   const isSheetMetal = useMemo(() => {
@@ -315,6 +333,48 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
     if (entryFormatOverride === 'PIECE') return false;
     return isAutoSheetMetal;
   }, [selectedPart, entryFormatOverride, isAutoSheetMetal]);
+
+  const selectedUnitCode = normalizeUomCode(selectedPart?.unit || 'PCS');
+  const selectedUnitShortFa = getUomShortLabelFa(selectedUnitCode);
+  const selectedUnitFullFa = getUomFullLabelFa(selectedUnitCode);
+
+  const partSelectOptions = useMemo<SearchableOption[]>(() => {
+    return eligibleParts.map(p => {
+      const fam = classifyMaterialFamily({
+        category: p.category,
+        code: p.code,
+        name: p.name,
+        unit: p.unit,
+        materialGrade: p.materialGrade,
+        thicknessMm: p.thicknessMm,
+      });
+      const uShort = getUomShortLabelFa(p.unit || 'PCS');
+      const specBits = [
+        p.code,
+        MATERIAL_FAMILY_LABELS_FA[fam],
+        p.materialGrade ? `گرید ${p.materialGrade}` : null,
+        p.thicknessMm ? `${p.thicknessMm}mm` : null,
+      ].filter(Boolean);
+      return {
+        value: p.id,
+        label: p.name,
+        sublabel: specBits.join(' · '),
+        badge: `واحد: ${uShort} (${p.unit || 'PCS'})`,
+      };
+    });
+  }, [eligibleParts]);
+
+  const contractSelectOptions = useMemo<SearchableOption[]>(() => {
+    return [
+      { value: '', label: 'بدون قرارداد (موجودی آزاد ملکی / عمومی)' },
+      ...localContracts.map(c => ({
+        value: c.id,
+        label: `${c.contractNumber} — ${c.title || c.customerName}`,
+        sublabel: c.customerName ? `مشتری: ${c.customerName}` : undefined,
+        badge: c.materialGrade || undefined,
+      })),
+    ];
+  }, [localContracts]);
 
   // Calculate total batch weight if in MULTI mode
   const totalBatchWeightKg = useMemo(() => {
@@ -333,19 +393,25 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
     }
   }, [isSheetMetal, coilEntryMode, totalBatchWeightKg, contractAllocations.length]);
 
-  // Initialize default contract allocation when sheet metal is selected
+  // Initialize default contract allocation ONLY for SAPCO/Customer sheet-metal coils
   useEffect(() => {
-    if (isSheetMetal && localContracts.length > 0 && contractAllocations.length === 0) {
+    if (
+      isSheetMetal &&
+      (receiptSubType === 'SAPCO_MATERIAL' || receiptSubType === 'CUSTOMER_SUPPLIED') &&
+      localContracts.length > 0 &&
+      contractAllocations.length === 0
+    ) {
       setContractAllocations([{ contractId: localContracts[0].id, allocatedWeightKg: quantity || '' }]);
     }
-  }, [isSheetMetal, localContracts, contractAllocations.length, quantity]);
+  }, [isSheetMetal, receiptSubType, localContracts, contractAllocations.length, quantity]);
 
   const enteredQty = Number(quantity) || 0;
   const calculatedWeightKg = useMemo(() => {
     if (!selectedPart) return 0;
-    if (isSheetMetal || selectedPart.unit === 'KG') return enteredQty;
-    return Number((enteredQty * (selectedPart.weightPerUnitKg || 1)).toFixed(3));
-  }, [enteredQty, selectedPart, isSheetMetal]);
+    if (isSheetMetal || selectedUnitCode === 'KG') return enteredQty;
+    const perUnit = Number(selectedPart.weightPerUnitKg || 0);
+    return perUnit > 0 ? Number((enteredQty * perUnit).toFixed(3)) : 0;
+  }, [enteredQty, selectedPart, isSheetMetal, selectedUnitCode]);
 
   // Multi-contract allocation calculations
   const totalAllocatedKg = useMemo(() => {
@@ -475,7 +541,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
               ? 1
               : Number(qPartWeightPerUnit) > 0
                 ? Number(qPartWeightPerUnit)
-                : 1,
+                : 0,
         }),
       });
       const data = await res.json();
@@ -543,17 +609,13 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
       return 'مقدار / وزن دریافتی باید بزرگتر از صفر باشد.';
     }
     if (isSheetMetal) {
-      const gradeVal = sheetMaterialGrade.trim();
-      const thicknessVal = Number(sheetThicknessMm);
-      const widthVal = Number(sheetWidthMm);
+      const gradeVal = (sheetMaterialGrade || selectedPart?.materialGrade || '').trim();
+      const thicknessVal = Number(sheetThicknessMm || selectedPart?.thicknessMm || 0);
       if (!gradeVal) {
-        return 'برای ثبت رسید ورق/کلاف، تعیین «گرید متریال ورق» الزامی است (مقدار پیش‌فرض خودکار مجاز نیست).';
+        return 'برای ثبت رسید رول/کلاف ورق، تعیین «گرید متریال ورق» الزامی است.';
       }
       if (!Number.isFinite(thicknessVal) || thicknessVal <= 0) {
-        return 'برای ثبت رسید ورق/کلاف، ثبت «ضخامت ورق (mm)» به صورت عددی مثبت الزامی است.';
-      }
-      if (!Number.isFinite(widthVal) || widthVal <= 0) {
-        return 'برای ثبت رسید ورق/کلاف، ثبت «عرض رول ورق (mm)» به صورت عددی مثبت الزامی است.';
+        return 'برای ثبت رسید رول/کلاف ورق، ثبت «ضخامت ورق (mm)» به صورت عددی مثبت الزامی است.';
       }
       if (coilEntryMode === 'SINGLE' && !coilPackNumber.trim()) {
         return 'برای ورود ورق، ثبت «شماره کویل‌پک (Coil-Pack)» جهت رهگیری در انبار الزامی است.';
@@ -624,10 +686,12 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
     const primaryContractId =
       validAllocations.length > 0
         ? validAllocations[0].contractId
-        : contractAllocations.length > 0
+        : contractAllocations.length > 0 && contractAllocations[0].contractId
           ? contractAllocations[0].contractId
-          : localContracts[0]?.id;
-    const primaryContract = localContracts.find(c => c.id === primaryContractId);
+          : undefined;
+    const primaryContract = primaryContractId
+      ? localContracts.find(c => c.id === primaryContractId)
+      : undefined;
 
     // Build single coherent document lines (including physical coil & multi-contract metadata).
     // No secondary POST /api/inventory/coils call is ever issued — prevents receipt double-posting.
@@ -691,9 +755,9 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
       const coilCode = isSheetMetal
         ? physicalCoilCode.trim() || coilPackNumber.trim() || undefined
         : undefined;
-      const validatedGrade = isSheetMetal ? sheetMaterialGrade.trim() : undefined;
-      const validatedThickness = isSheetMetal ? Number(sheetThicknessMm) : undefined;
-      const validatedWidth = isSheetMetal ? Number(sheetWidthMm) : undefined;
+      const validatedGrade = isSheetMetal ? (sheetMaterialGrade || selectedPart?.materialGrade || '').trim() || undefined : undefined;
+      const validatedThickness = isSheetMetal ? Number(sheetThicknessMm || selectedPart?.thicknessMm || 0) || undefined : undefined;
+      const validatedWidth = isSheetMetal && Number(sheetWidthMm) > 0 ? Number(sheetWidthMm) : undefined;
       docLines = [
         {
           partId: selectedPartId,
@@ -1022,25 +1086,12 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
           {/* STEP 2: Item Selection, Smart Progressive Disclosure & Multi-Contract Split */}
           {step === 2 && (
             <div className="space-y-4">
-              {/* Item Search & Select + Quick Create Part Button */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {/* Item Searchable Select + Quick Create Part Button */}
+              <div className="grid grid-cols-1 gap-3">
                 <div>
-                  <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1.5">
-                    جستجوی سریع کالا / ورق
-                  </label>
-                  <input
-                    type="text"
-                    value={partSearch}
-                    onChange={e => setPartSearch(e.target.value)}
-                    placeholder="جستجو با نام، کد یا گرید ST12..."
-                    className="fiori-input w-full"
-                  />
-                </div>
-
-                <div className="md:col-span-2">
                   <div className="flex items-center justify-between mb-1.5">
                     <label className="text-[var(--fiori-text-secondary)] font-semibold">
-                      انتخاب کالا از فهرست کاتالوگ <span className="text-[var(--fiori-negative)]">*</span>
+                      انتخاب کالا / ماده اولیه از کاتالوگ <span className="text-[var(--fiori-negative)]">*</span>
                     </label>
                     <button
                       type="button"
@@ -1051,42 +1102,17 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                       <span>تعریف سریع کالا / ورق جدید</span>
                     </button>
                   </div>
-                  <select
+                  <SearchableSelect
+                    options={partSelectOptions}
                     value={selectedPartId}
-                    onChange={e => setSelectedPartId(e.target.value)}
+                    onChange={val => setSelectedPartId(val)}
                     disabled={eligibleParts.length === 0}
-                    className="fiori-input w-full font-semibold"
-                  >
-                    {eligibleParts.length === 0 ? (
-                      <option value="">هیچ کالایی با این عبارت جستجو یافت نشد</option>
-                    ) : (
-                      eligibleParts.map(p => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({p.code}) — واحد: {p.unit === 'KG' ? 'کیلوگرم' : 'عدد'}
-                        </option>
-                      ))
-                    )}
-                  </select>
+                    placeholder="جستجو و انتخاب کالا با کد، نام یا گرید..."
+                    searchPlaceholder="تایپ کد کالا (مثلاً 150009) یا نام کالا..."
+                    required
+                  />
                 </div>
               </div>
-
-              {eligibleParts.length === 0 && (
-                <FioriMessageStrip
-                  tone="warning"
-                  compact
-                  actions={
-                    <button
-                      type="button"
-                      onClick={() => setIsQuickPartOpen(true)}
-                      className="sap-btn-emphasized px-2.5 py-1 text-[11px] cursor-pointer"
-                    >
-                      تعریف فوری کالا / رول جدید
-                    </button>
-                  }
-                >
-                  کالایی مطابق با جستجوی «{partSearch}» در کاتالوگ یافت نشد. می‌توانید عبارت جستجو را پاک کنید یا کالای جدید ثبت نمایید.
-                </FioriMessageStrip>
-              )}
 
               {/* Automatic Read-Only Item Master Specification Banner + Explicit Entry Mode Selector */}
               {selectedPart && (
@@ -1094,29 +1120,31 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   <div className="space-y-1">
                     <div className="flex items-center gap-2">
                       <Info className="w-4 h-4 text-[var(--fiori-brand)] shrink-0" />
-                      <span className="text-[var(--fiori-text-secondary)]">مشخصات فنی کالا:</span>
+                      <span className="text-[var(--fiori-text-secondary)]">مشخصات ثبت‌شده در کاتالوگ:</span>
                       <strong className="text-[var(--fiori-text-primary)]">{selectedPart.name}</strong>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--fiori-text-secondary)] font-mono">
-                      <span className="fiori-ltr-code">کد: {selectedPart.code}</span>
-                      {selectedPart.materialGrade && (
-                        <>
-                          <span>·</span>
-                          <span>گرید: {selectedPart.materialGrade}</span>
-                        </>
-                      )}
-                      {selectedPart.thicknessMm && (
-                        <>
-                          <span>·</span>
-                          <span>ضخامت: {selectedPart.thicknessMm} mm</span>
-                        </>
-                      )}
+                    <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--fiori-text-secondary)]">
+                      <span className="font-mono fiori-ltr-code">کد: {selectedPart.code}</span>
                       <span>·</span>
-                      <span>واحد کاتالوگ: {selectedPart.unit === 'KG' ? 'کیلوگرم (KG)' : 'عدد (PCS)'}</span>
+                      <span className="font-semibold text-[var(--fiori-brand)]">
+                        واحد انبارداری کاتالوگ: {selectedUnitFullFa}
+                      </span>
+                      {isSheetMetal && selectedPart.materialGrade && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono">گرید: {selectedPart.materialGrade}</span>
+                        </>
+                      )}
+                      {isSheetMetal && selectedPart.thicknessMm && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono">ضخامت: {selectedPart.thicknessMm} mm</span>
+                        </>
+                      )}
                     </div>
                   </div>
 
-                  {/* Explicit Roll/Coil vs Piece Mode Switcher */}
+                  {/* Explicit Roll/Coil vs Standard Item Mode Switcher */}
                   <div className="flex items-center gap-1.5 bg-[var(--fiori-bg-surface)] p-1 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
                     <span className="text-[10px] font-semibold text-[var(--fiori-text-secondary)] px-1.5">حالت ثبت:</span>
                     <button
@@ -1128,7 +1156,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                           : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
                       }`}
                     >
-                      رول / کلاف ورق (وزن kg)
+                      رول / کلاف ورق فولادی (kg)
                     </button>
                     <button
                       type="button"
@@ -1139,7 +1167,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                           : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
                       }`}
                     >
-                      کالا / قطعه (عددی)
+                      کالا / قطعه ({selectedUnitShortFa})
                     </button>
                   </div>
                 </div>
@@ -1151,7 +1179,7 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-semibold text-[var(--fiori-text-primary)] flex items-center gap-2">
                       <Layers className="w-4 h-4 text-[var(--fiori-brand)]" />
-                      <span>نحوه ورود رول/کلاف‌های ورق</span>
+                      <span>نحوه ورود رول/کلاف‌های ورق فولادی</span>
                     </div>
 
                     {/* Mode Toggle: Single Coil vs Multi-Coils (Batch) */}
@@ -1181,49 +1209,79 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Explicit Sheet-Metal Specifications (Grade, Thickness, Width — required, no silent defaults) */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-[var(--fiori-bg-surface)] p-3 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
-                    <div>
-                      <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                        گرید متریال ورق <span className="text-[var(--fiori-negative)]">*</span>
-                      </label>
-                      <input
-                        type="text"
-                        value={sheetMaterialGrade}
-                        onChange={e => setSheetMaterialGrade(e.target.value)}
-                        placeholder="مثلاً DC04 یا ST12"
-                        className="fiori-input w-full fiori-ltr-code font-mono"
-                      />
+                  {/* Sheet-Metal Technical Specs: auto-loaded from catalog; only expand inputs if missing or user clicks Edit */}
+                  {sheetMaterialGrade.trim() && Number(sheetThicknessMm) > 0 && !editCatalogSpecs ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--fiori-bg-surface)] px-3 py-2 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)] text-xs">
+                      <div className="flex flex-wrap items-center gap-3 text-[var(--fiori-text-secondary)]">
+                        <span className="font-semibold text-[var(--fiori-text-primary)]">مشخصات فنی ورق (از کاتالوگ):</span>
+                        <span>
+                          گرید: <strong className="font-mono text-[var(--fiori-brand)] fiori-ltr-code">{sheetMaterialGrade}</strong>
+                        </span>
+                        <span>·</span>
+                        <span>
+                          ضخامت: <strong className="font-mono text-[var(--fiori-text-primary)]">{toPersianDigits(sheetThicknessMm)} mm</strong>
+                        </span>
+                        {Number(sheetWidthMm) > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>
+                              عرض: <strong className="font-mono text-[var(--fiori-text-primary)]">{toPersianDigits(sheetWidthMm)} mm</strong>
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setEditCatalogSpecs(true)}
+                        className="text-[11px] font-semibold text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                      >
+                        ویرایش مشخصات این محموله
+                      </button>
                     </div>
-                    <div>
-                      <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                        ضخامت ورق (mm) <span className="text-[var(--fiori-negative)]">*</span>
-                      </label>
-                      <input
-                        type="number"
-                        step="0.05"
-                        min="0"
-                        value={sheetThicknessMm}
-                        onChange={e => setSheetThicknessMm(e.target.value)}
-                        placeholder="مثلاً 0.8"
-                        className="fiori-input w-full font-mono"
-                      />
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-[var(--fiori-bg-surface)] p-3 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
+                      <div>
+                        <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                          گرید متریال ورق <span className="text-[var(--fiori-negative)]">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={sheetMaterialGrade}
+                          onChange={e => setSheetMaterialGrade(e.target.value)}
+                          placeholder="مثلاً DC04 یا ST12"
+                          className="fiori-input w-full fiori-ltr-code font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                          ضخامت ورق (mm) <span className="text-[var(--fiori-negative)]">*</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min="0"
+                          value={sheetThicknessMm}
+                          onChange={e => setSheetThicknessMm(e.target.value)}
+                          placeholder="مثلاً 1.5"
+                          className="fiori-input w-full font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                          عرض رول ورق (mm - اختیاری)
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          min="0"
+                          value={sheetWidthMm}
+                          onChange={e => setSheetWidthMm(e.target.value)}
+                          placeholder="مثلاً 1000 یا 1250"
+                          className="fiori-input w-full font-mono"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                        عرض رول ورق (mm) <span className="text-[var(--fiori-negative)]">*</span>
-                      </label>
-                      <input
-                        type="number"
-                        step="1"
-                        min="0"
-                        value={sheetWidthMm}
-                        onChange={e => setSheetWidthMm(e.target.value)}
-                        placeholder="مثلاً 1250"
-                        className="fiori-input w-full font-mono"
-                      />
-                    </div>
-                  </div>
+                  )}
 
                   {coilEntryMode === 'SINGLE' ? (
                     /* Single Coil Fields — Roll Weight highlighted prominently */
@@ -1507,23 +1565,26 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   </div>
                 </div>
               ) : (
-                /* Screws, Nuts, or Finished Goods */
+                /* Non-Steel Items: Rubber Rolls, Fasteners, Consumables, Length Items, Finished Goods */
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 bg-[var(--fiori-bg-subtle)] p-3.5 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-border-default)]">
                   <div>
                     <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                      مقدار دریافتی ({selectedPart?.unit === 'KG' ? 'کیلوگرم' : 'عدد'}) <span className="text-[var(--fiori-negative)]">*</span>
+                      مقدار دریافتی ({selectedUnitFullFa}) <span className="text-[var(--fiori-negative)]">*</span>
                     </label>
                     <input
                       type="number"
+                      step="any"
+                      min="0"
                       value={quantity}
                       onChange={e => setQuantity(e.target.value)}
-                      placeholder="مثلاً 500"
-                      className="fiori-input w-full font-mono font-bold"
+                      placeholder={selectedUnitCode === 'ROLL' ? 'مثلاً 50 حلقه' : 'مثلاً 500'}
+                      className="fiori-input w-full font-mono font-bold tabular-nums"
+                      dir="ltr"
                     />
                   </div>
                   <div>
                     <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                      شماره بچ / ردیابی
+                      شماره بچ / ردیابی (اختیاری)
                     </label>
                     <input
                       type="text"
@@ -1535,24 +1596,20 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   </div>
                   <div>
                     <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                      قرارداد مرتبط
+                      قرارداد مرتبط (اختیاری)
                     </label>
-                    <select
+                    <SearchableSelect
+                      options={contractSelectOptions}
                       value={contractAllocations[0]?.contractId || ''}
-                      onChange={e =>
+                      onChange={val =>
                         setContractAllocations(
-                          e.target.value ? [{ contractId: e.target.value, allocatedWeightKg: String(calculatedWeightKg) }] : []
+                          val ? [{ contractId: val, allocatedWeightKg: String(calculatedWeightKg || enteredQty) }] : []
                         )
                       }
-                      className="fiori-input w-full"
-                    >
-                      <option value="">بدون قرارداد (عمومی)</option>
-                      {localContracts.map(c => (
-                        <option key={c.id} value={c.id}>
-                          {c.contractNumber} — {c.title}
-                        </option>
-                      ))}
-                    </select>
+                      placeholder="بدون قرارداد (موجودی آزاد ملکی)"
+                      searchPlaceholder="جستجوی شماره یا عنوان قرارداد..."
+                      allowClear
+                    />
                   </div>
                 </div>
               )}
@@ -1614,9 +1671,11 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                 </div>
 
                 <div className="bg-[var(--fiori-positive-bg)] p-3 rounded-[var(--fiori-radius-md)] border border-[var(--fiori-positive-border)]">
-                  <span className="text-[var(--fiori-positive)] block">وزن / مقدار کل ورودی:</span>
-                  <strong className="text-[var(--fiori-positive)] font-mono text-sm mt-1 block">
-                    {formatWeightKg(calculatedWeightKg)} ({formatNumber(enteredQty)} {selectedPart?.unit})
+                  <span className="text-[var(--fiori-positive)] block">مقدار کل ورودی به انبار:</span>
+                  <strong className="text-[var(--fiori-positive)] font-mono text-sm mt-1 block tabular-nums">
+                    {isSheetMetal || selectedUnitCode === 'KG'
+                      ? formatWeightKg(calculatedWeightKg)
+                      : `${formatNumber(enteredQty)} ${selectedUnitShortFa} (${selectedUnitCode})`}
                   </strong>
                 </div>
               </div>
@@ -1816,44 +1875,32 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
-            <div>
-              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">گرید</label>
-              <input
-                type="text"
-                value={qPartGrade}
-                onChange={e => setQPartGrade(e.target.value)}
-                placeholder="مثلاً S235JR"
-                className="fiori-input w-full fiori-ltr-code font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">ضخامت (mm)</label>
-              <input
-                type="number"
-                step="0.05"
-                min="0"
-                value={qPartThickness}
-                onChange={e => setQPartThickness(e.target.value)}
-                placeholder="مثلاً 1.5"
-                className="fiori-input w-full font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                {qPartUnit === 'PCS' ? 'وزن واحد (kg)' : 'عرض رول (mm)'}
-              </label>
-              {qPartUnit === 'PCS' ? (
+          {qPartUnit === 'KG' || qPartUnit === 'SHEET' ? (
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">گرید</label>
+                <input
+                  type="text"
+                  value={qPartGrade}
+                  onChange={e => setQPartGrade(e.target.value)}
+                  placeholder="مثلاً S235JR"
+                  className="fiori-input w-full fiori-ltr-code font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">ضخامت (mm)</label>
                 <input
                   type="number"
-                  step="any"
+                  step="0.05"
                   min="0"
-                  value={qPartWeightPerUnit}
-                  onChange={e => setQPartWeightPerUnit(e.target.value)}
-                  placeholder="مثلاً 0.45"
+                  value={qPartThickness}
+                  onChange={e => setQPartThickness(e.target.value)}
+                  placeholder="مثلاً 1.5"
                   className="fiori-input w-full font-mono"
                 />
-              ) : (
+              </div>
+              <div>
+                <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">عرض رول (mm)</label>
                 <input
                   type="number"
                   min="0"
@@ -1862,9 +1909,24 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                   placeholder="مثلاً 1250"
                   className="fiori-input w-full font-mono"
                 />
-              )}
+              </div>
             </div>
-          </div>
+          ) : (
+            <div>
+              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
+                وزن تقریبی هر {getUomShortLabelFa(qPartUnit)} (کیلوگرم - اختیاری)
+              </label>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={qPartWeightPerUnit}
+                onChange={e => setQPartWeightPerUnit(e.target.value)}
+                placeholder="در صورت نیاز وارد کنید (مثلاً 0.45)"
+                className="fiori-input w-full font-mono"
+              />
+            </div>
+          )}
         </form>
       </FioriDialog>
 

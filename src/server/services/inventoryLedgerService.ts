@@ -8676,7 +8676,7 @@ function defaultProcessLocationCode(processType?: string | null): string {
     case 'PAINT':
       return 'LOC-PAINT-IN';
     case 'ASSEMBLY':
-      return 'LOC-FIN-P1';
+      return 'LOC-ASY-IN';
     default:
       return 'LOC-WIP-BLANK';
   }

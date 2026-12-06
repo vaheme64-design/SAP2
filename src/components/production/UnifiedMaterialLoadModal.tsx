@@ -1,16 +1,22 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Layers,
   Loader2,
+  PackageCheck,
   PackagePlus,
-  RefreshCw,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { AdvancedBomDefinition, BomComponentItem } from '../../types/bomAndParallelFlow';
+import { Part } from '../../types/inventory';
 import { formatNumber, formatWeightKg, toPersianDigits } from '../../utils/formatters';
 import {
   convertBomQuantityToStockQuantity,
+  getUomFullLabelFa,
   getUomShortLabelFa,
   normalizeUomCode,
 } from '../../utils/uomConversion';
@@ -54,6 +60,20 @@ export interface UnifiedMaterialSourceOption {
   weightKgAvailable: number;
 }
 
+interface IssuedMaterialRecord {
+  id: string;
+  documentNumber: string;
+  postedAt: string | null;
+  partId: string;
+  partCode: string;
+  partName: string;
+  unitCode: string;
+  quantity: number;
+  weightKg: number;
+  productionOperationId: string | null;
+  notes?: string;
+}
+
 export interface UnifiedMaterialLoadModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -87,6 +107,69 @@ function flattenBomComponents(items: BomComponentItem[] = []): BomComponentItem[
   return result;
 }
 
+const JOINING_PROCESS_LABELS_FA: Record<string, string> = {
+  RAW_BLANKING: 'برش و پانچ اولیه',
+  SHEARING: 'برش رول / نواربری',
+  STAMPING: 'پرسکاری و فرم‌دهی',
+  SPOT_WELD: 'نقطه‌جوش',
+  CO2_WELD: 'جوش CO2',
+  WELDING: 'جوشکاری',
+  ASSEMBLY: 'مونتاژ',
+  COATING: 'رنگ / کاتافورز',
+  FASTENING: 'پیچ و مهره / پرچ',
+};
+
+function matchOperationForBomComponent(
+  comp: BomComponentItem,
+  sortedOps: UnifiedLoadOperationOption[]
+): UnifiedLoadOperationOption | null {
+  if (sortedOps.length === 0) return null;
+  const stageNo = Number(comp.stageJoinedStepNumber || 0);
+
+  // 1. Exact stepNumber match
+  if (stageNo > 0) {
+    const exact = sortedOps.find(op => Number(op.stepNumber) === stageNo);
+    if (exact) return exact;
+
+    // 2. Match numeric suffix in stepCode (e.g. "OP-35" or "OP35" -> 35)
+    const codeMatch = sortedOps.find(op => {
+      const m = String(op.stepCode || '').match(/(\d+)/);
+      return m ? Number(m[1]) === stageNo : false;
+    });
+    if (codeMatch) return codeMatch;
+  }
+
+  // 3. Semantic process match using joiningProcess / stageJoinedOperationName
+  const proc = String(comp.joiningProcess || '').toUpperCase();
+  const stageHint = String((comp as any).stageJoinedOperationName || '').toLowerCase();
+  if (stageHint) {
+    const nameMatch = sortedOps.find(op => op.stepName.toLowerCase().includes(stageHint));
+    if (nameMatch) return nameMatch;
+  }
+  if (proc === 'SHEARING' || proc === 'RAW_BLANKING') {
+    const found = sortedOps.find(op => /برش|نوار|پانچ|کلاف|slit|shear|blank/i.test(op.stepName));
+    if (found) return found;
+  }
+  if (proc === 'SPOT_WELD' || proc === 'CO2_WELD' || proc === 'WELDING') {
+    const found = sortedOps.find(op => /جوش|weld/i.test(op.stepName));
+    if (found) return found;
+  }
+  if (proc === 'COATING') {
+    const found = sortedOps.find(op => /رنگ|پوشش|کاتافورز|paint|coat/i.test(op.stepName));
+    if (found) return found;
+  }
+  if (proc === 'ASSEMBLY' || proc === 'FASTENING') {
+    const found = sortedOps.find(op => /مونتاژ|لاستیک|بسته‌بندی|assembly/i.test(op.stepName));
+    if (found) return found;
+  }
+
+  // 4. Sequential fallback: step <= 10 -> first op, step >= 45 -> last op
+  if (stageNo > 0 && stageNo <= 10) return sortedOps[0];
+  if (stageNo >= 45) return sortedOps[sortedOps.length - 1];
+  if (stageNo > 0 && stageNo <= sortedOps.length) return sortedOps[stageNo - 1];
+  return sortedOps[0];
+}
+
 export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> = ({
   isOpen,
   onClose,
@@ -108,26 +191,35 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
   const [loadingData, setLoadingData] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [inlineSuccess, setInlineSuccess] = useState('');
 
   const [materialSources, setMaterialSources] = useState<UnifiedMaterialSourceOption[]>([]);
+  const [catalogParts, setCatalogParts] = useState<Part[]>([]);
   const [matchedBom, setMatchedBom] = useState<AdvancedBomDefinition | null>(null);
   const [moOperations, setMoOperations] = useState<UnifiedLoadOperationOption[]>([]);
+  const [issuedMaterials, setIssuedMaterials] = useState<IssuedMaterialRecord[]>([]);
 
   const [selectedOperationId, setSelectedOperationId] = useState<string>('');
   const [selectedBomCompId, setSelectedBomCompId] = useState<string>('');
   const [issueMode, setIssueMode] = useState<'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE'>('PRIMARY_INPUT');
   const [sourceBalanceId, setSourceBalanceId] = useState<string>('');
+  const [showAllSources, setShowAllSources] = useState<boolean>(false);
+  const [showAdvancedRouting, setShowAdvancedRouting] = useState<boolean>(false);
+
   const [batchQty, setBatchQty] = useState<string>('100');
   const [sourceDeductQty, setSourceDeductQty] = useState<string>('');
-  const [sourceWeightKg, setSourceWeightKg] = useState<string>('');
   const [operatorId, setOperatorId] = useState<string>(defaultOperatorId || '');
   const [notes, setNotes] = useState<string>('');
+
+  // Quick inline roll/pack converter when warehouse stock is ROLL (حلقه) and BOM didn't store packSizeValue yet
+  const [inlinePackLengthMeters, setInlinePackLengthMeters] = useState<string>('50');
+  const [inlineCmPerPiece, setInlineCmPerPiece] = useState<string>('');
 
   const requestKeyRef = useRef<string>('');
 
   const allOperations = useMemo(() => {
-    if (propOperations && propOperations.length > 0) return propOperations;
     if (moOperations.length > 0) return moOperations;
+    if (propOperations && propOperations.length > 0) return propOperations;
     return targetOperation ? [targetOperation] : [];
   }, [propOperations, moOperations, targetOperation]);
 
@@ -145,41 +237,74 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     [sortedOperations, selectedOperationId, targetOperation]
   );
 
-  const activeOpIndex = useMemo(() => {
-    if (!activeOperation) return 0;
-    const idx = sortedOperations.findIndex(op => op.id === activeOperation.id);
-    return idx >= 0 ? idx : 0;
-  }, [sortedOperations, activeOperation]);
-
   const bomComponents = useMemo(
     () => (matchedBom ? flattenBomComponents(matchedBom.components || []) : []),
     [matchedBom]
   );
 
-  // Determine whether a BOM component belongs to the currently selected routing step
-  const isComponentForActiveStep = (comp: BomComponentItem): boolean => {
-    if (!activeOperation) return false;
-    const stepNo = Number(comp.stageJoinedStepNumber || 0);
-    if (stepNo > 0) {
-      if (stepNo === activeOperation.stepNumber) return true;
-      // Also support sequential 1-based step numbering (e.g., 1, 2, 3) mapped against sorted index
-      if (stepNo <= sortedOperations.length && sortedOperations[stepNo - 1]?.id === activeOperation.id) {
-        return true;
-      }
-      return false;
-    }
-    return activeOpIndex === 0;
-  };
+  // Lookup live catalog part unit (always authoritative over stale BOM stockUnit)
+  const getLiveStockUnit = useCallback(
+    (
+      comp: BomComponentItem,
+      sourcesList: UnifiedMaterialSourceOption[],
+      partsList: Part[]
+    ): string => {
+      const matchingSource = sourcesList.find(
+        s =>
+          s.partId === comp.componentPartId ||
+          (comp.componentPartCode && s.partCode.toLowerCase() === comp.componentPartCode.toLowerCase())
+      );
+      if (matchingSource?.unitCode) return normalizeUomCode(matchingSource.unitCode);
+      const catPart = partsList.find(
+        p =>
+          p.id === comp.componentPartId ||
+          (comp.componentPartCode && p.code.toLowerCase() === comp.componentPartCode.toLowerCase())
+      );
+      if (catPart?.unit) return normalizeUomCode(catPart.unit);
+      return normalizeUomCode(comp.stockUnit || comp.unit || 'PCS');
+    },
+    []
+  );
 
-  // Sort BOM components: matching the active step first, then by stageJoinedStepNumber
+  // Sum already-issued quantities for each part on this MO
+  const issuedByPartKey = useMemo(() => {
+    const map = new Map<string, { qty: number; weightKg: number; unitCode: string; count: number }>();
+    for (const rec of issuedMaterials) {
+      const keys = [rec.partId, rec.partCode?.toLowerCase()].filter(Boolean) as string[];
+      for (const k of keys) {
+        const prev = map.get(k) || { qty: 0, weightKg: 0, unitCode: rec.unitCode || 'PCS', count: 0 };
+        map.set(k, {
+          qty: Math.round((prev.qty + Number(rec.quantity || 0)) * 1000) / 1000,
+          weightKg: Math.round((prev.weightKg + Number(rec.weightKg || 0)) * 1000) / 1000,
+          unitCode: rec.unitCode || prev.unitCode,
+          count: prev.count + 1,
+        });
+      }
+    }
+    return map;
+  }, [issuedMaterials]);
+
+  const getIssuedForComp = useCallback(
+    (comp: BomComponentItem) => {
+      return (
+        issuedByPartKey.get(comp.componentPartId) ||
+        (comp.componentPartCode ? issuedByPartKey.get(comp.componentPartCode.toLowerCase()) : undefined) || {
+          qty: 0,
+          weightKg: 0,
+          unitCode: 'PCS',
+          count: 0,
+        }
+      );
+    },
+    [issuedByPartKey]
+  );
+
+  // Ordered BOM components by stageJoinedStepNumber
   const orderedBomComponents = useMemo(() => {
-    return [...bomComponents].sort((a, b) => {
-      const aMatch = isComponentForActiveStep(a) ? 0 : 1;
-      const bMatch = isComponentForActiveStep(b) ? 0 : 1;
-      if (aMatch !== bMatch) return aMatch - bMatch;
-      return Number(a.stageJoinedStepNumber || 10) - Number(b.stageJoinedStepNumber || 10);
-    });
-  }, [bomComponents, activeOperation, sortedOperations, activeOpIndex]);
+    return [...bomComponents].sort(
+      (a, b) => Number(a.stageJoinedStepNumber || 10) - Number(b.stageJoinedStepNumber || 10)
+    );
+  }, [bomComponents]);
 
   const selectedBomComponent = useMemo(
     () => bomComponents.find(c => c.id === selectedBomCompId) || null,
@@ -191,151 +316,229 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     [materialSources, sourceBalanceId]
   );
 
-  // Compute live BOM requirement and UOM conversion whenever batchQty or selectedBomComponent changes
-  const activeConversionSummary = useMemo(() => {
-    if (!selectedBomComponent) return null;
-    const qtyNum = Math.max(0, Number(batchQty) || 0);
-    const scrapMultiplier = 1 + Math.max(0, Number(selectedBomComponent.scrapAllowancePercent || 0)) / 100;
-    const bomConsUnit = normalizeUomCode(selectedBomComponent.unit || 'PCS');
-    const stockUnit = normalizeUomCode(
-      selectedBomComponent.stockUnit || selectedSource?.unitCode || bomConsUnit
-    );
-    const rawBomQty = qtyNum * Number(selectedBomComponent.quantityPerAssembly || 0) * scrapMultiplier;
-    const converted = convertBomQuantityToStockQuantity(rawBomQty, {
-      consumptionUnit: bomConsUnit,
-      stockUnit,
-      packSizeValue: selectedBomComponent.packSizeValue,
-      packSizeUnit: selectedBomComponent.packSizeUnit,
-      explicitFactor: selectedBomComponent.uomConversionFactor,
-    });
-    const estGrossKg =
-      selectedBomComponent.grossWeightKg > 0
-        ? Math.round(qtyNum * selectedBomComponent.grossWeightKg * 1000) / 1000
-        : stockUnit === 'KG'
-        ? converted.stockQty
-        : 0;
-    return {
-      bomQty: Math.round(rawBomQty * 1000) / 1000,
-      bomUnit: bomConsUnit,
-      stockQty: converted.stockQty,
-      stockUnit: converted.stockUnit,
-      formulaFa: converted.conversion.formulaFa,
-      estGrossKg,
-    };
-  }, [selectedBomComponent, batchQty, selectedSource]);
-
-  const applyBomComponentSelection = (
-    comp: BomComponentItem,
-    sourcesList: UnifiedMaterialSourceOption[],
-    opIndex: number,
-    qtyForBatch: number
-  ) => {
-    setSelectedBomCompId(comp.id);
-    const isPrimaryCandidate =
-      opIndex === 0 &&
-      (comp.componentType === 'RAW_SHEET' || Number(comp.stageJoinedStepNumber || 0) <= 10);
-    const nextMode: 'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE' = isPrimaryCandidate
-      ? 'PRIMARY_INPUT'
-      : 'BOM_COMPONENT_ISSUE';
-    setIssueMode(nextMode);
-
-    // Find best matching stock balance for this BOM component
-    const matchingSources = sourcesList.filter(
-      s =>
-        s.partId === comp.componentPartId ||
-        (comp.componentPartCode && s.partCode === comp.componentPartCode)
-    );
-    const bestSource = matchingSources[0] || null;
-    if (bestSource) {
-      setSourceBalanceId(bestSource.id);
-    }
-
-    // Auto-calculate UOM-converted stock deduction and weight
-    const scrapMultiplier = 1 + Math.max(0, Number(comp.scrapAllowancePercent || 0)) / 100;
-    const rawBomQty = Math.max(0, qtyForBatch) * Number(comp.quantityPerAssembly || 0) * scrapMultiplier;
-    const stockUnit = normalizeUomCode(comp.stockUnit || bestSource?.unitCode || comp.unit || 'PCS');
-    const converted = convertBomQuantityToStockQuantity(rawBomQty, {
-      consumptionUnit: comp.unit || 'PCS',
-      stockUnit,
-      packSizeValue: comp.packSizeValue,
-      packSizeUnit: comp.packSizeUnit,
-      explicitFactor: comp.uomConversionFactor,
-    });
-    const suggestedDeduct =
-      converted.stockQty > 0 ? Math.round(converted.stockQty * 1000) / 1000 : 0;
-    setSourceDeductQty(suggestedDeduct > 0 ? String(suggestedDeduct) : '');
-
-    if (stockUnit === 'KG' && suggestedDeduct > 0) {
-      setSourceWeightKg(String(suggestedDeduct));
-    } else if (comp.grossWeightKg > 0 && qtyForBatch > 0) {
-      setSourceWeightKg(String(Math.round(qtyForBatch * comp.grossWeightKg * 1000) / 1000));
-    } else {
-      setSourceWeightKg('');
-    }
-    requestKeyRef.current = '';
+  // Determine whether a BOM component is missing roll/pack conversion configuration
+  const needsRollPackConverter = (comp: BomComponentItem, stockUnit: string): boolean => {
+    const bomUnit = normalizeUomCode(comp.unit || 'PCS');
+    if (stockUnit !== 'ROLL') return false;
+    if (bomUnit === 'ROLL') return false;
+    const hasPack = Number(comp.packSizeValue || 0) > 0;
+    const hasExplicitFactor = Number(comp.uomConversionFactor || 0) > 0 && Number(comp.uomConversionFactor) !== 1;
+    return !hasPack && !hasExplicitFactor;
   };
 
-  // Load BOM, stock sources, and MO operations when opened
-  useEffect(() => {
-    if (!isOpen || !moId) return;
-    let cancelled = false;
-    setLoadingData(true);
-    setError('');
-    setNotes('');
-    requestKeyRef.current = '';
-    setOperatorId(defaultOperatorId || propOperators?.[0]?.id || '');
+  // Compute BOM requirement for a component for a given batch quantity
+  const computeComponentRequirement = useCallback(
+    (
+      comp: BomComponentItem,
+      qtyForBatch: number,
+      sourcesList: UnifiedMaterialSourceOption[],
+      partsList: Part[],
+      customPackMeters?: number,
+      customCmPerPiece?: number
+    ) => {
+      const stockUnit = getLiveStockUnit(comp, sourcesList, partsList);
+      const bomUnit = normalizeUomCode(comp.unit || 'PCS');
+      const scrapMult = 1 + Math.max(0, Number(comp.scrapAllowancePercent || 0)) / 100;
 
-    const remainingPlan = Math.max(1, Math.round(plannedQty - (initialInputQty || 0)) || plannedQty || 100);
-    setBatchQty(String(remainingPlan));
+      // If warehouse is ROLL and BOM lacked pack size, use inline helper if user supplied cm/piece & roll length
+      if (needsRollPackConverter(comp, stockUnit)) {
+        const cmPerPc =
+          customCmPerPiece !== undefined && customCmPerPiece > 0
+            ? customCmPerPiece
+            : bomUnit === 'CM'
+            ? Number(comp.quantityPerAssembly || 0)
+            : bomUnit === 'M'
+            ? Number(comp.quantityPerAssembly || 0) * 100
+            : 0;
+        const packM = customPackMeters && customPackMeters > 0 ? customPackMeters : 50;
+        if (cmPerPc > 0 && packM > 0) {
+          const totalCm = qtyForBatch * cmPerPc * scrapMult;
+          const rolls = Math.round((totalCm / (packM * 100)) * 1000) / 1000;
+          return {
+            stockUnit,
+            bomUnit,
+            stockQty: rolls,
+            bomQty: Math.round(totalCm * 100) / 100,
+            needsRollSetup: true,
+            formulaFa: `هر ۱ حلقه = ${toPersianDigits(packM)} متر (${toPersianDigits(packM * 100)} سانتی‌متر)`,
+            isReliable: true,
+          };
+        }
+        return {
+          stockUnit,
+          bomUnit,
+          stockQty: 0,
+          bomQty: Math.round(qtyForBatch * Number(comp.quantityPerAssembly || 0) * scrapMult * 100) / 100,
+          needsRollSetup: true,
+          formulaFa: 'واحد انبار «حلقه» است؛ طول مصرفی و متراژ هر حلقه را وارد کنید',
+          isReliable: false,
+        };
+      }
 
-    const needsOpsFetch = !propOperations || propOperations.length === 0;
-    const fetches: Promise<any>[] = [
-      fetch('/api/wip/material-sources')
-        .then(r => r.json())
-        .catch(() => ({ success: false, data: [] })),
-      fetch('/api/production/boms')
-        .then(r => r.json())
-        .catch(() => ({ success: false, data: [] })),
-    ];
-    if (needsOpsFetch) {
-      fetches.push(
-        fetch(`/api/wip/manufacturing-orders/${encodeURIComponent(moId)}`)
-          .then(r => r.json())
-          .catch(() => ({ success: false, data: null }))
-      );
-    }
+      const rawBomQty = Math.max(0, qtyForBatch) * Number(comp.quantityPerAssembly || 0) * scrapMult;
+      const converted = convertBomQuantityToStockQuantity(rawBomQty, {
+        consumptionUnit: bomUnit,
+        stockUnit,
+        packSizeValue: comp.packSizeValue,
+        packSizeUnit: comp.packSizeUnit,
+        explicitFactor: comp.uomConversionFactor,
+      });
+      return {
+        stockUnit: converted.stockUnit,
+        bomUnit,
+        stockQty: Math.round(converted.stockQty * 1000) / 1000,
+        bomQty: Math.round(rawBomQty * 1000) / 1000,
+        needsRollSetup: false,
+        formulaFa: converted.conversion.formulaFa,
+        isReliable: true,
+      };
+    },
+    [getLiveStockUnit]
+  );
 
-    Promise.all(fetches)
-      .then(([sourcesRes, bomsRes, moDetailRes]) => {
-        if (cancelled) return;
+  // Select a BOM component row and intelligently configure step, mode, stock source, and deduction qty
+  const selectBomComponent = useCallback(
+    (
+      comp: BomComponentItem,
+      sourcesList: UnifiedMaterialSourceOption[],
+      partsList: Part[],
+      opsList: UnifiedLoadOperationOption[],
+      qtyForBatch: number,
+      issuedLookup?: Map<string, { qty: number; weightKg: number; unitCode: string; count: number }>
+    ) => {
+      setSelectedBomCompId(comp.id);
+      setShowAllSources(false);
+      setError('');
+      requestKeyRef.current = '';
+
+      // 1. Auto-select matching routing operation
+      const matchedOp = matchOperationForBomComponent(comp, opsList);
+      if (matchedOp) {
+        setSelectedOperationId(matchedOp.id);
+      }
+
+      // 2. Auto-select issueMode: PRIMARY_INPUT ONLY for step 1 primary blanking sheet; BOM_COMPONENT_ISSUE for all secondary materials
+      const firstOp = opsList[0];
+      const isPrimarySheet =
+        Boolean(firstOp && matchedOp && matchedOp.id === firstOp.id) &&
+        Number(comp.stageJoinedStepNumber || 10) <= 10 &&
+        (comp.componentType === 'RAW_SHEET' || getLiveStockUnit(comp, sourcesList, partsList) === 'KG');
+      setIssueMode(isPrimarySheet ? 'PRIMARY_INPUT' : 'BOM_COMPONENT_ISSUE');
+
+      // 3. Pick best matching stock balance for this BOM component
+      const matchingSources = sourcesList
+        .filter(
+          s =>
+            s.partId === comp.componentPartId ||
+            (comp.componentPartCode && s.partCode.toLowerCase() === comp.componentPartCode.toLowerCase())
+        )
+        .sort((a, b) => (b.quantityAvailable || 0) - (a.quantityAvailable || 0));
+
+      const bestSource = matchingSources[0] || null;
+      setSourceBalanceId(bestSource ? bestSource.id : '');
+
+      // 4. Calculate remaining needed quantity in LIVE warehouse unit
+      const stockUnit = getLiveStockUnit(comp, sourcesList, partsList);
+      const bomUnit = normalizeUomCode(comp.unit || 'PCS');
+      if (needsRollPackConverter(comp, stockUnit)) {
+        setInlineCmPerPiece(
+          bomUnit === 'CM'
+            ? String(comp.quantityPerAssembly || '')
+            : bomUnit === 'M'
+            ? String((comp.quantityPerAssembly || 0) * 100)
+            : ''
+        );
+      }
+
+      const req = computeComponentRequirement(comp, qtyForBatch, sourcesList, partsList);
+      const alreadyIssued =
+        issuedLookup?.get(comp.componentPartId)?.qty ??
+        (comp.componentPartCode ? issuedLookup?.get(comp.componentPartCode.toLowerCase())?.qty : undefined) ??
+        0;
+
+      if (req.isReliable && req.stockQty > 0) {
+        const remainingNeed = Math.max(0, Math.round((req.stockQty - alreadyIssued) * 1000) / 1000);
+        const suggested = remainingNeed > 0 ? remainingNeed : req.stockQty;
+        const capped = bestSource ? Math.min(suggested, bestSource.quantityAvailable) : suggested;
+        setSourceDeductQty(capped > 0 ? String(Math.round(capped * 1000) / 1000) : '');
+      } else {
+        setSourceDeductQty('');
+      }
+    },
+    [computeComponentRequirement, getLiveStockUnit]
+  );
+
+  // Fetch all fresh data (material sources, parts, BOMs, MO detail + issuedMaterials)
+  const fetchModalData = useCallback(
+    async (keepCurrentSelection = false) => {
+      if (!moId) return;
+      if (!keepCurrentSelection) setLoadingData(true);
+      setError('');
+
+      try {
+        const [sourcesRes, partsRes, bomsRes, moDetailRes] = await Promise.all([
+          fetch('/api/wip/material-sources')
+            .then(r => r.json())
+            .catch(() => ({ success: false, data: [] })),
+          fetch('/api/parts')
+            .then(r => r.json())
+            .catch(() => ({ success: false, data: [] })),
+          fetch('/api/production/boms')
+            .then(r => r.json())
+            .catch(() => ({ success: false, data: [] })),
+          fetch(`/api/wip/manufacturing-orders/${encodeURIComponent(moId)}`)
+            .then(r => r.json())
+            .catch(() => ({ success: false, data: null })),
+        ]);
+
         const sources: UnifiedMaterialSourceOption[] =
           sourcesRes?.success && Array.isArray(sourcesRes.data) ? sourcesRes.data : [];
+        const parts: Part[] = partsRes?.success && Array.isArray(partsRes.data) ? partsRes.data : [];
+        const boms: AdvancedBomDefinition[] =
+          bomsRes?.success && Array.isArray(bomsRes.data) ? bomsRes.data : [];
+
         setMaterialSources(sources);
+        setCatalogParts(parts);
 
         let opsList: UnifiedLoadOperationOption[] = propOperations || [];
-        if (needsOpsFetch && moDetailRes?.success && moDetailRes?.data?.operations) {
-          opsList = moDetailRes.data.operations.map((o: any) => ({
-            id: o.id,
-            stepNumber: Number(o.stepNumber || 10),
-            stepCode: o.stepCode || `OP${o.stepNumber || 10}`,
-            stepName: o.stepName || o.operationName || `مرحله ${o.stepNumber}`,
-            availableStationQty: Number(o.waitingInputQty ?? o.availableStationQty ?? 0),
-            version: Number(o.version ?? 1),
-          }));
-          setMoOperations(opsList);
+        const fetchedIssued: IssuedMaterialRecord[] = [];
+        if (moDetailRes?.success && moDetailRes?.data) {
+          if (Array.isArray(moDetailRes.data.operations) && moDetailRes.data.operations.length > 0) {
+            opsList = moDetailRes.data.operations.map((o: any) => ({
+              id: o.id,
+              stepNumber: Number(o.stepNumber || 10),
+              stepCode: o.stepCode || `OP-${o.stepNumber || 10}`,
+              stepName: o.stepName || o.operationName || `مرحله ${o.stepNumber}`,
+              availableStationQty: Number(o.waitingInputQty ?? o.availableStationQty ?? 0),
+              version: Number(o.version ?? 1),
+            }));
+            setMoOperations(opsList);
+          }
+          if (Array.isArray(moDetailRes.data.issuedMaterials)) {
+            fetchedIssued.push(...moDetailRes.data.issuedMaterials);
+          }
+        }
+        setIssuedMaterials(fetchedIssued);
+
+        // Build immediate issued lookup map for initial auto-selection
+        const issuedMap = new Map<string, { qty: number; weightKg: number; unitCode: string; count: number }>();
+        for (const rec of fetchedIssued) {
+          const keys = [rec.partId, rec.partCode?.toLowerCase()].filter(Boolean) as string[];
+          for (const k of keys) {
+            const prev = issuedMap.get(k) || { qty: 0, weightKg: 0, unitCode: rec.unitCode || 'PCS', count: 0 };
+            issuedMap.set(k, {
+              qty: Math.round((prev.qty + Number(rec.quantity || 0)) * 1000) / 1000,
+              weightKg: Math.round((prev.weightKg + Number(rec.weightKg || 0)) * 1000) / 1000,
+              unitCode: rec.unitCode || prev.unitCode,
+              count: prev.count + 1,
+            });
+          }
         }
 
         const sortedOps = [...(opsList.length > 0 ? opsList : targetOperation ? [targetOperation] : [])].sort(
           (a, b) => a.stepNumber - b.stepNumber
         );
-        const initialOp = targetOperation || sortedOps[0] || null;
-        const initialOpIdx = initialOp
-          ? Math.max(0, sortedOps.findIndex(o => o.id === initialOp.id))
-          : 0;
-        setSelectedOperationId(initialOp?.id || '');
 
-        const boms: AdvancedBomDefinition[] =
-          bomsRes?.success && Array.isArray(bomsRes.data) ? bomsRes.data : [];
         const foundBom =
           boms.find(
             b =>
@@ -351,99 +554,132 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
           null;
         setMatchedBom(foundBom);
 
-        const flatComps = foundBom ? flattenBomComponents(foundBom.components || []) : [];
-        const stepMatchedComp =
-          flatComps.find(c => {
-            const st = Number(c.stageJoinedStepNumber || 0);
-            if (!initialOp) return false;
-            if (st > 0) {
-              return (
-                st === initialOp.stepNumber ||
-                (st <= sortedOps.length && sortedOps[st - 1]?.id === initialOp.id)
-              );
-            }
-            return initialOpIdx === 0;
-          }) || flatComps[0] || null;
+        const flatComps = foundBom
+          ? [...flattenBomComponents(foundBom.components || [])].sort(
+              (a, b) => Number(a.stageJoinedStepNumber || 10) - Number(b.stageJoinedStepNumber || 10)
+            )
+          : [];
 
-        if (stepMatchedComp) {
-          applyBomComponentSelection(stepMatchedComp, sources, initialOpIdx, remainingPlan);
+        const defaultPlanQty = Math.max(1, Math.round(plannedQty) || 100);
+        if (!keepCurrentSelection) {
+          setBatchQty(String(defaultPlanQty));
+        }
+
+        const effectiveBatchQty = keepCurrentSelection ? Math.max(1, Number(batchQty) || defaultPlanQty) : defaultPlanQty;
+
+        if (flatComps.length > 0) {
+          // Pick first unallocated BOM item (or targetOperation's item if opening fresh)
+          let nextComp = flatComps.find(c => {
+            const iss = issuedMap.get(c.componentPartId)?.qty ?? issuedMap.get(c.componentPartCode?.toLowerCase() || '')?.qty ?? 0;
+            return iss <= 0;
+          });
+          if (!nextComp) {
+            nextComp = flatComps[0];
+          }
+          selectBomComponent(nextComp, sources, parts, sortedOps, effectiveBatchQty, issuedMap);
         } else {
           setSelectedBomCompId('');
-          setIssueMode(initialOpIdx === 0 ? 'PRIMARY_INPUT' : 'BOM_COMPONENT_ISSUE');
+          setSelectedOperationId(targetOperation?.id || sortedOps[0]?.id || '');
+          setIssueMode('PRIMARY_INPUT');
           setSourceBalanceId(sources[0]?.id || '');
           setSourceDeductQty('');
-          setSourceWeightKg('');
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingData(false);
-      });
+      } finally {
+        setLoadingData(false);
+      }
+    },
+    [moId, partId, partCode, plannedQty, propOperations, targetOperation, selectBomComponent, batchQty]
+  );
 
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, moId, partId, partCode, plannedQty, initialInputQty, targetOperation?.id]);
+  useEffect(() => {
+    if (!isOpen || !moId) return;
+    setInlineSuccess('');
+    setNotes('');
+    setShowAdvancedRouting(false);
+    setOperatorId(defaultOperatorId || propOperators?.[0]?.id || '');
+    fetchModalData(false);
+  }, [isOpen, moId, partId, partCode]);
 
-  // Recalculate auto deduction when user changes batchQty while a BOM component is selected
+  // Live requirement for currently selected BOM item
+  const activeReqSummary = useMemo(() => {
+    if (!selectedBomComponent) return null;
+    const qtyNum = Math.max(1, Number(batchQty) || plannedQty || 1);
+    return computeComponentRequirement(
+      selectedBomComponent,
+      qtyNum,
+      materialSources,
+      catalogParts,
+      Number(inlinePackLengthMeters) || 50,
+      Number(inlineCmPerPiece) || 0
+    );
+  }, [
+    selectedBomComponent,
+    batchQty,
+    plannedQty,
+    materialSources,
+    catalogParts,
+    inlinePackLengthMeters,
+    inlineCmPerPiece,
+    computeComponentRequirement,
+  ]);
+
+  // Recalculate suggested deduction when user changes batchQty
   const handleBatchQtyChange = (nextVal: string) => {
     setBatchQty(nextVal);
     requestKeyRef.current = '';
     if (!selectedBomComponent) return;
     const qtyNum = Number(nextVal);
     if (!Number.isFinite(qtyNum) || qtyNum <= 0) return;
-    const scrapMultiplier = 1 + Math.max(0, Number(selectedBomComponent.scrapAllowancePercent || 0)) / 100;
-    const rawBomQty = qtyNum * Number(selectedBomComponent.quantityPerAssembly || 0) * scrapMultiplier;
-    const stockUnit = normalizeUomCode(
-      selectedBomComponent.stockUnit || selectedSource?.unitCode || selectedBomComponent.unit || 'PCS'
+    const req = computeComponentRequirement(
+      selectedBomComponent,
+      qtyNum,
+      materialSources,
+      catalogParts,
+      Number(inlinePackLengthMeters) || 50,
+      Number(inlineCmPerPiece) || 0
     );
-    const converted = convertBomQuantityToStockQuantity(rawBomQty, {
-      consumptionUnit: selectedBomComponent.unit || 'PCS',
-      stockUnit,
-      packSizeValue: selectedBomComponent.packSizeValue,
-      packSizeUnit: selectedBomComponent.packSizeUnit,
-      explicitFactor: selectedBomComponent.uomConversionFactor,
-    });
-    if (converted.stockQty > 0) {
-      const rounded = Math.round(converted.stockQty * 1000) / 1000;
-      setSourceDeductQty(String(rounded));
-      if (stockUnit === 'KG') {
-        setSourceWeightKg(String(rounded));
-      } else if (selectedBomComponent.grossWeightKg > 0) {
-        setSourceWeightKg(String(Math.round(qtyNum * selectedBomComponent.grossWeightKg * 1000) / 1000));
-      }
+    if (req.isReliable && req.stockQty > 0) {
+      setSourceDeductQty(String(req.stockQty));
     }
   };
 
-  // Switch operation step inside modal -> auto-highlight step's BOM item
-  const handleOperationChange = (nextOpId: string) => {
-    setSelectedOperationId(nextOpId);
+  // Apply inline roll/meter calculator directly into sourceDeductQty
+  const applyInlineRollCalculator = (nextCmStr: string, nextRollMetersStr: string) => {
+    setInlineCmPerPiece(nextCmStr);
+    setInlinePackLengthMeters(nextRollMetersStr);
     requestKeyRef.current = '';
-    const nextIdx = Math.max(0, sortedOperations.findIndex(o => o.id === nextOpId));
-    const nextOp = sortedOperations[nextIdx];
-    if (!nextOp) return;
-    const matched = bomComponents.find(c => {
-      const st = Number(c.stageJoinedStepNumber || 0);
-      if (st > 0) {
-        return st === nextOp.stepNumber || (st <= sortedOperations.length && sortedOperations[st - 1]?.id === nextOp.id);
-      }
-      return nextIdx === 0;
-    });
-    if (matched) {
-      applyBomComponentSelection(matched, materialSources, nextIdx, Number(batchQty) || plannedQty);
-    } else {
-      setIssueMode(nextIdx === 0 ? 'PRIMARY_INPUT' : 'BOM_COMPONENT_ISSUE');
+    const cmVal = Number(nextCmStr);
+    const metersVal = Number(nextRollMetersStr);
+    const qtyNum = Math.max(1, Number(batchQty) || plannedQty || 1);
+    const scrapMult = selectedBomComponent
+      ? 1 + Math.max(0, Number(selectedBomComponent.scrapAllowancePercent || 0)) / 100
+      : 1;
+    if (cmVal > 0 && metersVal > 0) {
+      const rolls = Math.round(((qtyNum * cmVal * scrapMult) / (metersVal * 100)) * 1000) / 1000;
+      setSourceDeductQty(String(rolls));
     }
   };
 
-  // Build SearchableSelect options for stock sources (BOM-matching items prioritized at top)
+  // Focused stock source options: show ONLY matching BOM part by default unless user checks "نمایش سایر اقلام"
+  const filteredMaterialSources = useMemo(() => {
+    if (!selectedBomComponent || showAllSources) return materialSources;
+    const matches = materialSources.filter(
+      s =>
+        s.partId === selectedBomComponent.componentPartId ||
+        (selectedBomComponent.componentPartCode &&
+          s.partCode.toLowerCase() === selectedBomComponent.componentPartCode.toLowerCase())
+    );
+    return matches;
+  }, [materialSources, selectedBomComponent, showAllSources]);
+
   const sourceOptions = useMemo<SearchableOption[]>(() => {
     const compPartId = selectedBomComponent?.componentPartId;
-    const compPartCode = selectedBomComponent?.componentPartCode;
-    const ordered = [...materialSources].sort((a, b) => {
+    const compPartCode = selectedBomComponent?.componentPartCode?.toLowerCase();
+    const ordered = [...filteredMaterialSources].sort((a, b) => {
       const aMatch =
-        compPartId && (a.partId === compPartId || (compPartCode && a.partCode === compPartCode)) ? 0 : 1;
+        compPartId && (a.partId === compPartId || (compPartCode && a.partCode.toLowerCase() === compPartCode)) ? 0 : 1;
       const bMatch =
-        compPartId && (b.partId === compPartId || (compPartCode && b.partCode === compPartCode)) ? 0 : 1;
+        compPartId && (b.partId === compPartId || (compPartCode && b.partCode.toLowerCase() === compPartCode)) ? 0 : 1;
       if (aMatch !== bMatch) return aMatch - bMatch;
       return (b.quantityAvailable || 0) - (a.quantityAvailable || 0);
     });
@@ -451,7 +687,8 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     return ordered.map(src => {
       const coilLabel = src.coilId || src.coilPackNumber || src.coilNumber;
       const isBomMatch =
-        Boolean(compPartId) && (src.partId === compPartId || (compPartCode && src.partCode === compPartCode));
+        Boolean(compPartId) &&
+        (src.partId === compPartId || (compPartCode && src.partCode.toLowerCase() === compPartCode));
       const unitFa = getUomShortLabelFa(src.unitCode || src.unitSymbol || 'PCS');
       const subParts = [
         `${src.warehouseName}${src.locationCode ? ` (${src.locationCode})` : ''}`,
@@ -463,15 +700,13 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
         value: src.id,
         label: `${src.partCode} — ${src.partName}`,
         sublabel: subParts.join(' · '),
-        badge: isBomMatch
-          ? `مطابق BOM · ${formatNumber(src.quantityAvailable)} ${unitFa}`
-          : `${formatNumber(src.quantityAvailable)} ${unitFa}`,
+        badge: `${formatNumber(src.quantityAvailable)} ${unitFa}${isBomMatch ? ' · مطابق BOM' : ''}`,
         badgeColor: isBomMatch
           ? 'bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] border border-[var(--fiori-positive-border)]'
           : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-secondary)] border border-[var(--fiori-border-subtle)]',
       };
     });
-  }, [materialSources, selectedBomComponent]);
+  }, [filteredMaterialSources, selectedBomComponent]);
 
   const operationOptions = useMemo<SearchableOption[]>(
     () =>
@@ -497,58 +732,61 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     [propOperators]
   );
 
-  // Live stock overdraft checks
-  const sourceUnitCode = normalizeUomCode(selectedSource?.unitCode || selectedSource?.unitSymbol || 'PCS');
+  // Live stock unit & overdraft check (STRICT: only check weight when unit IS KG!)
+  const sourceUnitCode = normalizeUomCode(
+    selectedSource?.unitCode ||
+      selectedSource?.unitSymbol ||
+      (selectedBomComponent ? getLiveStockUnit(selectedBomComponent, materialSources, catalogParts) : 'PCS')
+  );
   const sourceUnitFa = getUomShortLabelFa(sourceUnitCode);
+  const isMassSource = sourceUnitCode === 'KG';
+
   const parsedBatchQty = Number(batchQty) || 0;
-  const parsedDeductQty =
-    sourceDeductQty.trim() !== ''
-      ? Number(sourceDeductQty)
-      : sourceUnitCode === 'KG' && sourceWeightKg.trim() !== ''
-      ? Number(sourceWeightKg)
-      : parsedBatchQty;
-  const parsedWeightKg = Number(sourceWeightKg) || 0;
+  const parsedDeductQty = Number(sourceDeductQty) || 0;
   const maxAvailQty = Number(selectedSource?.quantityAvailable ?? 0);
-  const maxAvailKg = Number(selectedSource?.weightKgAvailable ?? 0);
   const isDeductOverdraft =
     Boolean(selectedSource) && Number.isFinite(parsedDeductQty) && parsedDeductQty > maxAvailQty + 0.001;
-  const isWeightOverdraft =
-    Boolean(selectedSource) &&
-    parsedWeightKg > 0 &&
-    maxAvailKg > 0 &&
-    parsedWeightKg > maxAvailKg + 0.01;
 
   const canSubmit =
     !submitting &&
     !loadingData &&
-    Boolean(sourceBalanceId) &&
+    Boolean(selectedSource) &&
     parsedBatchQty > 0 &&
     parsedDeductQty > 0 &&
-    !isDeductOverdraft &&
-    !isWeightOverdraft;
+    !isDeductOverdraft;
+
+  // Allocation progress across BOM items
+  const bomAllocationStats = useMemo(() => {
+    const total = orderedBomComponents.length;
+    let allocated = 0;
+    for (const c of orderedBomComponents) {
+      if (getIssuedForComp(c).qty > 0) allocated++;
+    }
+    return { total, allocated };
+  }, [orderedBomComponents, getIssuedForComp]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setInlineSuccess('');
+
     if (!selectedSource) {
-      setError('لطفاً منبع موجودی انبار یا کلاف را انتخاب کنید.');
+      setError('لطفاً منبع موجودی انبار را انتخاب کنید.');
       return;
     }
     if (!Number.isFinite(parsedBatchQty) || parsedBatchQty <= 0) {
-      setError('تعداد تولید هدف برای بارگذاری باید بزرگ‌تر از صفر باشد.');
+      setError('تعداد تولید هدف باید بزرگ‌تر از صفر باشد.');
+      return;
+    }
+    if (!Number.isFinite(parsedDeductQty) || parsedDeductQty <= 0) {
+      setError(`لطفاً مقدار حواله از انبار را به «${sourceUnitFa}» وارد کنید.`);
       return;
     }
     if (isDeductOverdraft) {
       setError(
-        `مقدار حواله از انبار (${formatNumber(parsedDeductQty)} ${sourceUnitFa}) از موجودی آزاد (${formatNumber(
+        `مقدار حواله (${formatNumber(parsedDeductQty)} ${sourceUnitFa}) از موجودی آزاد انبار (${formatNumber(
           maxAvailQty
         )} ${sourceUnitFa}) بیشتر است.`
-      );
-      return;
-    }
-    if (isWeightOverdraft) {
-      setError(
-        `وزن حواله (${formatWeightKg(parsedWeightKg)}) از وزن آزاد کلاف (${formatWeightKg(maxAvailKg)}) بیشتر است.`
       );
       return;
     }
@@ -562,16 +800,8 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     setSubmitting(true);
     try {
       const chosenOpObj = (propOperators || []).find(o => o.id === operatorId);
-      const effectiveDeductQty =
-        sourceDeductQty.trim() !== '' && Number(sourceDeductQty) > 0
-          ? Number(sourceDeductQty)
-          : undefined;
-      const effectiveWeightKg =
-        sourceWeightKg.trim() !== '' && Number(sourceWeightKg) > 0
-          ? Number(sourceWeightKg)
-          : sourceUnitCode === 'KG' && effectiveDeductQty
-          ? effectiveDeductQty
-          : undefined;
+      // Only send sourceWeightKg when the source material is actually weight-based (KG)!
+      const effectiveWeightKg = isMassSource ? parsedDeductQty : undefined;
 
       const res = await fetch(`/api/wip/manufacturing-orders/${encodeURIComponent(moId)}/load-material`, {
         method: 'POST',
@@ -582,8 +812,8 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
         body: JSON.stringify({
           operationId: activeOperation?.id || undefined,
           quantity: parsedBatchQty,
-          sourceStockBalanceId: sourceBalanceId,
-          sourceDeductQty: effectiveDeductQty,
+          sourceStockBalanceId: selectedSource.id,
+          sourceDeductQty: parsedDeductQty,
           sourceWeightKg: effectiveWeightKg,
           issueMode,
           bomComponentId: selectedBomComponent?.id || undefined,
@@ -592,8 +822,8 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
           notes:
             notes.trim() ||
             (selectedBomComponent
-              ? `بارگذاری مطابق BOM (${selectedBomComponent.componentPartCode}) در مرحله ${
-                  activeOperation?.stepCode || 'OP10'
+              ? `حواله ${formatNumber(parsedDeductQty)} ${sourceUnitFa} از ${selectedBomComponent.componentPartCode} به مرحله ${
+                  activeOperation?.stepCode || 'خط تولید'
                 }`
               : undefined),
           expectedVersion: activeOperation?.version,
@@ -601,15 +831,19 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        throw new Error(json.error || 'خطا در ثبت بارگذاری مواد در ایستگاه');
+        throw new Error(json.error || 'خطا در ثبت حواله و بارگذاری مواد');
       }
 
       requestKeyRef.current = '';
-      await onSuccess(
+      const successMsg =
         json.message ||
-          `مواد با موفقیت به دستور ساخت ${moNumber} (${activeOperation?.stepCode || 'خط تولید'}) بارگذاری شد.`
-      );
-      onClose();
+        `حواله ${formatNumber(parsedDeductQty)} ${sourceUnitFa} از «${selectedSource.partName}» با موفقیت به دستور ساخت ${moNumber} تخصیص داده شد.`;
+      setInlineSuccess(successMsg);
+      setNotes('');
+
+      // Notify parent to refresh background MO/WIP tables while keeping modal open for next BOM item!
+      await onSuccess(successMsg);
+      await fetchModalData(true);
     } catch (err: any) {
       setError(err?.message || 'خطا در ارتباط با سرور');
     } finally {
@@ -623,9 +857,13 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     <FioriDialog
       isOpen={isOpen}
       onClose={onClose}
-      title={`بارگذاری مواد و حواله پای‌کار (MvT 261) — ${moNumber}`}
-      subtitle={`${partName} (${partCode}) · برنامه: ${formatNumber(plannedQty)} عدد${
-        activeOperation ? ` · مرحله هدف: ${activeOperation.stepCode} (${activeOperation.stepName})` : ''
+      title={`تخصیص و بارگذاری مواد اولیه (حواله ۲۶۱) — ${moNumber}`}
+      subtitle={`${partName} (${partCode}) · برنامه دستور کار: ${formatNumber(plannedQty)} عدد${
+        bomAllocationStats.total > 0
+          ? ` · وضعیت BOM: ${toPersianDigits(bomAllocationStats.allocated)} از ${toPersianDigits(
+              bomAllocationStats.total
+            )} قلم تخصیص‌یافته`
+          : ''
       }`}
       icon={<PackagePlus className="w-4 h-4" />}
       tone="brand"
@@ -634,9 +872,11 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
       footer={
         <div className="w-full flex flex-wrap items-center justify-between gap-2">
           <div className="text-[11px] text-[var(--fiori-text-secondary)]">
-            {issueMode === 'PRIMARY_INPUT'
-              ? 'حالت ورودی اصلی خط: کسر از انبار + افزایش صف ورودی مرحله انتخاب‌شده'
-              : 'حالت حواله جزء BOM (MvT 261): کسر دقیق از انبار با تبدیل واحد + انتقال به پای‌کار مرحله بدون تورم صف قطعه نهایی'}
+            {selectedBomComponent
+              ? `قلم فعال: ${selectedBomComponent.componentPartCode} — ${selectedBomComponent.componentPartName} (${
+                  issueMode === 'PRIMARY_INPUT' ? 'ورودی اصلی خط + شارژ صف' : 'حواله مصرفی جزء BOM'
+                })`
+              : 'یک قلم از چک‌لیست BOM بالا انتخاب کنید و حواله آن را ثبت نمایید.'}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -645,7 +885,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
               disabled={submitting}
               className="sap-btn-standard px-3.5 py-1.5 text-xs cursor-pointer"
             >
-              انصراف
+              {inlineSuccess ? 'اتمام و بستن' : 'بستن'}
             </button>
             <button
               type="submit"
@@ -660,10 +900,10 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
               )}
               <span>
                 {submitting
-                  ? 'در حال ثبت حواله و بارگذاری...'
-                  : issueMode === 'PRIMARY_INPUT'
-                  ? 'تأیید بارگذاری و شارژ صف خط'
-                  : 'ثبت حواله جزء BOM به پای‌کار (۲۶۱)'}
+                  ? 'در حال ثبت حواله ۲۶۱...'
+                  : selectedSource && parsedDeductQty > 0
+                  ? `ثبت حواله (${formatNumber(parsedDeductQty)} ${sourceUnitFa})`
+                  : 'ثبت تخصیص این قلم'}
               </span>
             </button>
           </div>
@@ -673,81 +913,30 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
       {loadingData ? (
         <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--fiori-text-secondary)]">
           <Loader2 className="w-4 h-4 animate-spin text-[var(--fiori-brand)]" />
-          <span>در حال بارگذاری درخت محصول (BOM)، مراحل مسیر تولید و موجودی آزاد انبار...</span>
+          <span>در حال بارگذاری چک‌لیست BOM، حواله‌های ثبت‌شده و موجودی انبار...</span>
         </div>
       ) : (
         <form id="unified-bom-material-load-form" onSubmit={handleSubmit} className="space-y-4 text-xs">
+          {inlineSuccess && (
+            <FioriMessageStrip tone="success" compact onClose={() => setInlineSuccess('')}>
+              {inlineSuccess}
+            </FioriMessageStrip>
+          )}
           {error && (
             <FioriMessageStrip tone="error" compact onClose={() => setError('')}>
               {error}
             </FioriMessageStrip>
           )}
 
-          {/* Row 1: Target Routing Step + Issue Mode Switch */}
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)]">
-            <div className="md:col-span-6 space-y-1">
-              <label className="block text-[11px] font-semibold text-[var(--fiori-text-primary)]">
-                مرحله مسیر تولید (ایستگاه مصرف مواد)
-              </label>
-              {sortedOperations.length > 1 ? (
-                <SearchableSelect
-                  options={operationOptions}
-                  value={activeOperation?.id || ''}
-                  onChange={handleOperationChange}
-                  placeholder="انتخاب مرحله تولید..."
-                  searchPlaceholder="جستجوی کد یا نام مرحله..."
-                />
-              ) : (
-                <div className="px-2.5 py-1.5 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)] rounded-[var(--fiori-radius-sm)] text-xs font-medium text-[var(--fiori-text-primary)]">
-                  {activeOperation
-                    ? `مرحله ${toPersianDigits(activeOperation.stepNumber)} (${activeOperation.stepCode}) — ${activeOperation.stepName}`
-                    : 'مرحله نخست خط تولید (OP10)'}
-                </div>
-              )}
-            </div>
-
-            <div className="md:col-span-6 space-y-1">
-              <label className="block text-[11px] font-semibold text-[var(--fiori-text-primary)]">
-                نوع عملیات بارگذاری در خط (SAP PP/MM)
-              </label>
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setIssueMode('PRIMARY_INPUT')}
-                  className={`px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border text-[11px] font-semibold transition-colors cursor-pointer ${
-                    issueMode === 'PRIMARY_INPUT'
-                      ? 'bg-[var(--fiori-bg-selected)] border-[var(--fiori-brand)] text-[var(--fiori-brand)]'
-                      : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-input)] text-[var(--fiori-text-secondary)] hover:bg-[var(--fiori-bg-hover)]'
-                  }`}
-                >
-                  ورودی اصلی خط (افزایش صف)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIssueMode('BOM_COMPONENT_ISSUE')}
-                  className={`px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border text-[11px] font-semibold transition-colors cursor-pointer ${
-                    issueMode === 'BOM_COMPONENT_ISSUE'
-                      ? 'bg-[var(--fiori-bg-selected)] border-[var(--fiori-brand)] text-[var(--fiori-brand)]'
-                      : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-input)] text-[var(--fiori-text-secondary)] hover:bg-[var(--fiori-bg-hover)]'
-                  }`}
-                >
-                  حواله جزء مونتاژی BOM (۲۶۱)
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Row 2: BOM-Driven Material Suggestions */}
-          <div className="border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-hidden">
+          {/* STEP 1: Interactive BOM Allocation Checklist Table */}
+          <div className="border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] overflow-hidden bg-[var(--fiori-bg-surface)]">
             <div className="px-3 py-2 bg-[var(--fiori-bg-subtle)] border-b border-[var(--fiori-border-default)] flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-semibold text-[var(--fiori-text-primary)]">
+              <div className="flex items-center gap-2 font-semibold text-[var(--fiori-text-primary)]">
                 <Layers className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                <span>
-                  اجزای تعریف‌شده در BOM محصول ({partCode})
-                </span>
+                <span>۱. چک‌لیست اقلام موردنیاز BOM این دستور کار ({partCode})</span>
                 {matchedBom && (
                   <span className="text-[11px] font-normal text-[var(--fiori-text-secondary)]">
-                    · نسخه {matchedBom.version} ({toPersianDigits(bomComponents.length)} جزء)
+                    · هر قلم را انتخاب کرده و حواله انبار آن را ثبت کنید
                   </span>
                 )}
               </div>
@@ -756,115 +945,195 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                   type="button"
                   onClick={() => {
                     setSelectedBomCompId('');
+                    setShowAllSources(true);
                     setSourceDeductQty('');
                   }}
                   className="text-[11px] text-[var(--fiori-brand)] hover:underline cursor-pointer"
                 >
-                  انتخاب آزاد خارج از BOM
+                  حواله کالای آزاد خارج از BOM
                 </button>
               )}
             </div>
 
             {orderedBomComponents.length === 0 ? (
               <div className="p-3 text-[11px] text-[var(--fiori-text-secondary)]">
-                برای قطعه <span className="font-mono fiori-ltr-code">{partCode}</span> هنوز ساختار BOM تعریف نشده است؛ می‌توانید منبع موجودی انبار را مستقیماً از فهرست پایین انتخاب کنید.
+                برای قطعه <span className="font-mono fiori-ltr-code">{partCode}</span> هنوز ساختار BOM تعریف نشده است؛ می‌توانید کالای موردنظر را مستقیم از فهرست انبار پایین انتخاب کنید.
               </div>
             ) : (
-              <div className="divide-y divide-[var(--fiori-border-subtle)] max-h-48 overflow-y-auto bg-[var(--fiori-bg-surface)]">
-                {orderedBomComponents.map(comp => {
-                  const isStepMatch = isComponentForActiveStep(comp);
-                  const isSelected = selectedBomCompId === comp.id;
-                  const matchingStock = materialSources.filter(
-                    s =>
-                      s.partId === comp.componentPartId ||
-                      (comp.componentPartCode && s.partCode === comp.componentPartCode)
-                  );
-                  const totalAvailStock = matchingStock.reduce((s, b) => s + (b.quantityAvailable || 0), 0);
-                  const stockUnitCode = normalizeUomCode(
-                    comp.stockUnit || matchingStock[0]?.unitCode || comp.unit || 'PCS'
-                  );
-                  const compUnitFa = getUomShortLabelFa(comp.unit || 'PCS');
-                  const stockUnitFa = getUomShortLabelFa(stockUnitCode);
-                  const qtyNum = Math.max(1, Number(batchQty) || plannedQty);
-                  const scrapMult = 1 + Math.max(0, Number(comp.scrapAllowancePercent || 0)) / 100;
-                  const reqInStock = convertBomQuantityToStockQuantity(
-                    qtyNum * Number(comp.quantityPerAssembly || 0) * scrapMult,
-                    {
-                      consumptionUnit: comp.unit || 'PCS',
-                      stockUnit: stockUnitCode,
-                      packSizeValue: comp.packSizeValue,
-                      packSizeUnit: comp.packSizeUnit,
-                      explicitFactor: comp.uomConversionFactor,
-                    }
-                  );
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-[var(--fiori-bg-subtle)]/70 border-b border-[var(--fiori-border-subtle)] text-[11px] text-[var(--fiori-text-secondary)]">
+                      <th className="py-2 px-3 font-semibold">قلم ماده اولیه و مرحله مصرف</th>
+                      <th className="py-2 px-3 font-semibold">نیاز کل دستور کار</th>
+                      <th className="py-2 px-3 font-semibold">تخصیص‌یافته به این MO</th>
+                      <th className="py-2 px-3 font-semibold">موجودی آزاد انبار</th>
+                      <th className="py-2 px-3 font-semibold text-center">انتخاب</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--fiori-border-subtle)]">
+                    {orderedBomComponents.map(comp => {
+                      const isSelected = selectedBomCompId === comp.id;
+                      const matchingStock = materialSources.filter(
+                        s =>
+                          s.partId === comp.componentPartId ||
+                          (comp.componentPartCode &&
+                            s.partCode.toLowerCase() === comp.componentPartCode.toLowerCase())
+                      );
+                      const totalAvailStock = matchingStock.reduce((s, b) => s + (b.quantityAvailable || 0), 0);
+                      const stockUnitCode = getLiveStockUnit(comp, materialSources, catalogParts);
+                      const stockUnitFa = getUomShortLabelFa(stockUnitCode);
+                      const req = computeComponentRequirement(
+                        comp,
+                        Math.max(1, plannedQty),
+                        materialSources,
+                        catalogParts
+                      );
+                      const issued = getIssuedForComp(comp);
+                      const matchedOp = matchOperationForBomComponent(comp, sortedOperations);
+                      const isFulfilled = req.isReliable && req.stockQty > 0 && issued.qty >= req.stockQty - 0.01;
+                      const isPartiallyIssued = issued.qty > 0 && !isFulfilled;
+                      const procFa =
+                        JOINING_PROCESS_LABELS_FA[String(comp.joiningProcess || '').toUpperCase()] || '';
 
-                  return (
-                    <button
-                      key={comp.id}
-                      type="button"
-                      onClick={() =>
-                        applyBomComponentSelection(
-                          comp,
-                          materialSources,
-                          activeOpIndex,
-                          Number(batchQty) || plannedQty
-                        )
-                      }
-                      className={`w-full text-right px-3 py-2 flex flex-wrap items-center justify-between gap-2 transition-colors cursor-pointer ${
-                        isSelected
-                          ? 'bg-[var(--fiori-bg-selected)]'
-                          : 'hover:bg-[var(--fiori-bg-hover)]'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-mono fiori-ltr-code font-semibold text-[var(--fiori-brand)]">
-                            {comp.componentPartCode}
-                          </span>
-                          <span className="font-medium text-[var(--fiori-text-primary)] truncate">
-                            {comp.componentPartName}
-                          </span>
-                          {comp.stageJoinedStepNumber ? (
-                            <span className="text-[10px] font-mono text-[var(--fiori-text-secondary)]">
-                              · گام {toPersianDigits(comp.stageJoinedStepNumber)}
-                            </span>
-                          ) : null}
-                          {isStepMatch && (
-                            <FioriObjectStatus tone="positive" size="sm" label="مربوط به این مرحله" />
-                          )}
-                        </div>
-                        <div className="text-[11px] text-[var(--fiori-text-secondary)] flex flex-wrap items-center gap-x-3 gap-y-0.5 tabular-nums">
-                          <span>
-                            مصرف واحد: <strong className="font-mono">{formatNumber(comp.quantityPerAssembly)}</strong>{' '}
-                            {compUnitFa}
-                            {comp.scrapAllowancePercent > 0
-                              ? ` (+${toPersianDigits(comp.scrapAllowancePercent)}٪ پرت)`
-                              : ''}
-                          </span>
-                          <span>
-                            نیاز این نوبت:{' '}
-                            <strong className="font-mono text-[var(--fiori-text-primary)]">
-                              {formatNumber(reqInStock.stockQty)} {stockUnitFa}
-                            </strong>
-                          </span>
-                          {!reqInStock.conversion.isSameUnit && (
-                            <span className="text-[var(--fiori-brand)]">{reqInStock.conversion.formulaFa}</span>
-                          )}
-                        </div>
-                      </div>
+                      return (
+                        <tr
+                          key={comp.id}
+                          onClick={() =>
+                            selectBomComponent(
+                              comp,
+                              materialSources,
+                              catalogParts,
+                              sortedOperations,
+                              Math.max(1, plannedQty),
+                              issuedByPartKey
+                            )
+                          }
+                          className={`transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-[var(--fiori-bg-selected)]'
+                              : isFulfilled
+                              ? 'bg-[var(--fiori-positive-bg)]/35 hover:bg-[var(--fiori-positive-bg)]/60'
+                              : 'hover:bg-[var(--fiori-bg-hover)]'
+                          }`}
+                        >
+                          <td className="py-2.5 px-3">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono fiori-ltr-code font-bold text-[var(--fiori-brand)]">
+                                {comp.componentPartCode}
+                              </span>
+                              <span className="font-semibold text-[var(--fiori-text-primary)]">
+                                {comp.componentPartName}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 flex items-center gap-2 flex-wrap">
+                              {comp.stageJoinedStepNumber ? (
+                                <span>
+                                  گام {toPersianDigits(comp.stageJoinedStepNumber)}
+                                  {procFa ? ` (${procFa})` : ''}
+                                </span>
+                              ) : null}
+                              {matchedOp && (
+                                <span className="text-[var(--fiori-text-muted)]">
+                                  ← ایستگاه {matchedOp.stepCode} ({matchedOp.stepName})
+                                </span>
+                              )}
+                            </div>
+                          </td>
 
-                      <div className="text-left shrink-0 tabular-nums">
-                        {matchingStock.length > 0 ? (
-                          <div className="text-[11px] font-mono font-semibold text-[var(--fiori-positive)]">
-                            موجود: {formatNumber(totalAvailStock)} {stockUnitFa}
-                          </div>
-                        ) : (
-                          <FioriObjectStatus tone="critical" size="sm" label="ناموجود در انبار" />
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
+                          <td className="py-2.5 px-3 tabular-nums">
+                            {req.isReliable ? (
+                              <div>
+                                <div className="font-mono font-bold text-[var(--fiori-text-primary)]">
+                                  {formatNumber(req.stockQty)} {stockUnitFa}
+                                </div>
+                                <div className="text-[10px] text-[var(--fiori-text-secondary)]">
+                                  واحد BOM: {formatNumber(comp.quantityPerAssembly)}{' '}
+                                  {getUomShortLabelFa(comp.unit || 'PCS')}
+                                  {comp.scrapAllowancePercent > 0
+                                    ? ` (+${toPersianDigits(comp.scrapAllowancePercent)}٪ پرت)`
+                                    : ''}
+                                </div>
+                              </div>
+                            ) : (
+                              <div>
+                                <span className="text-[11px] font-semibold text-[var(--fiori-critical)]">
+                                  نیاز به تعیین متراژ حلقه
+                                </span>
+                                <div className="text-[10px] text-[var(--fiori-text-secondary)]">
+                                  واحد انبار: {stockUnitFa}
+                                </div>
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-3 tabular-nums">
+                            {isFulfilled ? (
+                              <div className="space-y-0.5">
+                                <FioriObjectStatus tone="positive" size="sm" label="تخصیص کامل" />
+                                <div className="text-[11px] font-mono font-semibold text-[var(--fiori-positive)]">
+                                  {formatNumber(issued.qty)} {stockUnitFa}
+                                </div>
+                              </div>
+                            ) : isPartiallyIssued ? (
+                              <div className="space-y-0.5">
+                                <FioriObjectStatus tone="critical" size="sm" label="تخصیص ناقص" />
+                                <div className="text-[11px] font-mono text-[var(--fiori-text-primary)]">
+                                  {formatNumber(issued.qty)} {stockUnitFa}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-[var(--fiori-text-muted)]">
+                                ۰ {stockUnitFa} (تخصیص‌نشده)
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-3 tabular-nums">
+                            {matchingStock.length > 0 ? (
+                              <span className="font-mono font-bold text-[var(--fiori-positive)]">
+                                {formatNumber(totalAvailStock)} {stockUnitFa}
+                              </span>
+                            ) : (
+                              <FioriObjectStatus tone="negative" size="sm" label="ناموجود در انبار" />
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-3 text-center">
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                selectBomComponent(
+                                  comp,
+                                  materialSources,
+                                  catalogParts,
+                                  sortedOperations,
+                                  Math.max(1, plannedQty),
+                                  issuedByPartKey
+                                );
+                              }}
+                              className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-[var(--fiori-brand)] text-white'
+                                  : 'sap-btn-standard'
+                              }`}
+                            >
+                              {isSelected ? (
+                                <>
+                                  <Check className="w-3 h-3" />
+                                  <span>در حال تخصیص</span>
+                                </>
+                              ) : (
+                                <span>{issued.qty > 0 ? 'تخصیص مجدد' : 'انتخاب'}</span>
+                              )}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
@@ -893,178 +1162,349 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
             </FioriMessageStrip>
           )}
 
-          {/* Row 3: Searchable Stock / Coil Source Picker */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <label className="font-semibold text-[var(--fiori-text-primary)]">
-                منبع موجودی انبار / کلاف (حواله اتمیک انبار) <span className="text-[var(--fiori-negative)]">*</span>
-              </label>
-              <span className="text-[11px] text-[var(--fiori-text-secondary)]">
-                جستجو بر اساس کد کالا، نام، شماره کلاف، بچ یا قرارداد
-              </span>
+          {/* STEP 2: Focused Allocation Form for the Selected BOM Item */}
+          <div className="p-3.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--fiori-border-subtle)]">
+              <div className="flex items-center gap-2">
+                <PackageCheck className="w-4 h-4 text-[var(--fiori-brand)] shrink-0" />
+                <span className="font-bold text-[var(--fiori-text-primary)]">
+                  ۲. ثبت حواله انبار برای{' '}
+                  {selectedBomComponent
+                    ? `«${selectedBomComponent.componentPartCode} — ${selectedBomComponent.componentPartName}»`
+                    : 'کالای انتخابی'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAdvancedRouting(prev => !prev)}
+                className="text-[11px] text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-brand)] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+                <span>
+                  ایستگاه: {activeOperation ? activeOperation.stepCode : 'OP-1'} ·{' '}
+                  {issueMode === 'PRIMARY_INPUT' ? 'ورودی اصلی خط' : 'حواله جزء BOM'}
+                </span>
+                {showAdvancedRouting ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              </button>
             </div>
-            <SearchableSelect
-              options={sourceOptions}
-              value={sourceBalanceId}
-              onChange={val => {
-                setSourceBalanceId(val);
-                requestKeyRef.current = '';
-              }}
-              disabled={materialSources.length === 0}
-              placeholder="انتخاب کلاف، رول یا موجودی آزاد از انبار..."
-              searchPlaceholder="جستجوی کد، نام کالا، شماره کلاف یا قرارداد..."
-              required
-            />
-            {selectedSource && (
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--fiori-text-secondary)] pt-0.5 tabular-nums">
-                <span>
-                  موجودی آزاد انتخاب‌شده:{' '}
-                  <strong className="font-mono text-[var(--fiori-positive)]">
-                    {formatNumber(selectedSource.quantityAvailable)} {sourceUnitFa}
-                  </strong>
-                  {selectedSource.weightKgAvailable > 0 && sourceUnitCode !== 'KG'
-                    ? ` (${formatWeightKg(selectedSource.weightKgAvailable)})`
-                    : ''}
-                </span>
-                <span>
-                  انبار: <strong>{selectedSource.warehouseName}</strong>
-                  {selectedSource.locationCode ? ` (${selectedSource.locationCode})` : ''}
-                </span>
-                {selectedSource.contractNumber && (
-                  <span>
-                    قرارداد: <strong className="font-mono fiori-ltr-code">{selectedSource.contractNumber}</strong>
-                  </span>
+
+            {/* Optional collapsible routing step & issue mode override */}
+            {showAdvancedRouting && (
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)]">
+                <div className="md:col-span-6 space-y-1">
+                  <label className="block text-[11px] font-semibold text-[var(--fiori-text-primary)]">
+                    مرحله مسیر تولید (ایستگاه مصرف)
+                  </label>
+                  <SearchableSelect
+                    options={operationOptions}
+                    value={activeOperation?.id || ''}
+                    onChange={val => {
+                      setSelectedOperationId(val);
+                      requestKeyRef.current = '';
+                    }}
+                    placeholder="انتخاب مرحله تولید..."
+                    searchPlaceholder="جستجوی کد یا نام مرحله..."
+                  />
+                </div>
+                <div className="md:col-span-6 space-y-1">
+                  <label className="block text-[11px] font-semibold text-[var(--fiori-text-primary)]">
+                    نوع حواله پای‌کار
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setIssueMode('PRIMARY_INPUT')}
+                      className={`px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border text-[11px] font-semibold cursor-pointer ${
+                        issueMode === 'PRIMARY_INPUT'
+                          ? 'bg-[var(--fiori-bg-selected)] border-[var(--fiori-brand)] text-[var(--fiori-brand)]'
+                          : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-input)] text-[var(--fiori-text-secondary)]'
+                      }`}
+                    >
+                      ورودی اصلی خط (شارژ صف)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIssueMode('BOM_COMPONENT_ISSUE')}
+                      className={`px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border text-[11px] font-semibold cursor-pointer ${
+                        issueMode === 'BOM_COMPONENT_ISSUE'
+                          ? 'bg-[var(--fiori-bg-selected)] border-[var(--fiori-brand)] text-[var(--fiori-brand)]'
+                          : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-input)] text-[var(--fiori-text-secondary)]'
+                      }`}
+                    >
+                      حواله جزء مونتاژی BOM
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Stock Source Picker (Focused on Selected BOM Component) */}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="font-semibold text-[var(--fiori-text-primary)]">
+                  انتخاب منبع موجودی از انبار (واحد: {getUomFullLabelFa(sourceUnitCode)}){' '}
+                  <span className="text-[var(--fiori-negative)]">*</span>
+                </label>
+                {selectedBomComponent && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--fiori-text-secondary)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={showAllSources}
+                      onChange={e => setShowAllSources(e.target.checked)}
+                      className="rounded border-[var(--fiori-border-input)]"
+                    />
+                    <span>نمایش سایر اقلام انبار (ماده جایگزین)</span>
+                  </label>
                 )}
               </div>
-            )}
-          </div>
 
-          {/* Live UOM Conversion Preview Strip */}
-          {activeConversionSummary && !activeConversionSummary.formulaFa.startsWith('هم‌واحد') && (
-            <div className="px-3 py-2 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-info-bg)] border border-[var(--fiori-info-border)] flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
-              <div className="flex items-center gap-1.5 text-[var(--fiori-text-primary)]">
-                <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0" />
-                <span>تبدیل خودکار واحد BOM به انبار:</span>
-                <strong className="font-mono">
-                  {formatNumber(activeConversionSummary.bomQty)} {getUomShortLabelFa(activeConversionSummary.bomUnit)}
-                </strong>
-                <span>⇄</span>
-                <strong className="font-mono text-[var(--fiori-brand)]">
-                  {formatNumber(activeConversionSummary.stockQty)} {getUomShortLabelFa(activeConversionSummary.stockUnit)}
-                </strong>
+              {filteredMaterialSources.length === 0 && selectedBomComponent && !showAllSources ? (
+                <FioriMessageStrip
+                  tone="warning"
+                  compact
+                  actions={
+                    <button
+                      type="button"
+                      onClick={() => setShowAllSources(true)}
+                      className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer"
+                    >
+                      انتخاب ماده جایگزین از انبار
+                    </button>
+                  }
+                >
+                  برای قلم <strong>{selectedBomComponent.componentPartCode}</strong> در حال حاضر موجودی آزادی در انبار یافت نشد.
+                </FioriMessageStrip>
+              ) : (
+                <SearchableSelect
+                  options={sourceOptions}
+                  value={sourceBalanceId}
+                  onChange={val => {
+                    setSourceBalanceId(val);
+                    requestKeyRef.current = '';
+                  }}
+                  disabled={sourceOptions.length === 0}
+                  placeholder="انتخاب کلاف، رول یا موجودی آزاد از انبار..."
+                  searchPlaceholder="جستجوی کد کالا، شماره کلاف، بچ یا قرارداد..."
+                  required
+                />
+              )}
+
+              {selectedSource && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--fiori-text-secondary)] pt-0.5 tabular-nums">
+                  <span>
+                    موجودی آزاد این ردیف:{' '}
+                    <strong className="font-mono text-[var(--fiori-positive)]">
+                      {formatNumber(selectedSource.quantityAvailable)} {sourceUnitFa}
+                    </strong>
+                  </span>
+                  <span>
+                    انبار: <strong>{selectedSource.warehouseName}</strong>
+                    {selectedSource.locationCode ? ` (${selectedSource.locationCode})` : ''}
+                  </span>
+                  {selectedSource.contractNumber && (
+                    <span>
+                      قرارداد: <strong className="font-mono fiori-ltr-code">{selectedSource.contractNumber}</strong>
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Smart Inline Roll <-> CM/Meter Converter when warehouse is ROLL and BOM lacks pack size */}
+            {selectedBomComponent && activeReqSummary?.needsRollSetup && (
+              <div className="p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-info-bg)] border border-[var(--fiori-info-border)] space-y-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--fiori-text-primary)]">
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0" />
+                  <span>محاسبه‌گر سریع تبدیل سانتی‌متر به حلقه (ROLL) برای این حواله:</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                  <div>
+                    <label className="block text-[11px] text-[var(--fiori-text-secondary)] mb-1">
+                      مصرف هر قطعه (سانتی‌متر)
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={inlineCmPerPiece}
+                      onChange={e => applyInlineRollCalculator(e.target.value, inlinePackLengthMeters)}
+                      placeholder="مثلاً 45"
+                      className="fiori-input w-full font-mono tabular-nums"
+                      dir="ltr"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[var(--fiori-text-secondary)] mb-1">
+                      طول هر حلقه (متر)
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="1"
+                      value={inlinePackLengthMeters}
+                      onChange={e => applyInlineRollCalculator(inlineCmPerPiece, e.target.value)}
+                      placeholder="مثلاً 30 یا 50"
+                      className="fiori-input w-full font-mono tabular-nums"
+                      dir="ltr"
+                    />
+                  </div>
+                  <div className="text-[11px] text-[var(--fiori-text-secondary)] pb-1.5 tabular-nums">
+                    {Number(inlineCmPerPiece) > 0 && Number(inlinePackLengthMeters) > 0 ? (
+                      <span>
+                        معادل دقیق:{' '}
+                        <strong className="font-mono text-[var(--fiori-brand)]">
+                          {formatNumber(activeReqSummary.stockQty)} حلقه
+                        </strong>
+                      </span>
+                    ) : (
+                      <span>طول مصرفی هر قطعه را به سانتی‌متر وارد کنید یا تعداد حلقه را مستقیم بنویسید.</span>
+                    )}
+                  </div>
+                </div>
               </div>
-              <span className="text-[var(--fiori-text-secondary)]">{activeConversionSummary.formulaFa}</span>
-            </div>
-          )}
+            )}
 
-          {/* Row 4: Quantities (Batch Qty, Warehouse Deduct Qty, Weight Kg) */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="space-y-1">
-              <label className="block font-semibold text-[var(--fiori-text-primary)]">
-                {issueMode === 'PRIMARY_INPUT'
-                  ? 'تعداد بارگذاری به صف ایستگاه (عدد) *'
-                  : 'تعداد تولید پوشش‌داده‌شده (عدد) *'}
-              </label>
-              <input
-                type="number"
-                required
-                min="1"
-                step="any"
-                value={batchQty}
-                onChange={e => handleBatchQtyChange(e.target.value)}
-                className="fiori-input w-full font-mono font-semibold tabular-nums"
-                dir="ltr"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="block font-semibold text-[var(--fiori-text-primary)]">
-                مقدار کسر از انبار ({sourceUnitFa})
-              </label>
-              <input
-                type="number"
-                min="0.001"
-                step="any"
-                value={sourceDeductQty}
-                onChange={e => {
-                  setSourceDeductQty(e.target.value);
-                  if (sourceUnitCode === 'KG') setSourceWeightKg(e.target.value);
-                  requestKeyRef.current = '';
-                }}
-                placeholder="محاسبه خودکار از BOM"
-                className={`fiori-input w-full font-mono font-semibold tabular-nums ${
-                  isDeductOverdraft
-                    ? '!border-[var(--fiori-negative)] !bg-[var(--fiori-negative-bg)] !text-[var(--fiori-negative)]'
-                    : ''
-                }`}
-                dir="ltr"
-              />
-              {isDeductOverdraft && (
-                <div className="text-[10px] font-semibold text-[var(--fiori-negative)]">
-                  بیشتر از موجودی آزاد ({formatNumber(maxAvailQty)} {sourceUnitFa})
+            {/* Standard UOM Conversion Strip (when BOM already has a valid conversion formula) */}
+            {activeReqSummary &&
+              !activeReqSummary.needsRollSetup &&
+              activeReqSummary.isReliable &&
+              !activeReqSummary.formulaFa.startsWith('هم‌واحد') && (
+                <div className="px-3 py-2 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-info-bg)] border border-[var(--fiori-info-border)] flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+                  <div className="flex items-center gap-1.5 text-[var(--fiori-text-primary)]">
+                    <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0" />
+                    <span>تبدیل خودکار واحد BOM به انبار:</span>
+                    <strong className="font-mono">
+                      {formatNumber(activeReqSummary.bomQty)} {getUomShortLabelFa(activeReqSummary.bomUnit)}
+                    </strong>
+                    <span>⇄</span>
+                    <strong className="font-mono text-[var(--fiori-brand)]">
+                      {formatNumber(activeReqSummary.stockQty)} {getUomShortLabelFa(activeReqSummary.stockUnit)}
+                    </strong>
+                  </div>
+                  <span className="text-[var(--fiori-text-secondary)]">{activeReqSummary.formulaFa}</span>
                 </div>
               )}
-            </div>
 
-            <div className="space-y-1">
-              <label className="block font-semibold text-[var(--fiori-text-primary)]">
-                وزن حواله (kg - اختیاری)
-              </label>
-              <input
-                type="number"
-                min="0"
-                step="any"
-                value={sourceWeightKg}
-                onChange={e => {
-                  setSourceWeightKg(e.target.value);
-                  requestKeyRef.current = '';
-                }}
-                placeholder="محاسبه خودکار"
-                className={`fiori-input w-full font-mono tabular-nums ${
-                  isWeightOverdraft
-                    ? '!border-[var(--fiori-negative)] !bg-[var(--fiori-negative-bg)] !text-[var(--fiori-negative)]'
-                    : ''
-                }`}
-                dir="ltr"
-              />
-              {isWeightOverdraft && (
-                <div className="text-[10px] font-semibold text-[var(--fiori-negative)]">
-                  بیشتر از وزن آزاد ({formatWeightKg(maxAvailKg)})
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Row 5: Operator & Notes */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {operatorOptions.length > 0 && (
+            {/* Clean 2-Column Quantity Inputs (NO duplicate/false kg field for non-KG items!) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div className="space-y-1">
                 <label className="block font-semibold text-[var(--fiori-text-primary)]">
-                  اپراتور / تحویل‌گیرنده خط
+                  {issueMode === 'PRIMARY_INPUT'
+                    ? 'تعداد بارگذاری به صف ایستگاه (عدد) *'
+                    : 'تعداد قطعه تحت پوشش این حواله (عدد) *'}
                 </label>
-                <SearchableSelect
-                  options={operatorOptions}
-                  value={operatorId}
-                  onChange={val => setOperatorId(val)}
-                  placeholder="انتخاب اپراتور یا سرپرست خط..."
-                  searchPlaceholder="جستجوی نام یا کد پرسنلی..."
-                  allowClear
+                <input
+                  type="number"
+                  required
+                  min="1"
+                  step="any"
+                  value={batchQty}
+                  onChange={e => handleBatchQtyChange(e.target.value)}
+                  className="fiori-input w-full font-mono font-semibold tabular-nums"
+                  dir="ltr"
                 />
               </div>
-            )}
-            <div className={operatorOptions.length > 0 ? 'space-y-1' : 'sm:col-span-2 space-y-1'}>
-              <label className="block font-semibold text-[var(--fiori-text-primary)]">
-                یادداشت / شماره برگ حواله (اختیاری)
-              </label>
-              <input
-                type="text"
-                value={notes}
-                onChange={e => setNotes(e.target.value)}
-                placeholder="مثلاً شماره حواله پای‌کار یا یادداشت شیفت..."
-                className="fiori-input w-full"
-              />
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block font-semibold text-[var(--fiori-text-primary)]">
+                    مقدار کسر و حواله از انبار ({sourceUnitFa}) <span className="text-[var(--fiori-negative)]">*</span>
+                  </label>
+                  {selectedSource && maxAvailQty > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSourceDeductQty(String(Math.round(maxAvailQty * 1000) / 1000));
+                        requestKeyRef.current = '';
+                      }}
+                      className="text-[10px] font-semibold text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                    >
+                      کل موجودی آزاد ({formatNumber(maxAvailQty)} {sourceUnitFa})
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="number"
+                  required
+                  min="0.001"
+                  step="any"
+                  value={sourceDeductQty}
+                  onChange={e => {
+                    setSourceDeductQty(e.target.value);
+                    requestKeyRef.current = '';
+                  }}
+                  placeholder={`مقدار به ${sourceUnitFa} وارد کنید...`}
+                  className={`fiori-input w-full font-mono font-bold tabular-nums ${
+                    isDeductOverdraft
+                      ? '!border-[var(--fiori-negative)] !bg-[var(--fiori-negative-bg)] !text-[var(--fiori-negative)]'
+                      : ''
+                  }`}
+                  dir="ltr"
+                />
+                {isDeductOverdraft && (
+                  <div className="text-[10px] font-semibold text-[var(--fiori-negative)]">
+                    بیشتر از موجودی آزاد انبار ({formatNumber(maxAvailQty)} {sourceUnitFa})
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Operator & Notes */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {operatorOptions.length > 0 && (
+                <div className="space-y-1">
+                  <label className="block font-semibold text-[var(--fiori-text-primary)]">
+                    اپراتور / تحویل‌گیرنده خط
+                  </label>
+                  <SearchableSelect
+                    options={operatorOptions}
+                    value={operatorId}
+                    onChange={val => setOperatorId(val)}
+                    placeholder="انتخاب اپراتور یا سرپرست خط..."
+                    searchPlaceholder="جستجوی نام یا کد پرسنلی..."
+                    allowClear
+                  />
+                </div>
+              )}
+
+              <div className={`space-y-1 ${operatorOptions.length === 0 ? 'sm:col-span-2' : ''}`}>
+                <label className="block font-semibold text-[var(--fiori-text-primary)]">
+                  یادداشت / شماره برگ حواله (اختیاری)
+                </label>
+                <input
+                  type="text"
+                  value={notes}
+                  onChange={e => setNotes(e.target.value)}
+                  placeholder="مثلاً شماره حواله پای‌کار یا یادداشت شیفت..."
+                  className="fiori-input w-full"
+                />
+              </div>
             </div>
           </div>
+
+          {/* Live History Strip of Already-Issued Materials for this MO */}
+          {issuedMaterials.length > 0 && (
+            <div className="px-3 py-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)] space-y-1.5">
+              <div className="text-[11px] font-semibold text-[var(--fiori-text-secondary)]">
+                سابقه حواله‌های تخصیص‌داده‌شده به دستور کار {moNumber} ({toPersianDigits(issuedMaterials.length)} سند):
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {issuedMaterials.slice(0, 8).map(rec => (
+                  <span
+                    key={rec.id}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-positive-bg)] border border-[var(--fiori-positive-border)] text-[11px] text-[var(--fiori-positive)] tabular-nums"
+                  >
+                    <span className="font-mono fiori-ltr-code font-semibold">{rec.partCode}</span>
+                    <span>:</span>
+                    <strong className="font-mono">
+                      {formatNumber(rec.quantity)} {getUomShortLabelFa(rec.unitCode)}
+                    </strong>
+                    <span className="text-[10px] opacity-75 font-mono fiori-ltr-code">({rec.documentNumber})</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
         </form>
       )}
     </FioriDialog>

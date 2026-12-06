@@ -538,8 +538,7 @@ export function cascadePartUpdateInBomEngine(params: {
   const { partId, newCode, newName, carModel, unit, oldCode, oldName } = params;
   const oldUpper = oldCode ? oldCode.trim().toUpperCase() : '';
   const newUpper = newCode.trim().toUpperCase();
-  const normalizedBomUnit: 'PCS' | 'KG' | 'SET' | undefined =
-    unit === 'KG' ? 'KG' : unit === 'SET' ? 'SET' : unit === 'PCS' ? 'PCS' : undefined;
+  const normalizedStockUnit = unit ? String(unit).trim().toUpperCase() : undefined;
 
   const replacePartTokens = (text?: string): string | undefined => {
     if (!text) return text;
@@ -596,12 +595,14 @@ export function cascadePartUpdateInBomEngine(params: {
           cmp.componentPartId !== partId ||
           cmp.componentPartCode !== newCode ||
           cmp.componentPartName !== newName ||
-          (normalizedBomUnit && cmp.unit !== normalizedBomUnit)
+          (normalizedStockUnit && String(cmp.stockUnit || '').toUpperCase() !== normalizedStockUnit)
         ) {
           cmp.componentPartId = partId;
           cmp.componentPartCode = newCode;
           cmp.componentPartName = newName;
-          if (normalizedBomUnit) cmp.unit = normalizedBomUnit;
+          if (normalizedStockUnit) {
+            cmp.stockUnit = normalizedStockUnit as any;
+          }
           cmpTouched = true;
         }
       }

@@ -182,7 +182,7 @@ export function getLocationForProcess(processType: string, stepNumber: number): 
     case 'PAINT':
       return 'LOC-PAINT-IN';
     case 'ASSEMBLY':
-      return 'LOC-FIN-P1';
+      return 'LOC-ASY-IN';
     default:
       return `LOC-WIP-OP${stepNumber}`;
   }

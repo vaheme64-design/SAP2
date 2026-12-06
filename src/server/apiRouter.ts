@@ -286,6 +286,7 @@ import {
   rejectOperationTransferDb,
   analyzeMoRollbackImpactDb,
   deleteManufacturingOrderWithRollbackDb,
+  repairMisplacedAssemblyWipBalancesDb,
 } from './services/productionWipService';
 import {
   calculateNetRequirements,
@@ -1023,7 +1024,7 @@ export async function syncPartsToPostgres(
         materialId = cachedMatId;
       }
 
-      const weightVal = Math.max(0.0001, parseExcelNumber(p.weightPerUnitKg, 1));
+      const weightVal = Math.max(0, parseExcelNumber(p.weightPerUnitKg, normUom === 'KG' ? 1 : 0));
       const minSafetyStock = Math.max(0, parseExcelNumber(p.minStock, 0));
       const maxStockVal = p.maxStock != null && Number(p.maxStock) > 0 ? parseExcelNumber(p.maxStock, 0) : null;
       const thicknessVal = p.thicknessMm != null && Number(p.thicknessMm) > 0 ? parseExcelNumber(p.thicknessMm, 0) : null;
@@ -1985,7 +1986,7 @@ export async function cascadePartUpdateAcrossSystem(params: {
 
   const embeddedUpdated = syncPartToEmbeddedSapPpStore(part, oldCode, oldName) ? 1 : 0;
 
-  if (isDatabaseUrlConfigured() && (oldUpper !== newUpper || oldName !== part.name)) {
+  if (isDatabaseUrlConfigured()) {
     try {
       const prisma = getPrismaClient();
       const whereClause: any = oldCode
@@ -3143,7 +3144,12 @@ async function handleUpsertPart(req: Request, res: Response, forcedPartId?: stri
         name,
         category: normCategory,
         unit: normUnit,
-        weightPerUnitKg: parseExcelNumber(payload.weightPerUnitKg, 1) || 1,
+        weightPerUnitKg:
+          payload.weightPerUnitKg !== undefined && payload.weightPerUnitKg !== null && String(payload.weightPerUnitKg).trim() !== ''
+            ? Math.max(0, parseExcelNumber(payload.weightPerUnitKg, 0))
+            : normUnit === 'KG'
+            ? 1
+            : 0,
         sapcoCode: payload.sapcoCode || '',
         carModel: payload.carModel || '',
         thicknessMm: payload.thicknessMm ? parseExcelNumber(payload.thicknessMm, undefined) : undefined,
@@ -12025,14 +12031,16 @@ apiRouter.post('/inventory/reconciliation/repair-duplicates', async (req: Reques
       };
     });
 
+    const assemblyRepair = await repairMisplacedAssemblyWipBalancesDb();
+
     invalidateAllApiReadCache();
     return res.json({
       success: true,
       message:
-        result.deletedGhostRows.length > 0 || result.reconciledCoils.length > 0
-          ? `${result.deletedGhostRows.length} ردیف تکراری بدون سند کاردکس حذف و ${result.reconciledCoils.length} کلاف با دفتر کل تطبیق داده شد.`
-          : 'هیچ ردیف تکراری یا مغایرت کلاف در موجودی انبار یافت نشد.',
-      data: result,
+        result.deletedGhostRows.length > 0 || result.reconciledCoils.length > 0 || (assemblyRepair?.relocatedBalancesCount || 0) > 0
+          ? `${result.deletedGhostRows.length} ردیف تکراری حذف، ${result.reconciledCoils.length} کلاف تطبیق و ${assemblyRepair?.relocatedBalancesCount || 0} ردیف پای‌کار مونتاژ به انبار WIP منتقل شد.`
+          : 'هیچ ردیف تکراری یا مغایرتی در موجودی انبار یافت نشد.',
+      data: { ...result, assemblyRepair },
     });
   } catch (error) {
     return res.status(500).json({

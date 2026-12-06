@@ -31,6 +31,8 @@ export interface MaterialClassificationInput {
   description?: string | null;
 }
 
+const NON_SHEET_UOMS = new Set(['ROLL', 'M', 'CM', 'MM', 'LITER', 'L', 'ML', 'SET', 'BOX', 'PACK', 'PCS', 'EA', 'UNIT', 'G']);
+
 /**
  * Classifies an inventory part or stock balance into its operational material family
  * without modifying the core PartCategory schema (RAW_MATERIAL | WIP_PART | FINISHED_GOOD).
@@ -51,12 +53,40 @@ export function classifyMaterialFamily(input: MaterialClassificationInput): Mate
 
   if (RUBBER_PATTERN.test(haystack)) return 'RUBBER';
   if (FASTENER_PATTERN.test(haystack)) return 'FASTENER';
-  if (SHEET_METAL_PATTERN.test(haystack)) return 'SHEET_METAL';
 
-  if (Number(input.thicknessMm || 0) > 0) return 'SHEET_METAL';
-  if (String(input.unit || '').toUpperCase() === 'KG') return 'SHEET_METAL';
+  const unitUpper = String(input.unit || '').trim().toUpperCase();
+  if (SHEET_METAL_PATTERN.test(haystack)) {
+    // Guard against non-steel roll items (e.g. "رول لاستیک" or "نوار چسب") stored in ROLL/M/CM
+    if (unitUpper === 'ROLL' || unitUpper === 'M' || unitUpper === 'CM' || unitUpper === 'MM' || unitUpper === 'LITER') {
+      if (!/ورق|فولاد|کلاف|گالوانیزه|روغنی|سیاه|steel|st12|st14|st37|dc01|dc03|dc04|spcc|s235|s355/i.test(haystack)) {
+        return 'RUBBER';
+      }
+    }
+    return 'SHEET_METAL';
+  }
+
+  if (Number(input.thicknessMm || 0) > 0 && !NON_SHEET_UOMS.has(unitUpper)) return 'SHEET_METAL';
+  if (unitUpper === 'KG' || unitUpper === 'TON' || unitUpper === 'COIL' || unitUpper === 'SHEET') return 'SHEET_METAL';
+  if (unitUpper === 'ROLL' || unitUpper === 'M' || unitUpper === 'CM' || unitUpper === 'MM') return 'RUBBER';
+  if (NON_SHEET_UOMS.has(unitUpper)) return 'FASTENER';
 
   return 'SHEET_METAL';
+}
+
+/**
+ * Explicit check for whether a part should display steel-coil / sheet-metal technical fields
+ * (grade, thickness mm, coil width mm, coil-pack tracking) in Catalog and Goods Receipt forms.
+ */
+export function isSteelSheetMaterial(input: MaterialClassificationInput): boolean {
+  const category = String(input.category || '').toUpperCase();
+  if (category === 'FINISHED_GOOD') return false;
+  const unitUpper = String(input.unit || '').trim().toUpperCase();
+  if (unitUpper === 'ROLL' || unitUpper === 'M' || unitUpper === 'CM' || unitUpper === 'MM' || unitUpper === 'LITER' || unitUpper === 'SET' || unitUpper === 'PCS') {
+    return false;
+  }
+  const family = classifyMaterialFamily(input);
+  if (family !== 'SHEET_METAL') return false;
+  return unitUpper === 'KG' || unitUpper === 'COIL' || unitUpper === 'SHEET' || unitUpper === 'TON' || Number(input.thicknessMm || 0) > 0;
 }
 
 /**

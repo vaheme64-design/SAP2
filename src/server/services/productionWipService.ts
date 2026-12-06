@@ -338,10 +338,12 @@ export function mapRelationalMoToWipDto(
   );
   const operations: (WipOperationDto & { version: number })[] = opsSorted.map((op: any, idx: number) => {
     const processType = (op.operation?.processType || 'PUNCH_FORM') as ProcessType;
-    const warehouseLocation =
+    const rawLocation =
       op.warehouseLocationCode ||
       op.location?.code ||
       getLocationForProcess(processType, op.stepNumber);
+    const warehouseLocation =
+      processType === 'ASSEMBLY' && rawLocation === 'LOC-FIN-P1' ? 'LOC-ASY-IN' : rawLocation;
     const activeAssignment = Array.isArray(op.assignments)
       ? op.assignments.find((a: any) => a.status !== 'CANCELLED') || op.assignments[0]
       : null;
@@ -719,6 +721,13 @@ const CANONICAL_LOCATION_DEFAULTS: Array<{
     aisle: 'W',
   },
   {
+    prefix: 'LOC-ASY-',
+    warehouseCode: 'WH-WIP-WELD',
+    warehouseName: 'انبار پای کار جوشکاری و مونتاژ',
+    warehouseType: 'WIP',
+    aisle: 'W',
+  },
+  {
     prefix: 'LOC-WIP-',
     warehouseCode: 'WH-WIP-STAMP',
     warehouseName: 'انبار پای کار سالن پرس (WIP)',
@@ -834,6 +843,39 @@ export async function resolveLocationByCodeOrId(tx: any, codeOrId: string) {
     },
     include: { warehouse: true },
   });
+}
+
+async function resolveOperationStagingLocationInTx(tx: any, op: any) {
+  const processType = String(op?.operation?.processType || '').toUpperCase();
+  const explicitLoc = op?.locationId
+    ? await tx.warehouseLocation.findUnique({ where: { id: op.locationId }, include: { warehouse: true } })
+    : null;
+  const resolved =
+    explicitLoc ||
+    (await resolveLocationByCodeOrId(
+      tx,
+      op?.warehouseLocationCode || getLocationForProcess(processType, Number(op?.stepNumber || 10)),
+    ));
+
+  // Guard: an ASSEMBLY production operation's staging bin must live in WIP (WH-WIP-WELD / LOC-ASY-IN),
+  // NEVER inside the Finished Goods warehouse (WH-FINISHED / LOC-FIN-P1).
+  if (
+    resolved &&
+    processType === 'ASSEMBLY' &&
+    (resolved.warehouse?.type === 'FINISHED_GOODS' || resolved.code === 'LOC-FIN-P1')
+  ) {
+    const wipLoc = await resolveLocationByCodeOrId(tx, 'LOC-ASY-IN');
+    if (op?.id && wipLoc?.id && typeof tx.productionOperation?.update === 'function') {
+      await tx.productionOperation
+        .update({
+          where: { id: op.id },
+          data: { locationId: wipLoc.id, warehouseLocationCode: wipLoc.code },
+        })
+        .catch(() => {});
+    }
+    return wipLoc;
+  }
+  return resolved;
 }
 
 export async function resolveOutputDestination(tx: any, mo: any, part: any) {
@@ -1040,13 +1082,54 @@ export async function listManufacturingOrdersDb(): Promise<Array<WipManufacturin
   return rows.map(row => mapRelationalMoToWipDto(row, activeBomByPartId));
 }
 
+async function fetchIssuedMaterialsForMo(prisma: any, moNumber: string) {
+  if (!moNumber) return [];
+  try {
+    const lines = await prisma.inventoryDocumentLine.findMany({
+      where: {
+        document: {
+          documentType: 'ISSUE',
+          postingStatus: 'POSTED',
+          referenceType: 'MANUFACTURING_ORDER',
+          referenceNumber: moNumber,
+        },
+      },
+      include: {
+        document: { select: { id: true, documentNumber: true, postedAt: true, createdAt: true } },
+        part: { select: { id: true, partNumber: true, name: true, unit: { select: { code: true, symbol: true } } } },
+        unit: { select: { code: true, symbol: true } },
+      },
+      orderBy: [{ createdAt: 'desc' }],
+    });
+    return lines.map((line: any) => ({
+      id: line.id,
+      documentId: line.documentId,
+      documentNumber: line.document?.documentNumber || '',
+      postedAt: line.document?.postedAt ? new Date(line.document.postedAt).toISOString() : null,
+      partId: line.partId,
+      partCode: line.part?.partNumber || '',
+      partName: line.part?.name || '',
+      unitCode: line.unit?.code || line.part?.unit?.code || 'PCS',
+      quantity: num(line.quantity),
+      weightKg: num(line.weightKg),
+      productionOperationId: line.productionOperationId || null,
+      notes: line.notes || '',
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function getManufacturingOrderByIdDb(idOrNumber: string) {
   const prisma = getWipPrisma();
   const row = await prisma.manufacturingOrder.findFirst({
     where: { OR: [{ id: idOrNumber }, { moNumber: idOrNumber }] },
     include: MO_INCLUDE,
   });
-  if (row) return mapRelationalMoToWipDto(row);
+  if (row) {
+    const issuedMaterials = await fetchIssuedMaterialsForMo(prisma, row.moNumber);
+    return { ...mapRelationalMoToWipDto(row), issuedMaterials };
+  }
 
   const link = await prisma.wipManufacturingOrderLink.findUnique({
     where: { wipManufacturingOrderId: idOrNumber },
@@ -1057,7 +1140,9 @@ export async function getManufacturingOrderByIdDb(idOrNumber: string) {
     where: { id: link.manufacturingOrderId },
     include: MO_INCLUDE,
   });
-  return linkedRow ? mapRelationalMoToWipDto(linkedRow) : null;
+  if (!linkedRow) return null;
+  const issuedMaterials = await fetchIssuedMaterialsForMo(prisma, linkedRow.moNumber);
+  return { ...mapRelationalMoToWipDto(linkedRow), issuedMaterials };
 }
 
 export async function listWipTransfersDb() {
@@ -1269,6 +1354,9 @@ export async function listAvailableMaterialSourcesDb() {
       quantityAvailable: { gt: 0 },
       warehouse: { active: true, type: { not: 'SCRAP' } },
       part: { active: true },
+      NOT: {
+        AND: [{ warehouse: { type: 'WIP' } }, { part: { category: 'RAW_MATERIAL' } }],
+      },
     },
     include: {
       part: { include: { unit: true } },
@@ -1813,12 +1901,7 @@ async function performBackedMaterialLoadInTx(
     throw new WipServiceError('فقط موجودی با وضعیت کیفی AVAILABLE قابل بارگذاری به خط تولید است.', 409);
   }
 
-  const destLoc = targetOp.locationId
-    ? await tx.warehouseLocation.findUnique({ where: { id: targetOp.locationId }, include: { warehouse: true } })
-    : await resolveLocationByCodeOrId(
-        tx,
-        targetOp.warehouseLocationCode || getLocationForProcess(targetOp.operation.processType, targetOp.stepNumber),
-      );
+  const destLoc = await resolveOperationStagingLocationInTx(tx, targetOp);
   if (!destLoc) {
     throw new WipServiceError('موقعیت انبار پای کار عملیات مقصد یافت نشد.', 400);
   }
@@ -3317,23 +3400,13 @@ export async function postWipProductionDb(input: {
         const opIndex = opsSorted.findIndex((o: any) => o.id === op.id);
         const nextOp = opIndex >= 0 && opIndex + 1 < opsSorted.length ? opsSorted[opIndex + 1] : null;
 
-        const sourceLocation = op.locationId
-          ? await tx.warehouseLocation.findUnique({ where: { id: op.locationId }, include: { warehouse: true } })
-          : await resolveLocationByCodeOrId(
-              tx,
-              op.warehouseLocationCode || getLocationForProcess(op.operation.processType, op.stepNumber),
-            );
+        const sourceLocation = await resolveOperationStagingLocationInTx(tx, op);
         if (!sourceLocation) {
           throw new WipServiceError('موقعیت انبار مبدأ عملیات یافت نشد.', 400);
         }
 
         const targetLocation = nextOp
-          ? nextOp.locationId
-            ? await tx.warehouseLocation.findUnique({ where: { id: nextOp.locationId }, include: { warehouse: true } })
-            : await resolveLocationByCodeOrId(
-                tx,
-                nextOp.warehouseLocationCode || getLocationForProcess(nextOp.operation.processType, nextOp.stepNumber),
-              )
+          ? await resolveOperationStagingLocationInTx(tx, nextOp)
           : await resolveOutputDestination(tx, mo, mo.part);
 
         if (!targetLocation) {
@@ -4079,12 +4152,7 @@ export async function createOperationTransferDb(params: {
           );
         }
 
-        const fromLoc = fromOp.locationId
-          ? await tx.warehouseLocation.findUnique({ where: { id: fromOp.locationId }, include: { warehouse: true } })
-          : await resolveLocationByCodeOrId(
-              tx,
-              fromOp.warehouseLocationCode || getLocationForProcess(fromOp.operation.processType, fromOp.stepNumber),
-            );
+        const fromLoc = await resolveOperationStagingLocationInTx(tx, fromOp);
         if (!fromLoc) throw new WipServiceError('موقعیت انبار مبدأ یافت نشد.', 400);
 
         const isFinalStore = !params.toOperationId || params.toOperationId === 'STORE-FINISHED';
@@ -4093,12 +4161,7 @@ export async function createOperationTransferDb(params: {
         if (!isFinalStore) {
           toOp = mo.operations.find((o: any) => o.id === params.toOperationId);
           if (!toOp) throw new WipServiceError('مرحله مقصد یافت نشد.', 404);
-          toLoc = toOp.locationId
-            ? await tx.warehouseLocation.findUnique({ where: { id: toOp.locationId }, include: { warehouse: true } })
-            : await resolveLocationByCodeOrId(
-                tx,
-                toOp.warehouseLocationCode || getLocationForProcess(toOp.operation.processType, toOp.stepNumber),
-              );
+          toLoc = await resolveOperationStagingLocationInTx(tx, toOp);
         } else {
           toLoc = await resolveOutputDestination(tx, mo, mo.part);
         }
@@ -4398,13 +4461,10 @@ export async function approveOperationTransferDb(params: {
         const toOp = tr.toStageOperationId
           ? mo.operations.find((o: any) => o.id === tr.toStageOperationId)
           : null;
-        const destLoc = tr.toLocationId
+        const destLoc = toOp
+          ? await resolveOperationStagingLocationInTx(tx, toOp)
+          : tr.toLocationId
           ? await tx.warehouseLocation.findUnique({ where: { id: tr.toLocationId }, include: { warehouse: true } })
-          : toOp
-          ? await resolveLocationByCodeOrId(
-              tx,
-              toOp.warehouseLocationCode || getLocationForProcess(toOp.operation.processType, toOp.stepNumber),
-            )
           : await resolveOutputDestination(tx, mo, tr.part);
 
         if (!destLoc) throw new WipServiceError('موقعیت انبار مقصد حواله یافت نشد.', 400);
@@ -4701,13 +4761,13 @@ export async function rejectOperationTransferDb(params: {
         const postingUser = await resolvePostingUser(tx, params.createdByUserId);
         const unitWeightKg = num(tr.part.weightNetKg);
 
-        const fromLoc = tr.fromLocationId
-          ? await tx.warehouseLocation.findUnique({ where: { id: tr.fromLocationId }, include: { warehouse: true } })
-          : await resolveLocationByCodeOrId(
-              tx,
-              fromOp.warehouseLocationCode || getLocationForProcess(fromOp.operation.processType, fromOp.stepNumber),
-            );
-        const destLoc = tr.toLocationId
+        const fromLoc = await resolveOperationStagingLocationInTx(tx, fromOp);
+        const toOp = tr.toStageOperationId
+          ? mo.operations.find((o: any) => o.id === tr.toStageOperationId)
+          : null;
+        const destLoc = toOp
+          ? await resolveOperationStagingLocationInTx(tx, toOp)
+          : tr.toLocationId
           ? await tx.warehouseLocation.findUnique({ where: { id: tr.toLocationId }, include: { warehouse: true } })
           : await resolveOutputDestination(tx, mo, tr.part);
 
@@ -5606,3 +5666,145 @@ export async function deleteManufacturingOrderWithRollbackDb(params: {
     wrapWipTxError(err);
   }
 }
+
+export async function repairMisplacedAssemblyWipBalancesDb() {
+  const prisma = getWipPrisma();
+  const result = await prisma.$transaction(async (tx: any) => {
+    const asyLoc = await resolveLocationByCodeOrId(tx, 'LOC-ASY-IN');
+    const finLocs = await tx.warehouseLocation.findMany({
+      where: {
+        OR: [{ code: 'LOC-FIN-P1' }, { warehouse: { type: 'FINISHED_GOODS' } }],
+      },
+      select: { id: true, warehouseId: true, code: true },
+    });
+    const finLocIds = finLocs.map((l: any) => l.id);
+    const finWarehouseIds = Array.from(new Set(finLocs.map((l: any) => l.warehouseId)));
+
+    // 1. Re-point any ASSEMBLY ProductionOperations off Finished Goods -> WH-WIP-WELD / LOC-ASY-IN
+    const assemblyOps = await tx.productionOperation.findMany({
+      where: {
+        operation: { processType: 'ASSEMBLY' },
+        OR: [
+          { warehouseLocationCode: 'LOC-FIN-P1' },
+          ...(finLocIds.length > 0 ? [{ locationId: { in: finLocIds } }] : []),
+        ],
+      },
+      select: { id: true },
+    });
+    let updatedOperationsCount = 0;
+    if (assemblyOps.length > 0) {
+      const upd = await tx.productionOperation.updateMany({
+        where: { id: { in: assemblyOps.map((o: any) => o.id) } },
+        data: {
+          warehouseId: asyLoc.warehouseId,
+          locationId: asyLoc.id,
+          warehouseLocationCode: asyLoc.code,
+        },
+      });
+      updatedOperationsCount = upd.count;
+    }
+
+    // 2. Relocate any RAW_MATERIAL / CONSUMABLE StockBalances accidentally staged in FINISHED_GOODS warehouse
+    let relocatedBalancesCount = 0;
+    const relocatedParts: Array<{ partCode: string; quantity: number }> = [];
+    if (finWarehouseIds.length > 0) {
+      const misplacedBalances = await tx.stockBalance.findMany({
+        where: {
+          warehouseId: { in: finWarehouseIds },
+          part: { category: { in: ['RAW_MATERIAL', 'CONSUMABLE'] } },
+        },
+        include: { part: { select: { partNumber: true } } },
+      });
+
+      for (const bal of misplacedBalances) {
+        const existingTarget = await tx.stockBalance.findFirst({
+          where: {
+            partId: bal.partId,
+            warehouseId: asyLoc.warehouseId,
+            locationId: asyLoc.id,
+            materialLotId: bal.materialLotId ?? null,
+            physicalCoilId: bal.physicalCoilId ?? null,
+            ownership: bal.ownership,
+            contractId: bal.contractId ?? null,
+            qualityStatus: bal.qualityStatus,
+          },
+        });
+
+        if (existingTarget && existingTarget.id !== bal.id) {
+          await tx.stockBalance.update({
+            where: { id: existingTarget.id },
+            data: {
+              quantityOnHand: num(existingTarget.quantityOnHand) + num(bal.quantityOnHand),
+              quantityReserved: num(existingTarget.quantityReserved) + num(bal.quantityReserved),
+              quantityAvailable: num(existingTarget.quantityAvailable) + num(bal.quantityAvailable),
+              weightKgOnHand: num(existingTarget.weightKgOnHand) + num(bal.weightKgOnHand),
+              weightKgReserved: num(existingTarget.weightKgReserved) + num(bal.weightKgReserved),
+              weightKgAvailable: num(existingTarget.weightKgAvailable) + num(bal.weightKgAvailable),
+            },
+          });
+          await tx.stockBalance.delete({ where: { id: bal.id } });
+        } else {
+          await tx.stockBalance.update({
+            where: { id: bal.id },
+            data: {
+              warehouseId: asyLoc.warehouseId,
+              locationId: asyLoc.id,
+            },
+          });
+        }
+        relocatedBalancesCount++;
+        relocatedParts.push({ partCode: bal.part?.partNumber || bal.partId, quantity: num(bal.quantityOnHand) });
+      }
+
+      // 3. Align ISSUE document lines & ledger entries for RAW_MATERIAL / CONSUMABLE sent to FINISHED_GOODS
+      if (finLocIds.length > 0 || finWarehouseIds.length > 0) {
+        const badLines = await tx.inventoryDocumentLine.findMany({
+          where: {
+            part: { category: { in: ['RAW_MATERIAL', 'CONSUMABLE'] } },
+            document: { documentType: 'ISSUE' },
+            OR: [
+              ...(finLocIds.length > 0 ? [{ targetLocationId: { in: finLocIds } }] : []),
+              ...(finWarehouseIds.length > 0 ? [{ document: { targetWarehouseId: { in: finWarehouseIds } } }] : []),
+            ],
+          },
+          select: { id: true, documentId: true },
+        });
+        if (badLines.length > 0) {
+          const lineIds = badLines.map((l: any) => l.id);
+          const docIds = Array.from(new Set(badLines.map((l: any) => l.documentId)));
+          await tx.inventoryDocumentLine.updateMany({
+            where: { id: { in: lineIds } },
+            data: { targetLocationId: asyLoc.id },
+          });
+          await tx.inventoryDocument.updateMany({
+            where: { id: { in: docIds }, targetWarehouseId: { in: finWarehouseIds } },
+            data: { targetWarehouseId: asyLoc.warehouseId },
+          });
+          await tx.inventoryTransaction.updateMany({
+            where: {
+              documentId: { in: docIds },
+              warehouseId: { in: finWarehouseIds },
+              part: { category: { in: ['RAW_MATERIAL', 'CONSUMABLE'] } },
+            },
+            data: {
+              warehouseId: asyLoc.warehouseId,
+              locationId: asyLoc.id,
+            },
+          });
+        }
+      }
+    }
+
+    return {
+      updatedOperationsCount,
+      relocatedBalancesCount,
+      relocatedParts,
+      targetWarehouseCode: asyLoc.warehouse?.code || 'WH-WIP-WELD',
+      targetLocationCode: asyLoc.code,
+    };
+  });
+
+  await syncWipReadCacheFromPostgres();
+  return result;
+}
+

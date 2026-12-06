@@ -27,6 +27,8 @@ import { DataImportExportView } from './inventory/DataImportExportView';
 import { loadMaterialGrades, MaterialGradeItem } from '../utils/materialGradesStorage';
 import { FioriDialog, FioriMessageStrip, FioriObjectStatus, FioriToolbar } from './fiori/ui';
 import { EmptyState } from './common/EmptyState';
+import { getUomFullLabelFa, getUomShortLabelFa } from '../utils/uomConversion';
+import { classifyMaterialFamily, isSteelSheetMaterial, MATERIAL_FAMILY_LABELS_FA } from '../utils/materialClassification';
 
 interface PartsViewProps {
   parts: Part[];
@@ -70,6 +72,7 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
   });
   const [formError, setFormError] = useState<string | null>(null);
   const [formLoading, setFormLoading] = useState(false);
+  const [showMetallurgyOverride, setShowMetallurgyOverride] = useState(false);
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [carModelsList, setCarModelsList] = useState<CarModel[]>([]);
 
@@ -206,17 +209,18 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
 
   const handleOpenNewModal = (prefillQuery?: string) => {
     setEditingPart(null);
+    setShowMetallurgyOverride(false);
     const trimmed = (prefillQuery || '').trim();
     setFormData({
       code: trimmed ? buildSuggestedPartCode(trimmed) : '',
       name: trimmed || '',
       category: trimmed ? 'FINISHED_GOOD' : 'WIP_PART',
       unit: 'PCS',
-      weightPerUnitKg: 1,
+      weightPerUnitKg: 0,
       sapcoCode: '',
       carModel: '',
-      thicknessMm: 1.2,
-      materialGrade: 'ST14',
+      thicknessMm: undefined,
+      materialGrade: '',
       minStock: 100,
       maxStock: 2000,
     });
@@ -226,6 +230,7 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
 
   const handleEditPart = (p: Part) => {
     setEditingPart(p);
+    setShowMetallurgyOverride(false);
     setFormData({ ...p });
     setFormError(null);
     setIsModalOpen(true);
@@ -703,7 +708,7 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
                         {p.sapcoCode || '-'}
                       </td>
                       <td className="font-bold text-[var(--fiori-text-primary)] font-mono tabular-nums">
-                        {toPersianDigits(p.weightPerUnitKg)}
+                        {Number(p.weightPerUnitKg || 0) > 0 ? toPersianDigits(p.weightPerUnitKg) : '-'}
                       </td>
                       <td className="font-mono text-[var(--fiori-text-primary)] tabular-nums">
                         {p.thicknessMm ? `${toPersianDigits(p.thicknessMm)} mm` : '-'}
@@ -711,7 +716,10 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
                       <td className="font-mono text-[var(--fiori-brand)] font-semibold fiori-ltr-code">
                         {p.materialGrade || '-'}
                       </td>
-                      <td className="text-[var(--fiori-text-secondary)]">{p.unit}</td>
+                      <td className="text-[var(--fiori-text-secondary)]">
+                        <span className="font-medium text-[var(--fiori-text-primary)]">{getUomShortLabelFa(p.unit)}</span>{' '}
+                        <span className="text-[10px] font-mono text-[var(--fiori-text-muted)] fiori-ltr-code">({p.unit})</span>
+                      </td>
                       <td>
                         <div className="flex items-center justify-center gap-1.5">
                           <button
@@ -786,144 +794,252 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
             </FioriMessageStrip>
           )}
 
-          <form id="part-edit-form" onSubmit={handleFormSubmit} className="space-y-4 text-xs">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-1">
-                <label className="text-[var(--fiori-text-primary)] font-medium block">کد کاتالوگ قطعه *</label>
-                <input
-                  type="text"
-                  value={formData.code || ''}
-                  onChange={e => setFormData({ ...formData, code: e.target.value })}
-                  placeholder="مثال: IKCO-206-BRK05"
-                  className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono fiori-ltr-code focus:outline-none focus:border-[var(--fiori-brand)]"
-                  required
-                />
-              </div>
+          {(() => {
+            const detectedFamily = classifyMaterialFamily({
+              category: formData.category,
+              code: formData.code,
+              name: formData.name,
+              unit: formData.unit,
+              materialGrade: formData.materialGrade,
+              thicknessMm: formData.thicknessMm,
+            });
+            const isSteelForm =
+              isSteelSheetMaterial({
+                category: formData.category,
+                code: formData.code,
+                name: formData.name,
+                unit: formData.unit,
+                materialGrade: formData.materialGrade,
+                thicknessMm: formData.thicknessMm,
+              }) || showMetallurgyOverride;
+            const isWeightRequired = formData.unit === 'KG';
+            const isRollOrLength =
+              formData.unit === 'ROLL' ||
+              formData.unit === 'M' ||
+              formData.unit === 'CM' ||
+              formData.unit === 'MM';
 
-              <div className="space-y-1">
-                <label className="text-[var(--fiori-text-primary)] font-medium block">دسته‌بندی *</label>
-                <select
-                  value={formData.category}
-                  onChange={e => setFormData({ ...formData, category: e.target.value as any })}
-                  className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
-                >
-                  <option value="RAW_MATERIAL">ماده اولیه (کویل/ورق ساپکو)</option>
-                  <option value="WIP_PART">قطعه نیمه‌ساخته (WIP)</option>
-                  <option value="FINISHED_GOOD">محصول نهایی آماده تحویل</option>
-                </select>
-              </div>
-            </div>
+            return (
+              <form id="part-edit-form" onSubmit={handleFormSubmit} className="space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)]">
+                  <div className="flex items-center gap-2 text-[11px] text-[var(--fiori-text-secondary)]">
+                    <span>پروفایل فنی تشخیص‌داده‌شده:</span>
+                    <strong className="text-[var(--fiori-text-primary)]">
+                      {MATERIAL_FAMILY_LABELS_FA[detectedFamily]}
+                    </strong>
+                    <span>· واحد انبارداری:</span>
+                    <strong className="text-[var(--fiori-brand)]">
+                      {getUomFullLabelFa(formData.unit || 'PCS')}
+                    </strong>
+                  </div>
+                  {!isSteelSheetMaterial({
+                    category: formData.category,
+                    code: formData.code,
+                    name: formData.name,
+                    unit: formData.unit,
+                    materialGrade: formData.materialGrade,
+                    thicknessMm: formData.thicknessMm,
+                  }) && (
+                    <button
+                      type="button"
+                      onClick={() => setShowMetallurgyOverride(prev => !prev)}
+                      className="text-[11px] text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                    >
+                      {showMetallurgyOverride
+                        ? 'مخفی‌کردن فیلدهای ورق/فولاد'
+                        : 'نمایش فیلدهای اختیاری ورق/فولاد'}
+                    </button>
+                  )}
+                </div>
 
-            <div className="space-y-1">
-              <label className="text-[var(--fiori-text-primary)] font-medium block">عنوان کامل قطعه در خط تولید *</label>
-              <input
-                type="text"
-                value={formData.name || ''}
-                onChange={e => setFormData({ ...formData, name: e.target.value })}
-                placeholder="مثال: براکت تقویتی ستون وسط تارا با پوشش کاتافورز"
-                className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
-                required
-              />
-            </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1">
+                    <label className="text-[var(--fiori-text-primary)] font-medium block">کد کاتالوگ قطعه *</label>
+                    <input
+                      type="text"
+                      value={formData.code || ''}
+                      onChange={e => setFormData({ ...formData, code: e.target.value })}
+                      placeholder="مثال: 150009 یا IKCO-206-BRK05"
+                      className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono fiori-ltr-code focus:outline-none focus:border-[var(--fiori-brand)]"
+                      required
+                    />
+                  </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div className="space-y-1">
-                <label className="text-[var(--fiori-text-primary)] font-medium block">واحد اندازه‌گیری *</label>
-                <select
-                  value={formData.unit}
-                  onChange={e => setFormData({ ...formData, unit: e.target.value as any })}
-                  className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
-                >
-                  <option value="PCS">عدد (PCS)</option>
-                  <option value="KG">کیلوگرم (KG)</option>
-                  <option value="G">گرم (G)</option>
-                  <option value="M">متر (M)</option>
-                  <option value="CM">سانتی‌متر (CM)</option>
-                  <option value="MM">میلی‌متر (MM)</option>
-                  <option value="ROLL">حلقه / رول (ROLL)</option>
-                  <option value="SET">ست / دست (SET)</option>
-                  <option value="LITER">لیتر (LITER)</option>
-                  <option value="SHEET">برگ ورق (SHEET)</option>
-                </select>
-              </div>
+                  <div className="space-y-1">
+                    <label className="text-[var(--fiori-text-primary)] font-medium block">دسته‌بندی *</label>
+                    <select
+                      value={formData.category}
+                      onChange={e => setFormData({ ...formData, category: e.target.value as any })}
+                      className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
+                    >
+                      <option value="RAW_MATERIAL">ماده اولیه و ملزومات تولید (ورق، لاستیک، پیچ و...)</option>
+                      <option value="WIP_PART">قطعه نیمه‌ساخته (WIP)</option>
+                      <option value="FINISHED_GOOD">محصول نهایی آماده تحویل</option>
+                    </select>
+                  </div>
+                </div>
 
-              <div className="space-y-1">
-                <label className="text-[var(--fiori-text-primary)] font-medium block">وزن واحد (کیلوگرم) *</label>
-                <input
-                  type="number"
-                  step="0.001"
-                  min="0.001"
-                  value={formData.weightPerUnitKg || 1}
-                  onChange={e => setFormData({ ...formData, weightPerUnitKg: parseFloat(e.target.value) || 1 })}
-                  className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono tabular-nums focus:outline-none focus:border-[var(--fiori-brand)]"
-                  required
-                />
-              </div>
+                <div className="space-y-1">
+                  <label className="text-[var(--fiori-text-primary)] font-medium block">عنوان کامل قطعه در خط تولید *</label>
+                  <input
+                    type="text"
+                    value={formData.name || ''}
+                    onChange={e => setFormData({ ...formData, name: e.target.value })}
+                    placeholder="مثال: لاستیک شیاردار کمربند ۱۰۰ لیتری یا ورق رول ST14"
+                    className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
+                    required
+                  />
+                </div>
 
-              <div className="space-y-1">
-                <label className="text-[var(--fiori-text-primary)] font-medium block">ضخامت ورق (mm)</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={formData.thicknessMm || ''}
-                  onChange={e => setFormData({ ...formData, thicknessMm: parseFloat(e.target.value) || undefined })}
-                  placeholder="مثلاً: 1.5"
-                  className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono tabular-nums focus:outline-none focus:border-[var(--fiori-brand)]"
-                />
-              </div>
-            </div>
+                <div className={`grid grid-cols-1 ${isSteelForm ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-4`}>
+                  <div className="space-y-1">
+                    <label className="text-[var(--fiori-text-primary)] font-medium block">واحد انبارداری (پایه) *</label>
+                    <select
+                      value={formData.unit}
+                      onChange={e => {
+                        const nextUnit = e.target.value as UnitOfMeasure;
+                        const nonSheetUnit =
+                          nextUnit === 'ROLL' ||
+                          nextUnit === 'M' ||
+                          nextUnit === 'CM' ||
+                          nextUnit === 'MM' ||
+                          nextUnit === 'LITER' ||
+                          nextUnit === 'SET';
+                        setFormData({
+                          ...formData,
+                          unit: nextUnit,
+                          ...(nonSheetUnit
+                            ? {
+                                weightPerUnitKg:
+                                  formData.weightPerUnitKg === 1 ? 0 : formData.weightPerUnitKg,
+                                thicknessMm: undefined,
+                                materialGrade: '',
+                              }
+                            : {}),
+                        });
+                      }}
+                      className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
+                    >
+                      <option value="PCS">عدد (PCS)</option>
+                      <option value="KG">کیلوگرم (KG)</option>
+                      <option value="G">گرم (G)</option>
+                      <option value="ROLL">حلقه / رول (ROLL)</option>
+                      <option value="M">متر (M)</option>
+                      <option value="CM">سانتی‌متر (CM)</option>
+                      <option value="MM">میلی‌متر (MM)</option>
+                      <option value="SET">ست / دست (SET)</option>
+                      <option value="LITER">لیتر (LITER)</option>
+                      <option value="SHEET">برگ ورق (SHEET)</option>
+                    </select>
+                  </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div className="space-y-1">
-                <label className="text-[var(--fiori-text-primary)] font-medium block">گرید و جنس ورق / فولاد</label>
-                <input
-                  type="text"
-                  list="kpims-material-grades-datalist"
-                  value={formData.materialGrade || ''}
-                  onChange={e => setFormData({ ...formData, materialGrade: e.target.value })}
-                  placeholder="انتخاب از لیست یا تایپ گرید (ST14, DC04...)"
-                  className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono fiori-ltr-code focus:outline-none focus:border-[var(--fiori-brand)]"
-                />
-                <datalist id="kpims-material-grades-datalist">
-                  {materialGradesList.map(g => (
-                    <option key={g.id} value={g.code}>
-                      {g.name}
-                    </option>
-                  ))}
-                </datalist>
-              </div>
+                  <div className="space-y-1">
+                    <label className="text-[var(--fiori-text-primary)] font-medium block">
+                      {isWeightRequired ? 'وزن مرجع (کیلوگرم) *' : 'وزن تقریبی هر واحد (کیلوگرم - اختیاری)'}
+                    </label>
+                    <input
+                      type="number"
+                      step="0.001"
+                      min={isWeightRequired ? '0.001' : '0'}
+                      value={
+                        formData.weightPerUnitKg !== undefined &&
+                        formData.weightPerUnitKg !== null &&
+                        (isWeightRequired || Number(formData.weightPerUnitKg) > 0)
+                          ? formData.weightPerUnitKg
+                          : ''
+                      }
+                      onChange={e => {
+                        const raw = e.target.value;
+                        setFormData({
+                          ...formData,
+                          weightPerUnitKg: raw === '' ? 0 : Math.max(0, parseFloat(raw) || 0),
+                        });
+                      }}
+                      placeholder={isWeightRequired ? '1' : 'بدون وزن / اختیاری'}
+                      className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono tabular-nums focus:outline-none focus:border-[var(--fiori-brand)]"
+                      required={isWeightRequired}
+                    />
+                  </div>
 
-              <div className="space-y-1">
-                <label className="text-[var(--fiori-text-primary)] font-medium block">مدل خودرو / خانواده محصول</label>
-                <SearchableSelect
-                  value={formData.carModel || ''}
-                  onChange={val => setFormData({ ...formData, carModel: val })}
-                  placeholder="انتخاب مدل خودرو..."
-                  searchPlaceholder="جستجوی مدل خودرو (۲۰۶، تارا، دنا...)"
-                  options={[
-                    { value: 'مشترک', label: 'مشترک بین چند خودرو' },
-                    ...carModelsList.map(c => ({
-                      value: c.name,
-                      label: c.name,
-                      sublabel: c.oem,
-                      badge: c.code,
-                    })),
-                  ]}
-                />
-              </div>
+                  {isSteelForm && (
+                    <div className="space-y-1">
+                      <label className="text-[var(--fiori-text-primary)] font-medium block">ضخامت ورق (mm)</label>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        value={formData.thicknessMm || ''}
+                        onChange={e =>
+                          setFormData({ ...formData, thicknessMm: parseFloat(e.target.value) || undefined })
+                        }
+                        placeholder="مثلاً: 1.5"
+                        className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono tabular-nums focus:outline-none focus:border-[var(--fiori-brand)]"
+                      />
+                    </div>
+                  )}
+                </div>
 
-              <div className="space-y-1">
-                <label className="text-[var(--fiori-text-primary)] font-medium block">کد ساپکو / OEM</label>
-                <input
-                  type="text"
-                  value={formData.sapcoCode || ''}
-                  onChange={e => setFormData({ ...formData, sapcoCode: e.target.value })}
-                  placeholder="SAP-88102"
-                  className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono fiori-ltr-code focus:outline-none focus:border-[var(--fiori-brand)]"
-                />
-              </div>
-            </div>
-          </form>
+                {isRollOrLength && (
+                  <FioriMessageStrip tone="info" compact>
+                    واحد انبارداری این کالا «{getUomFullLabelFa(formData.unit || 'ROLL')}» ثبت می‌شود. هنگام تعریف BOM می‌توانید مصرف قطعه را به «سانتی‌متر (CM)» یا «متر (M)» وارد کنید و سیستم تبدیل واحد بین حلقه/متر و سانتی‌متر را خودکار محاسبه می‌کند.
+                  </FioriMessageStrip>
+                )}
+
+                <div className={`grid grid-cols-1 ${isSteelForm ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-4`}>
+                  {isSteelForm && (
+                    <div className="space-y-1">
+                      <label className="text-[var(--fiori-text-primary)] font-medium block">گرید و جنس ورق / فولاد</label>
+                      <input
+                        type="text"
+                        list="kpims-material-grades-datalist"
+                        value={formData.materialGrade || ''}
+                        onChange={e => setFormData({ ...formData, materialGrade: e.target.value })}
+                        placeholder="انتخاب از لیست یا تایپ گرید (ST14, DC04...)"
+                        className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono fiori-ltr-code focus:outline-none focus:border-[var(--fiori-brand)]"
+                      />
+                      <datalist id="kpims-material-grades-datalist">
+                        {materialGradesList.map(g => (
+                          <option key={g.id} value={g.code}>
+                            {g.name}
+                          </option>
+                        ))}
+                      </datalist>
+                    </div>
+                  )}
+
+                  <div className="space-y-1">
+                    <label className="text-[var(--fiori-text-primary)] font-medium block">مدل خودرو / خانواده محصول</label>
+                    <SearchableSelect
+                      value={formData.carModel || ''}
+                      onChange={val => setFormData({ ...formData, carModel: val })}
+                      placeholder="انتخاب مدل خودرو..."
+                      searchPlaceholder="جستجوی مدل خودرو (۲۰۶، تارا، دنا...)"
+                      options={[
+                        { value: 'مشترک', label: 'مشترک بین چند خودرو' },
+                        ...carModelsList.map(c => ({
+                          value: c.name,
+                          label: c.name,
+                          sublabel: c.oem,
+                          badge: c.code,
+                        })),
+                      ]}
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[var(--fiori-text-primary)] font-medium block">کد ساپکو / OEM</label>
+                    <input
+                      type="text"
+                      value={formData.sapcoCode || ''}
+                      onChange={e => setFormData({ ...formData, sapcoCode: e.target.value })}
+                      placeholder="SAP-88102"
+                      className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] font-mono fiori-ltr-code focus:outline-none focus:border-[var(--fiori-brand)]"
+                    />
+                  </div>
+                </div>
+              </form>
+            );
+          })()}
         </div>
       </FioriDialog>
 

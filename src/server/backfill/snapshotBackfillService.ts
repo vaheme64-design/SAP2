@@ -442,7 +442,7 @@ function parseBolsterSize(raw: unknown): { lengthMm: Prisma.Decimal | null; widt
 function inferWarehouseForLocationCode(locationCode: string): string {
   const c = locationCode.toUpperCase();
   if (c.startsWith('LOC-RAW')) return 'WH-RAW';
-  if (c.startsWith('LOC-WIP-WELD') || c.startsWith('LOC-WELD') || c.startsWith('LOC-PAINT')) return 'WH-WIP-WELD';
+  if (c.startsWith('LOC-WIP-WELD') || c.startsWith('LOC-WELD') || c.startsWith('LOC-PAINT') || c.startsWith('LOC-ASY')) return 'WH-WIP-WELD';
   if (c.startsWith('LOC-WIP')) return 'WH-WIP-STAMP';
   if (c.startsWith('LOC-FIN')) return 'WH-FINISHED';
   if (c.startsWith('LOC-SCRAP')) return 'WH-SCRAP';
