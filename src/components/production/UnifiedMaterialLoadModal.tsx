@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Circle,
+  Clock,
   Layers,
   Loader2,
   PackageCheck,
@@ -266,18 +268,32 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     []
   );
 
-  // Sum already-issued quantities for each part on this MO
+  // Sum already-issued quantities & document numbers for each part on this MO
   const issuedByPartKey = useMemo(() => {
-    const map = new Map<string, { qty: number; weightKg: number; unitCode: string; count: number }>();
+    const map = new Map<
+      string,
+      { qty: number; weightKg: number; unitCode: string; count: number; documentNumbers: string[] }
+    >();
     for (const rec of issuedMaterials) {
       const keys = [rec.partId, rec.partCode?.toLowerCase()].filter(Boolean) as string[];
       for (const k of keys) {
-        const prev = map.get(k) || { qty: 0, weightKg: 0, unitCode: rec.unitCode || 'PCS', count: 0 };
+        const prev = map.get(k) || {
+          qty: 0,
+          weightKg: 0,
+          unitCode: rec.unitCode || 'PCS',
+          count: 0,
+          documentNumbers: [],
+        };
+        const docs =
+          rec.documentNumber && !prev.documentNumbers.includes(rec.documentNumber)
+            ? [...prev.documentNumbers, rec.documentNumber]
+            : prev.documentNumbers;
         map.set(k, {
           qty: Math.round((prev.qty + Number(rec.quantity || 0)) * 1000) / 1000,
           weightKg: Math.round((prev.weightKg + Number(rec.weightKg || 0)) * 1000) / 1000,
           unitCode: rec.unitCode || prev.unitCode,
           count: prev.count + 1,
+          documentNumbers: docs,
         });
       }
     }
@@ -293,6 +309,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
           weightKg: 0,
           unitCode: 'PCS',
           count: 0,
+          documentNumbers: [],
         }
       );
     },
@@ -568,11 +585,26 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
         const effectiveBatchQty = keepCurrentSelection ? Math.max(1, Number(batchQty) || defaultPlanQty) : defaultPlanQty;
 
         if (flatComps.length > 0) {
-          // Pick first unallocated BOM item (or targetOperation's item if opening fresh)
-          let nextComp = flatComps.find(c => {
-            const iss = issuedMap.get(c.componentPartId)?.qty ?? issuedMap.get(c.componentPartCode?.toLowerCase() || '')?.qty ?? 0;
+          // Prefer targetOperation's unallocated component if clicked directly on that step, else first unallocated BOM item
+          const isUnallocated = (c: BomComponentItem) => {
+            const iss =
+              issuedMap.get(c.componentPartId)?.qty ??
+              issuedMap.get(c.componentPartCode?.toLowerCase() || '')?.qty ??
+              0;
             return iss <= 0;
-          });
+          };
+          let nextComp = targetOperation
+            ? flatComps.find(c => {
+                const matched = matchOperationForBomComponent(c, sortedOps);
+                return matched?.id === targetOperation.id && isUnallocated(c);
+              })
+            : undefined;
+          if (!nextComp) {
+            nextComp = flatComps.find(isUnallocated);
+          }
+          if (!nextComp && targetOperation) {
+            nextComp = flatComps.find(c => matchOperationForBomComponent(c, sortedOps)?.id === targetOperation.id);
+          }
           if (!nextComp) {
             nextComp = flatComps[0];
           }
@@ -992,7 +1024,10 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                       const issued = getIssuedForComp(comp);
                       const matchedOp = matchOperationForBomComponent(comp, sortedOperations);
                       const isFulfilled = req.isReliable && req.stockQty > 0 && issued.qty >= req.stockQty - 0.01;
-                      const isPartiallyIssued = issued.qty > 0 && !isFulfilled;
+                      const isAllocatedUnverified = !req.isReliable && issued.qty > 0;
+                      const isAllocated = isFulfilled || isAllocatedUnverified;
+                      const isPartiallyIssued = issued.qty > 0 && !isAllocated;
+                      const issuedUnitFa = getUomShortLabelFa(issued.count > 0 ? issued.unitCode : stockUnitCode);
                       const procFa =
                         JOINING_PROCESS_LABELS_FA[String(comp.joiningProcess || '').toUpperCase()] || '';
 
@@ -1012,32 +1047,45 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                           className={`transition-colors cursor-pointer ${
                             isSelected
                               ? 'bg-[var(--fiori-bg-selected)]'
-                              : isFulfilled
+                              : isAllocated
                               ? 'bg-[var(--fiori-positive-bg)]/35 hover:bg-[var(--fiori-positive-bg)]/60'
                               : 'hover:bg-[var(--fiori-bg-hover)]'
                           }`}
                         >
                           <td className="py-2.5 px-3">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-mono fiori-ltr-code font-bold text-[var(--fiori-brand)]">
-                                {comp.componentPartCode}
+                            <div className="flex items-start gap-2">
+                              <span className="mt-0.5 shrink-0" title={isAllocated ? 'تخصیص داده شده در انبار' : isPartiallyIssued ? 'تخصیص ناقص' : 'هنوز تخصیص داده نشده'}>
+                                {isAllocated ? (
+                                  <CheckCircle2 className="w-4 h-4 text-[var(--fiori-positive)]" />
+                                ) : isPartiallyIssued ? (
+                                  <Clock className="w-4 h-4 text-[var(--fiori-critical)]" />
+                                ) : (
+                                  <Circle className="w-4 h-4 text-[var(--fiori-border-input)]" />
+                                )}
                               </span>
-                              <span className="font-semibold text-[var(--fiori-text-primary)]">
-                                {comp.componentPartName}
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 flex items-center gap-2 flex-wrap">
-                              {comp.stageJoinedStepNumber ? (
-                                <span>
-                                  گام {toPersianDigits(comp.stageJoinedStepNumber)}
-                                  {procFa ? ` (${procFa})` : ''}
-                                </span>
-                              ) : null}
-                              {matchedOp && (
-                                <span className="text-[var(--fiori-text-muted)]">
-                                  ← ایستگاه {matchedOp.stepCode} ({matchedOp.stepName})
-                                </span>
-                              )}
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-mono fiori-ltr-code font-bold text-[var(--fiori-brand)]">
+                                    {comp.componentPartCode}
+                                  </span>
+                                  <span className="font-semibold text-[var(--fiori-text-primary)]">
+                                    {comp.componentPartName}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 flex items-center gap-2 flex-wrap">
+                                  {comp.stageJoinedStepNumber ? (
+                                    <span>
+                                      گام {toPersianDigits(comp.stageJoinedStepNumber)}
+                                      {procFa ? ` (${procFa})` : ''}
+                                    </span>
+                                  ) : null}
+                                  {matchedOp && (
+                                    <span className="text-[var(--fiori-text-muted)]">
+                                      ← ایستگاه {matchedOp.stepCode} ({matchedOp.stepName})
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
                             </div>
                           </td>
 
@@ -1057,8 +1105,8 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                               </div>
                             ) : (
                               <div>
-                                <span className="text-[11px] font-semibold text-[var(--fiori-critical)]">
-                                  نیاز به تعیین متراژ حلقه
+                                <span className={`text-[11px] font-semibold ${isAllocated ? 'text-[var(--fiori-text-secondary)]' : 'text-[var(--fiori-critical)]'}`}>
+                                  {isAllocated ? 'تخصیص بر اساس حلقه' : 'نیاز به تعیین متراژ حلقه'}
                                 </span>
                                 <div className="text-[10px] text-[var(--fiori-text-secondary)]">
                                   واحد انبار: {stockUnitFa}
@@ -1068,23 +1116,37 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                           </td>
 
                           <td className="py-2.5 px-3 tabular-nums">
-                            {isFulfilled ? (
+                            {isAllocated ? (
                               <div className="space-y-0.5">
-                                <FioriObjectStatus tone="positive" size="sm" label="تخصیص کامل" />
-                                <div className="text-[11px] font-mono font-semibold text-[var(--fiori-positive)]">
-                                  {formatNumber(issued.qty)} {stockUnitFa}
+                                <div className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--fiori-positive)]">
+                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{isFulfilled ? 'تخصیص کامل' : 'تخصیص داده شده'}</span>
                                 </div>
+                                <div className="text-[11px] font-mono font-semibold text-[var(--fiori-text-primary)]">
+                                  {formatNumber(issued.qty)} {issuedUnitFa}
+                                </div>
+                                {issued.documentNumbers.length > 0 && (
+                                  <div className="text-[10px] font-mono text-[var(--fiori-text-muted)] fiori-ltr-code truncate max-w-[165px]" title={issued.documentNumbers.join(' , ')}>
+                                    سند: {issued.documentNumbers[0]}
+                                    {issued.documentNumbers.length > 1 ? ` (+${toPersianDigits(issued.documentNumbers.length - 1)})` : ''}
+                                  </div>
+                                )}
                               </div>
                             ) : isPartiallyIssued ? (
                               <div className="space-y-0.5">
                                 <FioriObjectStatus tone="critical" size="sm" label="تخصیص ناقص" />
                                 <div className="text-[11px] font-mono text-[var(--fiori-text-primary)]">
-                                  {formatNumber(issued.qty)} {stockUnitFa}
+                                  {formatNumber(issued.qty)} {issuedUnitFa}
                                 </div>
+                                {issued.documentNumbers.length > 0 && (
+                                  <div className="text-[10px] font-mono text-[var(--fiori-text-muted)] fiori-ltr-code truncate max-w-[165px]">
+                                    {issued.documentNumbers[0]}
+                                  </div>
+                                )}
                               </div>
                             ) : (
                               <span className="text-[11px] text-[var(--fiori-text-muted)]">
-                                ۰ {stockUnitFa} (تخصیص‌نشده)
+                                ۰ {stockUnitFa} (منتظر حواله)
                               </span>
                             )}
                           </td>
@@ -1116,16 +1178,23 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                               className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors ${
                                 isSelected
                                   ? 'bg-[var(--fiori-brand)] text-white'
+                                  : isAllocated
+                                  ? 'border border-[var(--fiori-positive)]/40 bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] hover:bg-[var(--fiori-positive-bg)]/80'
                                   : 'sap-btn-standard'
                               }`}
                             >
                               {isSelected ? (
                                 <>
                                   <Check className="w-3 h-3" />
-                                  <span>در حال تخصیص</span>
+                                  <span>انتخاب‌شده</span>
+                                </>
+                              ) : isAllocated ? (
+                                <>
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  <span>تخصیص‌یافته</span>
                                 </>
                               ) : (
-                                <span>{issued.qty > 0 ? 'تخصیص مجدد' : 'انتخاب'}</span>
+                                <span>{issued.qty > 0 ? 'تکمیل حواله' : 'انتخاب'}</span>
                               )}
                             </button>
                           </td>
@@ -1161,6 +1230,37 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
               برای بارگذاری مواد در ایستگاه، ابتدا از بخش انبارداری رسید ورود کالا یا کلاف را ثبت و قطعی نمایید.
             </FioriMessageStrip>
           )}
+
+          {/* Notice if currently selected BOM component is already allocated in warehouse */}
+          {selectedBomComponent && (() => {
+            const selIssued = getIssuedForComp(selectedBomComponent);
+            const selUnit = getUomShortLabelFa(
+              selIssued.count > 0 ? selIssued.unitCode : getLiveStockUnit(selectedBomComponent, materialSources, catalogParts)
+            );
+            const selFulfilled =
+              activeReqSummary?.isReliable && activeReqSummary.stockQty > 0
+                ? selIssued.qty >= activeReqSummary.stockQty - 0.01
+                : selIssued.qty > 0;
+            if (!selFulfilled || selIssued.qty <= 0) return null;
+            return (
+              <FioriMessageStrip
+                tone="success"
+                compact
+                title={`این قلم قبلاً به دستور ساخت ${moNumber} تخصیص داده شده است`}
+              >
+                مقدار{' '}
+                <strong className="font-mono tabular-nums">
+                  {formatNumber(selIssued.qty)} {selUnit}
+                </strong>{' '}
+                {selIssued.documentNumbers.length > 0 ? (
+                  <>
+                    طی سند انبار <span className="font-mono fiori-ltr-code font-semibold">{selIssued.documentNumbers.join('، ')}</span>{' '}
+                  </>
+                ) : null}
+                در انبار حواله و همگام‌سازی شده است. نیازی به بارگذاری مجدد نیست؛ مگر آنکه قصد صدور حواله تکمیلی داشته باشید.
+              </FioriMessageStrip>
+            );
+          })()}
 
           {/* STEP 2: Focused Allocation Form for the Selected BOM Item */}
           <div className="p-3.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] space-y-3.5">

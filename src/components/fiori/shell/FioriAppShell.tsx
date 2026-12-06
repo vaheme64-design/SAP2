@@ -76,6 +76,12 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
   );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  useEffect(() => {
+    const handleToggleSidebar = () => setSidebarCollapsed(prev => !prev);
+    window.addEventListener('kpims-toggle-sidebar', handleToggleSidebar);
+    return () => window.removeEventListener('kpims-toggle-sidebar', handleToggleSidebar);
+  }, [setSidebarCollapsed]);
+
   // Build deterministic view key for per-tab / per-subtab scroll restoration
   const activeScrollViewKey = useMemo(() => {
     const r = router.route;

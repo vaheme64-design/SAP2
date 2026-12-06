@@ -14,6 +14,11 @@ import {
   isPressMachineLike,
   isPressProcessType,
 } from '../utils/factoryLineStandards';
+import {
+  convertBomQuantityToStockQuantity,
+  decodeBomUomMetaFromNotes,
+  normalizeUomCode,
+} from '../utils/uomConversion';
 
 const num = (v: unknown): number => {
   const n = Number(v ?? 0);
@@ -209,6 +214,79 @@ export async function getRelationalShopFloorBoard(filters?: {
     }),
   ]);
 
+  const moPartIds = Array.from(new Set(mosRaw.map((m: any) => m.partId).filter(Boolean))) as string[];
+  const moNumbers = Array.from(new Set(mosRaw.map((m: any) => m.moNumber).filter(Boolean))) as string[];
+  const allOpIds = mosRaw.flatMap((m: any) => (m.operations || []).map((o: any) => o.id).filter(Boolean)) as string[];
+
+  const [bomsRaw, issuedDocLinesRaw] = await Promise.all([
+    moPartIds.length > 0
+      ? safeFindMany(prisma.bom, {
+          where: { assemblyPartId: { in: moPartIds } },
+          include: {
+            items: {
+              include: {
+                componentPart: { include: { unit: true } },
+              },
+              orderBy: [{ stageJoinedStepNumber: 'asc' }, { createdAt: 'asc' }],
+            },
+          },
+          orderBy: [{ isActive: 'desc' }, { updatedAt: 'desc' }],
+        })
+      : Promise.resolve([]),
+    moNumbers.length > 0 || allOpIds.length > 0
+      ? safeFindMany(prisma.inventoryDocumentLine, {
+          where: {
+            document: { documentType: 'ISSUE', postingStatus: 'POSTED' },
+            OR: [
+              ...(moNumbers.length > 0
+                ? [{ document: { referenceType: 'MANUFACTURING_ORDER', referenceNumber: { in: moNumbers } } }]
+                : []),
+              ...(allOpIds.length > 0 ? [{ productionOperationId: { in: allOpIds } }] : []),
+            ],
+          },
+          include: {
+            document: { select: { id: true, documentNumber: true, referenceNumber: true, postedAt: true } },
+            part: { select: { id: true, partNumber: true, name: true, unit: { select: { code: true, symbol: true } } } },
+            unit: { select: { code: true, symbol: true } },
+          },
+          orderBy: [{ document: { postedAt: 'desc' } }, { lineNumber: 'asc' }],
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const bomByAssemblyPartId = new Map<string, any>();
+  for (const b of bomsRaw) {
+    if (!bomByAssemblyPartId.has(b.assemblyPartId)) {
+      bomByAssemblyPartId.set(b.assemblyPartId, b);
+    }
+  }
+
+  const moIdByNumber = new Map<string, string>();
+  const moIdByOpId = new Map<string, string>();
+  for (const m of mosRaw) {
+    if (m.moNumber) moIdByNumber.set(m.moNumber, m.id);
+    for (const o of m.operations || []) {
+      if (o.id) moIdByOpId.set(o.id, m.id);
+    }
+  }
+
+  const issuedLinesByMoId = new Map<string, any[]>();
+  const seenLineIdsPerMo = new Map<string, Set<string>>();
+  for (const line of issuedDocLinesRaw) {
+    const moIdMatch =
+      (line.document?.referenceNumber ? moIdByNumber.get(line.document.referenceNumber) : undefined) ||
+      (line.productionOperationId ? moIdByOpId.get(line.productionOperationId) : undefined);
+    if (!moIdMatch) continue;
+    let seen = seenLineIdsPerMo.get(moIdMatch);
+    if (!seen) {
+      seen = new Set<string>();
+      seenLineIdsPerMo.set(moIdMatch, seen);
+    }
+    if (seen.has(line.id)) continue;
+    seen.add(line.id);
+    issuedLinesByMoId.set(moIdMatch, [...(issuedLinesByMoId.get(moIdMatch) || []), line]);
+  }
+
   const logsByOpId = new Map<string, any[]>();
   for (const l of activityLogsRaw) {
     if (!l.productionOperationId) continue;
@@ -351,12 +429,183 @@ export async function getRelationalShopFloorBoard(filters?: {
         0,
       ),
     );
+    const moIssuedLines = issuedLinesByMoId.get(mo.id) || [];
+    const moIssuedMaterials = moIssuedLines.map((line: any) => ({
+      id: line.id,
+      documentNumber: line.document?.documentNumber || '',
+      postedAt: line.document?.postedAt ? new Date(line.document.postedAt).toISOString() : null,
+      partId: line.partId,
+      partCode: line.part?.partNumber || '',
+      partName: line.part?.name || '',
+      unitCode: normalizeUomCode(line.unit?.code || line.part?.unit?.code || 'PCS'),
+      quantity: round6(num(line.quantity)),
+      weightKg: round2(num(line.weightKg)),
+      productionOperationId: line.productionOperationId || null,
+    }));
+
+    const issuedAggByPartKey = new Map<
+      string,
+      { qty: number; weightKg: number; unitCode: string; count: number; documentNumbers: string[] }
+    >();
+    for (const rec of moIssuedMaterials) {
+      const keys = [rec.partId, rec.partCode?.toLowerCase()].filter(Boolean) as string[];
+      for (const k of keys) {
+        const prev = issuedAggByPartKey.get(k) || {
+          qty: 0,
+          weightKg: 0,
+          unitCode: rec.unitCode || 'PCS',
+          count: 0,
+          documentNumbers: [],
+        };
+        const docs =
+          rec.documentNumber && !prev.documentNumbers.includes(rec.documentNumber)
+            ? [...prev.documentNumbers, rec.documentNumber]
+            : prev.documentNumbers;
+        issuedAggByPartKey.set(k, {
+          qty: Math.round((prev.qty + rec.quantity) * 1000) / 1000,
+          weightKg: Math.round((prev.weightKg + rec.weightKg) * 1000) / 1000,
+          unitCode: rec.unitCode || prev.unitCode,
+          count: prev.count + 1,
+          documentNumbers: docs,
+        });
+      }
+    }
+
+    if (totalIssuedMaterialKg <= 0 && moIssuedMaterials.length > 0) {
+      totalIssuedMaterialKg = round2(moIssuedMaterials.reduce((s: number, m: any) => s + num(m.weightKg), 0));
+    }
     if (totalIssuedMaterialKg <= 0 && num(mo.initialInputQty) > 0) {
       const unitWeightKg = Math.max(0, num(mo.part?.weightGrossKg || mo.part?.weightNetKg || 0));
       if (unitWeightKg > 0) {
         totalIssuedMaterialKg = round2(num(mo.initialInputQty) * unitWeightKg);
       }
     }
+
+    // Build BOM material allocation summary for this MO & map each BOM item to its target operation
+    const moBom = bomByAssemblyPartId.get(mo.partId) || null;
+    const targetQtyForBom = Math.max(1, num(mo.targetQty));
+    const stepBomMaterialsByOpId = new Map<string, any[]>();
+
+    const matchOpForBomItem = (item: any): any | null => {
+      if (opsSorted.length === 0) return null;
+      const stageNo = Number(item.stageJoinedStepNumber || 0);
+      if (stageNo > 0) {
+        const exact = opsSorted.find((o: any) => Number(o.stepNumber) === stageNo);
+        if (exact) return exact;
+        const codeMatch = opsSorted.find((o: any) => {
+          const m = String(o.stepCode || '').match(/(\d+)/);
+          return m ? Number(m[1]) === stageNo : false;
+        });
+        if (codeMatch) return codeMatch;
+      }
+      const proc = String(item.joiningProcess || '').toUpperCase();
+      if (proc === 'SHEARING' || proc === 'RAW_BLANKING') {
+        const found = opsSorted.find((o: any) => /برش|نوار|پانچ|کلاف|slit|shear|blank/i.test(String(o.stepName || '')));
+        if (found) return found;
+      }
+      if (proc === 'SPOT_WELD' || proc === 'CO2_WELD' || proc === 'WELDING') {
+        const found = opsSorted.find((o: any) => /جوش|weld/i.test(String(o.stepName || '')));
+        if (found) return found;
+      }
+      if (proc === 'COATING') {
+        const found = opsSorted.find((o: any) => /رنگ|پوشش|کاتافورز|paint|coat/i.test(String(o.stepName || '')));
+        if (found) return found;
+      }
+      if (proc === 'ASSEMBLY' || proc === 'FASTENING') {
+        const found = opsSorted.find((o: any) => /مونتاژ|لاستیک|بسته‌بندی|assembly/i.test(String(o.stepName || '')));
+        if (found) return found;
+      }
+      if (stageNo > 0 && stageNo <= 10) return opsSorted[0];
+      if (stageNo >= 45) return opsSorted[opsSorted.length - 1];
+      return opsSorted[0];
+    };
+
+    const bomItemsSummary = (moBom?.items || []).map((item: any) => {
+      const { meta: uomMeta } = decodeBomUomMetaFromNotes(item.notes);
+      const bomUnit = normalizeUomCode(item.unit || 'PCS');
+      const stockUnit = normalizeUomCode(
+        item.componentPart?.unit?.code || uomMeta?.stockUnit || item.unit || 'PCS',
+      );
+      const qtyPerUnit = num(item.quantityPerAssembly);
+      const scrapPct = Math.max(0, num(item.scrapAllowancePercent));
+      const bomTotalQty = Math.round(targetQtyForBom * qtyPerUnit * (1 + scrapPct / 100) * 1000) / 1000;
+      const hasPack = Number(uomMeta?.packSizeValue || 0) > 0;
+      const hasExplicitFactor =
+        Number(uomMeta?.uomConversionFactor || 0) > 0 && Number(uomMeta?.uomConversionFactor) !== 1;
+      const isRollMissingPack = stockUnit === 'ROLL' && bomUnit !== 'ROLL' && !hasPack && !hasExplicitFactor;
+
+      const conv = convertBomQuantityToStockQuantity(bomTotalQty, {
+        consumptionUnit: bomUnit,
+        stockUnit,
+        packSizeValue: uomMeta?.packSizeValue,
+        packSizeUnit: uomMeta?.packSizeUnit,
+        explicitFactor: uomMeta?.uomConversionFactor,
+      });
+      const requiredStockQty = isRollMissingPack ? 0 : Math.round(conv.stockQty * 1000) / 1000;
+      const isReliable = !isRollMissingPack && !conv.conversion.needsPackSize;
+
+      const partCode = item.componentPart?.partNumber || '';
+      const issued =
+        issuedAggByPartKey.get(item.componentPartId) ||
+        (partCode ? issuedAggByPartKey.get(partCode.toLowerCase()) : undefined) || {
+          qty: 0,
+          weightKg: 0,
+          unitCode: stockUnit,
+          count: 0,
+          documentNumbers: [],
+        };
+
+      let status: 'ALLOCATED' | 'PARTIAL' | 'PENDING' = 'PENDING';
+      if (issued.qty > 0) {
+        if (isReliable && requiredStockQty > 0) {
+          status = issued.qty >= requiredStockQty - 0.01 ? 'ALLOCATED' : 'PARTIAL';
+        } else {
+          // For ROLL/pack items where conversion wasn't stored on BOM, any posted issue marks it allocated
+          status = 'ALLOCATED';
+        }
+      }
+
+      const matchedOp = matchOpForBomItem(item);
+      const summaryItem = {
+        id: item.id,
+        componentPartId: item.componentPartId,
+        componentPartCode: partCode,
+        componentPartName: item.componentPart?.name || partCode,
+        stageJoinedStepNumber: item.stageJoinedStepNumber != null ? Number(item.stageJoinedStepNumber) : null,
+        joiningProcess: item.joiningProcess || null,
+        matchedOperationId: matchedOp?.id || null,
+        matchedOperationCode: matchedOp?.stepCode || null,
+        bomUnit,
+        stockUnit,
+        requiredPerUnit: qtyPerUnit,
+        requiredTotalQty: requiredStockQty,
+        isReliableRequirement: isReliable,
+        scrapAllowancePercent: scrapPct,
+        issuedQty: issued.qty,
+        issuedWeightKg: issued.weightKg,
+        issuedUnit: issued.count > 0 ? issued.unitCode : stockUnit,
+        issuedCount: issued.count,
+        documentNumbers: issued.documentNumbers,
+        status,
+      };
+
+      if (matchedOp?.id) {
+        stepBomMaterialsByOpId.set(matchedOp.id, [
+          ...(stepBomMaterialsByOpId.get(matchedOp.id) || []),
+          summaryItem,
+        ]);
+      }
+
+      return summaryItem;
+    });
+
+    const bomMaterialSummary = {
+      totalCount: bomItemsSummary.length,
+      allocatedCount: bomItemsSummary.filter((x: any) => x.status === 'ALLOCATED').length,
+      partialCount: bomItemsSummary.filter((x: any) => x.status === 'PARTIAL').length,
+      pendingCount: bomItemsSummary.filter((x: any) => x.status === 'PENDING').length,
+      items: bomItemsSummary,
+    };
 
     const mappedOps = opsSorted.map((op: any, idx: number) => {
       const prevOp = idx > 0 ? opsSorted[idx - 1] : null;
@@ -513,6 +762,13 @@ export async function getRelationalShopFloorBoard(filters?: {
         eligibleMachineIds,
         predecessorBlocked,
         outstandingMaterialKg: opOutstandingMaterialKg,
+        stepBomMaterials: stepBomMaterialsByOpId.get(op.id) || [],
+        moBomSummary: {
+          totalCount: bomMaterialSummary.totalCount,
+          allocatedCount: bomMaterialSummary.allocatedCount,
+          partialCount: bomMaterialSummary.partialCount,
+          pendingCount: bomMaterialSummary.pendingCount,
+        },
         totalRunTimeMinutes,
         totalDowntimeMinutes,
         canLoadMaterial:
@@ -578,6 +834,8 @@ export async function getRelationalShopFloorBoard(filters?: {
       totalIssuedMaterialKg,
       totalConsumedMaterialKg,
       totalOutstandingMaterialKg,
+      bomMaterialSummary,
+      issuedMaterials: moIssuedMaterials,
       version: Number(mo.version ?? 1),
       operations: mappedOps,
     };

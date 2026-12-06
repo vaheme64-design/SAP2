@@ -1,20 +1,35 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
+  ArrowDownLeft,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUpLeft,
+  ArrowUpRight,
+  BellRing,
   Boxes,
   CalendarDays,
+  Check,
   ClipboardList,
   Cpu,
+  Database,
   Disc,
-  FileSpreadsheet,
   FileSignature,
+  FileSpreadsheet,
+  GitBranch,
   GitCommit,
+  GripVertical,
   Hammer,
   Layers,
   ListTree,
+  Plus,
+  RotateCcw,
   ScrollText,
   ShieldAlert,
-  BellRing,
-  ArrowUpLeft,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+  X,
 } from 'lucide-react';
 import {
   Part,
@@ -33,6 +48,15 @@ import { FioriDocumentFlowPanel } from './FioriDocumentFlowPanel';
 import { DashboardMoWipWidget } from './DashboardMoWipWidget';
 import { FioriErrorBoundary } from './ui';
 import { toPersianDigits } from '../../utils/formatters';
+import {
+  LaunchpadSectionConfig,
+  WORKSPACE_PREFS_EVENT,
+  WorkspacePreferences,
+  hydrateWorkspacePreferencesFromServer,
+  loadWorkspacePreferences,
+  resetWorkspacePreferences,
+  saveWorkspacePreferences,
+} from '../../utils/workspacePreferences';
 
 interface FioriLaunchpadViewProps {
   currentUser: UserRoleProfile;
@@ -61,14 +85,26 @@ interface FioriLaunchpadViewProps {
 
 interface SmartTileConfig {
   id: string;
+  category: string;
   title: string;
   subtitle: string;
   kpiValue: string;
   kpiUnit?: string;
   kpiTone?: 'default' | 'brand' | 'positive' | 'critical' | 'negative';
+  isLoading?: boolean;
   footerMeta: string;
   icon: React.ComponentType<{ className?: string }>;
   onClick: () => void;
+}
+
+function reorderList<T>(items: T[], fromIdx: number, toIdx: number): T[] {
+  if (fromIdx < 0 || toIdx < 0 || fromIdx >= items.length || toIdx >= items.length || fromIdx === toIdx) {
+    return items;
+  }
+  const next = [...items];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
 }
 
 export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
@@ -91,6 +127,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
   initialDrawerTab,
   onOrderDrawerChange,
 }) => {
+  const prefScope = currentUser?.uid || 'GLOBAL';
   const [viewMode, setViewMode] = useState<'LAUNCHPAD' | 'DOCUMENT_FLOW' | 'OPERATIONS_ANALYTICS'>(
     initialOrderId ? 'OPERATIONS_ANALYTICS' : 'LAUNCHPAD'
   );
@@ -104,6 +141,47 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
   const [wipMetricsState, setWipMetricsState] = useState<'loading' | 'loaded' | 'error'>('loading');
   const [flowQuery, setFlowQuery] = useState<string>('');
 
+  // Launchpad Personalization State
+  const [workspacePrefs, setWorkspacePrefs] = useState<WorkspacePreferences>(() =>
+    loadWorkspacePreferences(prefScope)
+  );
+  const [customizing, setCustomizing] = useState(false);
+  const [addingToSectionId, setAddingToSectionId] = useState<string | null>(null);
+  const [tileCatalogSearch, setTileCatalogSearch] = useState('');
+  const [newSectionTitle, setNewSectionTitle] = useState('');
+  const [dragTile, setDragTile] = useState<{ sectionId: string; tileId: string } | null>(null);
+
+  useEffect(() => {
+    setWorkspacePrefs(loadWorkspacePreferences(prefScope));
+    hydrateWorkspacePreferencesFromServer(prefScope).then(setWorkspacePrefs);
+  }, [prefScope]);
+
+  useEffect(() => {
+    const onPrefsUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.preferences) {
+        setWorkspacePrefs(detail.preferences);
+      } else {
+        setWorkspacePrefs(loadWorkspacePreferences(prefScope));
+      }
+    };
+    window.addEventListener(WORKSPACE_PREFS_EVENT, onPrefsUpdated);
+    return () => window.removeEventListener(WORKSPACE_PREFS_EVENT, onPrefsUpdated);
+  }, [prefScope]);
+
+  const updateLaunchpadPrefs = useCallback(
+    (updater: (prev: WorkspacePreferences['launchpad']) => WorkspacePreferences['launchpad']) => {
+      setWorkspacePrefs(prev => {
+        const next: WorkspacePreferences = {
+          ...prev,
+          launchpad: updater(prev.launchpad),
+        };
+        return saveWorkspacePreferences(next, prefScope, true);
+      });
+    },
+    [prefScope]
+  );
+
   useEffect(() => {
     let active = true;
     setInvMetricsState('loading');
@@ -111,9 +189,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
 
     const fetchInventoryMetrics = async (): Promise<InventoryDashboardMetrics> => {
       const response = await fetch('/api/inventory/dashboard-metrics');
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json();
       if (!payload?.success || !payload?.data || typeof payload.data !== 'object') {
         throw new Error(payload?.error || 'Invalid inventory dashboard metrics payload');
@@ -121,15 +197,9 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       return payload.data as InventoryDashboardMetrics;
     };
 
-    const fetchWipDashboard = async (): Promise<{
-      activeMosCount: number;
-      totalWipQty: number;
-      openOrdersCount: number;
-    }> => {
+    const fetchWipDashboard = async () => {
       const response = await fetch('/api/wip/dashboard');
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json();
       if (!payload?.success || !payload?.data || typeof payload.data !== 'object') {
         throw new Error(payload?.error || 'Invalid WIP dashboard metrics payload');
@@ -152,9 +222,8 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
         setLiveInvMetrics(metrics);
         setInvMetricsState('loaded');
       })
-      .catch(err => {
+      .catch(() => {
         if (!active) return;
-        console.error('[FioriLaunchpadView] Failed to load /api/inventory/dashboard-metrics:', err);
         setLiveInvMetrics(null);
         setInvMetricsState('error');
       });
@@ -165,9 +234,8 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
         setLiveWipStats(wipStats);
         setWipMetricsState('loaded');
       })
-      .catch(err => {
+      .catch(() => {
         if (!active) return;
-        console.error('[FioriLaunchpadView] Failed to load /api/wip/dashboard:', err);
         setLiveWipStats(null);
         setWipMetricsState('error');
       });
@@ -180,17 +248,17 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
   const handleMoSummaryLoaded = useCallback(
     (moSummary: { inProgressCount: number; totalWipQty: number }) => {
       setLiveWipStats(prev => {
-        if (!prev) return prev;
-        const nextWip = moSummary.totalWipQty || prev.totalWipQty;
-        if (prev.activeMosCount === moSummary.inProgressCount && prev.totalWipQty === nextWip) {
+        const nextWip = moSummary.totalWipQty || prev?.totalWipQty || 0;
+        if (prev && prev.activeMosCount === moSummary.inProgressCount && prev.totalWipQty === nextWip) {
           return prev;
         }
         return {
-          ...prev,
           activeMosCount: moSummary.inProgressCount,
           totalWipQty: nextWip,
+          openOrdersCount: prev?.openOrdersCount || 0,
         };
       });
+      setWipMetricsState('loaded');
     },
     []
   );
@@ -205,368 +273,564 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       0
   );
   const activeMachinesCount = machines.filter(m => m.status === 'ACTIVE').length;
-
-  const rawContractsCount = liveInvMetrics?.activeContractsCount;
   const verifiedContractsCount =
-    typeof rawContractsCount === 'number' && Number.isFinite(rawContractsCount)
-      ? rawContractsCount
+    typeof liveInvMetrics?.activeContractsCount === 'number'
+      ? liveInvMetrics.activeContractsCount
       : null;
-
-  const rawPostedDocsCount = liveInvMetrics?.postedDocumentsCount;
   const verifiedPostedDocsCount =
-    typeof rawPostedDocsCount === 'number' && Number.isFinite(rawPostedDocsCount)
-      ? rawPostedDocsCount
+    typeof liveInvMetrics?.postedDocumentsCount === 'number'
+      ? liveInvMetrics.postedDocumentsCount
       : null;
 
-  const contractsTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
-    invMetricsState === 'loading'
-      ? {
-          kpiValue: 'در حال بارگذاری...',
-          kpiUnit: '',
-          kpiTone: 'default',
-          footerMeta: 'در حال دریافت آمار...',
-        }
-      : invMetricsState === 'error' || verifiedContractsCount === null
-      ? {
-          kpiValue: 'خطا در دریافت داده',
-          kpiUnit: '',
-          kpiTone: 'critical',
-          footerMeta: 'خطا در دریافت آمار قراردادها',
-        }
-      : verifiedContractsCount === 0
-      ? {
-          kpiValue: toPersianDigits(0),
-          kpiUnit: 'قرارداد',
-          kpiTone: 'default',
-          footerMeta: 'قرارداد فعالی ثبت نشده',
-        }
-      : {
-          kpiValue: toPersianDigits(verifiedContractsCount),
-          kpiUnit: 'قرارداد',
-          kpiTone: 'brand',
-          footerMeta: 'تحویل ۶۰۱ و تعهدات',
-        };
+  // Complete Tile Catalog (every operational module & high-frequency SAP transaction)
+  const tileCatalog = useMemo<SmartTileConfig[]>(() => {
+    const invLoading = invMetricsState === 'loading';
+    const wipLoading = wipMetricsState === 'loading';
 
-  const kardexTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
-    invMetricsState === 'loading'
-      ? {
-          kpiValue: 'در حال بارگذاری...',
-          kpiUnit: '',
-          kpiTone: 'default',
-          footerMeta: 'در حال دریافت آمار اسناد...',
-        }
-      : invMetricsState === 'error' || verifiedPostedDocsCount === null
-      ? {
-          kpiValue: 'خطا در دریافت داده',
-          kpiUnit: '',
-          kpiTone: 'critical',
-          footerMeta: 'خطا در دریافت اسناد قطعی',
-        }
-      : {
-          kpiValue: toPersianDigits(verifiedPostedDocsCount),
-          kpiUnit: 'سند',
-          kpiTone: verifiedPostedDocsCount > 0 ? 'brand' : 'default',
-          footerMeta: 'ابطال جبرانی و ممیزی',
-        };
+    return [
+      {
+        id: 'tile-shop-floor',
+        category: 'تولید و کارگاه (PP)',
+        title: 'کنسول اجرای کارگاه',
+        subtitle: 'پایش خط، توقفات و حواله ۲۶۱',
+        kpiValue: wipLoading ? '' : toPersianDigits(liveWipStats?.activeMosCount ?? 0),
+        kpiUnit: 'دستور فعال',
+        kpiTone: 'brand',
+        isLoading: wipLoading,
+        footerMeta: 'کنترل عملیات و تخصیص BOM',
+        icon: Activity,
+        onClick: () =>
+          onNavigateSubModule('production', {
+            productionViewMode: 'ERP_WORKBENCH',
+            productionModuleTab: 'SHOP_FLOOR_EXECUTION',
+          }),
+      },
+      {
+        id: 'tile-mo-list',
+        category: 'تولید و کارگاه (PP)',
+        title: 'دستورات ساخت (MO)',
+        subtitle: 'صدور، رهگیری و OP10',
+        kpiValue: wipLoading ? '' : toPersianDigits(liveWipStats?.activeMosCount ?? 0),
+        kpiUnit: 'فعال',
+        kpiTone: (liveWipStats?.activeMosCount ?? 0) > 0 ? 'brand' : 'default',
+        isLoading: wipLoading,
+        footerMeta: 'میز کار تولید (PP)',
+        icon: ClipboardList,
+        onClick: () =>
+          onNavigateSubModule('production', {
+            productionViewMode: 'ERP_WORKBENCH',
+            productionModuleTab: 'MANUFACTURING_ORDERS_LIST',
+          }),
+      },
+      {
+        id: 'tile-wip-flow',
+        category: 'تولید و کارگاه (PP)',
+        title: 'جریان ساخت (WIP)',
+        subtitle: 'ایستگاه‌ها و انتقال مرحله‌ای',
+        kpiValue: wipLoading ? '' : toPersianDigits(liveWipStats?.totalWipQty ?? 0),
+        kpiUnit: 'عدد',
+        kpiTone: (liveWipStats?.totalWipQty ?? 0) > 0 ? 'brand' : 'default',
+        isLoading: wipLoading,
+        footerMeta: 'ردیابی WIP بین ایستگاه‌ها',
+        icon: GitCommit,
+        onClick: () => onNavigateToTab('wip'),
+      },
+      {
+        id: 'tile-stock-inquiry',
+        category: 'انبار و کیفیت (MM/QM)',
+        title: 'موجودی انبار (MM/QM)',
+        subtitle: 'آزاد، قرنطینه و کاردکس',
+        kpiValue: invLoading ? '' : toPersianDigits(unrestrictedKg.toLocaleString('en-US')),
+        kpiUnit: 'kg آزاد',
+        kpiTone: qmBlockedKg > 0 ? 'critical' : 'positive',
+        isLoading: invLoading,
+        footerMeta:
+          qmBlockedKg > 0
+            ? `${toPersianDigits(qmBlockedKg.toLocaleString('en-US'))} kg قرنطینه`
+            : 'بدون قرنطینه کیفی',
+        icon: Boxes,
+        onClick: () => onNavigateToTab('inventory', 'INQUIRY'),
+      },
+      {
+        id: 'tile-goods-receipt',
+        category: 'انبار و کیفیت (MM/QM)',
+        title: 'ثبت رسید انبار (۱۰۱)',
+        subtitle: 'ورود ورق، کالا و امانی ساپکو',
+        kpiValue: 'MIGO 101',
+        kpiTone: 'positive',
+        footerMeta: 'باز کردن مستقیم فرم رسید',
+        icon: ArrowDownLeft,
+        onClick: () => onNavigateToTab('inventory', 'DASHBOARD', 'RECEIPT'),
+      },
+      {
+        id: 'tile-goods-issue',
+        category: 'انبار و کیفیت (MM/QM)',
+        title: 'حواله مصرف به خط (۲۶۱)',
+        subtitle: 'خروج مواد اولیه به ایستگاه تولید',
+        kpiValue: 'MIGO 261',
+        kpiTone: 'brand',
+        footerMeta: 'باز کردن مستقیم فرم حواله',
+        icon: ArrowUpRight,
+        onClick: () => onNavigateToTab('inventory', 'DASHBOARD', 'ISSUE'),
+      },
+      {
+        id: 'tile-coils',
+        category: 'انبار و کیفیت (MM/QM)',
+        title: 'رول ورق و سرکلاف',
+        subtitle: 'ذوب، کویل‌پک و شجره‌نامه برش',
+        kpiValue: toPersianDigits(coils.length),
+        kpiUnit: 'کلاف',
+        kpiTone: 'brand',
+        footerMeta: invLoading
+          ? 'رول‌های ورق و مواد امانی'
+          : `${toPersianDigits(liveInvMetrics?.activeLotsCount ?? 0)} لات/بچ فعال`,
+        icon: Disc,
+        onClick: () => onNavigateToTab('inventory', 'COILS'),
+      },
+      {
+        id: 'tile-qm-quarantine',
+        category: 'انبار و کیفیت (MM/QM)',
+        title: 'کنترل کیفیت و قرنطینه',
+        subtitle: 'آزادسازی کیفی و مسدودی (۳۲۱)',
+        kpiValue: invLoading ? '' : toPersianDigits(qmBlockedKg.toLocaleString('en-US')),
+        kpiUnit: 'kg',
+        kpiTone: qmBlockedKg > 0 ? 'negative' : 'positive',
+        isLoading: invLoading,
+        footerMeta: 'تعیین تکلیف قرنطینه QM',
+        icon: ShieldCheck,
+        onClick: () => onNavigateToTab('inventory', 'QUALITY_QM'),
+      },
+      {
+        id: 'tile-rop-alerts',
+        category: 'انبار و کیفیت (MM/QM)',
+        title: 'هشدار نقطه سفارش',
+        subtitle: 'پایش حداقل موجودی آزاد',
+        kpiValue: toPersianDigits(reorderAlertsCount),
+        kpiUnit: 'هشدار',
+        kpiTone: criticalAlertsCount > 0 ? 'negative' : reorderAlertsCount > 0 ? 'critical' : 'positive',
+        footerMeta:
+          criticalAlertsCount > 0
+            ? `${toPersianDigits(criticalAlertsCount)} مورد بحرانی`
+            : 'وضعیت موجودی ایمن',
+        icon: criticalAlertsCount > 0 ? ShieldAlert : BellRing,
+        onClick: () => onNavigateToTab('inventory', 'ALERTS'),
+      },
+      {
+        id: 'tile-mrp',
+        category: 'برنامه‌ریزی و تأمین',
+        title: 'نیازسنجی مواد (MRP)',
+        subtitle: 'انفجار BOM و کسری ورق',
+        kpiValue: 'اجرای MRP',
+        kpiTone: 'brand',
+        footerMeta: 'محاسبه نیاز خالص و سفارش',
+        icon: CalendarDays,
+        onClick: () => onNavigateSubModule('planning', { planningSubTab: 'mrp' }),
+      },
+      {
+        id: 'tile-mps-schedule',
+        category: 'برنامه‌ریزی و تأمین',
+        title: 'برنامه تولید (MPS)',
+        subtitle: 'زمان‌بندی روزانه و شیفتی',
+        kpiValue: 'MPS',
+        kpiTone: 'brand',
+        footerMeta: 'تخصیص برنامه روزانه خط',
+        icon: CalendarDays,
+        onClick: () => onNavigateSubModule('planning', { planningSubTab: 'daily_schedule' }),
+      },
+      {
+        id: 'tile-capacity',
+        category: 'برنامه‌ریزی و تأمین',
+        title: 'تقویم ظرفیت ماشین‌آلات',
+        subtitle: 'بارگذاری پرس‌ها و گلوگاه‌ها',
+        kpiValue: `${toPersianDigits(activeMachinesCount)}`,
+        kpiUnit: 'ماشین',
+        kpiTone: 'default',
+        footerMeta: 'بررسی تداخل و ظرفیت',
+        icon: Layers,
+        onClick: () => onNavigateSubModule('planning', { planningSubTab: 'capacity_planning' }),
+      },
+      {
+        id: 'tile-migo-docs',
+        category: 'اسناد و گزارش‌ها',
+        title: 'کاردکس و اسناد (MIGO)',
+        subtitle: 'رسید ۱۰۱، حواله ۲۶۱ و ابطال',
+        kpiValue: invLoading ? '' : toPersianDigits(verifiedPostedDocsCount ?? 0),
+        kpiUnit: 'سند',
+        kpiTone: (verifiedPostedDocsCount ?? 0) > 0 ? 'brand' : 'default',
+        isLoading: invLoading,
+        footerMeta: 'دفتر روزنامه اسناد انبار',
+        icon: ScrollText,
+        onClick: () => onNavigateToTab('inventory', 'MOVEMENT'),
+      },
+      {
+        id: 'tile-machines',
+        category: 'اطلاعات پایه و مهندسی',
+        title: 'ماشین‌آلات و قالب‌ها',
+        subtitle: 'پرس‌ها، قالب‌ها و نت (PM)',
+        kpiValue: `${toPersianDigits(activeMachinesCount)}/${toPersianDigits(machines.length)}`,
+        kpiUnit: 'آماده',
+        kpiTone: 'positive',
+        footerMeta: `${toPersianDigits(dies.length)} قالب ثبت‌شده`,
+        icon: Cpu,
+        onClick: () => onNavigateToTab('machines'),
+      },
+      {
+        id: 'tile-bom-master',
+        category: 'اطلاعات پایه و مهندسی',
+        title: 'درخت محصول (BOM)',
+        subtitle: 'کاتالوگ اقلام و تبدیل واحد',
+        kpiValue: toPersianDigits(parts.length),
+        kpiUnit: 'قلم',
+        kpiTone: 'brand',
+        footerMeta: `${toPersianDigits(routings.length)} مسیر تولید فعال`,
+        icon: ListTree,
+        onClick: () => onNavigateSubModule('master_data', { masterSubSection: 'BOM' }),
+      },
+      {
+        id: 'tile-routings',
+        category: 'اطلاعات پایه و مهندسی',
+        title: 'مسیرهای ساخت (Routing)',
+        subtitle: 'مراحل عملیات و ایستگاه‌ها',
+        kpiValue: toPersianDigits(routings.length),
+        kpiUnit: 'مسیر',
+        kpiTone: 'default',
+        footerMeta: 'تعریف ترتیب عملیات خط',
+        icon: GitBranch,
+        onClick: () => onNavigateSubModule('master_data', { masterSubSection: 'ROUTINGS' }),
+      },
+      {
+        id: 'tile-contracts',
+        category: 'برنامه‌ریزی و تأمین',
+        title: 'قراردادها و فروش (SD)',
+        subtitle: 'سفارش مشتری و سهمیه ساپکو',
+        kpiValue: invLoading ? '' : toPersianDigits(verifiedContractsCount ?? 0),
+        kpiUnit: 'قرارداد',
+        kpiTone: (verifiedContractsCount ?? 0) > 0 ? 'brand' : 'default',
+        isLoading: invLoading,
+        footerMeta: 'تحویل ۶۰۱ و تعهدات',
+        icon: FileSignature,
+        onClick: () => onNavigateToTab('contracts'),
+      },
+      {
+        id: 'tile-doc-flow',
+        category: 'اسناد و گزارش‌ها',
+        title: 'زنجیره اسناد (Doc Flow)',
+        subtitle: 'ردیابی سرتاسری سفارش تا تحویل',
+        kpiValue: invLoading ? '' : toPersianDigits(verifiedPostedDocsCount ?? 0),
+        kpiUnit: 'سند',
+        kpiTone: (verifiedPostedDocsCount ?? 0) > 0 ? 'positive' : 'default',
+        isLoading: invLoading,
+        footerMeta: 'گراف ارتباطی اسناد SAP',
+        icon: Layers,
+        onClick: () => setViewMode('DOCUMENT_FLOW'),
+      },
+      {
+        id: 'tile-oee-reports',
+        category: 'اسناد و گزارش‌ها',
+        title: 'گزارش‌های تحلیلی و OEE',
+        subtitle: 'برنامه در برابر واقعی و ضایعات',
+        kpiValue: 'OEE',
+        kpiTone: 'default',
+        footerMeta: 'تحلیل بهره‌وری و انحراف',
+        icon: FileSpreadsheet,
+        onClick: () => onNavigateToTab('reports'),
+      },
+      {
+        id: 'tile-data-integrity',
+        category: 'سیستم و ممیزی',
+        title: 'سلامت و یکپارچگی داده',
+        subtitle: 'پایش همگام‌سازی و کنترل DB',
+        kpiValue: 'Audit',
+        kpiTone: 'default',
+        footerMeta: 'ممیزی داده‌های کارخانه',
+        icon: Database,
+        onClick: () => onNavigateToTab('settings'),
+      },
+    ];
+  }, [
+    invMetricsState,
+    wipMetricsState,
+    liveWipStats,
+    liveInvMetrics,
+    unrestrictedKg,
+    qmBlockedKg,
+    coils.length,
+    reorderAlertsCount,
+    criticalAlertsCount,
+    activeMachinesCount,
+    machines.length,
+    dies.length,
+    parts.length,
+    routings.length,
+    verifiedContractsCount,
+    verifiedPostedDocsCount,
+    onNavigateToTab,
+    onNavigateSubModule,
+  ]);
 
-  const docFlowTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
-    invMetricsState === 'loading'
-      ? {
-          kpiValue: 'در حال بارگذاری...',
-          kpiUnit: '',
-          kpiTone: 'default',
-          footerMeta: 'در حال دریافت آمار اسناد...',
-        }
-      : invMetricsState === 'error' || verifiedPostedDocsCount === null
-      ? {
-          kpiValue: 'خطا در دریافت داده',
-          kpiUnit: '',
-          kpiTone: 'critical',
-          footerMeta: 'خطا در دریافت زنجیره اسناد',
-        }
-      : {
-          kpiValue: toPersianDigits(verifiedPostedDocsCount),
-          kpiUnit: 'گره',
-          kpiTone: verifiedPostedDocsCount > 0 ? 'positive' : 'default',
-          footerMeta: 'گراف Document Flow',
-        };
+  const tileById = useMemo(
+    () => new Map<string, SmartTileConfig>(tileCatalog.map(t => [t.id, t])),
+    [tileCatalog]
+  );
 
-  const moListTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
-    wipMetricsState === 'loading'
-      ? {
-          kpiValue: 'در حال بارگذاری...',
-          kpiUnit: '',
-          kpiTone: 'default',
-          footerMeta: 'در حال دریافت دستورات ساخت...',
-        }
-      : wipMetricsState === 'error' || !liveWipStats
-      ? {
-          kpiValue: 'خطا در دریافت داده',
-          kpiUnit: '',
-          kpiTone: 'critical',
-          footerMeta: 'خطا در ارتباط با سرویس تولید',
-        }
-      : {
-          kpiValue: toPersianDigits(liveWipStats.activeMosCount),
-          kpiUnit: 'فعال',
-          kpiTone: liveWipStats.activeMosCount > 0 ? 'brand' : 'default',
-          footerMeta: 'میز کار تولید (PP)',
-        };
+  // --- Launchpad Customization Handlers ---
+  const addSection = () => {
+    const title = newSectionTitle.trim() || 'مسیر کارکرد سفارشی من';
+    const newSec: LaunchpadSectionConfig = {
+      id: `sec-${Date.now()}`,
+      title,
+      tileIds: [],
+    };
+    updateLaunchpadPrefs(prev => ({
+      ...prev,
+      sections: [newSec, ...prev.sections],
+    }));
+    setNewSectionTitle('');
+    setAddingToSectionId(newSec.id);
+  };
 
-  const wipTileDisplay: Pick<SmartTileConfig, 'kpiValue' | 'kpiUnit' | 'kpiTone' | 'footerMeta'> =
-    wipMetricsState === 'loading'
-      ? {
-          kpiValue: 'در حال بارگذاری...',
-          kpiUnit: '',
-          kpiTone: 'default',
-          footerMeta: 'در حال دریافت موجودی WIP...',
-        }
-      : wipMetricsState === 'error' || !liveWipStats
-      ? {
-          kpiValue: 'خطا در دریافت داده',
-          kpiUnit: '',
-          kpiTone: 'critical',
-          footerMeta: 'خطا در ارتباط با سرویس WIP',
-        }
-      : {
-          kpiValue: toPersianDigits(liveWipStats.totalWipQty.toLocaleString('en-US')),
-          kpiUnit: 'قطعه',
-          kpiTone: liveWipStats.totalWipQty > 0 ? 'brand' : 'default',
-          footerMeta: 'Backflush و ضایعات',
-        };
+  const renameSection = (sectionId: string, nextTitle: string) => {
+    updateLaunchpadPrefs(prev => ({
+      ...prev,
+      sections: prev.sections.map(s => (s.id === sectionId ? { ...s, title: nextTitle } : s)),
+    }));
+  };
 
-  // Row 1: High-Frequency Daily Core Operations (Production PP, WIP, Inventory MM/QM, MRP)
-  const coreOperationalTiles: SmartTileConfig[] = [
-    {
-      id: 'pp-mo-list',
-      title: 'دستورات ساخت (MO)',
-      subtitle: 'صدور، رهگیری و OP10',
-      ...moListTileDisplay,
-      icon: ClipboardList,
-      onClick: () =>
-        onNavigateSubModule('production', {
-          productionViewMode: 'ERP_WORKBENCH',
-          productionModuleTab: 'MANUFACTURING_ORDERS_LIST',
+  const deleteSection = (sectionId: string) => {
+    updateLaunchpadPrefs(prev => {
+      const remaining = prev.sections.filter(s => s.id !== sectionId);
+      return {
+        ...prev,
+        sections: remaining.length > 0 ? remaining : prev.sections,
+      };
+    });
+  };
+
+  const moveSection = (sectionId: string, delta: -1 | 1) => {
+    updateLaunchpadPrefs(prev => {
+      const idx = prev.sections.findIndex(s => s.id === sectionId);
+      return {
+        ...prev,
+        sections: reorderList(prev.sections, idx, idx + delta),
+      };
+    });
+  };
+
+  const addTileToSection = (sectionId: string, tileId: string) => {
+    updateLaunchpadPrefs(prev => ({
+      ...prev,
+      sections: prev.sections.map(s =>
+        s.id === sectionId && !s.tileIds.includes(tileId)
+          ? { ...s, tileIds: [...s.tileIds, tileId] }
+          : s
+      ),
+    }));
+  };
+
+  const removeTileFromSection = (sectionId: string, tileId: string) => {
+    updateLaunchpadPrefs(prev => ({
+      ...prev,
+      sections: prev.sections.map(s =>
+        s.id === sectionId ? { ...s, tileIds: s.tileIds.filter(id => id !== tileId) } : s
+      ),
+    }));
+  };
+
+  const moveTileInSection = (sectionId: string, tileId: string, delta: -1 | 1) => {
+    updateLaunchpadPrefs(prev => ({
+      ...prev,
+      sections: prev.sections.map(s => {
+        if (s.id !== sectionId) return s;
+        const idx = s.tileIds.indexOf(tileId);
+        return { ...s, tileIds: reorderList(s.tileIds, idx, idx + delta) };
+      }),
+    }));
+  };
+
+  const dropTileOnTarget = (targetSectionId: string, targetTileId?: string) => {
+    if (!dragTile) return;
+    const { sectionId: sourceSectionId, tileId: sourceTileId } = dragTile;
+    if (sourceSectionId === targetSectionId && sourceTileId === targetTileId) {
+      setDragTile(null);
+      return;
+    }
+
+    updateLaunchpadPrefs(prev => {
+      if (sourceSectionId === targetSectionId) {
+        return {
+          ...prev,
+          sections: prev.sections.map(s => {
+            if (s.id !== targetSectionId) return s;
+            const fromIdx = s.tileIds.indexOf(sourceTileId);
+            const toIdx = targetTileId ? s.tileIds.indexOf(targetTileId) : s.tileIds.length - 1;
+            return { ...s, tileIds: reorderList(s.tileIds, fromIdx, toIdx) };
+          }),
+        };
+      }
+
+      // Cross-section move
+      return {
+        ...prev,
+        sections: prev.sections.map(s => {
+          if (s.id === sourceSectionId) {
+            return { ...s, tileIds: s.tileIds.filter(id => id !== sourceTileId) };
+          }
+          if (s.id === targetSectionId) {
+            const without = s.tileIds.filter(id => id !== sourceTileId);
+            const insertAt = targetTileId ? without.indexOf(targetTileId) : without.length;
+            const nextIds = [...without];
+            nextIds.splice(insertAt >= 0 ? insertAt : nextIds.length, 0, sourceTileId);
+            return { ...s, tileIds: nextIds };
+          }
+          return s;
         }),
-    },
-    {
-      id: 'pp-wip',
-      title: 'جریان ساخت (WIP)',
-      subtitle: 'ایستگاه‌ها و انتقال',
-      ...wipTileDisplay,
-      icon: GitCommit,
-      onClick: () => onNavigateToTab('wip'),
-    },
-    {
-      id: 'mm-stock-inquiry',
-      title: 'موجودی انبار (MM/QM)',
-      subtitle: 'آزاد، قرنطینه و مسدود',
-      kpiValue:
-        invMetricsState === 'loading'
-          ? 'در حال بارگذاری...'
-          : invMetricsState === 'error'
-          ? 'خطا در دریافت داده'
-          : toPersianDigits(unrestrictedKg.toLocaleString('en-US')),
-      kpiUnit: invMetricsState === 'loaded' ? 'kg' : '',
-      kpiTone:
-        invMetricsState === 'error'
-          ? 'critical'
-          : invMetricsState === 'loading'
-          ? 'default'
-          : qmBlockedKg > 0
-          ? 'critical'
-          : 'positive',
-      footerMeta:
-        invMetricsState === 'loading'
-          ? 'در حال دریافت آمار...'
-          : invMetricsState === 'error'
-          ? 'خطا در دریافت موجودی'
-          : qmBlockedKg > 0
-          ? `${toPersianDigits(qmBlockedKg.toLocaleString('en-US'))} kg قرنطینه`
-          : 'وضعیت آزاد',
-      icon: Boxes,
-      onClick: () => onNavigateToTab('inventory', 'INQUIRY'),
-    },
-    {
-      id: 'mm-coils',
-      title: 'رول ورق و سرکلاف',
-      subtitle: 'ذوب، کویل‌پک و برش',
-      kpiValue: toPersianDigits(coils.length),
-      kpiUnit: 'کلاف',
-      kpiTone: 'default',
-      footerMeta:
-        invMetricsState === 'loading'
-          ? 'در حال دریافت لات‌ها...'
-          : invMetricsState === 'error'
-          ? 'آمار لات در دسترس نیست'
-          : `${toPersianDigits(liveInvMetrics?.activeLotsCount ?? 0)} لات فعال`,
-      icon: Disc,
-      onClick: () => onNavigateToTab('inventory', 'COILS'),
-    },
-    {
-      id: 'pp-mrp',
-      title: 'نیازسنجی و MRP',
-      subtitle: 'پیشنهاد تولید و کسری',
-      kpiValue: 'مراجعه به برنامه‌ریزی',
-      kpiUnit: '',
-      kpiTone: 'default',
-      footerMeta: 'برای مشاهده کسری مواد به برنامه‌ریزی مراجعه کنید',
-      icon: CalendarDays,
-      onClick: () => onNavigateSubModule('planning', { planningSubTab: 'mrp' }),
-    },
-    {
-      id: 'mm-alerts',
-      title: 'هشدار نقطه سفارش',
-      subtitle: 'پایش حداقل موجودی',
-      kpiValue: toPersianDigits(reorderAlertsCount),
-      kpiUnit: 'هشدار',
-      kpiTone: criticalAlertsCount > 0 ? 'negative' : reorderAlertsCount > 0 ? 'critical' : 'positive',
-      footerMeta:
-        criticalAlertsCount > 0
-          ? `${toPersianDigits(criticalAlertsCount)} بحرانی`
-          : 'موجودی ایمن',
-      icon: criticalAlertsCount > 0 ? ShieldAlert : BellRing,
-      onClick: () => onNavigateToTab('inventory', 'ALERTS'),
-    },
-  ];
+      };
+    });
+    setDragTile(null);
+  };
 
-  // Row 2: Engineering, Documents, Contracts & Analytics
-  const secondaryManagementTiles: SmartTileConfig[] = [
-    {
-      id: 'mm-kardex',
-      title: 'کاردکس و اسناد (MIGO)',
-      subtitle: 'ورود ۱۰۱، حواله ۲۶۱',
-      ...kardexTileDisplay,
-      icon: ScrollText,
-      onClick: () => onNavigateToTab('inventory', 'MOVEMENT'),
-    },
-    {
-      id: 'pp-machines',
-      title: 'ماشین‌آلات و قالب',
-      subtitle: 'پرس‌ها، قالب‌ها و نت',
-      kpiValue: `${toPersianDigits(activeMachinesCount)}/${toPersianDigits(machines.length)}`,
-      kpiUnit: 'آماده',
-      kpiTone: activeMachinesCount === machines.length ? 'positive' : 'critical',
-      footerMeta: `${toPersianDigits(dies.length)} قالب ثبت‌شده`,
-      icon: Cpu,
-      onClick: () => onNavigateSubModule('machines', { machineSubTab: 'machines' }),
-    },
-    {
-      id: 'md-bom',
-      title: 'درخت محصول (BOM)',
-      subtitle: 'اطلاعات پایه و مسیرها',
-      kpiValue: toPersianDigits(routings.length),
-      kpiUnit: 'مسیر',
-      kpiTone: 'default',
-      footerMeta: `${toPersianDigits(parts.length)} قطعه و کالا`,
-      icon: ListTree,
-      onClick: () => onNavigateSubModule('master_data', { masterSubSection: 'BOM' }),
-    },
-    {
-      id: 'sd-contracts',
-      title: 'قراردادها و فروش (SD)',
-      subtitle: 'سفارش مشتری و سهمیه',
-      ...contractsTileDisplay,
-      icon: FileSignature,
-      onClick: () => onNavigateToTab('contracts'),
-    },
-    {
-      id: 'sd-docflow',
-      title: 'زنجیره اسناد',
-      subtitle: 'ردیابی سرتاسری اسناد',
-      ...docFlowTileDisplay,
-      icon: Layers,
-      onClick: () => setViewMode('DOCUMENT_FLOW'),
-    },
-    {
-      id: 'sd-reports',
-      title: 'گزارش‌ها و OEE',
-      subtitle: 'بهای تمام‌شده و انحراف',
-      kpiValue: toPersianDigits(parts.length),
-      kpiUnit: 'قلم',
-      kpiTone: 'default',
-      footerMeta: 'گزارش‌های مدیریتی',
-      icon: FileSpreadsheet,
-      onClick: () => onNavigateToTab('reports'),
-    },
-  ];
+  const handleResetLaunchpad = () => {
+    const next = resetWorkspacePreferences('launchpad', prefScope);
+    setWorkspacePrefs(next);
+    setAddingToSectionId(null);
+  };
 
-  const renderDenseSmartTilesRow = (
-    groupTitle: string,
-    groupMeta: string,
-    tiles: SmartTileConfig[]
-  ) => (
-    <section className="space-y-2">
-      <div className="flex items-center justify-between gap-2 pb-1 border-b border-[#dfe4ea]">
-        <h2 className="text-xs font-bold text-[#1d2d3e]">{groupTitle}</h2>
-        <span className="text-[11px] text-[#556b82]">{groupMeta}</span>
-      </div>
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-        {tiles.map(tile => {
-          const Icon = tile.icon;
-          const kpiColor =
-            tile.kpiTone === 'negative'
-              ? 'text-[#bb0000]'
-              : tile.kpiTone === 'critical'
-              ? 'text-[#e9730c]'
-              : tile.kpiTone === 'positive'
-              ? 'text-[#107e3e]'
-              : tile.kpiTone === 'brand'
-              ? 'text-[#007cc0]'
-              : 'text-[#1d2d3e]';
-          const isNumericKpi = Boolean(tile.kpiUnit);
+  const renderTileCard = (section: LaunchpadSectionConfig, tile: SmartTileConfig, idx: number) => {
+    const Icon = tile.icon;
+    const kpiColor =
+      tile.kpiTone === 'positive'
+        ? 'text-[var(--fiori-positive)]'
+        : tile.kpiTone === 'critical'
+        ? 'text-[var(--fiori-critical)]'
+        : tile.kpiTone === 'negative'
+        ? 'text-[var(--fiori-negative)]'
+        : tile.kpiTone === 'brand'
+        ? 'text-[var(--fiori-brand)]'
+        : 'text-[var(--fiori-text-primary)]';
 
-          return (
-            <button
-              key={tile.id}
-              type="button"
-              onClick={tile.onClick}
-              className="bg-white border border-[#d9dfe5] hover:border-[#007cc0] hover:bg-[#f7fbff] rounded-md p-3 text-right flex flex-col justify-between min-h-[104px] transition-colors cursor-pointer group focus-visible:outline-2 focus-visible:outline-[#007cc0]"
-            >
-              <div className="flex items-start justify-between gap-1.5">
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-[#1d2d3e] group-hover:text-[#007cc0] transition-colors truncate">
-                    {tile.title}
-                  </div>
-                  <div className="text-[10px] text-[#556b82] mt-0.5 truncate">
-                    {tile.subtitle}
-                  </div>
-                </div>
-                <Icon className="w-4 h-4 text-[#007cc0] shrink-0 mt-0.5 opacity-85 group-hover:opacity-100" />
+    const isNumericKpi = /^[\d۰-۹,./٫٬+\-\s]+$/.test(tile.kpiValue.trim());
+
+    return (
+      <div
+        key={`${section.id}:${tile.id}`}
+        draggable={customizing}
+        onDragStart={() => setDragTile({ sectionId: section.id, tileId: tile.id })}
+        onDragOver={e => {
+          if (customizing && dragTile) e.preventDefault();
+        }}
+        onDrop={e => {
+          e.preventDefault();
+          if (customizing && dragTile) {
+            dropTileOnTarget(section.id, tile.id);
+          }
+        }}
+        onDragEnd={() => setDragTile(null)}
+        className={`relative bg-[var(--fiori-bg-surface)] border rounded-[var(--fiori-radius-md)] transition-colors flex flex-col justify-between min-h-[88px] ${
+          customizing
+            ? 'border-dashed border-[var(--fiori-brand)]/60 bg-[var(--fiori-bg-surface)]'
+            : 'border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] hover:bg-[#f7fbff]'
+        }`}
+      >
+        {customizing && (
+          <div className="flex items-center justify-between px-2 py-1 border-b border-[var(--fiori-border-subtle)] bg-[var(--fiori-bg-subtle)]/70">
+            <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--fiori-text-muted)] cursor-grab">
+              <GripVertical className="w-3 h-3" />
+              <span>بکشید</span>
+            </span>
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                disabled={idx === 0}
+                onClick={() => moveTileInSection(section.id, tile.id, -1)}
+                title="جابه‌جایی به راست"
+                className="p-0.5 text-[var(--fiori-text-muted)] hover:text-[var(--fiori-text-primary)] disabled:opacity-30 cursor-pointer"
+              >
+                <ArrowRight className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                disabled={idx === section.tileIds.length - 1}
+                onClick={() => moveTileInSection(section.id, tile.id, 1)}
+                title="جابه‌جایی به چپ"
+                className="p-0.5 text-[var(--fiori-text-muted)] hover:text-[var(--fiori-text-primary)] disabled:opacity-30 cursor-pointer"
+              >
+                <ArrowLeft className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => removeTileFromSection(section.id, tile.id)}
+                title="حذف این کاشی از گروه"
+                className="p-0.5 text-[var(--fiori-text-muted)] hover:text-[var(--fiori-negative)] cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => {
+            if (!customizing) tile.onClick();
+          }}
+          className={`flex-1 w-full p-2.5 text-right flex flex-col justify-between group focus-visible:outline-2 focus-visible:outline-[var(--fiori-brand)] ${
+            customizing ? 'cursor-grab' : 'cursor-pointer'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-1.5">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-[var(--fiori-text-primary)] group-hover:text-[var(--fiori-brand)] transition-colors truncate">
+                {tile.title}
               </div>
+              <div className="text-[10px] text-[var(--fiori-text-secondary)] mt-0.5 truncate">
+                {tile.subtitle}
+              </div>
+            </div>
+            <Icon className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0 mt-0.5 opacity-85 group-hover:opacity-100" />
+          </div>
 
-              <div className="my-2 flex items-baseline gap-1 tabular-nums">
+          <div className="my-1.5 flex items-baseline gap-1 tabular-nums min-h-[20px]">
+            {tile.isLoading ? (
+              <span className="inline-block h-4 w-14 rounded bg-[var(--fiori-bg-subtle)] animate-pulse" />
+            ) : (
+              <>
                 <span
                   className={
                     isNumericKpi
-                      ? `text-lg font-bold font-mono leading-none ${kpiColor}`
+                      ? `text-base font-bold font-mono leading-none ${kpiColor}`
                       : `text-xs font-bold leading-snug ${kpiColor}`
                   }
                 >
                   {tile.kpiValue}
                 </span>
                 {tile.kpiUnit && (
-                  <span className="text-[10px] text-[#556b82] truncate">{tile.kpiUnit}</span>
+                  <span className="text-[10px] text-[var(--fiori-text-secondary)] truncate">
+                    {tile.kpiUnit}
+                  </span>
                 )}
-              </div>
+              </>
+            )}
+          </div>
 
-              <div className="pt-1.5 border-t border-[#eef1f4] flex items-center justify-between gap-1 text-[10px] text-[#556b82]">
-                <span className="truncate" title={tile.footerMeta}>
-                  {tile.footerMeta}
-                </span>
-                <ArrowUpLeft className="w-3 h-3 text-[#007cc0] opacity-60 group-hover:opacity-100 shrink-0" />
-              </div>
-            </button>
-          );
-        })}
+          <div className="pt-1 border-t border-[var(--fiori-border-subtle)] flex items-center justify-between gap-1 text-[10px] text-[var(--fiori-text-secondary)]">
+            <span className="truncate" title={tile.footerMeta}>
+              {tile.footerMeta}
+            </span>
+            {!customizing && (
+              <ArrowUpLeft className="w-3 h-3 text-[var(--fiori-brand)] opacity-55 group-hover:opacity-100 shrink-0" />
+            )}
+          </div>
+        </button>
       </div>
-    </section>
-  );
+    );
+  };
+
+  const sections = workspacePrefs.launchpad.sections || [];
 
   return (
-    <div className="space-y-3.5">
-      {/* SAP Fiori Launchpad Top Strip + View Mode Switcher */}
-      <div className="bg-white border border-[#d9dfe5] rounded-md px-3 py-1.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+    <div className="space-y-3">
+      {/* SAP Fiori Launchpad Compact Top Strip */}
+      <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3 py-1.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div className="flex items-center gap-1 overflow-x-auto">
           <button
             type="button"
@@ -597,8 +861,25 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
           </button>
         </div>
 
-        {/* Fast Operational Shortcuts */}
+        {/* Fast Operational Shortcuts + Launchpad Personalize Toggle */}
         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+          {viewMode === 'LAUNCHPAD' && (
+            <button
+              type="button"
+              onClick={() => {
+                setCustomizing(prev => !prev);
+                setAddingToSectionId(null);
+              }}
+              className={`px-2.5 py-1 text-xs inline-flex items-center gap-1 rounded-[var(--fiori-radius-sm)] border font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                customizing
+                  ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
+                  : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] hover:text-[var(--fiori-brand)]'
+              }`}
+            >
+              {customizing ? <Check className="w-3.5 h-3.5" /> : <SlidersHorizontal className="w-3.5 h-3.5" />}
+              <span>{customizing ? 'ذخیره چیدمان' : 'شخصی‌سازی لانچ‌پد'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() =>
@@ -630,44 +911,238 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
       </div>
 
       {viewMode === 'LAUNCHPAD' && (
-        <div className="space-y-4">
+        <div className="space-y-3.5">
+          {/* Launchpad Personalization Control Strip */}
+          {customizing && (
+            <div className="bg-[var(--fiori-brand-bg)]/60 border border-[var(--fiori-brand-border)] rounded-[var(--fiori-radius-md)] p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={newSectionTitle}
+                  onChange={e => setNewSectionTitle(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') addSection();
+                  }}
+                  placeholder="نام گروه کاری جدید (مثلاً: مسیر کارکرد روزانه من)..."
+                  className="fiori-input w-64 px-2.5 py-1 text-xs bg-[var(--fiori-bg-surface)]"
+                />
+                <button
+                  type="button"
+                  onClick={addSection}
+                  className="sap-btn-emphasized px-2.5 py-1 text-xs inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>ایجاد گروه جدید</span>
+                </button>
+                <label className="inline-flex items-center gap-1.5 text-xs text-[var(--fiori-text-primary)] mr-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={workspacePrefs.launchpad.showMoWipWidget}
+                    onChange={e =>
+                      updateLaunchpadPrefs(prev => ({
+                        ...prev,
+                        showMoWipWidget: e.target.checked,
+                      }))
+                    }
+                    className="rounded border-[var(--fiori-border-input)]"
+                  />
+                  <span>نمایش نوار خلاصه دستورات ساخت (MO/WIP)</span>
+                </label>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-[11px] text-[var(--fiori-text-secondary)] hidden xl:inline">
+                  کاشی‌ها را با Drag & Drop یا فلش جابه‌جا، حذف یا از کاتالوگ اضافه کنید.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetLaunchpad}
+                  className="sap-btn-standard px-2.5 py-1 text-xs inline-flex items-center gap-1 text-[var(--fiori-negative)] cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>بازگشت به پیش‌فرض</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* 1. Primary Focal Anchor: Consolidated MO & WIP Shop-Floor Status Widget */}
-          <FioriErrorBoundary
-            scope="widget"
-            moduleName="ویجت وضعیت دستورات ساخت و جریان تولید"
-            resetKey={`launchpad-mo-wip-${viewMode}`}
-          >
-            <DashboardMoWipWidget
-              machines={machines}
-              halls={halls}
-              onOrdersLoaded={handleMoSummaryLoaded}
-            />
-          </FioriErrorBoundary>
-
-          {/* 2. Row 1: Dense 6-Column Smart Tiles for High-Frequency Production & Inventory Modules */}
-          {renderDenseSmartTilesRow(
-            'دسترسی سریع عملیات روزانه (تولید، جریان ساخت و انبار)',
-            '۶ ماژول پرکاربرد PP · WIP · MM/QM',
-            coreOperationalTiles
+          {workspacePrefs.launchpad.showMoWipWidget && (
+            <FioriErrorBoundary
+              scope="widget"
+              moduleName="ویجت وضعیت دستورات ساخت و جریان تولید"
+              resetKey={`launchpad-mo-wip-${viewMode}`}
+            >
+              <DashboardMoWipWidget
+                machines={machines}
+                halls={halls}
+                onOrdersLoaded={handleMoSummaryLoaded}
+              />
+            </FioriErrorBoundary>
           )}
 
-          {/* 3. Row 2: Dense 6-Column Smart Tiles for Engineering, Documents & Analytics */}
-          {renderDenseSmartTilesRow(
-            'اسناد، اطلاعات پایه، فروش و گزارش‌های مدیریتی',
-            'کاردکس · ماشین‌آلات · BOM · SD · OEE',
-            secondaryManagementTiles
-          )}
+          {/* 2. Customizable Launchpad Sections */}
+          {sections.map((section, secIdx) => {
+            const resolvedTiles = section.tileIds
+              .map(id => tileById.get(id))
+              .filter(Boolean) as SmartTileConfig[];
+            const isAddingHere = customizing && addingToSectionId === section.id;
+            const availableToAdd = tileCatalog.filter(t => {
+              if (section.tileIds.includes(t.id)) return false;
+              const q = tileCatalogSearch.trim().toLowerCase();
+              if (!q) return true;
+              return (
+                t.title.toLowerCase().includes(q) ||
+                t.subtitle.toLowerCase().includes(q) ||
+                t.category.toLowerCase().includes(q)
+              );
+            });
+
+            return (
+              <section
+                key={section.id}
+                onDragOver={e => {
+                  if (customizing && dragTile) e.preventDefault();
+                }}
+                onDrop={e => {
+                  e.preventDefault();
+                  if (customizing && dragTile && resolvedTiles.length === 0) {
+                    dropTileOnTarget(section.id);
+                  }
+                }}
+                className="space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                  {customizing ? (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <input
+                        type="text"
+                        value={section.title}
+                        onChange={e => renameSection(section.id, e.target.value)}
+                        aria-label="نام گروه لانچ‌پد"
+                        className="fiori-input px-2 py-0.5 text-xs font-bold w-64 bg-[var(--fiori-bg-surface)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={secIdx === 0}
+                        onClick={() => moveSection(section.id, -1)}
+                        title="انتقال گروه به بالا"
+                        className="sap-btn-standard px-1.5 py-1 text-[10px] disabled:opacity-30 cursor-pointer"
+                      >
+                        بالا
+                      </button>
+                      <button
+                        type="button"
+                        disabled={secIdx === sections.length - 1}
+                        onClick={() => moveSection(section.id, 1)}
+                        title="انتقال گروه به پایین"
+                        className="sap-btn-standard px-1.5 py-1 text-[10px] disabled:opacity-30 cursor-pointer"
+                      >
+                        پایین
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAddingToSectionId(isAddingHere ? null : section.id);
+                          setTileCatalogSearch('');
+                        }}
+                        className="sap-btn-emphasized px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>افزودن کاشی</span>
+                      </button>
+                      {sections.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => deleteSection(section.id)}
+                          title="حذف این گروه"
+                          className="sap-btn-standard px-1.5 py-1 text-[10px] text-[var(--fiori-negative)] cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <h2 className="text-xs font-bold text-[var(--fiori-text-primary)] tracking-tight">
+                      {section.title}
+                    </h2>
+                  )}
+                  <span className="text-[10px] text-[var(--fiori-text-muted)] tabular-nums">
+                    {toPersianDigits(resolvedTiles.length)} برنامه
+                  </span>
+                </div>
+
+                {/* Inline Tile Picker for this Section */}
+                {isAddingHere && (
+                  <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-brand-border)] rounded-[var(--fiori-radius-md)] p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <input
+                        type="text"
+                        value={tileCatalogSearch}
+                        onChange={e => setTileCatalogSearch(e.target.value)}
+                        placeholder="جستجوی ماژول یا تراکنش برای افزودن به این گروه..."
+                        className="fiori-input flex-1 max-w-sm px-2.5 py-1 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setAddingToSectionId(null)}
+                        className="text-xs text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)] cursor-pointer"
+                      >
+                        بستن
+                      </button>
+                    </div>
+                    {availableToAdd.length === 0 ? (
+                      <div className="text-xs text-[var(--fiori-text-muted)] py-2">
+                        همه کاشی‌های مطابق در این گروه وجود دارند.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-1.5 max-h-44 overflow-y-auto">
+                        {availableToAdd.map(t => {
+                          const TIcon = t.icon;
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => addTileToSection(section.id, t.id)}
+                              className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-bg)]/40 text-right text-[11px] cursor-pointer transition-colors"
+                            >
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <TIcon className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0" />
+                                <span className="truncate font-medium text-[var(--fiori-text-primary)]">
+                                  {t.title}
+                                </span>
+                              </span>
+                              <Plus className="w-3 h-3 text-[var(--fiori-brand)] shrink-0" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {resolvedTiles.length === 0 ? (
+                  <div className="border border-dashed border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-4 text-center text-xs text-[var(--fiori-text-muted)]">
+                    این گروه هنوز کاشی ندارد. روی «افزودن کاشی» بزنید یا کاشی‌ای را از گروه دیگر به اینجا بکشید.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-2">
+                    {resolvedTiles.map((tile, idx) => renderTileCard(section, tile, idx))}
+                  </div>
+                )}
+              </section>
+            );
+          })}
         </div>
       )}
 
       {viewMode === 'DOCUMENT_FLOW' && (
         <div className="sap-card p-4 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2 pb-3 border-b border-[#e8e8e8]">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 pb-3 border-b border-[var(--fiori-border-subtle)]">
             <div className="flex-1">
-              <h3 className="text-sm font-semibold text-[#333333]">
+              <h3 className="text-sm font-semibold text-[var(--fiori-text-primary)]">
                 کاوشگر جریان اسناد یکپارچه (SAP End-to-End Document Flow)
               </h3>
-              <p className="text-[11px] text-[#666666] mt-0.5">
+              <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
                 شماره سفارش مشتری، دستور ساخت (MO)، شماره سند انبار یا خالی بگذارید تا کل زنجیره اسناد نمایش داده شود.
               </p>
             </div>
@@ -676,7 +1151,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
               value={flowQuery}
               onChange={e => setFlowQuery(e.target.value)}
               placeholder="فیلتر بر اساس شماره سند، دستور ساخت یا سفارش..."
-              className="w-full sm:w-72 px-3 py-1.5 bg-[#fafafa] border border-[#bfbfbf] focus:border-[#007cc0] rounded text-xs"
+              className="fiori-input w-full sm:w-72 px-3 py-1.5 text-xs"
             />
           </div>
           <FioriErrorBoundary

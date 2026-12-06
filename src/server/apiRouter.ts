@@ -23551,6 +23551,122 @@ apiRouter.get('/test-erp-flow', async (_req: Request, res: Response) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Workspace Personalization Preferences (Customizable Sidebar + Fiori Launchpad)
+// Persisted in PostgreSQL SystemSetting table (key = WORKSPACE_PREFS:<scope>)
+// ---------------------------------------------------------------------------
+const workspacePreferencesMemoryStore = new Map<string, Record<string, unknown>>();
+
+function normalizeWorkspacePrefScope(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  const cleaned = s.replace(/[^a-zA-Z0-9._:@-]/g, '').slice(0, 80);
+  return cleaned || 'GLOBAL';
+}
+
+apiRouter.get('/workspace/preferences', async (req: Request, res: Response) => {
+  try {
+    const scope = normalizeWorkspacePrefScope(req.query.scope);
+    const settingKey = `WORKSPACE_PREFS:${scope}`;
+
+    if (isDatabaseUrlConfigured()) {
+      try {
+        const prisma = getPrismaClient();
+        const row = await prisma.systemSetting.findUnique({ where: { key: settingKey } });
+        if (row?.value) {
+          const parsed = JSON.parse(row.value);
+          return res.json({
+            success: true,
+            scope,
+            data: parsed,
+            updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : null,
+          });
+        }
+        return res.json({ success: true, scope, data: null, updatedAt: null });
+      } catch (dbErr) {
+        if (!isMissingRelationError(dbErr)) {
+          console.warn('workspace/preferences GET DB fallback:', dbErr);
+        }
+      }
+    }
+
+    const mem = workspacePreferencesMemoryStore.get(settingKey) || null;
+    return res.json({ success: true, scope, data: mem, updatedAt: null });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در خواندن تنظیمات شخصی‌سازی محیط کار',
+    });
+  }
+});
+
+apiRouter.put('/workspace/preferences', async (req: Request, res: Response) => {
+  try {
+    const scope = normalizeWorkspacePrefScope(req.body?.scope ?? req.query.scope);
+    const payload = req.body?.preferences ?? req.body?.data ?? req.body;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return res.status(400).json({
+        success: false,
+        error: 'ساختار تنظیمات شخصی‌سازی نامعتبر است.',
+      });
+    }
+
+    const settingKey = `WORKSPACE_PREFS:${scope}`;
+    const serialized = JSON.stringify(payload);
+    if (serialized.length > 250_000) {
+      return res.status(400).json({
+        success: false,
+        error: 'حجم تنظیمات بیش از حد مجاز است.',
+      });
+    }
+
+    workspacePreferencesMemoryStore.set(settingKey, payload as Record<string, unknown>);
+
+    if (isDatabaseUrlConfigured()) {
+      try {
+        const prisma = getPrismaClient();
+        const saved = await prisma.systemSetting.upsert({
+          where: { key: settingKey },
+          create: {
+            key: settingKey,
+            value: serialized,
+            category: 'WORKSPACE_PREFS',
+            description: `تنظیمات شخصی‌سازی منو و لانچ‌پد (${scope})`,
+          },
+          update: {
+            value: serialized,
+            category: 'WORKSPACE_PREFS',
+          },
+        });
+        invalidateAllApiReadCache();
+        return res.json({
+          success: true,
+          scope,
+          data: payload,
+          updatedAt: saved.updatedAt ? new Date(saved.updatedAt).toISOString() : new Date().toISOString(),
+        });
+      } catch (dbErr) {
+        if (!isMissingRelationError(dbErr)) {
+          console.warn('workspace/preferences PUT DB fallback:', dbErr);
+        }
+      }
+    }
+
+    invalidateAllApiReadCache();
+    return res.json({
+      success: true,
+      scope,
+      data: payload,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در ذخیره تنظیمات شخصی‌سازی محیط کار',
+    });
+  }
+});
+
+
 
 
 

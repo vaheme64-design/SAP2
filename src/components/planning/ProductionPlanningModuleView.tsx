@@ -20,7 +20,6 @@ import {
   Calculator,
   Edit3,
   RotateCcw,
-  ArrowRight,
   Maximize2,
 } from 'lucide-react';
 import {
@@ -84,13 +83,11 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
   onSubTabChange,
   onGlobalRefresh,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<PlanningSubTabKey>(
-    initialSubTab === 'erp_workbench' ? 'mrp' : initialSubTab
-  );
+  const [activeSubTab, setActiveSubTab] = useState<PlanningSubTabKey>(initialSubTab || 'mrp');
 
   useEffect(() => {
     if (initialSubTab) {
-      setActiveSubTab(initialSubTab === 'erp_workbench' ? 'mrp' : initialSubTab);
+      setActiveSubTab(initialSubTab);
     }
   }, [initialSubTab]);
 
@@ -515,193 +512,39 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
     return <PlanningModuleSkeleton />;
   }
 
-  const isStandaloneMpsMrpPage = activeSubTab === 'daily_schedule' || activeSubTab === 'mrp';
-
-  if (isStandaloneMpsMrpPage) {
-    return (
-      <div className="fixed inset-0 z-40 bg-[var(--fiori-bg-canvas)] overflow-y-auto">
-        {/* Dedicated Full-Screen Standalone MPS / MRP Top Shell Bar */}
-        <header className="sticky top-0 z-30 bg-[var(--fiori-bg-surface)] border-b border-[var(--fiori-border-default)] shadow-sm">
-          <div className="w-full max-w-[1720px] mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
-            {/* Right: Back to ERP Workspace + Title */}
-            <div className="flex items-center gap-3 min-w-0">
-              <button
-                type="button"
-                onClick={() => router.navigate({ tab: 'dashboard' })}
-                className="sap-btn-standard inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer shrink-0"
-                title="خروج از صفحه مستقل MPS/MRP و بازگشت به میز کار ERP"
-              >
-                <ArrowRight className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                <span>بازگشت به ERP</span>
-              </button>
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <h1 className="text-sm sm:text-[15px] font-bold text-[var(--fiori-text-primary)] truncate">
-                    {activeSubTab === 'daily_schedule'
-                      ? 'صفحه مستقل برنامه‌ریزی جامع تولید (MPS ماهانه / هفتگی / روزانه)'
-                      : 'صفحه مستقل انفجار BOM و نیازسنجی مواد اولیه (MRP)'}
-                  </h1>
-                  <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-info-bg)] text-[var(--fiori-brand)] border border-[var(--fiori-info-border)] text-[10px] font-bold shrink-0">
-                    <Maximize2 className="w-3 h-3" />
-                    <span>نمای تمام‌صفحه</span>
-                  </span>
-                </div>
-                <p className="text-[11px] text-[var(--fiori-text-secondary)] truncate">
-                  محیط کاری مستقل و بدون محدودیت عرض برای ثبت اقلام زیاد، زمان‌بندی پیوسته چندروزه و کنترل نیاز ورق
-                </p>
-              </div>
-            </div>
-
-            {/* Center: Standalone Workspace Switcher */}
-            <nav className="flex items-center gap-1.5 flex-wrap" aria-label="ناوبری صفحه مستقل MPS و MRP">
-              <button
-                type="button"
-                onClick={() => handleSelectSubTab('daily_schedule')}
-                className={`px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-bold border transition cursor-pointer ${
-                  activeSubTab === 'daily_schedule'
-                    ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
-                    : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
-                }`}
-              >
-                ۱. برنامه تولید (MPS)
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSelectSubTab('mrp')}
-                className={`px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-bold border transition cursor-pointer ${
-                  activeSubTab === 'mrp'
-                    ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
-                    : 'bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-primary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
-                }`}
-              >
-                ۲. انفجار BOM و MRP
-              </button>
-              <span className="hidden xl:inline-block h-4 w-px bg-[var(--fiori-border-default)] mx-1" />
-              <button
-                type="button"
-                onClick={() => handleSelectSubTab('capacity_planning')}
-                className="px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-secondary)] border border-[var(--fiori-border-default)] hover:text-[var(--fiori-brand)] hover:border-[var(--fiori-brand)] transition cursor-pointer"
-              >
-                تقویم ظرفیت
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSelectSubTab('orders')}
-                className="px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-secondary)] border border-[var(--fiori-border-default)] hover:text-[var(--fiori-brand)] hover:border-[var(--fiori-brand)] transition cursor-pointer"
-              >
-                سفارشات ({toPersianDigits(customerOrders.length)})
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSelectSubTab('recommendations')}
-                className="px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-secondary)] border border-[var(--fiori-border-default)] hover:text-[var(--fiori-brand)] hover:border-[var(--fiori-brand)] transition cursor-pointer"
-              >
-                پیشنهاد برنامه ({toPersianDigits(proposalCount)})
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSelectSubTab('dashboard')}
-                className="px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-secondary)] border border-[var(--fiori-border-default)] hover:text-[var(--fiori-brand)] hover:border-[var(--fiori-brand)] transition cursor-pointer"
-              >
-                موازنه ظرفیت
-              </button>
-            </nav>
-
-            {/* Left: Quick Actions */}
-            <div className="flex items-center gap-2 flex-wrap">
-              <InlinePageGuideButton
-                routeContext={{ tab: 'planning', planningSubTab: activeSubTab }}
-                label="آموزش"
-              />
-              <button
-                type="button"
-                onClick={loadPlanningData}
-                disabled={loading}
-                className="sap-btn-standard inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs cursor-pointer"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${
-                    loading ? 'animate-spin text-[var(--fiori-brand)]' : 'text-[var(--fiori-text-secondary)]'
-                  }`}
-                />
-                <span className="hidden sm:inline">بروزرسانی</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setIsOrderModalOpen(true)}
-                className="sap-btn-emphasized inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>ثبت سفارش مشتری</span>
-              </button>
-            </div>
-          </div>
-        </header>
-
-        {/* Full-Width Uncluttered Workspace Body */}
-        <main className="w-full max-w-[1720px] mx-auto px-4 sm:px-6 py-4 space-y-4">
-          {planToast && (
-            <FioriMessageStrip tone="success" onClose={() => setPlanToast(null)}>
-              {planToast}
-            </FioriMessageStrip>
-          )}
-
-          {activeSubTab === 'daily_schedule' && (
-            <DailyProductionScheduleView
-              embedded
-              parts={parts}
-              onGlobalRefresh={async () => {
-                await loadPlanningData();
-                if (onGlobalRefresh) await onGlobalRefresh();
-              }}
-            />
-          )}
-
-          {activeSubTab === 'mrp' && (
-            <MrpModuleView embedded onRefreshGlobal={onGlobalRefresh} />
-          )}
-        </main>
-
-        {/* Keep Customer Order Modal Mounted Inside Standalone Page */}
-        <NewCustomerOrderModal
-          isOpen={isOrderModalOpen}
-          onClose={() => {
-            setIsOrderModalOpen(false);
-            setEditingOrder(null);
-          }}
-          parts={parts}
-          onSubmit={handleCreateCustomerOrder}
-          orderToEdit={editingOrder}
-          onUpdate={handleUpdateCustomerOrder}
-        />
-      </div>
-    );
-  }
-
   return (
-    <div className="space-y-4">
-      {/* SAP Fiori Dynamic Page Header & IconTabBar */}
-      <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
-        <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--fiori-border-subtle)]">
-          <div>
-            <h1 className="text-sm sm:text-[15px] font-semibold text-[var(--fiori-text-primary)]">
-              برنامه‌ریزی کلان تولید و نیازسنجی مواد (SAP MRP / PP)
+    <div className="space-y-3">
+      {/* SAP Fiori Compact Industrial Page Header & IconTabBar (always inside Shell with Right Sidebar) */}
+      <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden">
+        <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-[var(--fiori-border-subtle)]">
+          <div className="min-w-0">
+            <h1 className="text-sm font-semibold text-[var(--fiori-text-primary)] truncate">
+              برنامه‌ریزی تولید، زمان‌بندی MPS و نیازسنجی مواد (SAP MRP / PP)
             </h1>
-            <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
-              سفارشات ساپکو، انفجار BOM، محاسبه نیاز خالص ورق و تخصیص پرس‌ها
+            <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 truncate">
+              سفارشات ساپکو، انفجار BOM، محاسبه نیاز خالص ورق، تقویم ظرفیت و میز کار برنامه‌ریزی
             </p>
           </div>
 
-          <div className="flex items-center gap-2 self-end sm:self-auto flex-wrap">
+          <div className="flex items-center gap-1.5 self-end sm:self-auto flex-wrap">
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('kpims-toggle-sidebar'))}
+              title="جمع کردن یا باز کردن منوی سمت راست برای فضای عریض‌تر جدول"
+              className="sap-btn-standard inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] cursor-pointer whitespace-nowrap"
+            >
+              <Maximize2 className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)]" />
+              <span className="hidden md:inline">نمای عریض</span>
+            </button>
             <InlinePageGuideButton
               routeContext={{ tab: 'planning', planningSubTab: activeSubTab }}
-              label="آموزش این تب و دکمه‌ها"
+              label="آموزش"
             />
             <button
               type="button"
               onClick={loadPlanningData}
               disabled={loading}
-              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
+              className="sap-btn-standard flex items-center gap-1.5 px-2.5 py-1.5 text-xs cursor-pointer whitespace-nowrap"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${
@@ -713,7 +556,7 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
             <button
               type="button"
               onClick={() => setIsOrderModalOpen(true)}
-              className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer whitespace-nowrap"
+              className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>ثبت سفارش مشتری</span>
@@ -726,12 +569,13 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
           activeTab={activeSubTab}
           onChange={id => handleSelectSubTab(id as PlanningSubTabKey)}
           tabs={[
-            { id: 'daily_schedule', label: '۱. برنامه تولید (MPS تمام‌صفحه)' },
-            { id: 'mrp', label: '۲. انفجار BOM و نیاز ورق (MRP تمام‌صفحه)' },
-            { id: 'capacity_planning', label: '۳. تقویم ظرفیت ماشین‌آلات' },
-            { id: 'orders', label: '۴. سفارشات مشتریان', count: customerOrders.length },
-            { id: 'recommendations', label: '۵. پیشنهاد برنامه و پرس', count: proposalCount },
-            { id: 'dashboard', label: '۶. موازنه تقاضا و ظرفیت' },
+            { id: 'mrp', label: 'نیازسنجی مواد (MRP)' },
+            { id: 'daily_schedule', label: 'برنامه تولید (MPS)' },
+            { id: 'erp_workbench', label: 'میز کار برنامه‌ریزی' },
+            { id: 'capacity_planning', label: 'تقویم ظرفیت ماشین‌آلات' },
+            { id: 'orders', label: 'سفارشات مشتریان', count: customerOrders.length },
+            { id: 'recommendations', label: 'پیشنهاد برنامه و MO', count: proposalCount },
+            { id: 'dashboard', label: 'موازنه ظرفیت' },
           ]}
         />
       </div>
@@ -740,6 +584,23 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
         <FioriMessageStrip tone="success" onClose={() => setPlanToast(null)}>
           {planToast}
         </FioriMessageStrip>
+      )}
+
+      {/* Sub-Tab: MRP Engine (BOM Explosion & Net Sheet Requirements) */}
+      {activeSubTab === 'mrp' && (
+        <MrpModuleView embedded onRefreshGlobal={onGlobalRefresh} />
+      )}
+
+      {/* Sub-Tab: Daily / Weekly / Monthly Production Schedule (MPS) */}
+      {activeSubTab === 'daily_schedule' && (
+        <DailyProductionScheduleView
+          embedded
+          parts={parts}
+          onGlobalRefresh={async () => {
+            await loadPlanningData();
+            if (onGlobalRefresh) await onGlobalRefresh();
+          }}
+        />
       )}
 
       {/* Sub-Tab 0: ERP 5-Stage Workbench (SAP PP / Odoo MRP / Daily Roll-Forward) */}

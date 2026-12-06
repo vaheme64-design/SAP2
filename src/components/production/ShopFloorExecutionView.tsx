@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
+  Circle,
   Clock,
   Filter,
   Gauge,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { formatDateTime, formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
+import { getUomShortLabelFa } from '../../utils/uomConversion';
 import {
   FioriDataTable,
   FioriDialog,
@@ -96,6 +98,13 @@ interface ShopFloorOperationDto {
   eligibleMachineIds: string[];
   predecessorBlocked: boolean;
   outstandingMaterialKg: number;
+  stepBomMaterials?: BomMaterialAllocationItemDto[];
+  moBomSummary?: {
+    totalCount: number;
+    allocatedCount: number;
+    partialCount: number;
+    pendingCount: number;
+  };
   totalRunTimeMinutes: number;
   totalDowntimeMinutes: number;
   canLoadMaterial?: boolean;
@@ -104,6 +113,37 @@ interface ShopFloorOperationDto {
   canResume: boolean;
   canReport: boolean;
   canComplete: boolean;
+}
+
+interface BomMaterialAllocationItemDto {
+  id: string;
+  componentPartId: string;
+  componentPartCode: string;
+  componentPartName: string;
+  stageJoinedStepNumber: number | null;
+  joiningProcess: string | null;
+  matchedOperationId: string | null;
+  matchedOperationCode: string | null;
+  bomUnit: string;
+  stockUnit: string;
+  requiredPerUnit: number;
+  requiredTotalQty: number;
+  isReliableRequirement: boolean;
+  scrapAllowancePercent: number;
+  issuedQty: number;
+  issuedWeightKg: number;
+  issuedUnit: string;
+  issuedCount: number;
+  documentNumbers: string[];
+  status: 'ALLOCATED' | 'PARTIAL' | 'PENDING';
+}
+
+interface BomMaterialSummaryDto {
+  totalCount: number;
+  allocatedCount: number;
+  partialCount: number;
+  pendingCount: number;
+  items: BomMaterialAllocationItemDto[];
 }
 
 interface MaterialSourceOption {
@@ -155,6 +195,7 @@ interface ShopFloorWorkOrderDto {
   totalIssuedMaterialKg: number;
   totalConsumedMaterialKg: number;
   totalOutstandingMaterialKg: number;
+  bomMaterialSummary?: BomMaterialSummaryDto;
   version: number;
   operations: ShopFloorOperationDto[];
 }
@@ -959,16 +1000,104 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     },
     {
       key: 'coil',
-      header: 'کلاف (تحویلی / مصرف / مانده kg)',
-      isMono: true,
-      render: wo => (
-        <span className="text-[11px] text-[var(--fiori-text-secondary)]">
-          {formatNumber(wo.totalIssuedMaterialKg)} / {formatNumber(wo.totalConsumedMaterialKg)} /{' '}
-          <strong className="text-[var(--fiori-brand)]">
-            {formatNumber(wo.totalOutstandingMaterialKg)}
-          </strong>
-        </span>
-      ),
+      header: 'وضعیت تخصیص مواد (BOM)',
+      render: wo => {
+        const summary = wo.bomMaterialSummary;
+        const firstOp = wo.operations?.[0] || null;
+        if (!summary || summary.totalCount === 0) {
+          return (
+            <div className="text-[11px] text-[var(--fiori-text-secondary)] tabular-nums">
+              {wo.totalIssuedMaterialKg > 0 ? (
+                <span className="font-mono text-[var(--fiori-positive)] font-semibold">
+                  ✓ تحویلی: {formatNumber(wo.totalIssuedMaterialKg)} kg
+                </span>
+              ) : (
+                <span className="text-[var(--fiori-text-muted)]">بدون BOM / تخصیص‌نشده</span>
+              )}
+            </div>
+          );
+        }
+
+        const allAllocated = summary.allocatedCount === summary.totalCount;
+        const hasAnyAllocated = summary.allocatedCount > 0 || summary.partialCount > 0;
+
+        return (
+          <div className="space-y-1 min-w-[210px]">
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className={`inline-flex items-center gap-1 text-[11px] font-bold tabular-nums ${
+                  allAllocated
+                    ? 'text-[var(--fiori-positive)]'
+                    : hasAnyAllocated
+                    ? 'text-[var(--fiori-brand)]'
+                    : 'text-[var(--fiori-text-secondary)]'
+                }`}
+              >
+                {allAllocated ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : hasAnyAllocated ? (
+                  <Clock className="w-3.5 h-3.5 shrink-0 text-[var(--fiori-critical)]" />
+                ) : (
+                  <Circle className="w-3.5 h-3.5 shrink-0 text-[var(--fiori-text-muted)]" />
+                )}
+                <span>
+                  {toPersianDigits(summary.allocatedCount)} از {toPersianDigits(summary.totalCount)} قلم تخصیص‌یافته
+                </span>
+              </span>
+              {firstOp && firstOp.canLoadMaterial && (
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation();
+                    openLoadMaterialModal(firstOp);
+                  }}
+                  className="text-[10px] font-semibold text-[var(--fiori-brand)] hover:underline cursor-pointer shrink-0"
+                >
+                  {allAllocated ? 'مشاهده' : 'تخصیص مواد'}
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] tabular-nums">
+              {summary.items.map(item => {
+                const unitFa = getUomShortLabelFa(item.issuedUnit || item.stockUnit);
+                const docHint =
+                  item.documentNumbers.length > 0 ? ` — سند: ${item.documentNumbers.join(', ')}` : '';
+                return (
+                  <span
+                    key={item.id}
+                    title={`${item.componentPartCode} — ${item.componentPartName}${
+                      item.issuedQty > 0
+                        ? ` | تخصیص‌یافته: ${formatNumber(item.issuedQty)} ${unitFa}${docHint}`
+                        : ' | هنوز حواله نشده'
+                    }`}
+                    className={`inline-flex items-center gap-0.5 ${
+                      item.status === 'ALLOCATED'
+                        ? 'text-[var(--fiori-positive)] font-semibold'
+                        : item.status === 'PARTIAL'
+                        ? 'text-[var(--fiori-critical)] font-semibold'
+                        : 'text-[var(--fiori-text-muted)]'
+                    }`}
+                  >
+                    {item.status === 'ALLOCATED' ? (
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                    ) : item.status === 'PARTIAL' ? (
+                      <Clock className="w-3 h-3 shrink-0" />
+                    ) : (
+                      <Circle className="w-2.5 h-2.5 shrink-0" />
+                    )}
+                    <span className="font-mono fiori-ltr-code">{item.componentPartCode}</span>
+                    {item.issuedQty > 0 && (
+                      <span className="text-[var(--fiori-text-secondary)]">
+                        ({formatNumber(item.issuedQty)} {unitFa})
+                      </span>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        );
+      },
     },
     {
       key: 'progress',
@@ -1134,19 +1263,78 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     },
     {
       key: 'coilKg',
-      header: 'کلاف مانده (kg)',
-      isMono: true,
+      header: 'تخصیص مواد مرحله (BOM)',
       sortable: true,
-      sortValue: op => op.outstandingMaterialKg || 0,
+      sortValue: op => {
+        const items = op.stepBomMaterials || [];
+        if (items.length === 0) return op.outstandingMaterialKg || 0;
+        return items.filter(i => i.status === 'ALLOCATED').length * 100 - items.length;
+      },
       cellClassName: 'align-top',
-      render: op =>
-        op.outstandingMaterialKg > 0 ? (
-          <span className="font-semibold text-[var(--fiori-brand)]">
-            {formatNumber(op.outstandingMaterialKg)}
-          </span>
-        ) : (
-          <span className="text-[var(--fiori-text-muted)]">—</span>
-        ),
+      render: op => {
+        const items = op.stepBomMaterials || [];
+        if (items.length === 0) {
+          return op.outstandingMaterialKg > 0 ? (
+            <span className="font-mono font-semibold text-[var(--fiori-brand)] tabular-nums">
+              {formatNumber(op.outstandingMaterialKg)} kg
+            </span>
+          ) : (
+            <span className="text-[11px] text-[var(--fiori-text-muted)]">بدون ماده مستقیم</span>
+          );
+        }
+
+        return (
+          <div className="space-y-1 min-w-[145px] tabular-nums">
+            {items.map(item => {
+              const unitFa = getUomShortLabelFa(item.issuedUnit || item.stockUnit);
+              const isDone = item.status === 'ALLOCATED';
+              const isPartial = item.status === 'PARTIAL';
+              return (
+                <div
+                  key={item.id}
+                  title={`${item.componentPartName}${
+                    item.documentNumbers.length > 0 ? ` · سند: ${item.documentNumbers.join(', ')}` : ''
+                  }`}
+                  className="text-[11px] leading-tight"
+                >
+                  <div className="flex items-center gap-1">
+                    {isDone ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[var(--fiori-positive)] shrink-0" />
+                    ) : isPartial ? (
+                      <Clock className="w-3.5 h-3.5 text-[var(--fiori-critical)] shrink-0" />
+                    ) : (
+                      <Circle className="w-3 h-3 text-[var(--fiori-text-muted)] shrink-0" />
+                    )}
+                    <span className="font-mono fiori-ltr-code font-semibold text-[var(--fiori-text-primary)]">
+                      {item.componentPartCode}
+                    </span>
+                    <span
+                      className={`text-[10px] font-semibold ${
+                        isDone
+                          ? 'text-[var(--fiori-positive)]'
+                          : isPartial
+                          ? 'text-[var(--fiori-critical)]'
+                          : 'text-[var(--fiori-text-muted)]'
+                      }`}
+                    >
+                      {isDone
+                        ? `${formatNumber(item.issuedQty)} ${unitFa}`
+                        : isPartial
+                        ? `${formatNumber(item.issuedQty)} / ${formatNumber(item.requiredTotalQty)} ${unitFa}`
+                        : 'منتظر حواله'}
+                    </span>
+                  </div>
+                  {isDone && item.documentNumbers.length > 0 && (
+                    <div className="text-[10px] font-mono text-[var(--fiori-text-muted)] fiori-ltr-code pr-4 truncate max-w-[160px]">
+                      {item.documentNumbers[0]}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        );
+      },
     },
     {
       key: 'state',
@@ -1179,20 +1367,48 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       header: 'اقدامات اپراتور',
       align: 'left',
       cellClassName: 'align-top',
-      render: op => (
+      render: op => {
+        const stepItems = op.stepBomMaterials || [];
+        const stepAllAllocated =
+          stepItems.length > 0 && stepItems.every(item => item.status === 'ALLOCATED');
+        const stepHasPending =
+          stepItems.length > 0 && stepItems.some(item => item.status !== 'ALLOCATED');
+        const moAllAllocated =
+          stepItems.length === 0 &&
+          (op.moBomSummary?.totalCount || 0) > 0 &&
+          op.moBomSummary?.allocatedCount === op.moBomSummary?.totalCount;
+        const isMaterialAllocated = stepAllAllocated || moAllAllocated;
+
+        return (
         <div className="flex items-center justify-end gap-1.5 flex-wrap">
           {op.canLoadMaterial && (
             <button
               type="button"
               onClick={() => openLoadMaterialModal(op)}
-              className={`px-2 py-1 rounded-[var(--fiori-radius-sm)] border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 ${
-                op.availableStationQty <= 0
+              title={
+                isMaterialAllocated
+                  ? 'مواد این مرحله قبلاً در انبار تخصیص داده شده است؛ برای مشاهده سند یا صدور حواله تکمیلی کلیک کنید.'
+                  : 'تخصیص و بارگذاری مواد اولیه (حواله ۲۶۱)'
+              }
+              className={`px-2 py-1 rounded-[var(--fiori-radius-sm)] border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                isMaterialAllocated
+                  ? 'border-[var(--fiori-positive)]/45 bg-[var(--fiori-positive-bg)] hover:bg-[var(--fiori-positive-bg)]/80 text-[var(--fiori-positive)]'
+                  : stepHasPending || op.availableStationQty <= 0
                   ? 'border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] hover:bg-[#d8ecfa] text-[var(--fiori-brand)]'
                   : 'border-[var(--fiori-border-input)] bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-bg-hover)] text-[var(--fiori-text-primary)]'
               }`}
             >
-              <PackagePlus className="w-3 h-3" />
-              <span>بارگذاری مواد</span>
+              {isMaterialAllocated ? (
+                <>
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>مواد تخصیص‌یافته</span>
+                </>
+              ) : (
+                <>
+                  <PackagePlus className="w-3 h-3" />
+                  <span>بارگذاری مواد</span>
+                </>
+              )}
             </button>
           )}
           {op.canStart && (
@@ -1253,7 +1469,8 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
             <Wrench className="w-3 h-3" />
           </button>
         </div>
-      ),
+        );
+      },
     },
   ];
 

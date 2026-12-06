@@ -1082,24 +1082,37 @@ export async function listManufacturingOrdersDb(): Promise<Array<WipManufacturin
   return rows.map(row => mapRelationalMoToWipDto(row, activeBomByPartId));
 }
 
-async function fetchIssuedMaterialsForMo(prisma: any, moNumber: string) {
-  if (!moNumber) return [];
+async function fetchIssuedMaterialsForMo(prisma: any, moNumber: string, operationIds: string[] = []) {
+  if (!moNumber && operationIds.length === 0) return [];
   try {
-    const lines = await prisma.inventoryDocumentLine.findMany({
-      where: {
+    const orFilters: any[] = [];
+    if (moNumber) {
+      orFilters.push({
         document: {
           documentType: 'ISSUE',
           postingStatus: 'POSTED',
           referenceType: 'MANUFACTURING_ORDER',
           referenceNumber: moNumber,
         },
-      },
+      });
+    }
+    if (operationIds.length > 0) {
+      orFilters.push({
+        productionOperationId: { in: operationIds },
+        document: {
+          documentType: 'ISSUE',
+          postingStatus: 'POSTED',
+        },
+      });
+    }
+    const lines = await prisma.inventoryDocumentLine.findMany({
+      where: orFilters.length === 1 ? orFilters[0] : { OR: orFilters },
       include: {
         document: { select: { id: true, documentNumber: true, postedAt: true, createdAt: true } },
         part: { select: { id: true, partNumber: true, name: true, unit: { select: { code: true, symbol: true } } } },
         unit: { select: { code: true, symbol: true } },
       },
-      orderBy: [{ createdAt: 'desc' }],
+      orderBy: [{ document: { postedAt: 'desc' } }, { lineNumber: 'asc' }],
     });
     return lines.map((line: any) => ({
       id: line.id,
@@ -1115,7 +1128,8 @@ async function fetchIssuedMaterialsForMo(prisma: any, moNumber: string) {
       productionOperationId: line.productionOperationId || null,
       notes: line.notes || '',
     }));
-  } catch {
+  } catch (err) {
+    console.error('[fetchIssuedMaterialsForMo] failed:', err);
     return [];
   }
 }
@@ -1127,7 +1141,8 @@ export async function getManufacturingOrderByIdDb(idOrNumber: string) {
     include: MO_INCLUDE,
   });
   if (row) {
-    const issuedMaterials = await fetchIssuedMaterialsForMo(prisma, row.moNumber);
+    const opIds = (row.operations || []).map((o: any) => o.id);
+    const issuedMaterials = await fetchIssuedMaterialsForMo(prisma, row.moNumber, opIds);
     return { ...mapRelationalMoToWipDto(row), issuedMaterials };
   }
 
@@ -1141,7 +1156,8 @@ export async function getManufacturingOrderByIdDb(idOrNumber: string) {
     include: MO_INCLUDE,
   });
   if (!linkedRow) return null;
-  const issuedMaterials = await fetchIssuedMaterialsForMo(prisma, linkedRow.moNumber);
+  const linkedOpIds = (linkedRow.operations || []).map((o: any) => o.id);
+  const issuedMaterials = await fetchIssuedMaterialsForMo(prisma, linkedRow.moNumber, linkedOpIds);
   return { ...mapRelationalMoToWipDto(linkedRow), issuedMaterials };
 }
 

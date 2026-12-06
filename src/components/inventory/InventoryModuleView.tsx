@@ -635,24 +635,20 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
         const CurrentIcon = currentSubModule?.icon || Boxes;
 
         return (
-          <div className="sap-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 overflow-visible">
-            {/* Right Side: Breadcrumb + Active Sub-View + Compact Switcher */}
-            <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
-              <div className="w-8 h-8 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] flex items-center justify-center shrink-0">
-                <CurrentIcon className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-[11px] text-[var(--fiori-text-secondary)] flex items-center gap-1.5">
-                  <span>انبار، کالا و کنترل کیفیت (SAP MM/QM)</span>
-                  <span>/</span>
-                  <span className="font-mono text-[var(--fiori-text-muted)]">{activeSubTab}</span>
-                </div>
-                <div className="text-sm font-semibold text-[var(--fiori-text-primary)] truncate">
+          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 overflow-visible">
+            {/* Right Side: Compact Industrial Title + Sub-View Switcher */}
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+              <CurrentIcon className="w-4 h-4 text-[var(--fiori-brand)] shrink-0" />
+              <div className="flex items-baseline gap-2 min-w-0">
+                <span className="text-xs font-bold text-[var(--fiori-text-primary)] truncate">
                   {currentSubModule?.label}
-                </div>
+                </span>
+                <span className="hidden md:inline text-[10px] text-[var(--fiori-text-muted)] font-mono">
+                  SAP MM/QM · {activeSubTab}
+                </span>
               </div>
 
-              <div className="h-6 w-px bg-[var(--fiori-border-default)] hidden sm:block mx-1" />
+              <div className="h-4 w-px bg-[var(--fiori-border-default)] hidden sm:block mx-0.5" />
 
               <select
                 aria-label="تغییر سریع زیربخش انبارداری"
