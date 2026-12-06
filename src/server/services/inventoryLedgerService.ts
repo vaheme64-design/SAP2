@@ -6126,7 +6126,7 @@ export async function queryDetailedStockBalancesFromDb(
 
     const partCode = sb.part?.partNumber || sb.partId;
     const partName = sb.part?.name || partCode;
-    const unit = (sb.part?.unit?.code || 'PCS') as 'KG' | 'PCS';
+    const unit = normalizeUomCode(sb.part?.unit?.code || 'PCS') as UnitOfMeasure;
     const materialGrade =
       sb.physicalCoil?.material?.grade ||
       sb.materialLot?.material?.grade ||
@@ -6219,7 +6219,7 @@ export async function queryDetailedStockBalancesFromDb(
           code: p.partNumber,
           name: p.name,
           category: (p.category || 'RAW_MATERIAL') as 'RAW_MATERIAL' | 'WIP_PART' | 'FINISHED_GOOD',
-          unit: (p.unit?.code || 'PCS') as 'KG' | 'PCS',
+          unit: normalizeUomCode(p.unit?.code || 'PCS') as UnitOfMeasure,
           materialGrade: p.material?.grade,
           minStock: Number(p.minStockLevel || 0),
         }))

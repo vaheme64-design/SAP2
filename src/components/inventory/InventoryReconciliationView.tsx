@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   GitBranch,
   ArrowLeftRight,
+  Wrench,
 } from 'lucide-react';
 import {
   DetailedStockBalance,
@@ -30,6 +31,7 @@ import {
   FioriMessageStrip,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import { SearchableSelect } from '../common/SearchableSelect';
 
 interface ReconciliationDiscrepancy {
   id: string;
@@ -203,6 +205,8 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
   const [traceNodes, setTraceNodes] = useState<DocumentFlowNode[] | null>(null);
   const [selectedCoilForGenealogy, setSelectedCoilForGenealogy] = useState<string>('');
   const [coilGenealogy, setCoilGenealogy] = useState<CoilGenealogyResult | null>(null);
+  const [repairingDuplicates, setRepairingDuplicates] = useState<boolean>(false);
+  const [repairResult, setRepairResult] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   const loadReconciliation = useCallback(async () => {
     setLoading(true);
@@ -406,6 +410,33 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+  };
+
+  const handleRepairDuplicates = async () => {
+    setRepairingDuplicates(true);
+    setRepairResult(null);
+    try {
+      const res = await fetch('/api/inventory/reconciliation/repair-duplicates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'خطا در اصلاح ردیف‌های تکراری و همسان‌سازی کلاف‌ها');
+      }
+      setRepairResult({
+        type: 'success',
+        message: json.message || 'ردیف‌های تکراری بدون کاردکس پاکسازی و وزن کلاف‌ها همسان‌سازی شد.',
+      });
+      await Promise.all([onRefresh(), loadReconciliation()]);
+    } catch (err: any) {
+      setRepairResult({
+        type: 'error',
+        message: err?.message || 'خطا در ارتباط با سرور',
+      });
+    } finally {
+      setRepairingDuplicates(false);
+    }
   };
 
   const statusMeta = useMemo(() => {
@@ -771,6 +802,17 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
       kpiStrip={kpiStrip}
       headerActions={
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {report && (report.summary.errorCount > 0 || report.summary.warningCount > 0) && (
+            <button
+              type="button"
+              onClick={handleRepairDuplicates}
+              disabled={repairingDuplicates || loading}
+              className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs text-[var(--fiori-critical)] border-[var(--fiori-critical-border)] hover:bg-[var(--fiori-critical-bg)] cursor-pointer disabled:opacity-50"
+            >
+              <Wrench className={`w-3.5 h-3.5 ${repairingDuplicates ? 'animate-spin' : ''}`} />
+              <span>{repairingDuplicates ? 'در حال اصلاح...' : 'اصلاح خودکار ردیف‌های تکراری و وزن کلاف‌ها'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleDownloadLedgerCsv}
@@ -793,6 +835,14 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
         </div>
       }
     >
+      {repairResult && (
+        <FioriMessageStrip
+          tone={repairResult.type === 'success' ? 'success' : 'error'}
+          onClose={() => setRepairResult(null)}
+        >
+          {repairResult.message}
+        </FioriMessageStrip>
+      )}
       {loadError && (
         <FioriMessageStrip tone="error">
           {loadError}
@@ -942,23 +992,29 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
                 <label className="block text-[11px] font-semibold text-[var(--fiori-text-primary)] mb-1">
                   کالا / بچ / کلاف در انبار
                 </label>
-                <select
+                <SearchableSelect
+                  options={warehouseBalances.map(b => ({
+                    value: b.id,
+                    label: `${b.partCode} — ${b.partName}`,
+                    sublabel: [
+                      b.lotNumber ? `بچ ${b.lotNumber}` : null,
+                      b.contractNumber ? `قرارداد ${b.contractNumber}` : null,
+                      b.locationCode ? `جایگاه ${b.locationCode}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · '),
+                    badge: `${formatNumber(b.physicalQty)} ${b.unit}`,
+                  }))}
                   value={selectedBalanceId}
-                  onChange={e => handleSelectBalance(e.target.value)}
-                  className="w-full bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
-                >
-                  {warehouseBalances.length === 0 ? (
-                    <option value="">ردیفی در این انبار ثبت نشده است</option>
-                  ) : (
-                    warehouseBalances.map(b => (
-                      <option key={b.id} value={b.id}>
-                        {b.partCode} — {b.partName}
-                        {b.lotNumber ? ` · بچ ${b.lotNumber}` : ''}
-                        {b.contractNumber ? ` · قرارداد ${b.contractNumber}` : ''}
-                      </option>
-                    ))
-                  )}
-                </select>
+                  onChange={val => handleSelectBalance(val)}
+                  disabled={warehouseBalances.length === 0}
+                  placeholder={
+                    warehouseBalances.length === 0
+                      ? 'ردیفی در این انبار ثبت نشده است'
+                      : 'جستجوی کد، نام کالا، بچ یا قرارداد...'
+                  }
+                  searchPlaceholder="جستجو در اقلام انبار..."
+                />
               </div>
             </div>
 
@@ -1112,19 +1168,26 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
             {/* Direct coil genealogy picker */}
             <div className="flex items-center gap-2">
               <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)] shrink-0" />
-              <select
-                value={selectedCoilForGenealogy}
-                onChange={e => handleLoadCoilGenealogy(e.target.value)}
-                className="flex-1 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
-              >
-                <option value="">مشاهده شجره‌نامه کامل یک کلاف فیزیکی ورق...</option>
-                {coils.map(c => (
-                  <option key={c.id} value={c.id}>
-                    {c.coilId} · {c.materialGrade} ({toPersianDigits(c.thicknessMm)}mm) · مانده{' '}
-                    {formatWeightKg(c.remainingWeightKg)}
-                  </option>
-                ))}
-              </select>
+              <div className="flex-1 min-w-0">
+                <SearchableSelect
+                  options={coils.map(c => ({
+                    value: c.id,
+                    label: `${c.coilId} · ${c.materialGrade} (${toPersianDigits(c.thicknessMm)}mm)`,
+                    sublabel: [
+                      c.heatNumber ? `ذوب ${c.heatNumber}` : null,
+                      c.supplierName || null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || undefined,
+                    badge: `مانده ${formatWeightKg(c.remainingWeightKg)}`,
+                  }))}
+                  value={selectedCoilForGenealogy}
+                  onChange={val => handleLoadCoilGenealogy(val)}
+                  placeholder="مشاهده شجره‌نامه کامل یک کلاف فیزیکی ورق..."
+                  searchPlaceholder="جستجوی شماره کلاف، گرید یا قرارداد..."
+                  allowClear
+                />
+              </div>
             </div>
 
             {traceError && (

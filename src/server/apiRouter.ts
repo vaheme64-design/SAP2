@@ -6162,14 +6162,20 @@ async function restorePostgresFromBackupPayload(backupObj: any): Promise<{ resto
     await safeCreateMany('stockBalances', () =>
       prisma.stockBalance.createMany({ data: pg.stockBalances, skipDuplicates: true })
     );
-  } else if (coils.length > 0) {
-    // Reconstruct coil stock balances when restoring from V2 backup without stockBalances
+  } else if (coils.length > 0 && (!Array.isArray(pg.inventoryTransactions) || pg.inventoryTransactions.length === 0)) {
+    // Only synthesize coil stock balances for legacy backups that have NO stockBalances AND NO inventoryTransactions.
+    // Always preserve warehouseLocationId (never fallback to wrong c.locationId) and avoid duplicating existing coil balances.
+    const existingCoilBalances = await prisma.stockBalance.findMany({
+      where: { physicalCoilId: { not: null } },
+      select: { physicalCoilId: true },
+    });
+    const existingCoilIds = new Set(existingCoilBalances.map((b: any) => String(b.physicalCoilId)));
     const synthesizedBalances = coils
-      .filter(c => c.partId && c.warehouseId && Number(c.remainingWeightKg || 0) > 0)
+      .filter(c => c.partId && c.warehouseId && Number(c.remainingWeightKg || 0) > 0 && !existingCoilIds.has(String(c.id)))
       .map(c => ({
         partId: c.partId,
         warehouseId: c.warehouseId,
-        locationId: c.locationId || null,
+        locationId: c.warehouseLocationId || c.locationId || null,
         materialLotId: c.materialLotId || null,
         physicalCoilId: c.id,
         quantityOnHand: c.remainingWeightKg,
@@ -6178,8 +6184,8 @@ async function restorePostgresFromBackupPayload(backupObj: any): Promise<{ resto
         weightKgOnHand: c.remainingWeightKg,
         weightKgReserved: 0,
         weightKgAvailable: c.remainingWeightKg,
-        ownership: c.ownership || 'CONSIGNMENT_SAPCO',
-        qualityStatus: 'AVAILABLE',
+        ownership: c.ownership || 'SAPCO_SUPPLIER_OWNED',
+        qualityStatus: c.qualityStatus || 'AVAILABLE',
       }));
     if (synthesizedBalances.length > 0) {
       await safeCreateMany('stockBalances', () =>
@@ -11846,6 +11852,197 @@ apiRouter.get('/inventory/reconciliation', async (_req: Request, res: Response) 
 });
 
 /**
+ * 16.9.1b. Repair Duplicate Ghost StockBalance Rows (Ledger-Authoritative Deduplication)
+ * Safely removes zero-ledger duplicate StockBalance rows (e.g., LOC-DEFAULT / contractId=null rows
+ * synthesized by legacy restore/sync when a real ledger-backed StockBalance already exists for the
+ * exact same physicalCoilId), and synchronizes PhysicalCoil & MaterialLot remaining weights to match
+ * the true posted StockBalance ledger.
+ */
+apiRouter.post('/inventory/reconciliation/repair-duplicates', async (req: Request, res: Response) => {
+  try {
+    if (
+      !assertAuthorizedRole(
+        req,
+        res,
+        ['ADMIN', 'WAREHOUSE_KEEPER', 'PRODUCTION_MANAGER'],
+        'اصلاح ردیف‌های تکراری موجودی انبار'
+      )
+    ) {
+      return;
+    }
+
+    if (!isDatabaseUrlConfigured()) {
+      return res.json({
+        success: true,
+        message: 'در حالت غیرپایگاه‌داده‌ای نیازی به اصلاح ردیف‌های تکراری دیتابیس نیست.',
+        data: { deletedGhostRows: [], reconciledCoils: [], beforeTotalKg: 0, afterTotalKg: 0 },
+      });
+    }
+
+    const prisma = getPrismaClient();
+    const result = await prisma.$transaction(async (tx: any) => {
+      const [allBalances, allPostedTrxs] = await Promise.all([
+        tx.stockBalance.findMany({
+          include: {
+            part: { select: { partNumber: true, name: true } },
+            location: { select: { code: true } },
+            physicalCoil: { select: { id: true, coilId: true, coilPackNumber: true, remainingWeightKg: true, materialLotId: true } },
+          },
+        }),
+        tx.inventoryTransaction.findMany({
+          where: { postingStatus: 'POSTED' },
+          select: {
+            partId: true,
+            warehouseId: true,
+            locationId: true,
+            materialLotId: true,
+            physicalCoilId: true,
+            ownership: true,
+            contractId: true,
+            qualityStatus: true,
+            quantitySigned: true,
+            weightKgSigned: true,
+          },
+        }),
+      ]);
+
+      const makeBucketKey = (r: any) =>
+        [
+          r.partId || '',
+          r.warehouseId || '',
+          r.locationId || '',
+          r.materialLotId || '',
+          r.physicalCoilId || '',
+          r.ownership || 'COMPANY_OWNED',
+          r.contractId || '',
+          r.qualityStatus || 'AVAILABLE',
+        ].join(':::');
+
+      const ledgerByKey = new Map<string, { qty: number; kg: number; txCount: number }>();
+      for (const t of allPostedTrxs) {
+        const k = makeBucketKey(t);
+        const prev = ledgerByKey.get(k) || { qty: 0, kg: 0, txCount: 0 };
+        prev.qty += Number(t.quantitySigned || 0);
+        prev.kg += Number(t.weightKgSigned || 0);
+        prev.txCount += 1;
+        ledgerByKey.set(k, prev);
+      }
+
+      const beforeTotalKg = allBalances.reduce((s: number, b: any) => s + Number(b.weightKgOnHand || 0), 0);
+
+      // Group balances by physicalCoilId (only for rows tied to a physical coil)
+      const byCoilId = new Map<string, any[]>();
+      for (const b of allBalances) {
+        if (!b.physicalCoilId) continue;
+        const arr = byCoilId.get(b.physicalCoilId) || [];
+        arr.push(b);
+        byCoilId.set(b.physicalCoilId, arr);
+      }
+
+      const deletedGhostRows: Array<{
+        id: string;
+        partCode: string;
+        partName: string;
+        coilId: string;
+        locationCode: string;
+        weightKg: number;
+      }> = [];
+      const deletedIds = new Set<string>();
+
+      for (const [coilId, coilRows] of byCoilId.entries()) {
+        if (coilRows.length <= 1) continue;
+        const ledgerBackedRows = coilRows.filter(row => {
+          const led = ledgerByKey.get(makeBucketKey(row));
+          return Boolean(led && led.txCount > 0);
+        });
+        if (ledgerBackedRows.length === 0) continue;
+
+        for (const row of coilRows) {
+          const led = ledgerByKey.get(makeBucketKey(row));
+          const hasLedger = Boolean(led && led.txCount > 0);
+          if (!hasLedger) {
+            await tx.stockBalance.delete({ where: { id: row.id } });
+            deletedIds.add(row.id);
+            deletedGhostRows.push({
+              id: row.id,
+              partCode: row.part?.partNumber || row.partId,
+              partName: row.part?.name || '',
+              coilId: row.physicalCoil?.coilId || coilId,
+              locationCode: row.location?.code || 'LOC-DEFAULT',
+              weightKg: Number(row.weightKgOnHand || 0),
+            });
+          }
+        }
+      }
+
+      // Reconcile PhysicalCoil & MaterialLot remainingWeightKg against surviving StockBalances for affected coils
+      const reconciledCoils: Array<{ coilId: string; previousKg: number; reconciledKg: number }> = [];
+      for (const [coilId, coilRows] of byCoilId.entries()) {
+        const surviving = coilRows.filter(r => !deletedIds.has(r.id));
+        const coilMeta = coilRows[0]?.physicalCoil;
+        if (!coilMeta) continue;
+        const ledgerBacked = surviving.some(r => {
+          const led = ledgerByKey.get(makeBucketKey(r));
+          return Boolean(led && led.txCount > 0);
+        });
+        if (!ledgerBacked) continue;
+        const trueRemainingKg = Math.max(
+          0,
+          Math.round(surviving.reduce((s: number, r: any) => s + Number(r.weightKgOnHand || 0), 0) * 1000) / 1000
+        );
+        const currentCoilKg = Number(coilMeta.remainingWeightKg || 0);
+        if (Math.abs(currentCoilKg - trueRemainingKg) > 0.001) {
+          await tx.physicalCoil.update({
+            where: { id: coilId },
+            data: {
+              remainingWeightKg: trueRemainingKg,
+              physicalStatus: trueRemainingKg <= 0.001 ? 'CONSUMED' : 'PARTIALLY_ISSUED',
+              version: { increment: 1 },
+            },
+          });
+          if (coilMeta.materialLotId) {
+            await tx.materialLot.update({
+              where: { id: coilMeta.materialLotId },
+              data: { remainingWeightKg: trueRemainingKg },
+            }).catch(() => {});
+          }
+          reconciledCoils.push({
+            coilId: coilMeta.coilId || coilId,
+            previousKg: currentCoilKg,
+            reconciledKg: trueRemainingKg,
+          });
+        }
+      }
+
+      const remainingBalances = await tx.stockBalance.findMany({ select: { weightKgOnHand: true } });
+      const afterTotalKg = remainingBalances.reduce((s: number, b: any) => s + Number(b.weightKgOnHand || 0), 0);
+
+      return {
+        deletedGhostRows,
+        reconciledCoils,
+        beforeTotalKg: Math.round(beforeTotalKg * 1000) / 1000,
+        afterTotalKg: Math.round(afterTotalKg * 1000) / 1000,
+      };
+    });
+
+    invalidateAllApiReadCache();
+    return res.json({
+      success: true,
+      message:
+        result.deletedGhostRows.length > 0 || result.reconciledCoils.length > 0
+          ? `${result.deletedGhostRows.length} ردیف تکراری بدون سند کاردکس حذف و ${result.reconciledCoils.length} کلاف با دفتر کل تطبیق داده شد.`
+          : 'هیچ ردیف تکراری یا مغایرت کلاف در موجودی انبار یافت نشد.',
+      data: result,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اصلاح ردیف‌های تکراری موجودی انبار',
+    });
+  }
+});
+
+/**
  * 16.9.2. Physical Cycle-Count Reconciliation (Posts Transactional, Idempotent ADJUSTMENT 701/702)
  */
 const cycleCountIdempotencyMap = new Map<string, { fingerprint: string; response: any }>();
@@ -17030,15 +17227,19 @@ apiRouter.post('/wip/manufacturing-orders/:id/load-material', async (req: Reques
         quantity: Number(req.body?.quantity),
         sourceStockBalanceId: req.body?.sourceStockBalanceId,
         sourceWeightKg: req.body?.sourceWeightKg != null ? Number(req.body.sourceWeightKg) : undefined,
+        sourceDeductQty: req.body?.sourceDeductQty != null ? Number(req.body.sourceDeductQty) : undefined,
+        issueMode: req.body?.issueMode === 'BOM_COMPONENT_ISSUE' ? 'BOM_COMPONENT_ISSUE' : 'PRIMARY_INPUT',
+        bomComponentId: req.body?.bomComponentId ? String(req.body.bomComponentId) : undefined,
         operatorName: req.body?.operatorName || 'انباردار / سرپرست خط',
         createdByUserId: req.body?.createdByUserId,
         notes: req.body?.notes,
         expectedVersion: req.body?.expectedVersion != null ? Number(req.body.expectedVersion) : undefined,
         idempotencyKey: String(req.header('idempotency-key') || req.body?.idempotencyKey || '').trim() || undefined,
       });
+      invalidateAllApiReadCache();
       return res.json({
         success: true,
-        message: 'مواد اولیه / بلنک با حواله انبار به‌صورت اتمیک در دستور کار بارگذاری شد.',
+        message: 'مواد اولیه / اقلام BOM با حواله انبار (MvT 261) به‌صورت اتمیک در دستور کار بارگذاری شد.',
         data: updated,
       });
     }

@@ -58,6 +58,7 @@ import { OperationTransferModal } from './OperationTransferModal';
 import { InventoryReportView } from '../InventoryReportView';
 import { WipModuleSkeleton } from '../ui/Skeleton';
 import { TraceabilityInquiryView } from './TraceabilityInquiryView';
+import { UnifiedMaterialLoadModal } from '../production/UnifiedMaterialLoadModal';
 import { useErpRouter } from '../../context/RouterContext';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { MoRelationalGuideModal } from '../production/MoRelationalGuideModal';
@@ -2558,127 +2559,38 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
         onOpenCreateMo={() => setIsCreateMoOpen(true)}
       />
 
-      <FioriDialog
-        isOpen={Boolean(loadMatModalMo)}
-        onClose={() => setLoadMatModalMo(null)}
-        title={
-          loadMatModalMo
-            ? `بارگذاری مواد اولیه / بلنک به دستور کار ${loadMatModalMo.moNumber}`
-            : 'بارگذاری مواد اولیه'
-        }
-        tone="brand"
-        size="sm"
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setLoadMatModalMo(null)}
-              className="sap-btn-standard text-xs px-3 py-1.5 cursor-pointer"
-            >
-              انصراف
-            </button>
-            <button
-              type="submit"
-              form="wip-load-material-form"
-              disabled={loadMatSubmitting || loadMatQty <= 0 || !loadMatSourceBalanceId}
-              className="sap-btn-emphasized text-xs px-3.5 py-1.5 cursor-pointer disabled:opacity-50"
-            >
-              {loadMatSubmitting ? 'در حال ثبت...' : 'تایید بارگذاری در صف خط'}
-            </button>
-          </>
-        }
-      >
-        {loadMatModalMo && (
-          <form id="wip-load-material-form" onSubmit={handleLoadMaterial} className="space-y-3 text-xs">
-            <div className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] p-2.5 text-[var(--fiori-text-primary)]">
-              <div className="font-semibold">{loadMatModalMo.partName}</div>
-              <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 font-mono tabular-nums">
-                هدف: {formatNumber(loadMatModalMo.targetQuantity)} • بارگذاری فعلی: {formatNumber(loadMatModalMo.initialInputQuantity)}
-              </div>
-            </div>
-
-            {!materialSourcesLoading && materialSources.length === 0 && (
-              <FioriMessageStrip tone="warning" title="هیچ موجودی آزاد در انبار یافت نشد" compact>
-                برای بارگذاری مواد اولیه در این دستور ساخت، ابتدا رسید ورود رول یا کالا را در بخش «انبارداری ← ثبت رسید ورود کالا» ثبت و قطعی نمایید.
-              </FioriMessageStrip>
-            )}
-
-            <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                منبع موجودی انبار / کلاف <span className="text-[var(--fiori-negative)]">*</span>
-              </label>
-              <select
-                required
-                value={loadMatSourceBalanceId}
-                onChange={e => setLoadMatSourceBalanceId(e.target.value)}
-                disabled={materialSourcesLoading || materialSources.length === 0}
-                className="fiori-input"
-              >
-                <option value="">
-                  {materialSourcesLoading
-                    ? 'در حال بارگذاری منابع موجودی انبار...'
-                    : materialSources.length === 0
-                    ? 'موجودی آزادی در انبار ثبت نشده است'
-                    : '-- انتخاب منبع موجودی آزاد از انبار --'}
-                </option>
-                {materialSources.map((src: any) => (
-                  <option key={src.id} value={src.id}>
-                    {src.partCode} — {src.partName} | {src.warehouseName} ({src.locationCode || '-'})
-                    {src.coilId ? ` | کلاف ${src.coilId}` : src.lotNumber ? ` | لات ${src.lotNumber}` : ''}
-                    {` | آزاد: ${formatNumber(src.quantityAvailable)} ${src.unitSymbol} (${formatNumber(src.weightKgAvailable)} kg)`}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                  تعداد ورق / بلنک ورودی به مرحله نخست (عدد):
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  required
-                  value={loadMatQty || ''}
-                  onChange={e => setLoadMatQty(Math.max(0, Number(e.target.value)))}
-                  className="fiori-input font-mono tabular-nums"
-                  dir="ltr"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                  وزن مصرفی از کلاف / ورق (kg - اختیاری):
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={loadMatWeightKg}
-                  onChange={e => setLoadMatWeightKg(e.target.value)}
-                  placeholder="خالی = محاسبه خودکار"
-                  className="fiori-input font-mono tabular-nums"
-                  dir="ltr"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">
-                یادداشت / توضیحات حواله (اختیاری):
-              </label>
-              <input
-                type="text"
-                value={loadMatNotes}
-                onChange={e => setLoadMatNotes(e.target.value)}
-                placeholder="یادداشت اپراتور یا شماره برگ حواله (خود کلاف از لیست بالا انتخاب می‌شود)"
-                className="fiori-input"
-              />
-            </div>
-          </form>
-        )}
-      </FioriDialog>
+      {loadMatModalMo && (
+        <UnifiedMaterialLoadModal
+          isOpen={Boolean(loadMatModalMo)}
+          onClose={() => setLoadMatModalMo(null)}
+          moId={loadMatModalMo.id}
+          moNumber={loadMatModalMo.moNumber}
+          partId={loadMatModalMo.partId}
+          partCode={loadMatModalMo.partCode}
+          partName={loadMatModalMo.partName}
+          plannedQty={loadMatModalMo.targetQuantity}
+          initialInputQty={loadMatModalMo.initialInputQuantity}
+          operations={(loadMatModalMo.operations || []).map(op => ({
+            id: op.id,
+            stepNumber: op.stepNumber,
+            stepCode: op.stepCode,
+            stepName: op.stepName,
+            availableStationQty: op.waitingInputQty,
+            version: op.version,
+          }))}
+          operators={operators.map(o => ({
+            id: o.id,
+            fullName: o.fullName,
+            personnelCode: o.personnelCode,
+          }))}
+          onSuccess={async msg => {
+            setNotification({ type: 'success', message: msg });
+            setLoadMatModalMo(null);
+            await loadWipData();
+            if (onGlobalRefresh) await onGlobalRefresh();
+          }}
+        />
+      )}
 
       {/* Cascading MO Delete & Inventory Rollback Preview Modal */}
       <FioriDialog

@@ -1769,6 +1769,9 @@ async function performBackedMaterialLoadInTx(
     quantity: number;
     sourceStockBalanceId: string;
     sourceWeightKg?: number;
+    sourceDeductQty?: number;
+    issueMode?: 'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE';
+    bomComponentId?: string;
     operatorName: string;
     requestedUserId?: string;
     notes?: string;
@@ -1784,6 +1787,8 @@ async function performBackedMaterialLoadInTx(
     quantity,
     sourceStockBalanceId,
     sourceWeightKg,
+    sourceDeductQty,
+    issueMode = 'PRIMARY_INPUT',
     operatorName,
     requestedUserId,
     notes,
@@ -1820,16 +1825,24 @@ async function performBackedMaterialLoadInTx(
 
   const postingUser = await resolvePostingUser(tx, requestedUserId);
   const isWeightBasedSource = source.part.unit.code === 'KG' && source.partId !== part.id;
+  const isComponentIssueOnly = issueMode === 'BOM_COMPONENT_ISSUE';
 
   const unitGrossKg = num(part.weightGrossKg) > 0 ? num(part.weightGrossKg) : num(part.weightNetKg) > 0 ? num(part.weightNetKg) : 1;
   const unitNetKg = num(part.weightNetKg) > 0 ? num(part.weightNetKg) : unitGrossKg;
+  const srcUnitWeightKg = num(source.part.weightNetKg) > 0 ? num(source.part.weightNetKg) : (num(source.part.weightGrossKg) > 0 ? num(source.part.weightGrossKg) : 0);
 
-  const deductQty = isWeightBasedSource
-    ? (sourceWeightKg && sourceWeightKg > 0 ? sourceWeightKg : round6(quantity * unitGrossKg))
-    : quantity;
-  const deductWeightKg = isWeightBasedSource
-    ? deductQty
-    : round6(quantity * (num(source.part.weightNetKg) > 0 ? num(source.part.weightNetKg) : unitNetKg));
+  const deductQty =
+    sourceDeductQty !== undefined && Number.isFinite(sourceDeductQty) && sourceDeductQty > 0
+      ? round6(sourceDeductQty)
+      : isWeightBasedSource
+        ? (sourceWeightKg && sourceWeightKg > 0 ? sourceWeightKg : round6(quantity * unitGrossKg))
+        : quantity;
+  const deductWeightKg =
+    sourceWeightKg !== undefined && Number.isFinite(sourceWeightKg) && sourceWeightKg > 0
+      ? round6(sourceWeightKg)
+      : isWeightBasedSource
+        ? deductQty
+        : round6(deductQty * (srcUnitWeightKg > 0 ? srcUnitWeightKg : isComponentIssueOnly ? 0 : unitNetKg));
 
   // Unlock MO-bound active reservations on this source material before free-balance check
   const unlockedRes = await consumeMoReservationsInTx(tx, {
@@ -1933,9 +1946,12 @@ async function performBackedMaterialLoadInTx(
     }
   }
 
-  const wipCreditWeightKg = round6(quantity * unitNetKg);
+  const destPartId = isComponentIssueOnly ? source.partId : part.id;
+  const destUnitId = isComponentIssueOnly ? source.part.unitId : part.unitId;
+  const destQty = isComponentIssueOnly ? deductQty : quantity;
+  const wipCreditWeightKg = isComponentIssueOnly ? safeDeductWeightKg : round6(quantity * unitNetKg);
   const destAfter = await adjustStockBalance(tx, {
-    partId: part.id,
+    partId: destPartId,
     warehouseId: destLoc.warehouseId,
     locationId: destLoc.id,
     materialLotId: source.materialLotId,
@@ -1944,7 +1960,7 @@ async function performBackedMaterialLoadInTx(
     contractId: source.contractId,
     contractNumber: source.contractNumber,
     qualityStatus: 'AVAILABLE',
-    quantity,
+    quantity: destQty,
     weightKg: wipCreditWeightKg,
     direction: 1,
     now,
@@ -2050,16 +2066,16 @@ async function performBackedMaterialLoadInTx(
       transactionNumber: `${docNumber}-IN`,
       documentId: doc.id,
       documentLineId: docLine.id,
-      partId: part.id,
+      partId: destPartId,
       materialLotId: source.materialLotId,
       physicalCoilId: source.physicalCoilId,
       productionOperationId: targetOp.id,
       warehouseId: destLoc.warehouseId,
       locationId: destLoc.id,
       transactionType: 'INBOUND',
-      quantity,
-      quantitySigned: quantity,
-      unitId: part.unitId,
+      quantity: destQty,
+      quantitySigned: destQty,
+      unitId: destUnitId,
       weightKg: wipCreditWeightKg,
       weightKgSigned: wipCreditWeightKg,
       ownership: source.ownership,
@@ -2075,33 +2091,40 @@ async function performBackedMaterialLoadInTx(
     },
   });
 
-  const opCas = await tx.productionOperation.updateMany({
-    where: { id: targetOp.id, version: targetOp.version },
-    data: {
-      waitingInputQty: { increment: quantity },
-      status: targetOp.status === 'PENDING' || targetOp.status === 'COMPLETED' ? 'READY' : targetOp.status,
-      lastActivityAt: now,
-      version: { increment: 1 },
-    },
-  });
-  if (opCas.count !== 1) {
-    throw new WipServiceError('نسخه عملیات هدف هم‌زمان تغییر کرده است؛ بارگذاری مواد لغو شد.', 409, true);
-  }
+  if (!isComponentIssueOnly) {
+    const opCas = await tx.productionOperation.updateMany({
+      where: { id: targetOp.id, version: targetOp.version },
+      data: {
+        waitingInputQty: { increment: quantity },
+        status: targetOp.status === 'PENDING' || targetOp.status === 'COMPLETED' ? 'READY' : targetOp.status,
+        lastActivityAt: now,
+        version: { increment: 1 },
+      },
+    });
+    if (opCas.count !== 1) {
+      throw new WipServiceError('نسخه عملیات هدف هم‌زمان تغییر کرده است؛ بارگذاری مواد لغو شد.', 409, true);
+    }
 
-  const moCas = await tx.manufacturingOrder.updateMany({
-    where: {
-      id: mo.id,
-      version: mo.version,
-      status: { notIn: ['CANCELLED', 'CLOSED'] },
-    },
-    data: {
-      initialInputQty: { increment: quantity },
-      status: mo.status === 'PLANNED' ? 'RELEASED' : mo.status,
-      version: { increment: 1 },
-    },
-  });
-  if (moCas.count !== 1) {
-    throw new WipServiceError('وضعیت یا نسخه دستور تولید هم‌زمان تغییر کرده است؛ بارگذاری مواد لغو شد.', 409, true);
+    const moCas = await tx.manufacturingOrder.updateMany({
+      where: {
+        id: mo.id,
+        version: mo.version,
+        status: { notIn: ['CANCELLED', 'CLOSED'] },
+      },
+      data: {
+        initialInputQty: { increment: quantity },
+        status: mo.status === 'PLANNED' ? 'RELEASED' : mo.status,
+        version: { increment: 1 },
+      },
+    });
+    if (moCas.count !== 1) {
+      throw new WipServiceError('وضعیت یا نسخه دستور تولید هم‌زمان تغییر کرده است؛ بارگذاری مواد لغو شد.', 409, true);
+    }
+  } else {
+    await tx.productionOperation.update({
+      where: { id: targetOp.id },
+      data: { lastActivityAt: now },
+    });
   }
 
   await tx.productionActivityLog.create({
@@ -2754,6 +2777,9 @@ export async function loadMaterialIntoMoDb(params: {
   quantity: number;
   sourceStockBalanceId?: string;
   sourceWeightKg?: number;
+  sourceDeductQty?: number;
+  issueMode?: 'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE';
+  bomComponentId?: string;
   operatorName?: string;
   createdByUserId?: string;
   notes?: string;
@@ -2785,6 +2811,8 @@ export async function loadMaterialIntoMoDb(params: {
             quantity: qty,
             sourceStockBalanceId: params.sourceStockBalanceId.trim(),
             sourceWeightKg: params.sourceWeightKg ?? null,
+            sourceDeductQty: params.sourceDeductQty ?? null,
+            issueMode: params.issueMode || 'PRIMARY_INPUT',
           }),
         )
         .digest('hex')
@@ -2850,6 +2878,10 @@ export async function loadMaterialIntoMoDb(params: {
           : ops[0];
         if (!targetOp) throw new WipServiceError('مرحله عملیاتی هدف در دستور تولید یافت نشد.', 404);
 
+        const isFirstOp = ops[0]?.id === targetOp.id;
+        const effectiveIssueMode: 'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE' =
+          params.issueMode || (isFirstOp ? 'PRIMARY_INPUT' : 'BOM_COMPONENT_ISSUE');
+
         await performBackedMaterialLoadInTx(tx, {
           mo,
           targetOp,
@@ -2857,6 +2889,9 @@ export async function loadMaterialIntoMoDb(params: {
           quantity: qty,
           sourceStockBalanceId: params.sourceStockBalanceId!.trim(),
           sourceWeightKg: params.sourceWeightKg,
+          sourceDeductQty: params.sourceDeductQty,
+          issueMode: effectiveIssueMode,
+          bomComponentId: params.bomComponentId,
           operatorName: params.operatorName || 'انباردار رول و ورق',
           requestedUserId: params.createdByUserId,
           notes: params.notes,

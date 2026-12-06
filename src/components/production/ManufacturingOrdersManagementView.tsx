@@ -33,6 +33,7 @@ import { useErpRouter } from '../../context/RouterContext';
 import { CreateMoModal } from '../wip/CreateMoModal';
 import { OperationProductionModal } from '../wip/OperationProductionModal';
 import { MoRelationalGuideModal } from './MoRelationalGuideModal';
+import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
 import { usePersistedOpen, usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 import {
   FioriDataTable,
@@ -1537,184 +1538,41 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         onSubmit={handleRegisterOpProduction}
       />
 
-      {/* MODAL 3: LOAD COIL / RAW MATERIAL INTO OP10 */}
-      <FioriDialog
-        isOpen={Boolean(loadMaterialOrder)}
-        onClose={() => setLoadMaterialOrder(null)}
-        title={
-          loadMaterialOrder ? (
-            <span className="flex items-center gap-1.5 flex-wrap">
-              <span>بارگذاری سرکلاف / شیت ورودی به خط</span>
-              <span className="fiori-ltr-code font-mono text-[var(--fiori-brand)]">
-                ({loadMaterialOrder.moNumber})
-              </span>
-            </span>
-          ) : (
-            ''
-          )
-        }
-        subtitle={
-          loadMaterialOrder ? (
-            <span>
-              {loadMaterialOrder.partName}{' '}
-              <span className="fiori-ltr-code font-mono">({loadMaterialOrder.partCode})</span>
-            </span>
-          ) : undefined
-        }
-        icon={<PackagePlus className="w-4 h-4" />}
-        tone="brand"
-        size="md"
-        disableClose={isLoadingMaterial}
-        footer={
-          <div className="w-full flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setLoadMaterialOrder(null);
-                router.navigate({ tab: 'inventory', inventorySubTab: 'COILS' });
-              }}
-              className="text-[11px] font-semibold text-[var(--fiori-brand)] hover:underline cursor-pointer"
-            >
-              مدیریت رول‌های ورق و کویل‌پک ←
-            </button>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setLoadMaterialOrder(null)}
-                disabled={isLoadingMaterial}
-                className="sap-btn-standard px-3.5 py-1.5 text-xs cursor-pointer"
-              >
-                انصراف
-              </button>
-              <button
-                type="submit"
-                form="mo-load-material-form"
-                disabled={isLoadingMaterial || !loadMaterialSourceId}
-                className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
-              >
-                {isLoadingMaterial ? 'در حال ثبت...' : 'تایید و شارژ ورودی OP10'}
-              </button>
-            </div>
-          </div>
-        }
-      >
-        {loadMaterialOrder && (
-          <form
-            id="mo-load-material-form"
-            onSubmit={handleLoadMaterialSubmit}
-            className="space-y-3.5 text-xs"
-          >
-            <FioriMessageStrip tone="info" title="تغذیه ورودی ایستگاه اول (OP10)" compact>
-              با ثبت این فرم، تعداد شیت/بلنک معادل سرکلاف در صف ورودی ایستگاه اول قرار می‌گیرد تا
-              اپراتور بتواند خروجی <code className="fiori-ltr-code font-mono">OP10</code> را ثبت
-              نماید.
-            </FioriMessageStrip>
-
-            {!materialSourcesLoading && materialSources.length === 0 && (
-              <FioriMessageStrip
-                tone="warning"
-                title="هیچ موجودی آزاد در انبار برای بارگذاری یافت نشد"
-                compact
-                actions={
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLoadMaterialOrder(null);
-                      router.navigate({ tab: 'inventory', inventorySubTab: 'MOVEMENT' });
-                    }}
-                    className="sap-btn-emphasized px-2.5 py-1 text-[11px] cursor-pointer"
-                  >
-                    رفتن به ثبت رسید ورود کالا / رول
-                  </button>
-                }
-              >
-                در این لیست فقط رول‌ها و مواد اولیه‌ای نمایش داده می‌شوند که ابتدا از طریق «انبارداری ← ثبت رسید ورود کالا»
-                در انبار رسید شده و موجودی آزاد بزرگتر از صفر داشته باشند. ابتدا رسید ورود رول ورق را ثبت و قطعی کنید.
-              </FioriMessageStrip>
-            )}
-
-            <div className="space-y-1">
-              <label className="font-semibold text-[var(--fiori-text-primary)] block">
-                منبع موجودی انبار / کلاف (حواله اتمیک انبار){' '}
-                <span className="text-[var(--fiori-negative)]">*</span>
-              </label>
-              <select
-                required
-                value={loadMaterialSourceId}
-                onChange={e => setLoadMaterialSourceId(e.target.value)}
-                disabled={materialSourcesLoading || materialSources.length === 0}
-                className="fiori-input w-full p-2"
-              >
-                <option value="">
-                  {materialSourcesLoading
-                    ? 'در حال بارگذاری منابع موجودی انبار...'
-                    : materialSources.length === 0
-                    ? 'موجودی آزادی در انبار ثبت نشده است'
-                    : '-- انتخاب منبع موجودی آزاد از انبار --'}
-                </option>
-                {materialSources.map((src: any) => (
-                  <option key={src.id} value={src.id}>
-                    {src.partCode} — {src.partName} | {src.warehouseName} ({src.locationCode || '-'})
-                    {src.coilId
-                      ? ` | کلاف ${src.coilId}`
-                      : src.lotNumber
-                      ? ` | لات ${src.lotNumber}`
-                      : ''}
-                    {` | آزاد: ${formatNumber(src.quantityAvailable)} ${src.unitSymbol} (${formatNumber(
-                      src.weightKgAvailable
-                    )} kg)`}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="font-semibold text-[var(--fiori-text-primary)] block">
-                  تعداد ورودی قابل تولید (عدد){' '}
-                  <span className="text-[var(--fiori-negative)]">*</span>
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  required
-                  value={loadMaterialQty}
-                  onChange={e => setLoadMaterialQty(e.target.value)}
-                  className="fiori-input w-full p-2 font-mono font-semibold text-sm text-left"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="font-semibold text-[var(--fiori-text-primary)] block">
-                  وزن مصرفی از کلاف / ورق (kg - اختیاری)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={loadMaterialWeightKg}
-                  onChange={e => setLoadMaterialWeightKg(e.target.value)}
-                  placeholder="خالی = محاسبه خودکار از وزن ناخالص قطعه"
-                  className="fiori-input w-full p-2 font-mono text-left"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <label className="font-semibold text-[var(--fiori-text-primary)] block">
-                یادداشت / توضیحات حواله (اختیاری)
-              </label>
-              <input
-                type="text"
-                value={loadMaterialNotes}
-                onChange={e => setLoadMaterialNotes(e.target.value)}
-                placeholder="یادداشت اپراتور یا شماره برگ حواله دستی (خود کلاف از فهرست بالا انتخاب می‌شود)"
-                className="fiori-input w-full p-2"
-              />
-            </div>
-          </form>
-        )}
-      </FioriDialog>
+      {/* MODAL 3: UNIFIED BOM-DRIVEN MULTI-STEP MATERIAL LOAD */}
+      {loadMaterialOrder && (
+        <UnifiedMaterialLoadModal
+          isOpen={Boolean(loadMaterialOrder)}
+          onClose={() => setLoadMaterialOrder(null)}
+          moId={loadMaterialOrder.id}
+          moNumber={loadMaterialOrder.moNumber}
+          partId={loadMaterialOrder.partId}
+          partCode={loadMaterialOrder.partCode}
+          partName={loadMaterialOrder.partName}
+          plannedQty={loadMaterialOrder.targetQuantity}
+          initialInputQty={loadMaterialOrder.initialInputQuantity}
+          operations={(loadMaterialOrder.operations || []).map(op => ({
+            id: op.id,
+            stepNumber: op.stepNumber,
+            stepCode: op.stepCode,
+            stepName: op.stepName,
+            availableStationQty: op.waitingInputQty,
+            version: op.version,
+          }))}
+          currentUser={getActiveFactoryUser()}
+          onNavigateToInventory={() => router.navigate({ tab: 'inventory', inventorySubTab: 'MOVEMENT' })}
+          onSuccess={async msg => {
+            setNotice({
+              type: 'success',
+              title: `بارگذاری مواد برای دستور «${loadMaterialOrder.moNumber}» ثبت شد`,
+              detail: msg,
+            });
+            setLoadMaterialOrder(null);
+            await fetchOrders();
+            onRefreshData?.();
+            window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+          }}
+        />
+      )}
 
       {/* MODAL 4: DELETE MO & CASCADING INVENTORY ROLLBACK */}
       <FioriDialog

@@ -1,10 +1,12 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUp,
   ArrowDown,
   ArrowUpDown,
   ChevronRight,
   ChevronLeft,
+  ChevronsRight,
+  ChevronsLeft,
   Loader2,
   RefreshCw,
 } from 'lucide-react';
@@ -56,6 +58,11 @@ export interface FioriDataTableProps<T> {
   defaultSortKey?: string;
   defaultSortDirection?: 'asc' | 'desc';
   pagination?: FioriTablePagination;
+  /** Automatically paginate large tables client-side when external pagination is not provided */
+  autoPaginate?: boolean;
+  defaultPageSize?: number;
+  pageSizeOptions?: number[];
+  maxHeight?: string;
   stickyHeader?: boolean;
   compact?: boolean;
   bordered?: boolean;
@@ -74,6 +81,8 @@ const HIDE_BELOW_CLS: Record<'sm' | 'md' | 'lg', string> = {
   md: 'hidden md:table-cell',
   lg: 'hidden lg:table-cell',
 };
+
+const DEFAULT_PAGE_SIZE_OPTIONS = [25, 50, 100, 250];
 
 export function FioriDataTable<T>({
   columns,
@@ -95,6 +104,10 @@ export function FioriDataTable<T>({
   defaultSortKey,
   defaultSortDirection = 'desc',
   pagination,
+  autoPaginate = true,
+  defaultPageSize = 25,
+  pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS,
+  maxHeight,
   stickyHeader = false,
   compact = true,
   bordered = true,
@@ -105,6 +118,8 @@ export function FioriDataTable<T>({
   const [internalSortDirection, setInternalSortDirection] = useState<'asc' | 'desc'>(
     defaultSortDirection
   );
+  const [internalPage, setInternalPage] = useState<number>(1);
+  const [internalPageSize, setInternalPageSize] = useState<number>(defaultPageSize);
 
   const activeSortKey = controlledSortKey !== undefined ? controlledSortKey : internalSortKey;
   const activeSortDirection =
@@ -119,6 +134,7 @@ export function FioriDataTable<T>({
     } else {
       setInternalSortKey(col.key);
       setInternalSortDirection(nextDir);
+      setInternalPage(1);
     }
   };
 
@@ -142,16 +158,48 @@ export function FioriDataTable<T>({
     });
   }, [data, columns, activeSortKey, activeSortDirection, onSortChange]);
 
-  const totalPages = pagination
-    ? Math.max(1, Math.ceil(pagination.totalItems / Math.max(1, pagination.pageSize)))
+  const useInternalPagination = !pagination && autoPaginate && sortedData.length > defaultPageSize;
+
+  useEffect(() => {
+    if (!useInternalPagination) return;
+    const maxPages = Math.max(1, Math.ceil(sortedData.length / Math.max(1, internalPageSize)));
+    if (internalPage > maxPages) {
+      setInternalPage(1);
+    }
+  }, [useInternalPagination, sortedData.length, internalPageSize, internalPage]);
+
+  const effectivePagination: FioriTablePagination | undefined = useMemo(() => {
+    if (pagination) return pagination;
+    if (!useInternalPagination) return undefined;
+    return {
+      currentPage: internalPage,
+      pageSize: internalPageSize,
+      totalItems: sortedData.length,
+      onPageChange: setInternalPage,
+      pageSizeOptions,
+      onPageSizeChange: (nextSize: number) => {
+        setInternalPageSize(nextSize);
+        setInternalPage(1);
+      },
+    };
+  }, [pagination, useInternalPagination, internalPage, internalPageSize, sortedData.length, pageSizeOptions]);
+
+  const displayedData = useMemo(() => {
+    if (!useInternalPagination) return sortedData;
+    const startIdx = (internalPage - 1) * internalPageSize;
+    return sortedData.slice(startIdx, startIdx + internalPageSize);
+  }, [useInternalPagination, sortedData, internalPage, internalPageSize]);
+
+  const totalPages = effectivePagination
+    ? Math.max(1, Math.ceil(effectivePagination.totalItems / Math.max(1, effectivePagination.pageSize)))
     : 1;
 
   const startItem =
-    pagination && pagination.totalItems > 0
-      ? (pagination.currentPage - 1) * pagination.pageSize + 1
+    effectivePagination && effectivePagination.totalItems > 0
+      ? (effectivePagination.currentPage - 1) * effectivePagination.pageSize + 1
       : 0;
-  const endItem = pagination
-    ? Math.min(pagination.totalItems, pagination.currentPage * pagination.pageSize)
+  const endItem = effectivePagination
+    ? Math.min(effectivePagination.totalItems, effectivePagination.currentPage * effectivePagination.pageSize)
     : 0;
 
   return (
@@ -188,7 +236,10 @@ export function FioriDataTable<T>({
         </div>
       )}
 
-      <div className="relative overflow-x-auto">
+      <div
+        className={`relative overflow-x-auto ${maxHeight ? 'overflow-y-auto' : ''}`}
+        style={maxHeight ? { maxHeight } : undefined}
+      >
         {loading && sortedData.length > 0 && (
           <div className="absolute inset-x-0 top-0 z-20 flex items-center justify-center bg-white/80 backdrop-blur-[1px] py-1.5 border-b border-[var(--fiori-border-subtle)]">
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--fiori-brand)]">
@@ -205,7 +256,7 @@ export function FioriDataTable<T>({
         >
           <thead
             className={
-              stickyHeader
+              stickyHeader || maxHeight
                 ? 'sticky top-0 z-10 bg-[var(--fiori-bg-subtle)] shadow-[0_1px_0_var(--fiori-border-default)]'
                 : ''
             }
@@ -264,7 +315,7 @@ export function FioriDataTable<T>({
                   })}
                 </tr>
               ))
-            ) : sortedData.length === 0 ? (
+            ) : displayedData.length === 0 ? (
               <tr>
                 <td colSpan={columns.length} className="!p-0">
                   {emptyState || (
@@ -275,7 +326,7 @@ export function FioriDataTable<T>({
                 </td>
               </tr>
             ) : (
-              sortedData.map((row, rowIndex) => {
+              displayedData.map((row, rowIndex) => {
                 const key = rowKey(row, rowIndex);
                 const customRowClass = rowClassName ? rowClassName(row, rowIndex) : '';
                 const isInteractive = Boolean(onRowClick);
@@ -348,22 +399,22 @@ export function FioriDataTable<T>({
       </div>
 
       {/* Pagination Footer */}
-      {pagination && pagination.totalItems > 0 && (
+      {effectivePagination && effectivePagination.totalItems > 0 && (
         <div className="no-print px-3.5 py-2 bg-[var(--fiori-bg-subtle)] border-t border-[var(--fiori-border-default)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--fiori-text-secondary)]">
           <div className="flex flex-wrap items-center gap-3">
             <span className="font-mono tabular-nums">
               نمایش {toPersianDigits(startItem)} تا {toPersianDigits(endItem)} از{' '}
-              {toPersianDigits(pagination.totalItems)} ردیف
+              {toPersianDigits(effectivePagination.totalItems)} ردیف
             </span>
-            {pagination.pageSizeOptions && pagination.onPageSizeChange && (
+            {effectivePagination.pageSizeOptions && effectivePagination.onPageSizeChange && (
               <label className="inline-flex items-center gap-1.5 text-[11px]">
                 <span>تعداد در صفحه:</span>
                 <select
-                  value={pagination.pageSize}
-                  onChange={e => pagination.onPageSizeChange?.(Number(e.target.value))}
+                  value={effectivePagination.pageSize}
+                  onChange={e => effectivePagination.onPageSizeChange?.(Number(e.target.value))}
                   className="bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-1.5 py-0.5 text-[11px] font-mono text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
                 >
-                  {pagination.pageSizeOptions.map(opt => (
+                  {effectivePagination.pageSizeOptions.map(opt => (
                     <option key={opt} value={opt}>
                       {toPersianDigits(opt)}
                     </option>
@@ -374,17 +425,26 @@ export function FioriDataTable<T>({
           </div>
 
           {totalPages > 1 && (
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-mono tabular-nums ml-1">
-                صفحه {toPersianDigits(pagination.currentPage)} از{' '}
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] font-mono tabular-nums ml-1.5">
+                صفحه {toPersianDigits(effectivePagination.currentPage)} از{' '}
                 {toPersianDigits(totalPages)}
               </span>
               <button
                 type="button"
+                onClick={() => effectivePagination.onPageChange(1)}
+                disabled={effectivePagination.currentPage <= 1}
+                title="صفحه اول"
+                className="sap-btn-standard px-1.5 py-1 text-[11px] inline-flex items-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <ChevronsRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
                 onClick={() =>
-                  pagination.onPageChange(Math.max(1, pagination.currentPage - 1))
+                  effectivePagination.onPageChange(Math.max(1, effectivePagination.currentPage - 1))
                 }
-                disabled={pagination.currentPage <= 1}
+                disabled={effectivePagination.currentPage <= 1}
                 className="sap-btn-standard px-2 py-1 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -393,15 +453,24 @@ export function FioriDataTable<T>({
               <button
                 type="button"
                 onClick={() =>
-                  pagination.onPageChange(
-                    Math.min(totalPages, pagination.currentPage + 1)
+                  effectivePagination.onPageChange(
+                    Math.min(totalPages, effectivePagination.currentPage + 1)
                   )
                 }
-                disabled={pagination.currentPage >= totalPages}
+                disabled={effectivePagination.currentPage >= totalPages}
                 className="sap-btn-standard px-2 py-1 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <span>بعدی</span>
                 <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => effectivePagination.onPageChange(totalPages)}
+                disabled={effectivePagination.currentPage >= totalPages}
+                title="صفحه آخر"
+                className="sap-btn-standard px-1.5 py-1 text-[11px] inline-flex items-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <ChevronsLeft className="w-3.5 h-3.5" />
               </button>
             </div>
           )}

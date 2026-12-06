@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeftRight, Loader2 } from 'lucide-react';
 import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
+import { SearchableSelect } from '../common/SearchableSelect';
+import { getUomShortLabelFa } from '../../utils/uomConversion';
 
 interface MaterialIssueModalProps {
   isOpen: boolean;
@@ -66,6 +68,60 @@ export const MaterialIssueModal: React.FC<MaterialIssueModalProps> = ({ isOpen, 
     [options.operations, productionOperationId],
   );
 
+  const stockBalanceOptions = useMemo(
+    () =>
+      (options.stockBalances || []).map((item: any) => {
+        const unitFa = getUomShortLabelFa(item.part?.unit?.code || item.part?.unit?.symbol);
+        return {
+          value: item.id,
+          label: `${item.part?.partNumber || ''} — ${item.part?.name || ''}`,
+          sublabel: `${item.warehouse?.code || ''}${item.location ? ` / ${item.location.code}` : ''}${
+            item.materialLot?.lotNumber ? ` · بچ ${item.materialLot.lotNumber}` : ''
+          }${item.contractNumber ? ` · قرارداد ${item.contractNumber}` : ''}`,
+          badge: `آزاد: ${Number(item.quantityAvailable).toLocaleString('fa-IR')} ${unitFa}`,
+        };
+      }),
+    [options.stockBalances]
+  );
+
+  const operationOptions = useMemo(
+    () =>
+      (options.operations || []).map((item: any) => ({
+        value: item.id,
+        label: `${item.manufacturingOrder?.moNumber || ''} — ${item.manufacturingOrder?.part?.partNumber || ''}`,
+        sublabel: `مرحله ${item.stepNumber}: ${item.operation?.name || ''} · ${item.manufacturingOrder?.part?.name || ''}`,
+      })),
+    [options.operations]
+  );
+
+  const warehouseOptions = useMemo(
+    () =>
+      (options.warehouses || []).map((item: any) => ({
+        value: item.id,
+        label: `${item.code} — ${item.name}`,
+      })),
+    [options.warehouses]
+  );
+
+  const locationOptions = useMemo(
+    () =>
+      (locations || []).map((item: any) => ({
+        value: item.id,
+        label: item.code,
+      })),
+    [locations]
+  );
+
+  const userOptions = useMemo(
+    () =>
+      (options.users || []).map((user: any) => ({
+        value: user.id,
+        label: user.fullName,
+        sublabel: user.personnelCode ? `کد پرسنلی: ${user.personnelCode}` : undefined,
+      })),
+    [options.users]
+  );
+
   const qtyVal = Number(quantity) || 0;
   const kgVal = Number(weightKg) || 0;
   const maxFreeQty = Number(selectedStock?.quantityAvailable ?? 0);
@@ -121,8 +177,7 @@ export const MaterialIssueModal: React.FC<MaterialIssueModalProps> = ({ isOpen, 
     }
   };
 
-  const selectClass = 'fiori-input w-full';
-  const inputClass = selectClass;
+  const inputClass = 'fiori-input w-full';
 
   return (
     <FioriDialog
@@ -188,78 +243,75 @@ export const MaterialIssueModal: React.FC<MaterialIssueModalProps> = ({ isOpen, 
             </FioriMessageStrip>
           )}
           <div className="grid gap-3.5 md:grid-cols-2">
-            <label className="block space-y-1">
-              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">قلم و موجودی مبدا</span>
-              <select className={selectClass} value={sourceStockBalanceId} onChange={e => setSourceStockBalanceId(e.target.value)} required>
-                {options.stockBalances.map((item: any) => (
-                  <option key={item.id} value={item.id}>
-                    {item.part.partNumber} — {item.part.name} | آزاد: {Number(item.quantityAvailable).toLocaleString('fa-IR')} {item.part.unit.symbol} | {item.warehouse.code}{item.location ? ` / ${item.location.code}` : ''}
-                  </option>
-                ))}
-              </select>
+            <div className="space-y-1">
+              <span className="block text-xs font-semibold text-[var(--fiori-text-secondary)]">قلم و موجودی مبدا</span>
+              <SearchableSelect
+                options={stockBalanceOptions}
+                value={sourceStockBalanceId}
+                onChange={val => setSourceStockBalanceId(val)}
+                placeholder="جستجو و انتخاب قلم موجودی..."
+                searchPlaceholder="کد کالا، نام، بچ یا انبار..."
+                required
+              />
               {selectedStock && (
                 <span className="block text-[11px] text-[var(--fiori-text-secondary)]">
                   قرارداد: {selectedStock.contractNumber || '—'} | بچ: {selectedStock.materialLot?.lotNumber || 'بدون بچ'} | مالکیت: {selectedStock.ownership}
                 </span>
               )}
-            </label>
+            </div>
 
-            <label className="block space-y-1">
-              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">دستور ساخت و عملیات مقصد</span>
-              <select className={selectClass} value={productionOperationId} onChange={e => setProductionOperationId(e.target.value)} required>
-                {options.operations.map((item: any) => (
-                  <option key={item.id} value={item.id}>
-                    {item.manufacturingOrder.moNumber} — {item.manufacturingOrder.part.partNumber} | مرحله {item.stepNumber}: {item.operation.name}
-                  </option>
-                ))}
-              </select>
+            <div className="space-y-1">
+              <span className="block text-xs font-semibold text-[var(--fiori-text-secondary)]">دستور ساخت و عملیات مقصد</span>
+              <SearchableSelect
+                options={operationOptions}
+                value={productionOperationId}
+                onChange={val => setProductionOperationId(val)}
+                placeholder="انتخاب دستور ساخت و مرحله..."
+                searchPlaceholder="جستجوی شماره MO، قطعه یا مرحله..."
+                required
+              />
               {selectedOperation && (
                 <span className="block text-[11px] text-[var(--fiori-text-secondary)]">
                   قطعه تولیدی: {selectedOperation.manufacturingOrder.part.name} | مرحله {selectedOperation.stepNumber}
                 </span>
               )}
-            </label>
+            </div>
 
-            <label className="block space-y-1">
-              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">انبار پای‌کار مقصد</span>
-              <select className={selectClass} value={targetWarehouseId} onChange={e => setTargetWarehouseId(e.target.value)} required>
-                {options.warehouses.map((item: any) => (
-                  <option key={item.id} value={item.id}>
-                    {item.code} — {item.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="space-y-1">
+              <span className="block text-xs font-semibold text-[var(--fiori-text-secondary)]">انبار پای‌کار مقصد</span>
+              <SearchableSelect
+                options={warehouseOptions}
+                value={targetWarehouseId}
+                onChange={val => setTargetWarehouseId(val)}
+                placeholder="انتخاب انبار مقصد..."
+                required
+              />
+            </div>
 
-            <label className="block space-y-1">
-              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">تحویل‌گیرنده / ثبت‌کننده حواله</span>
-              <select
-                className={selectClass}
+            <div className="space-y-1">
+              <span className="block text-xs font-semibold text-[var(--fiori-text-secondary)]">تحویل‌گیرنده / ثبت‌کننده حواله</span>
+              <SearchableSelect
+                options={userOptions}
                 value={createdByUserId}
-                onChange={e => {
-                  setCreatedByUserId(e.target.value);
+                onChange={val => {
+                  setCreatedByUserId(val);
                   requestKeyRef.current = '';
                 }}
+                placeholder="انتخاب کاربر / تحویل‌گیرنده..."
                 required
-              >
-                {options.users.map((user: any) => (
-                  <option key={user.id} value={user.id}>
-                    {user.fullName}{user.personnelCode ? ` — ${user.personnelCode}` : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
 
-            <label className="block space-y-1">
-              <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">موقعیت مقصد</span>
-              <select className={selectClass} value={targetLocationId} onChange={e => setTargetLocationId(e.target.value)} required>
-                {locations.map((item: any) => (
-                  <option key={item.id} value={item.id}>
-                    {item.code}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="space-y-1">
+              <span className="block text-xs font-semibold text-[var(--fiori-text-secondary)]">موقعیت مقصد</span>
+              <SearchableSelect
+                options={locationOptions}
+                value={targetLocationId}
+                onChange={val => setTargetLocationId(val)}
+                placeholder="انتخاب موقعیت / جایگاه..."
+                required
+              />
+            </div>
 
             <label className="block space-y-1">
               <span className="text-xs font-semibold text-[var(--fiori-text-secondary)]">

@@ -3417,7 +3417,6 @@ export function getFallbackShopFloorBoard(
           totalRunTimeMinutes: opReports.reduce((s, r) => s + Number(r.runTimeMinutes || 0), 0),
           totalDowntimeMinutes: opReports.reduce((s, r) => s + Number(r.downtimeMinutes || 0), 0),
           canLoadMaterial:
-            idx === 0 &&
             !isPaused &&
             op.status !== 'COMPLETED' &&
             mo.status !== 'COMPLETED' &&

@@ -30,6 +30,7 @@ import {
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
 
 interface ShopFloorOperationDto {
   id: string;
@@ -798,31 +799,9 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     }
   };
 
-  const openLoadMaterialModal = async (op: ShopFloorOperationDto) => {
+  const openLoadMaterialModal = (op: ShopFloorOperationDto) => {
     setBanner(null);
     setLoadMatTarget(op);
-    const defaultQty = Math.max(1, op.remainingQty || op.plannedQty || 100);
-    setLoadMatQty(String(defaultQty));
-    const estKg = op.partWeightGrossKg > 0 ? Math.round(defaultQty * op.partWeightGrossKg * 100) / 100 : '';
-    setLoadMatWeightKg(estKg ? String(estKg) : '');
-    setLoadMatOperatorId(op.assignedOperatorId || masterOperators[0]?.id || '');
-    setLoadMatNotes('');
-    setLoadMatKey(makeKey(`MAT-${op.moId}`));
-    setLoadMatSourceId('');
-    setLoadingSources(true);
-    try {
-      const res = await fetch('/api/wip/material-sources');
-      const json = await res.json();
-      const rows: MaterialSourceOption[] = Array.isArray(json?.data) ? json.data : [];
-      setMaterialSources(rows);
-      if (rows.length > 0) {
-        setLoadMatSourceId(rows[0].id);
-      }
-    } catch {
-      setMaterialSources([]);
-    } finally {
-      setLoadingSources(false);
-    }
   };
 
   const submitLoadMaterial = async (e: React.FormEvent) => {
@@ -2578,129 +2557,45 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
         </form>
       </FioriDialog>
 
-      {/* MODAL: LOAD MATERIAL / COIL INTO OPERATION */}
-      <FioriDialog
-        isOpen={Boolean(loadMatTarget)}
-        onClose={() => setLoadMatTarget(null)}
-        title={loadMatTarget ? `بارگذاری مواد / کلاف در ${loadMatTarget.moNumber} — ${loadMatTarget.stepCode}` : ''}
-        icon={<PackagePlus className="w-4 h-4" />}
-        tone="brand"
-        size="md"
-        disableClose={submitting}
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setLoadMatTarget(null)}
-              disabled={submitting}
-              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
-            >
-              انصراف
-            </button>
-            <button
-              type="submit"
-              form="sf-load-material-form"
-              disabled={submitting || !loadMatSourceId}
-              className="sap-btn-emphasized px-3.5 py-1.5 text-xs cursor-pointer disabled:opacity-50"
-            >
-              {submitting ? 'در حال ثبت...' : 'تأیید و بارگذاری در ایستگاه'}
-            </button>
-          </>
-        }
-      >
-        {loadMatTarget && (
-          <form id="sf-load-material-form" onSubmit={submitLoadMaterial} className="space-y-3 text-xs">
-            <div className="text-[var(--fiori-text-secondary)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)] rounded-[var(--fiori-radius-sm)] p-2.5 flex flex-wrap justify-between gap-2">
-              <span>قطعه: <strong className="text-[var(--fiori-text-primary)]">{loadMatTarget.partName}</strong> ({loadMatTarget.partCode})</span>
-              <span className="font-mono">برنامه: {formatNumber(loadMatTarget.plannedQty)} | موجودی فعلی ایستگاه: {formatNumber(loadMatTarget.availableStationQty)}</span>
-            </div>
-            {!loadingSources && materialSources.length === 0 && (
-              <FioriMessageStrip tone="warning" title="هیچ موجودی آزادی در انبار ثبت نشده است" compact>
-                برای بارگذاری مواد اولیه در ایستگاه، ابتدا باید از بخش «انبارداری ← ثبت رسید ورود کالا» موجودی رول یا قطعه را ثبت و قطعی نمایید.
-              </FioriMessageStrip>
-            )}
-            <div>
-              <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
-                منبع موجودی انبار / کلاف <span className="text-[var(--fiori-negative)]">*</span>
-              </label>
-              <select
-                required
-                value={loadMatSourceId}
-                onChange={e => setLoadMatSourceId(e.target.value)}
-                disabled={loadingSources || materialSources.length === 0}
-                className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5"
-              >
-                {loadingSources ? (
-                  <option value="">در حال بارگذاری منابع موجودی...</option>
-                ) : materialSources.length === 0 ? (
-                  <option value="">موجودی آزادی در انبار یافت نشد (ابتدا رسید انبار ثبت کنید)</option>
-                ) : (
-                  materialSources.map(src => {
-                    const coilLabel = src.coilId || src.coilPackNumber || src.coilNumber;
-                    return (
-                      <option key={src.id} value={src.id}>
-                        {src.partCode} — {src.partName} | {src.warehouseCode}
-                        {coilLabel ? ` | کلاف ${coilLabel}` : src.lotNumber ? ` | لات ${src.lotNumber}` : ''}
-                        {' '}(موجود: {formatNumber(src.quantityAvailable)} {src.unitSymbol || ''} / {formatNumber(src.weightKgAvailable)} kg)
-                      </option>
-                    );
-                  })
-                )}
-              </select>
-            </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">تعداد بارگذاری به صف ایستگاه (عدد)</label>
-                <input
-                  required
-                  type="number"
-                  min={1}
-                  step="any"
-                  value={loadMatQty}
-                  onChange={e => setLoadMatQty(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 font-mono"
-                />
-              </div>
-              <div>
-                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">وزن حواله کلاف (kg - اختیاری)</label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={loadMatWeightKg}
-                  onChange={e => setLoadMatWeightKg(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 font-mono"
-                  placeholder="محاسبه خودکار"
-                />
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">اپراتور / تحویل‌گیرنده</label>
-                <select
-                  value={loadMatOperatorId}
-                  onChange={e => setLoadMatOperatorId(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5"
-                >
-                  {masterOperators.map(o => (
-                    <option key={o.id} value={o.id}>{o.fullName}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">توضیحات</label>
-                <input
-                  type="text"
-                  value={loadMatNotes}
-                  onChange={e => setLoadMatNotes(e.target.value)}
-                  className="w-full border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5"
-                  placeholder="شماره حواله یا یادداشت خط..."
-                />
-              </div>
-            </div>
-          </form>
-        )}
-      </FioriDialog>
+      {/* UNIFIED BOM-DRIVEN MULTI-STEP MATERIAL LOAD MODAL */}
+      {loadMatTarget && (
+        <UnifiedMaterialLoadModal
+          isOpen={Boolean(loadMatTarget)}
+          onClose={() => setLoadMatTarget(null)}
+          moId={loadMatTarget.moId}
+          moNumber={loadMatTarget.moNumber}
+          partId={loadMatTarget.partId}
+          partCode={loadMatTarget.partCode}
+          partName={loadMatTarget.partName}
+          plannedQty={loadMatTarget.plannedQty}
+          targetOperation={{
+            id: loadMatTarget.id,
+            stepNumber: loadMatTarget.stepNumber,
+            stepCode: loadMatTarget.stepCode,
+            stepName: loadMatTarget.stepName,
+            availableStationQty: loadMatTarget.availableStationQty,
+            version: loadMatTarget.version,
+          }}
+          operations={(board?.operationsQueue || [])
+            .filter(o => o.moId === loadMatTarget.moId)
+            .map(o => ({
+              id: o.id,
+              stepNumber: o.stepNumber,
+              stepCode: o.stepCode,
+              stepName: o.stepName,
+              availableStationQty: o.availableStationQty,
+              version: o.version,
+            }))}
+          operators={masterOperators}
+          defaultOperatorId={loadMatTarget.assignedOperatorId || masterOperators[0]?.id}
+          onSuccess={async msg => {
+            setBanner({ type: 'success', message: msg });
+            await fetchBoard();
+            window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+            onGlobalRefresh?.();
+          }}
+        />
+      )}
     </FioriDynamicPage>
   );
 };

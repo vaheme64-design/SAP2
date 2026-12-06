@@ -22,6 +22,7 @@ import {
   Unlock,
   ClipboardList,
   ListTree,
+  Wrench,
 } from 'lucide-react';
 import {
   DetailedStockBalance,
@@ -64,6 +65,7 @@ import {
 } from '../../utils/qcHoldStore';
 import { usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 import { classifyMaterialFamily, MaterialFamily, MATERIAL_FAMILY_LABELS_FA } from '../../utils/materialClassification';
+import { getUomShortLabelFa } from '../../utils/uomConversion';
 
 export type StockGroupingKey =
   | 'NONE'
@@ -95,7 +97,7 @@ const DEFAULT_VISIBLE_COLUMNS = {
   availableQty: true,
   reservedQty: true,
   blockedQty: true,
-  physicalKg: true,
+  physicalKg: false,
   lastTx: false,
 };
 
@@ -389,6 +391,71 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
   const [selectedLotFilter, setSelectedLotFilter] = useState('ALL');
   const [qmStatusFilter, setQmStatusFilter] = useState<'ALL' | 'UNRESTRICTED' | 'QI' | 'BLOCKED'>('ALL');
   const [onlyAvailable, setOnlyAvailable] = useState(false);
+  const [hideZeroStock, setHideZeroStock] = useState(true);
+  const [repairingDuplicates, setRepairingDuplicates] = useState(false);
+  const [duplicateRepairBanner, setDuplicateRepairBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  // Detect duplicate ghost balances (same part + lotNumber appearing both at LOC-DEFAULT and a real rack location)
+  const duplicateGhostLotsCount = useMemo(() => {
+    const byPartLot = new Map<string, DetailedStockBalance[]>();
+    for (const b of balances) {
+      if (!b.lotNumber || (b.physicalQty <= 0 && b.physicalKg <= 0)) continue;
+      const key = `${b.partId}::${b.lotNumber}`;
+      const list = byPartLot.get(key) || [];
+      list.push(b);
+      byPartLot.set(key, list);
+    }
+    let count = 0;
+    for (const list of byPartLot.values()) {
+      if (list.length > 1) {
+        const hasRealLoc = list.some(r => r.locationCode && r.locationCode !== 'LOC-DEFAULT');
+        const hasDefaultLoc = list.some(r => !r.locationCode || r.locationCode === 'LOC-DEFAULT');
+        if (hasRealLoc && hasDefaultLoc) count += 1;
+      }
+    }
+    return count;
+  }, [balances]);
+
+  const zeroStockCount = useMemo(
+    () =>
+      balances.filter(
+        b =>
+          b.physicalQty <= 0 &&
+          b.physicalKg <= 0 &&
+          b.unrestrictedQty <= 0 &&
+          b.qualityInspectionQty <= 0 &&
+          b.blockedQty <= 0 &&
+          b.reservedQty <= 0
+      ).length,
+    [balances]
+  );
+
+  const handleRepairDuplicates = async () => {
+    setRepairingDuplicates(true);
+    setDuplicateRepairBanner(null);
+    try {
+      const res = await fetch('/api/inventory/reconciliation/repair-duplicates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'خطا در اصلاح ردیف‌های تکراری انبار');
+      }
+      setDuplicateRepairBanner({
+        type: 'success',
+        message: json.message || 'ردیف‌های تکراری بدون کاردکس با موفقیت پاکسازی و وزن کلاف‌ها همسان‌سازی شد.',
+      });
+      await onRefresh();
+    } catch (err: any) {
+      setDuplicateRepairBanner({
+        type: 'error',
+        message: err?.message || 'خطا در ارتباط با سرور',
+      });
+    } finally {
+      setRepairingDuplicates(false);
+    }
+  };
 
   // View Mode: ANALYTICAL_TABLE (ALP) vs PART_CARDEX vs COIL_SLITTING
   const [inquiryMode, setInquiryMode] = useState<'PART_CARDEX' | 'ANALYTICAL_TABLE' | 'COIL_SLITTING'>('ANALYTICAL_TABLE');
@@ -479,7 +546,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
 
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 15;
+  const [pageSize, setPageSize] = useState(25);
 
   // Sorting
   const [sortField, setSortField] = useState<keyof DetailedStockBalance>('physicalKg');
@@ -565,6 +632,17 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
         }
         if (selectedContractFilter !== 'ALL' && item.contractNumber !== selectedContractFilter) return false;
         if (selectedLotFilter !== 'ALL' && item.lotNumber !== selectedLotFilter) return false;
+        if (
+          hideZeroStock &&
+          item.physicalQty <= 0 &&
+          item.physicalKg <= 0 &&
+          item.unrestrictedQty <= 0 &&
+          item.qualityInspectionQty <= 0 &&
+          item.blockedQty <= 0 &&
+          item.reservedQty <= 0
+        ) {
+          return false;
+        }
         if (onlyAvailable && item.availableQty <= 0) return false;
         if (qmStatusFilter === 'UNRESTRICTED' && item.unrestrictedQty <= 0) return false;
         if (qmStatusFilter === 'QI' && item.qualityInspectionQty <= 0) return false;
@@ -613,6 +691,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
     selectedLotFilter,
     qmStatusFilter,
     onlyAvailable,
+    hideZeroStock,
     sortField,
     sortAsc,
   ]);
@@ -631,6 +710,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
     selectedLotFilter,
     qmStatusFilter,
     onlyAvailable,
+    hideZeroStock,
     groupBy,
   ]);
 
@@ -750,7 +830,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
       b.availableQty,
       b.reservedQty,
       b.qualityBlockedQty,
-      b.unit === 'KG' ? 'کیلوگرم' : 'عدد',
+      getUomShortLabelFa(b.unit),
       b.physicalKg,
       b.availableKg,
       formatDateTime(b.lastTransactionAt),
@@ -1093,7 +1173,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                       >
                         {formatNumber(item.availableTotal)}{' '}
                         <span className="text-[10px] font-sans font-normal">
-                          {item.part.unit === 'KG' ? 'kg' : 'عدد'}
+                          {getUomShortLabelFa(item.part.unit)}
                         </span>
                       </div>
                       <div className="text-[10px] mt-0.5 font-mono whitespace-nowrap text-[var(--fiori-text-secondary)]">
@@ -1519,7 +1599,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                         <>
                           {formatNumber(tx.runningBalance)}{' '}
                           <span className="text-[10px] font-sans font-normal text-[var(--fiori-text-secondary)]">
-                            {tx.unit === 'KG' ? 'kg' : 'عدد'}
+                            {getUomShortLabelFa(tx.unit)}
                           </span>
                         </>
                       ),
@@ -1581,6 +1661,35 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
         </div>
       )}
 
+      {duplicateRepairBanner && (
+        <FioriMessageStrip
+          tone={duplicateRepairBanner.type === 'success' ? 'success' : 'error'}
+          onClose={() => setDuplicateRepairBanner(null)}
+        >
+          {duplicateRepairBanner.message}
+        </FioriMessageStrip>
+      )}
+
+      {duplicateGhostLotsCount > 0 && (
+        <FioriMessageStrip
+          tone="warning"
+          title={`شناسایی ${toPersianDigits(duplicateGhostLotsCount)} کلاف/بچ دارای ردیف تکراری بدون کاردکس (LOC-DEFAULT)`}
+          actions={
+            <button
+              type="button"
+              onClick={handleRepairDuplicates}
+              disabled={repairingDuplicates}
+              className="sap-btn-emphasized px-3 py-1 text-xs inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
+            >
+              <Wrench className={`w-3.5 h-3.5 ${repairingDuplicates ? 'animate-spin' : ''}`} />
+              <span>{repairingDuplicates ? 'در حال پاکسازی...' : 'اصلاح و حذف ردیف‌های تکراری بدون کاردکس'}</span>
+            </button>
+          }
+        >
+          برخی کلاف‌ها به دلیل بازیابی قبلی علاوه بر جایگاه اصلی، یک ردیف تکراری بدون سند در جایگاه پیش‌فرض (LOC-DEFAULT) دارند که جمع موجودی کل را کاذب نشان می‌دهد. با کلیک روی دکمه اصلاح، فقط ردیف‌های تکراری فاقد کاردکس حذف و وزن کلاف‌ها همسان‌سازی می‌شود.
+        </FioriMessageStrip>
+      )}
+
       <FioriAnalyticalListPage
         title="استعلام موجودی انبار به تفکیک وضعیت کیفی SAP MM & QM"
         subtitle="تفکیک دقیق موجودی بین آزاد (Unrestricted)، کنترل کیفی / قرنطینه (QI) و مسدود (Blocked)؛ موجودی QI و Blocked اجازه تخصیص به دستور کار ندارد"
@@ -1599,6 +1708,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
           selectedContractFilter !== 'ALL' ||
           selectedLotFilter !== 'ALL' ||
           onlyAvailable ||
+          !hideZeroStock ||
           Boolean(searchTerm.trim())
         }
         onResetFilters={() => {
@@ -1613,6 +1723,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
           setSelectedContractFilter('ALL');
           setSelectedLotFilter('ALL');
           setOnlyAvailable(false);
+          setHideZeroStock(true);
           setGroupBy('NONE');
         }}
         kpiFilters={[
@@ -1773,6 +1884,18 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
               />
               <span>فقط دارای آزاد</span>
             </label>
+
+            <label className="flex items-center gap-1.5 text-xs text-[var(--fiori-text-secondary)] cursor-pointer whitespace-nowrap px-1">
+              <input
+                type="checkbox"
+                checked={!hideZeroStock}
+                onChange={e => setHideZeroStock(!e.target.checked)}
+                className="rounded border-[var(--fiori-border-input)] text-[var(--fiori-brand)]"
+              />
+              <span>
+                نمایش اقلام موجودی صفر ({toPersianDigits(zeroStockCount)})
+              </span>
+            </label>
           </>
         }
       >
@@ -1916,6 +2039,11 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
               pageSize,
               totalItems: filteredBalances.length,
               onPageChange: setCurrentPage,
+              pageSizeOptions: [25, 50, 100, 250],
+              onPageSizeChange: nextSize => {
+                setPageSize(nextSize);
+                setCurrentPage(1);
+              },
             }}
             emptyState={
               <EmptyState
@@ -1952,14 +2080,16 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                     header: 'نام کالا و مشخصات',
                     sortable: true,
                     render: (item: DetailedStockBalance) => (
-                      <>
-                        <span className="font-medium text-[var(--fiori-text-primary)]">{item.partName}</span>
+                      <div className="max-w-[215px]">
+                        <div className="font-medium text-[var(--fiori-text-primary)] truncate" title={item.partName}>
+                          {item.partName}
+                        </div>
                         {item.materialGrade && (
-                          <span className="fiori-ltr-code text-[11px] text-[var(--fiori-text-secondary)] mr-1.5 font-mono">
-                            ({item.materialGrade}{item.thicknessMm ? ` · ${item.thicknessMm}mm` : ''})
-                          </span>
+                          <div className="fiori-ltr-code text-[10px] text-[var(--fiori-text-secondary)] font-mono truncate">
+                            {item.materialGrade}{item.thicknessMm ? ` · ${item.thicknessMm}mm` : ''}
+                          </div>
                         )}
-                      </>
+                      </div>
                     ),
                   }
                 : null,
@@ -1968,32 +2098,31 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                     key: 'warehouseName',
                     header: 'انبار و جایگاه',
                     sortable: true,
-                    nowrap: true,
                     render: (item: DetailedStockBalance) => (
-                      <>
-                        <span>{item.warehouseName}</span>
-                        <span className="fiori-ltr-code text-[10px] font-mono text-[var(--fiori-text-secondary)] mr-1">
-                          ({item.locationCode})
-                        </span>
-                      </>
+                      <div className="max-w-[165px]">
+                        <div className="truncate" title={item.warehouseName}>{item.warehouseName}</div>
+                        <div className="fiori-ltr-code text-[10px] font-mono text-[var(--fiori-text-secondary)] truncate">
+                          {item.locationCode}
+                        </div>
+                      </div>
                     ),
                   }
                 : null,
               visibleCols.lotNumber
                 ? {
                     key: 'lotNumber',
-                    header: 'کویل‌پک / ذوب',
+                    header: 'کویل‌پک / بچ',
                     nowrap: true,
                     isMono: true,
                     render: (item: DetailedStockBalance) => (
-                      <>
-                        <span className="fiori-ltr-code">{item.lotNumber || '—'}</span>
+                      <div>
+                        <div className="fiori-ltr-code">{item.lotNumber || '—'}</div>
                         {item.heatNumber && (
-                          <span className="text-[10px] text-[var(--fiori-text-secondary)] mr-1.5">
+                          <div className="text-[10px] text-[var(--fiori-text-secondary)]">
                             ذوب: <span className="fiori-ltr-code">{item.heatNumber}</span>
-                          </span>
+                          </div>
                         )}
-                      </>
+                      </div>
                     ),
                   }
                 : null,
@@ -2028,42 +2157,42 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
                 : null,
               {
                 key: 'availableQty',
-                header: 'آزاد (Unrestricted)',
+                header: 'آزاد (ATP)',
                 sortable: true,
                 nowrap: true,
                 isMono: true,
                 cellClassName: 'font-semibold text-[var(--fiori-positive)]',
                 render: (item: DetailedStockBalance) =>
-                  `${formatNumber(item.unrestrictedQty)} ${item.unit === 'KG' ? 'kg' : 'عدد'}`,
+                  `${formatNumber(item.unrestrictedQty)} ${getUomShortLabelFa(item.unit)}`,
               },
               {
                 key: 'qualityInspectionQty',
-                header: 'کنترل کیفی (QI)',
+                header: 'قرنطینه (QI)',
                 sortable: true,
                 nowrap: true,
                 isMono: true,
                 cellClassName: 'font-semibold text-[var(--fiori-critical)]',
                 render: (item: DetailedStockBalance) =>
                   item.qualityInspectionQty > 0
-                    ? `${formatNumber(item.qualityInspectionQty)} ${item.unit === 'KG' ? 'kg' : 'عدد'}`
+                    ? `${formatNumber(item.qualityInspectionQty)} ${getUomShortLabelFa(item.unit)}`
                     : '—',
               },
               {
                 key: 'blockedQty',
-                header: 'مسدود (Blocked)',
+                header: 'مسدود',
                 sortable: true,
                 nowrap: true,
                 isMono: true,
                 cellClassName: 'font-semibold text-[var(--fiori-negative)]',
                 render: (item: DetailedStockBalance) =>
                   item.blockedQty > 0
-                    ? `${formatNumber(item.blockedQty)} ${item.unit === 'KG' ? 'kg' : 'عدد'}`
+                    ? `${formatNumber(item.blockedQty)} ${getUomShortLabelFa(item.unit)}`
                     : '—',
               },
               visibleCols.reservedQty
                 ? {
                     key: 'reservedQty',
-                    header: 'رزرو تولید',
+                    header: 'رزرو',
                     nowrap: true,
                     isMono: true,
                     cellClassName: 'text-[var(--fiori-brand)]',
@@ -2138,7 +2267,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
       {/* SAP Fiori Object Page for Selected Stock Balance / Lot */}
       {selectedObjectBalance && (() => {
         const synced = balances.find(b => b.id === selectedObjectBalance.id) || selectedObjectBalance;
-        const unitLbl = synced.unit === 'KG' ? 'kg' : 'عدد';
+        const unitLbl = getUomShortLabelFa(synced.unit);
         const hasHold = synced.qualityInspectionQty + synced.blockedQty > 0;
         const freeToMove = Math.max(0, synced.unrestrictedQty - (synced.reservedQty || 0));
         const relatedDocs = allDocuments.filter(d =>

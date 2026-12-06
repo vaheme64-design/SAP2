@@ -623,27 +623,65 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
         </FioriMessageStrip>
       )}
 
-      {/* Clean SAP Fiori Horizon IconTabBar & Primary Operations Bar */}
-      <div className="sap-card overflow-visible">
-        <FioriIconTabBar
-          className="border-t-0 rounded-[var(--fiori-radius-md)]"
-          ariaLabel="بخش‌های مدیریت انبار"
-          activeTab={activeSubTab}
-          onChange={id => handleSelectSubTab(id as InventorySubTab)}
-          tabs={[...primaryTabs, ...secondaryTabs].map(
-            (tab): FioriIconTabItem => ({
-              id: tab.id,
-              label: tab.label,
-              count: typeof tab.badge === 'number' && tab.badge > 0 ? tab.badge : undefined,
-              badgeTone:
-                tab.id === 'ALERTS' && criticalAlertsCount > 0
-                  ? 'negative'
-                  : tab.id === 'ALERTS' && reorderAlerts.length > 0
-                  ? 'critical'
-                  : undefined,
-            })
-          )}
-          endContent={
+      {/* Clean Single-Row SAP MM/QM Command Header (No Duplicated 12-Tab Wall) */}
+      {(() => {
+        const allSubModules = [
+          ...primaryTabs,
+          ...secondaryTabs,
+          { id: 'STAGES' as InventorySubTab, label: 'موجودی مراحل تولید (WIP)', icon: Layers },
+        ];
+        const currentSubModule =
+          allSubModules.find(t => t.id === activeSubTab) || primaryTabs[0];
+        const CurrentIcon = currentSubModule?.icon || Boxes;
+
+        return (
+          <div className="sap-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 overflow-visible">
+            {/* Right Side: Breadcrumb + Active Sub-View + Compact Switcher */}
+            <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+              <div className="w-8 h-8 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] flex items-center justify-center shrink-0">
+                <CurrentIcon className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px] text-[var(--fiori-text-secondary)] flex items-center gap-1.5">
+                  <span>انبار، کالا و کنترل کیفیت (SAP MM/QM)</span>
+                  <span>/</span>
+                  <span className="font-mono text-[var(--fiori-text-muted)]">{activeSubTab}</span>
+                </div>
+                <div className="text-sm font-semibold text-[var(--fiori-text-primary)] truncate">
+                  {currentSubModule?.label}
+                </div>
+              </div>
+
+              <div className="h-6 w-px bg-[var(--fiori-border-default)] hidden sm:block mx-1" />
+
+              <select
+                aria-label="تغییر سریع زیربخش انبارداری"
+                value={activeSubTab}
+                onChange={e => handleSelectSubTab(e.target.value as InventorySubTab)}
+                className="fiori-input w-auto min-w-[205px] py-1 px-2.5 text-xs font-medium"
+              >
+                <optgroup label="عملیات روزانه انبار (MM)">
+                  {primaryTabs.map(t => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                      {typeof t.badge === 'number' && t.badge > 0
+                        ? ` (${toPersianDigits(t.badge)})`
+                        : ''}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="کنترل کیفی، تطبیق و قراردادها (QM / SAPCO)">
+                  {secondaryTabs.map(t => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                  <option value="STAGES">موجودی مراحل تولید (WIP)</option>
+                </optgroup>
+              </select>
+            </div>
+
+            {/* Left Side: Primary SAP MIGO Actions */}
             <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"
@@ -651,7 +689,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
                 className="fiori-btn-positive flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
               >
                 <ArrowDownLeft className="w-3.5 h-3.5" />
-                <span>ثبت رسید</span>
+                <span>ثبت رسید (۱۰۱)</span>
               </button>
               <button
                 type="button"
@@ -662,7 +700,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
                 className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
               >
                 <ArrowUpRight className="w-3.5 h-3.5" />
-                <span>حواله به خط</span>
+                <span>حواله خط (۲۶۱)</span>
               </button>
               <button
                 type="button"
@@ -673,7 +711,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
                 className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
               >
                 <Truck className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                <span>تحویل مشتری</span>
+                <span>تحویل مشتری (۶۰۱)</span>
               </button>
 
               <div className="relative" ref={moreActionsRef}>
@@ -691,7 +729,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
                   <span>سایر عملیات</span>
                 </button>
                 {showMoreActions && (
-                  <div className="absolute left-0 mt-1.5 w-52 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-popover)] p-1.5 z-30 space-y-1">
+                  <div className="absolute left-0 mt-1.5 w-56 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-popover)] p-1.5 z-30 space-y-1">
                     <button
                       type="button"
                       onClick={() => {
@@ -712,7 +750,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
                       className="w-full text-right px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-medium text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)] hover:text-[var(--fiori-brand)] flex items-center gap-2 cursor-pointer"
                     >
                       <RotateCcw className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                      <span>برگشت از خط به انبار</span>
+                      <span>برگشت از خط به انبار (۲۶۲)</span>
                     </button>
                     <button
                       type="button"
@@ -723,7 +761,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
                       className="w-full text-right px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-medium text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)] hover:text-[var(--fiori-brand)] flex items-center gap-2 cursor-pointer"
                     >
                       <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                      <span>انتقال بین انبارها</span>
+                      <span>انتقال بین انبارها (۳۱۱)</span>
                     </button>
                     <button
                       type="button"
@@ -734,15 +772,15 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
                       className="w-full text-right px-3 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-medium text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)] hover:text-[var(--fiori-brand)] flex items-center gap-2 cursor-pointer"
                     >
                       <Scale className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                      <span>تعدیل و انبارگردانی</span>
+                      <span>تعدیل و انبارگردانی (۷۰۱/۷۰۲)</span>
                     </button>
                   </div>
                 )}
               </div>
             </div>
-          }
-        />
-      </div>
+          </div>
+        );
+      })()}
 
       {/* Toast Notification */}
       {notification && (

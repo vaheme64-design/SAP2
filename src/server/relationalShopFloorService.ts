@@ -516,7 +516,6 @@ export async function getRelationalShopFloorBoard(filters?: {
         totalRunTimeMinutes,
         totalDowntimeMinutes,
         canLoadMaterial:
-          idx === 0 &&
           !execMeta.isPaused &&
           !['COMPLETED', 'SKIPPED'].includes(op.status) &&
           !['COMPLETED', 'CLOSED', 'CANCELLED'].includes(mo.status),
