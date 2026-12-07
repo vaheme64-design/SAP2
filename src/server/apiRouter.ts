@@ -287,6 +287,9 @@ import {
   analyzeMoRollbackImpactDb,
   deleteManufacturingOrderWithRollbackDb,
   repairMisplacedAssemblyWipBalancesDb,
+  getWipStageBalanceDiagnosticsDb,
+  reconcileZeroStageBalanceFromIssuedMaterialsDb,
+  getRecentWipStageDiagnosticLogs,
 } from './services/productionWipService';
 import {
   calculateNetRequirements,
@@ -9509,6 +9512,11 @@ apiRouter.post('/inventory/documents', async (req: Request, res: Response) => {
         });
 
         applyPostedDocumentSideEffects(newDoc);
+        if (newDoc.documentType === 'ISSUE_RAW_MATERIAL' || newDoc.referenceNumber) {
+          await syncWipReadCacheFromPostgres().catch(err => {
+            console.warn('WIP cache sync warning after document post:', err?.message || err);
+          });
+        }
         await persistInventoryAppState().catch(err => {
           console.warn('Inventory app-state snapshot warning after committed ledger post:', err?.message || err);
         });
@@ -9738,6 +9746,11 @@ apiRouter.post('/inventory/documents/:id/post', async (req: Request, res: Respon
       }
 
       applyPostedDocumentSideEffects(docToPost);
+      if (docToPost.documentType === 'ISSUE_RAW_MATERIAL' || docToPost.referenceNumber) {
+        await syncWipReadCacheFromPostgres().catch(err => {
+          console.warn('WIP cache sync warning after draft post:', err?.message || err);
+        });
+      }
       auditLogsStore.unshift({
         id: `AUD-${Date.now()}`,
         action: 'DOCUMENT_POST',
@@ -10018,6 +10031,277 @@ apiRouter.post('/inventory/documents/:id/reverse', async (req: Request, res: Res
     res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در صدور سند اصلاحی و ابطال',
+    });
+  }
+});
+
+/**
+ * 16.7b. 30-Day Historical Stock Level Trends for Selected Parts (D3 Inventory Dashboard Chart)
+ */
+apiRouter.get('/inventory/stock-trends', async (req: Request, res: Response) => {
+  try {
+    const rawDays = Number(req.query.days ?? 30);
+    const days = Number.isFinite(rawDays) ? Math.min(Math.max(Math.round(rawDays), 7), 90) : 30;
+    const rawPartIds = typeof req.query.partIds === 'string' ? req.query.partIds : '';
+    const requestedPartIds = Array.from(
+      new Set(
+        rawPartIds
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 8);
+    const warehouseFilter = typeof req.query.warehouseId === 'string' ? req.query.warehouseId.trim() : '';
+
+    const today = new Date();
+    const dateKeys: string[] = [];
+    for (let i = days - 1; i >= 0; i--) {
+      const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i));
+      dateKeys.push(d.toISOString().slice(0, 10));
+    }
+    const windowStart = new Date(`${dateKeys[0]}T00:00:00.000Z`);
+
+    if (isDatabaseUrlConfigured()) {
+      const prisma = getPrismaClient();
+      const targetParts = requestedPartIds.length > 0
+        ? await prisma.part.findMany({
+            where: {
+              OR: [
+                { id: { in: requestedPartIds } },
+                { partNumber: { in: requestedPartIds } },
+              ],
+            },
+            include: { unit: { select: { code: true } } },
+            take: 8,
+          })
+        : await prisma.part.findMany({
+            where: { active: true },
+            include: { unit: { select: { code: true } } },
+            orderBy: [{ minSafetyStock: 'desc' }, { updatedAt: 'desc' }],
+            take: 4,
+          });
+
+      const partIds = targetParts.map((p: any) => p.id);
+      if (partIds.length === 0) {
+        return res.json({ success: true, source: 'postgresql', days, dateKeys, series: [] });
+      }
+
+      const [balances, transactions] = await Promise.all([
+        prisma.stockBalance.findMany({
+          where: {
+            partId: { in: partIds },
+            ...(warehouseFilter && warehouseFilter !== 'ALL' ? { warehouseId: warehouseFilter } : {}),
+          },
+          select: {
+            partId: true,
+            quantityOnHand: true,
+            quantityAvailable: true,
+            weightKgOnHand: true,
+          },
+        }),
+        prisma.inventoryTransaction.findMany({
+          where: {
+            partId: { in: partIds },
+            postingStatus: 'POSTED',
+            transactionDate: { gte: windowStart },
+            ...(warehouseFilter && warehouseFilter !== 'ALL' ? { warehouseId: warehouseFilter } : {}),
+          },
+          select: {
+            partId: true,
+            transactionDate: true,
+            quantitySigned: true,
+            quantity: true,
+            transactionType: true,
+          },
+          orderBy: { transactionDate: 'asc' },
+        }),
+      ]);
+
+      const series = targetParts.map((part: any) => {
+        const partBalances = balances.filter((b: any) => b.partId === part.id);
+        const currentStock = Math.round(
+          partBalances.reduce((s: number, b: any) => s + Number(b.quantityOnHand || 0), 0) * 100,
+        ) / 100;
+        const currentAvailable = Math.round(
+          partBalances.reduce((s: number, b: any) => s + Number(b.quantityAvailable || 0), 0) * 100,
+        ) / 100;
+
+        const dailyNet = new Map<string, number>();
+        const dailyInbound = new Map<string, number>();
+        const dailyOutbound = new Map<string, number>();
+
+        for (const tx of transactions.filter((t: any) => t.partId === part.id)) {
+          const dayKey = new Date(tx.transactionDate).toISOString().slice(0, 10);
+          const signed = Number(tx.quantitySigned ?? 0);
+          dailyNet.set(dayKey, (dailyNet.get(dayKey) || 0) + signed);
+          if (signed >= 0) {
+            dailyInbound.set(dayKey, (dailyInbound.get(dayKey) || 0) + signed);
+          } else {
+            dailyOutbound.set(dayKey, (dailyOutbound.get(dayKey) || 0) + Math.abs(signed));
+          }
+        }
+
+        // Walk backward from today's live balance so the last point always equals live stock
+        const pointsReversed: Array<{
+          date: string;
+          stockQty: number;
+          inboundQty: number;
+          outboundQty: number;
+          netChange: number;
+        }> = [];
+        let runningBalance = currentStock;
+        for (let idx = dateKeys.length - 1; idx >= 0; idx--) {
+          const key = dateKeys[idx];
+          const net = Math.round((dailyNet.get(key) || 0) * 100) / 100;
+          const inQty = Math.round((dailyInbound.get(key) || 0) * 100) / 100;
+          const outQty = Math.round((dailyOutbound.get(key) || 0) * 100) / 100;
+          pointsReversed.push({
+            date: key,
+            stockQty: Math.max(0, Math.round(runningBalance * 100) / 100),
+            inboundQty: inQty,
+            outboundQty: outQty,
+            netChange: net,
+          });
+          runningBalance = runningBalance - net;
+        }
+        const points = pointsReversed.reverse();
+        const totalOutbound = points.reduce((s, pt) => s + pt.outboundQty, 0);
+        const avgDailyConsumption = Math.round((totalOutbound / days) * 100) / 100;
+        const safetyStock = Number(part.minSafetyStock || 0);
+        const leadTimeDays = Math.max(1, Number(part.leadTimeDays || 1));
+        const reorderPoint =
+          safetyStock > 0
+            ? safetyStock
+            : avgDailyConsumption > 0
+              ? Math.round(avgDailyConsumption * leadTimeDays * 100) / 100
+              : 0;
+        const estimatedDaysToReorder =
+          avgDailyConsumption > 0
+            ? Math.max(0, Math.round(((currentStock - reorderPoint) / avgDailyConsumption) * 10) / 10)
+            : null;
+
+        return {
+          partId: part.id,
+          partCode: part.partNumber,
+          partName: part.name,
+          unit: part.unit?.code || 'PCS',
+          currentStock,
+          currentAvailable,
+          reorderPoint,
+          safetyStock,
+          avgDailyConsumption,
+          estimatedDaysToReorder,
+          belowReorderPoint: reorderPoint > 0 && currentStock <= reorderPoint,
+          points,
+        };
+      });
+
+      return res.json({
+        success: true,
+        source: 'postgresql',
+        days,
+        dateKeys,
+        series,
+      });
+    }
+
+    // In-memory fallback parity
+    const ledger = calculateInventoryLedger(transactionsStore, partsStore);
+    const candidateParts = requestedPartIds.length > 0
+      ? partsStore.filter(p => requestedPartIds.includes(p.id) || requestedPartIds.includes(p.code))
+      : partsStore.slice(0, 4);
+
+    const series = candidateParts.map(part => {
+      const partEntry = ledger.partStockMap[part.id] || ledger.partStockMap[part.code];
+      const currentStock = Math.round(Number(partEntry?.totalQty || 0) * 100) / 100;
+      const dailyNet = new Map<string, number>();
+      const dailyInbound = new Map<string, number>();
+      const dailyOutbound = new Map<string, number>();
+
+      for (const doc of inventoryDocsStore) {
+        if (doc.postingStatus !== 'POSTED') continue;
+        const dayKey = String(doc.documentDate || doc.createdAt || '').slice(0, 10);
+        if (!dayKey || dayKey < dateKeys[0]) continue;
+        for (const line of doc.lines || []) {
+          if (line.partId !== part.id && line.partCode !== part.code) continue;
+          const qty = Number(line.quantity || 0);
+          const isInbound =
+            doc.documentType === 'RECEIPT_RAW_MATERIAL' ||
+            doc.documentType === 'RECEIPT_FINISHED_GOODS' ||
+            doc.documentType === 'RETURN' ||
+            doc.documentType === 'OPENING_BALANCE' ||
+            (doc.documentType === 'ADJUSTMENT' && qty >= 0);
+          const isOutbound =
+            doc.documentType === 'ISSUE_RAW_MATERIAL' ||
+            doc.documentType === 'ISSUE_FINISHED_GOODS' ||
+            doc.documentType === 'DELIVERY_CUSTOMER' ||
+            doc.documentType === 'SHIPMENT_CUSTOMER' ||
+            doc.documentType === 'SCRAP' ||
+            (doc.documentType === 'ADJUSTMENT' && qty < 0);
+          const signed = isInbound ? Math.abs(qty) : isOutbound ? -Math.abs(qty) : 0;
+          if (signed === 0) continue;
+          dailyNet.set(dayKey, (dailyNet.get(dayKey) || 0) + signed);
+          if (signed > 0) dailyInbound.set(dayKey, (dailyInbound.get(dayKey) || 0) + signed);
+          else dailyOutbound.set(dayKey, (dailyOutbound.get(dayKey) || 0) + Math.abs(signed));
+        }
+      }
+
+      const pointsReversed: Array<{
+        date: string;
+        stockQty: number;
+        inboundQty: number;
+        outboundQty: number;
+        netChange: number;
+      }> = [];
+      let runningBalance = currentStock;
+      for (let idx = dateKeys.length - 1; idx >= 0; idx--) {
+        const key = dateKeys[idx];
+        const net = Math.round((dailyNet.get(key) || 0) * 100) / 100;
+        pointsReversed.push({
+          date: key,
+          stockQty: Math.max(0, Math.round(runningBalance * 100) / 100),
+          inboundQty: Math.round((dailyInbound.get(key) || 0) * 100) / 100,
+          outboundQty: Math.round((dailyOutbound.get(key) || 0) * 100) / 100,
+          netChange: net,
+        });
+        runningBalance = runningBalance - net;
+      }
+      const points = pointsReversed.reverse();
+      const totalOutbound = points.reduce((s, pt) => s + pt.outboundQty, 0);
+      const avgDailyConsumption = Math.round((totalOutbound / days) * 100) / 100;
+      const reorderPoint = Number((part as any).reorderPoint || (part as any).minStockLevel || 0);
+      const safetyStock = Number((part as any).safetyStock || 0);
+
+      return {
+        partId: part.id,
+        partCode: part.code,
+        partName: part.name,
+        unit: part.unit || 'PCS',
+        currentStock,
+        currentAvailable: currentStock,
+        reorderPoint,
+        safetyStock,
+        avgDailyConsumption,
+        estimatedDaysToReorder:
+          avgDailyConsumption > 0
+            ? Math.max(0, Math.round(((currentStock - reorderPoint) / avgDailyConsumption) * 10) / 10)
+            : null,
+        belowReorderPoint: reorderPoint > 0 && currentStock <= reorderPoint,
+        points,
+      };
+    });
+
+    return res.json({
+      success: true,
+      source: 'IN_MEMORY_FALLBACK',
+      days,
+      dateKeys,
+      series,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در محاسبه روند موجودی ۳۰ روزه قطعات',
     });
   }
 });
@@ -17631,10 +17915,11 @@ apiRouter.get('/planning/dashboard-metrics', async (_req: Request, res: Response
   try {
     if (isDatabaseUrlConfigured()) {
       const prisma = getPrismaClient();
-      const [readModel, openOrdersCount, proposals] = await Promise.all([
+      const [readModel, openOrdersCount, proposals, planVsActualReport] = await Promise.all([
         getRelationalPlanningReadModel(),
         prisma.customerOrder.count({ where: { documentStatus: { notIn: ['CLOSED', 'CANCELLED'] } } }),
         prisma.productionPlanProposal.findMany({ select: { status: true } }),
+        getUnifiedPlanVsActualReportDb({}).catch(() => null),
       ]);
       const requirements = readModel.requirements || [];
       const totalGrossDemandPieces = requirements.reduce(
@@ -17661,6 +17946,19 @@ apiRouter.get('/planning/dashboard-metrics', async (_req: Request, res: Response
           hasMaterialShortage: Boolean(r.hasMaterialShortage),
         }));
 
+      const pvaRows = planVsActualReport?.data || [];
+      const pvaSummary = planVsActualReport?.summary || {
+        totalPlannedQuantity: pvaRows.reduce((s: number, r: any) => s + Number(r.plannedQuantity || 0), 0),
+        totalActualProducedQuantity: pvaRows.reduce((s: number, r: any) => s + Number(r.actualProducedQuantity || 0), 0),
+        totalActualScrapQuantity: pvaRows.reduce((s: number, r: any) => s + Number(r.actualScrapQuantity || 0), 0),
+        totalRemainingQuantity: pvaRows.reduce((s: number, r: any) => s + Number(r.remainingQuantity || 0), 0),
+        overallAchievementRatePercent: 0,
+        mpsRowsCount: pvaRows.filter((r: any) => r.planSource === 'MPS_PLAN').length,
+        standaloneRowsCount: pvaRows.filter((r: any) => r.planSource === 'STANDALONE_MO').length,
+        carryoverRowsCount: pvaRows.filter((r: any) => r.isOverdueCarryover).length,
+        activeProposalsCount: activeSuggestionsCount,
+      };
+
       return res.json({
         success: true,
         source: 'postgresql',
@@ -17679,11 +17977,52 @@ apiRouter.get('/planning/dashboard-metrics', async (_req: Request, res: Response
           ).length,
           averageMachineCapacityUtilizationPercent,
           criticalPartsRequiringImmediateAction,
+          // Synchronized Plan vs Actual aggregates for Planning & Reports modules
+          totalPlannedProductionPieces: pvaSummary.totalPlannedQuantity,
+          totalActualProducedPieces: pvaSummary.totalActualProducedQuantity,
+          totalActualScrapPieces: pvaSummary.totalActualScrapQuantity,
+          totalRemainingPlannedPieces: pvaSummary.totalRemainingQuantity,
+          overallPlanAchievementRatePercent: pvaSummary.overallAchievementRatePercent,
+          planVsActualSummary: pvaSummary,
+          planVsActualRows: pvaRows,
+          planVsActualSyncedAt: planVsActualReport?.meta?.generatedAt || new Date().toISOString(),
         },
       });
     }
     const metrics = getPlanningDashboardMetrics();
-    res.json({ success: true, data: metrics });
+    const fallbackPva = getFallbackPlanVsActual({});
+    const pvaRows = fallbackPva?.data || [];
+    const totalPlannedProductionPieces = pvaRows.reduce((s: number, r: any) => s + Number(r.plannedQuantity || 0), 0);
+    const totalActualProducedPieces = pvaRows.reduce((s: number, r: any) => s + Number(r.actualProducedQuantity || 0), 0);
+    const totalActualScrapPieces = pvaRows.reduce((s: number, r: any) => s + Number(r.actualScrapQuantity || 0), 0);
+    const totalRemainingPlannedPieces = pvaRows.reduce((s: number, r: any) => s + Number(r.remainingQuantity || 0), 0);
+    const overallPlanAchievementRatePercent =
+      totalPlannedProductionPieces > 0
+        ? Math.round((totalActualProducedPieces / totalPlannedProductionPieces) * 1000) / 10
+        : 0;
+    res.json({
+      success: true,
+      data: {
+        ...metrics,
+        totalPlannedProductionPieces,
+        totalActualProducedPieces,
+        totalActualScrapPieces,
+        totalRemainingPlannedPieces,
+        overallPlanAchievementRatePercent,
+        planVsActualSummary: {
+          totalPlannedQuantity: totalPlannedProductionPieces,
+          totalActualProducedQuantity: totalActualProducedPieces,
+          totalActualScrapQuantity: totalActualScrapPieces,
+          totalRemainingQuantity: totalRemainingPlannedPieces,
+          overallAchievementRatePercent: overallPlanAchievementRatePercent,
+          mpsRowsCount: pvaRows.filter((r: any) => r.planSource === 'MPS_PLAN').length,
+          standaloneRowsCount: pvaRows.filter((r: any) => r.planSource === 'STANDALONE_MO').length,
+          carryoverRowsCount: pvaRows.filter((r: any) => r.isOverdueCarryover).length,
+        },
+        planVsActualRows: pvaRows,
+        planVsActualSyncedAt: new Date().toISOString(),
+      },
+    });
   } catch (error) {
     res.status(500).json({
       success: false,
@@ -19334,10 +19673,20 @@ apiRouter.get('/reports/dashboard-summary', async (req: Request, res: Response) 
           _sum: { goodQuantity: true },
         })
       : { _sum: { goodQuantity: null } };
-    const totalPlannedProductionPieces = planLines.reduce((sum: number, line: any) => sum + Number(line.plannedQty), 0);
+    const unifiedPlanReport = await getUnifiedPlanVsActualReportDb(filters).catch(() => null);
+    const totalPlannedProductionPieces = Math.max(
+      planLines.reduce((sum: number, line: any) => sum + Number(line.plannedQty), 0),
+      Number(unifiedPlanReport?.summary?.totalPlannedQuantity || 0),
+    );
     // Count only the last operation of each MO to avoid counting the same parts at every routing stage.
-    const totalActualProducedPieces = Number(finalOperationProduction._sum.goodQuantity || 0);
-    const totalScrapPieces = Number(productionTotals._sum.scrapQuantity || 0);
+    const totalActualProducedPieces = Math.max(
+      Number(finalOperationProduction._sum.goodQuantity || 0),
+      Number(unifiedPlanReport?.summary?.totalActualProducedQuantity || 0),
+    );
+    const totalScrapPieces = Math.max(
+      Number(productionTotals._sum.scrapQuantity || 0),
+      Number(unifiedPlanReport?.summary?.totalActualScrapQuantity || 0),
+    );
     const totalScrapWeightKg = Number(scrapWeight._sum.weightKg || 0);
 
     const demandByMaterial = new Map<string, number>();
@@ -23472,6 +23821,143 @@ apiRouter.get('/erp-services/capacity-overlaps', async (req: Request, res: Respo
   }
 });
 
+
+/**
+ * GET /api/wip/diagnostics/stage-balance
+ * Diagnostic inspection explaining why an operation's available WIP stage balance is 0,
+ * verifying MO -> Production Plan -> OP-1 staging ledger -> 261 issue vouchers.
+ */
+apiRouter.get('/wip/diagnostics/stage-balance', async (req: Request, res: Response) => {
+  try {
+    const moId = typeof req.query.moId === 'string' ? req.query.moId.trim() : '';
+    const operationId = typeof req.query.operationId === 'string' ? req.query.operationId.trim() : undefined;
+    if (!moId) {
+      return res.status(400).json({ success: false, error: 'شناسه دستور ساخت (moId) الزامی است.' });
+    }
+
+    if (!isDatabaseUrlConfigured()) {
+      const mo = manufacturingOrdersStore.find(m => m.id === moId || m.moNumber === moId);
+      if (!mo) {
+        return res.status(404).json({ success: false, error: 'دستور تولید یافت نشد.' });
+      }
+      const ops = [...(mo.operations || [])].sort((a, b) => a.stepNumber - b.stepNumber);
+      const targetOp = operationId ? ops.find(o => o.id === operationId || o.stepCode === operationId) : ops[0];
+      if (!targetOp) {
+        return res.status(404).json({ success: false, error: 'مرحله عملیاتی یافت نشد.' });
+      }
+      const isFirstOp = ops[0]?.id === targetOp.id;
+      const availableStationQty = Number(targetOp.waitingInputQty || 0) + Number(targetOp.inProgressQty || 0);
+      const issuedDocs = inventoryDocsStore.filter(
+        d => d.postingStatus === 'POSTED' && d.documentType === 'ISSUE_RAW_MATERIAL' && (d.referenceNumber === mo.moNumber || d.referenceNumber === mo.id),
+      );
+      return res.json({
+        success: true,
+        source: 'IN_MEMORY_FALLBACK',
+        data: {
+          moId: mo.id,
+          moNumber: mo.moNumber,
+          moStatus: mo.status,
+          targetQty: mo.targetQuantity,
+          initialInputQty: mo.initialInputQuantity || 0,
+          partId: mo.partId,
+          partCode: mo.partCode,
+          partName: mo.partName,
+          planLink: { linked: Boolean((mo as any).planId), planId: (mo as any).planId || null },
+          operation: {
+            id: targetOp.id,
+            stepNumber: targetOp.stepNumber,
+            stepCode: targetOp.stepCode,
+            stepName: targetOp.stepName,
+            isFirstOp,
+            status: targetOp.status,
+            waitingInputQty: targetOp.waitingInputQty || 0,
+            inProgressQty: targetOp.inProgressQty || 0,
+            availableStationQty,
+          },
+          materialIssues: {
+            issuedDocsCount: issuedDocs.length,
+            issuedDocumentNumbers: issuedDocs.map(d => d.documentNumber),
+            recoverableQty: isFirstOp && availableStationQty <= 0 && issuedDocs.length > 0 ? mo.targetQuantity : 0,
+          },
+          rootCauseCode: availableStationQty <= 0 ? (issuedDocs.length > 0 ? 'ISSUED_261_NOT_STAGED_TO_OP1' : 'NO_261_MATERIAL_ISSUE_FOR_MO') : 'HEALTHY',
+          rootCauseMessageFa:
+            availableStationQty <= 0
+              ? issuedDocs.length > 0
+                ? 'حواله ۲۶۱ ثبت شده اما به موجودی مرحله اول متصل نشده است.'
+                : 'هنوز حواله ۲۶۱ برای این دستور تولید ثبت نشده است.'
+              : 'موجودی پای ایستگاه آماده ثبت گزارش است.',
+          canAutoReconcile: isFirstOp && availableStationQty <= 0 && issuedDocs.length > 0,
+          recentLogs: getRecentWipStageDiagnosticLogs({ moId: mo.id, limit: 15 }),
+        },
+      });
+    }
+
+    const diagnostics = await getWipStageBalanceDiagnosticsDb({ moId, operationId });
+    return res.json({ success: true, source: 'postgresql', data: diagnostics });
+  } catch (error) {
+    const status = error instanceof WipServiceError ? error.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در عیب‌یابی موجودی مرحله تولید',
+    });
+  }
+});
+
+/**
+ * POST /api/wip/diagnostics/stage-balance/reconcile
+ * Safely synchronizes OP-1 stage balance & staging StockBalance from already-posted 261 issues.
+ */
+apiRouter.post('/wip/diagnostics/stage-balance/reconcile', async (req: Request, res: Response) => {
+  try {
+    const moId = typeof req.body?.moId === 'string' ? req.body.moId.trim() : '';
+    const operationId = typeof req.body?.operationId === 'string' ? req.body.operationId.trim() : undefined;
+    const requestedUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : undefined;
+    if (!moId) {
+      return res.status(400).json({ success: false, error: 'شناسه دستور ساخت (moId) الزامی است.' });
+    }
+
+    if (!isDatabaseUrlConfigured()) {
+      const mo = manufacturingOrdersStore.find(m => m.id === moId || m.moNumber === moId);
+      if (!mo) return res.status(404).json({ success: false, error: 'دستور تولید یافت نشد.' });
+      const firstOp = [...(mo.operations || [])].sort((a, b) => a.stepNumber - b.stepNumber)[0];
+      if (!firstOp) return res.status(400).json({ success: false, error: 'عملیات اول یافت نشد.' });
+      const issuedDocs = inventoryDocsStore.filter(
+        d => d.postingStatus === 'POSTED' && d.documentType === 'ISSUE_RAW_MATERIAL' && (d.referenceNumber === mo.moNumber || d.referenceNumber === mo.id),
+      );
+      if (issuedDocs.length === 0) {
+        return res.status(409).json({ success: false, error: 'حواله ۲۶۱ ثبت‌شده‌ای برای این دستور یافت نشد.' });
+      }
+      const addQty = Math.max(0, Number(mo.targetQuantity || 0) - Number(firstOp.waitingInputQty || 0) - Number(firstOp.inProgressQty || 0));
+      if (addQty > 0) {
+        firstOp.waitingInputQty = Number(firstOp.waitingInputQty || 0) + addQty;
+        if (firstOp.status === 'PENDING') firstOp.status = 'READY';
+        mo.initialInputQuantity = Number(mo.initialInputQuantity || 0) + addQty;
+        if (mo.status === 'PLANNED') mo.status = 'RELEASED';
+        await persistProductionWipState().catch(() => undefined);
+      }
+      return res.json({
+        success: true,
+        source: 'IN_MEMORY_FALLBACK',
+        message: `موجودی مرحله اول به میزان ${addQty} عدد همگام‌سازی شد.`,
+        data: { reconciledQty: addQty, mo },
+      });
+    }
+
+    const result = await reconcileZeroStageBalanceFromIssuedMaterialsDb({ moId, operationId, requestedUserId });
+    return res.json({
+      success: true,
+      source: 'postgresql',
+      message: `موجودی مرحله اول (OP-1) از حواله‌های ۲۶۱ ثبت‌شده به میزان ${result.reconciledQty.toLocaleString('fa-IR')} عدد با موفقیت همگام‌سازی شد.`,
+      data: result,
+    });
+  } catch (error) {
+    const status = error instanceof WipServiceError ? error.statusCode : 500;
+    return res.status(status).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در همگام‌سازی خودکار موجودی مرحله اول',
+    });
+  }
+});
 
 /**
  * POST /api/wip/identity-links

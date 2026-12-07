@@ -38,6 +38,377 @@ export function __getProductionWipPrisma(): any {
   return getWipPrisma();
 }
 
+export interface WipStageDiagnosticLogEntry {
+  timestamp: string;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  event: string;
+  moId?: string;
+  moNumber?: string;
+  operationId?: string;
+  stepNumber?: number;
+  details: Record<string, unknown>;
+}
+
+const MAX_WIP_DIAGNOSTIC_LOGS = 200;
+const wipStageDiagnosticsLog: WipStageDiagnosticLogEntry[] = [];
+
+export function logWipStageDiagnostic(
+  level: 'INFO' | 'WARN' | 'ERROR',
+  event: string,
+  meta: {
+    moId?: string;
+    moNumber?: string;
+    operationId?: string;
+    stepNumber?: number;
+    details?: Record<string, unknown>;
+  },
+): void {
+  const entry: WipStageDiagnosticLogEntry = {
+    timestamp: new Date().toISOString(),
+    level,
+    event,
+    moId: meta.moId,
+    moNumber: meta.moNumber,
+    operationId: meta.operationId,
+    stepNumber: meta.stepNumber,
+    details: meta.details || {},
+  };
+  wipStageDiagnosticsLog.unshift(entry);
+  if (wipStageDiagnosticsLog.length > MAX_WIP_DIAGNOSTIC_LOGS) {
+    wipStageDiagnosticsLog.length = MAX_WIP_DIAGNOSTIC_LOGS;
+  }
+  const tag = `[WIP-STAGE-DIAGNOSTIC][${event}]`;
+  if (level === 'ERROR') {
+    console.error(tag, JSON.stringify(entry));
+  } else if (level === 'WARN') {
+    console.warn(tag, JSON.stringify(entry));
+  } else {
+    console.log(tag, JSON.stringify(entry));
+  }
+}
+
+export function getRecentWipStageDiagnosticLogs(filter?: {
+  moId?: string;
+  operationId?: string;
+  limit?: number;
+}): WipStageDiagnosticLogEntry[] {
+  const limit = Math.min(Math.max(Number(filter?.limit || 30), 1), 100);
+  return wipStageDiagnosticsLog
+    .filter(entry => {
+      if (filter?.moId && entry.moId !== filter.moId && entry.moNumber !== filter.moId) return false;
+      if (filter?.operationId && entry.operationId !== filter.operationId) return false;
+      return true;
+    })
+    .slice(0, limit);
+}
+
+/**
+ * Computes recoverable OP-1 piece count from posted 261 ISSUE documents or coil issue records
+ * that were issued against this MO without crediting OP-1 waitingInputQty / staging StockBalance.
+ */
+async function computeRecoverableOp1StageQtyInTx(
+  tx: any,
+  mo: any,
+  firstOp: any,
+): Promise<{
+  recoverableQty: number;
+  issuedDocsCount: number;
+  issuedDocumentNumbers: string[];
+  coilIssuesCount: number;
+  totalIssuedWeightKg: number;
+  sourceOwnership: string;
+  sourceContractId: string | null;
+  sourceContractNumber: string | null;
+  sourceMaterialLotId: string | null;
+  sourcePhysicalCoilId: string | null;
+  primaryDocumentId: string | null;
+  derivationMethod: string;
+}> {
+  const part = mo.part;
+  const partGrossKg = num(part?.weightGrossKg);
+  const partNetKg = num(part?.weightNetKg);
+  const unitWeightKg = partGrossKg > 0 ? partGrossKg : partNetKg > 0 ? partNetKg : 0;
+
+  const postedIssueDocs =
+    typeof tx.inventoryDocument?.findMany === 'function'
+      ? await tx.inventoryDocument.findMany({
+          where: {
+            documentType: 'ISSUE',
+            postingStatus: 'POSTED',
+            isReversed: false,
+            OR: [
+              { referenceNumber: mo.moNumber },
+              { referenceNumber: mo.id },
+              { transactions: { some: { manufacturingOrderId: mo.id } } },
+            ],
+          },
+          include: {
+            lines: {
+              include: {
+                part: { include: { unit: true } },
+              },
+            },
+          },
+          orderBy: { createdAt: 'asc' },
+        })
+      : [];
+
+  const coilIssues =
+    typeof tx.coilIssueReturnRecord?.findMany === 'function'
+      ? await tx.coilIssueReturnRecord.findMany({
+          where: {
+            manufacturingOrderId: mo.id,
+            issuedWeightKg: { gt: 0 },
+          },
+          orderBy: { issuedAt: 'asc' },
+        })
+      : [];
+
+  let computedPieces = 0;
+  let totalIssuedWeightKg = 0;
+  let sourceOwnership = 'COMPANY_OWNED';
+  let sourceContractId: string | null = null;
+  let sourceContractNumber: string | null = null;
+  let sourceMaterialLotId: string | null = null;
+  let sourcePhysicalCoilId: string | null = null;
+  let primaryDocumentId: string | null = null;
+  let derivationMethod = 'NONE';
+
+  const activeBom =
+    typeof tx.bom?.findFirst === 'function'
+      ? await tx.bom.findFirst({
+          where: { assemblyPartId: mo.partId, isActive: true },
+          include: { items: true },
+          orderBy: [{ updatedAt: 'desc' }, { version: 'desc' }],
+        })
+      : null;
+
+  for (const doc of postedIssueDocs || []) {
+    if (!primaryDocumentId) primaryDocumentId = doc.id;
+    for (const line of doc.lines || []) {
+      const lineQty = num(line.quantity);
+      const lineWeightKg = num(line.weightKg) > 0 ? num(line.weightKg) : line.part?.unit?.code === 'KG' ? lineQty : 0;
+      totalIssuedWeightKg = round6(totalIssuedWeightKg + lineWeightKg);
+      if (!sourceContractId && line.contractId) sourceContractId = line.contractId;
+      if (!sourceContractNumber && line.contractNumber) sourceContractNumber = line.contractNumber;
+      if (!sourceMaterialLotId && line.materialLotId) sourceMaterialLotId = line.materialLotId;
+      if (!sourcePhysicalCoilId && line.physicalCoilId) sourcePhysicalCoilId = line.physicalCoilId;
+      if (line.ownership) sourceOwnership = String(line.ownership);
+
+      if (line.partId === mo.partId && lineQty > 0) {
+        computedPieces = round6(computedPieces + lineQty);
+        derivationMethod = 'SAME_PART_ISSUE_LINE';
+      } else {
+        const bomItem = (activeBom?.items || []).find((bi: any) => bi.componentPartId === line.partId);
+        const bomQtyPerParent = num(bomItem?.quantityPerAssembly ?? bomItem?.quantityPerParent);
+        if (bomQtyPerParent > 0 && lineQty > 0) {
+          computedPieces = round6(computedPieces + Math.floor(lineQty / bomQtyPerParent));
+          derivationMethod = 'BOM_RATIO_CONVERSION';
+        } else if (unitWeightKg > 0 && lineWeightKg > 0) {
+          computedPieces = round6(computedPieces + Math.floor(lineWeightKg / unitWeightKg));
+          derivationMethod = 'PART_WEIGHT_CONVERSION';
+        }
+      }
+    }
+  }
+
+  if (computedPieces <= 0 && (coilIssues || []).length > 0) {
+    const coilWeight = round6((coilIssues || []).reduce((sum: number, c: any) => sum + num(c.issuedWeightKg), 0));
+    if (coilWeight > 0) {
+      totalIssuedWeightKg = Math.max(totalIssuedWeightKg, coilWeight);
+      if (!sourcePhysicalCoilId && (coilIssues[0]?.coilId || coilIssues[0]?.physicalCoilId)) {
+        sourcePhysicalCoilId = coilIssues[0].coilId || coilIssues[0].physicalCoilId;
+      }
+      if (unitWeightKg > 0) {
+        computedPieces = Math.floor(coilWeight / unitWeightKg);
+        derivationMethod = 'COIL_ISSUE_WEIGHT_CONVERSION';
+      }
+    }
+  }
+
+  const hasIssuedEvidence = (postedIssueDocs || []).length > 0 || (coilIssues || []).length > 0;
+  const opProcessedTotal = round6(
+    num(firstOp?.waitingInputQty) +
+      num(firstOp?.inProgressQty) +
+      num(firstOp?.outputGoodQty) +
+      num(firstOp?.outputScrapQty),
+  );
+  const moTargetQty = Math.max(num(firstOp?.plannedQty), num(mo.targetQty));
+
+  if (computedPieces <= 0 && hasIssuedEvidence && opProcessedTotal <= 0 && moTargetQty > 0) {
+    computedPieces = moTargetQty;
+    derivationMethod = 'MO_TARGET_FALLBACK_FROM_ISSUED_261';
+  }
+
+  // Never recover more than remaining un-loaded balance relative to what was already processed
+  const alreadyAccountedQty = Math.max(opProcessedTotal, num(mo.initialInputQty));
+  const recoverableQty = hasIssuedEvidence ? Math.max(0, round6(computedPieces - alreadyAccountedQty)) : 0;
+
+  return {
+    recoverableQty,
+    issuedDocsCount: (postedIssueDocs || []).length,
+    issuedDocumentNumbers: (postedIssueDocs || []).map((d: any) => d.documentNumber).filter(Boolean),
+    coilIssuesCount: (coilIssues || []).length,
+    totalIssuedWeightKg,
+    sourceOwnership,
+    sourceContractId,
+    sourceContractNumber,
+    sourceMaterialLotId,
+    sourcePhysicalCoilId,
+    primaryDocumentId,
+    derivationMethod,
+  };
+}
+
+async function applyOp1StageBalanceRecoveryInTx(
+  tx: any,
+  args: {
+    mo: any;
+    firstOp: any;
+    recoverableQty: number;
+    totalIssuedWeightKg: number;
+    sourceOwnership: string;
+    sourceContractId: string | null;
+    sourceContractNumber: string | null;
+    sourceMaterialLotId: string | null;
+    sourcePhysicalCoilId: string | null;
+    primaryDocumentId: string | null;
+    derivationMethod: string;
+    requestedUserId?: string;
+    reason: string;
+  },
+) {
+  const {
+    mo,
+    firstOp,
+    recoverableQty,
+    totalIssuedWeightKg,
+    sourceOwnership,
+    sourceContractId,
+    sourceContractNumber,
+    sourceMaterialLotId,
+    sourcePhysicalCoilId,
+    primaryDocumentId,
+    derivationMethod,
+    requestedUserId,
+    reason,
+  } = args;
+
+  if (recoverableQty <= 0) return null;
+
+  const now = new Date();
+  const postingUser = await resolvePostingUser(tx, requestedUserId);
+  const destLoc = await resolveOperationStagingLocationInTx(tx, firstOp);
+  if (!destLoc) {
+    throw new WipServiceError('موقعیت انبار پای کار عملیات اول برای همگام‌سازی یافت نشد.', 400);
+  }
+
+  const part = mo.part;
+  const unitWeightKg = num(part?.weightNetKg) > 0 ? num(part?.weightNetKg) : num(part?.weightGrossKg);
+  const creditWeightKg =
+    totalIssuedWeightKg > 0 ? totalIssuedWeightKg : round6(recoverableQty * (unitWeightKg > 0 ? unitWeightKg : 0));
+
+  const destAfter = await adjustStockBalance(tx, {
+    partId: part.id,
+    warehouseId: destLoc.warehouseId,
+    locationId: destLoc.id,
+    materialLotId: sourceMaterialLotId,
+    physicalCoilId: sourcePhysicalCoilId,
+    ownership: sourceOwnership || 'COMPANY_OWNED',
+    contractId: sourceContractId,
+    contractNumber: sourceContractNumber,
+    qualityStatus: 'AVAILABLE',
+    quantity: recoverableQty,
+    weightKg: creditWeightKg,
+    direction: 1,
+    now,
+  });
+
+  await tx.inventoryTransaction.create({
+    data: {
+      transactionNumber: `TRX-OP1-REC-${mo.moNumber}-${randomUUID().slice(0, 6).toUpperCase()}`,
+      documentId: primaryDocumentId || undefined,
+      partId: part.id,
+      materialLotId: sourceMaterialLotId,
+      physicalCoilId: sourcePhysicalCoilId,
+      productionOperationId: firstOp.id,
+      warehouseId: destLoc.warehouseId,
+      locationId: destLoc.id,
+      transactionType: 'INBOUND',
+      quantity: recoverableQty,
+      quantitySigned: recoverableQty,
+      unitId: part.unitId,
+      weightKg: creditWeightKg,
+      weightKgSigned: creditWeightKg,
+      ownership: sourceOwnership || 'COMPANY_OWNED',
+      contractId: sourceContractId,
+      contractNumber: sourceContractNumber,
+      qualityStatus: 'AVAILABLE',
+      balanceAfter: destAfter.quantityAfter,
+      balanceKgAfter: destAfter.weightAfter,
+      transactionDate: now,
+      postingStatus: 'POSTED',
+      createdByUserId: postingUser.id,
+      manufacturingOrderId: mo.id,
+    },
+  });
+
+  await tx.productionOperation.update({
+    where: { id: firstOp.id },
+    data: {
+      waitingInputQty: { increment: recoverableQty },
+      status: firstOp.status === 'PENDING' ? 'READY' : firstOp.status,
+      lastActivityAt: now,
+      version: { increment: 1 },
+    },
+  });
+
+  await tx.manufacturingOrder.update({
+    where: { id: mo.id },
+    data: {
+      initialInputQty: { increment: recoverableQty },
+      status: mo.status === 'PLANNED' ? 'RELEASED' : mo.status,
+      version: { increment: 1 },
+    },
+  });
+
+  await tx.productionActivityLog.create({
+    data: {
+      manufacturingOrderId: mo.id,
+      moNumber: mo.moNumber,
+      partId: part.id,
+      productionOperationId: firstOp.id,
+      stepNumber: firstOp.stepNumber,
+      stepName: firstOp.stepName || firstOp.operation?.name || '',
+      activityType: 'INPUT_LOAD',
+      quantity: recoverableQty,
+      operatorName: postingUser.fullName || 'سیستم همگام‌سازی WIP',
+      notes: `همگام‌سازی خودکار موجودی مرحله اول از حواله‌های ۲۶۱ ثبت‌شده (${derivationMethod}): ${reason}`,
+      timestamp: now,
+    },
+  });
+
+  logWipStageDiagnostic('INFO', 'OP1_STAGE_BALANCE_RECONCILED', {
+    moId: mo.id,
+    moNumber: mo.moNumber,
+    operationId: firstOp.id,
+    stepNumber: firstOp.stepNumber,
+    details: {
+      recoverableQty,
+      creditWeightKg,
+      derivationMethod,
+      stagingLocationCode: destLoc.code,
+      reason,
+    },
+  });
+
+  return {
+    reconciledQty: recoverableQty,
+    stagingLocationCode: destLoc.code,
+    derivationMethod,
+  };
+}
+
 export async function isOperationPausedInTx(tx: any, productionOperationId: string): Promise<boolean> {
   if (!productionOperationId || typeof tx?.productionActivityLog?.findMany !== 'function') {
     return false;
@@ -404,6 +775,8 @@ export function mapRelationalMoToWipDto(
       rejectedQty: num(op.outputRejectedQty),
       readyForTransferQty: num(op.readyForTransferQty),
       transferredQty: num(op.transferredQty),
+      plannedQty: num(op.plannedQty) > 0 ? num(op.plannedQty) : num(moRow.targetQty),
+      moTargetQuantity: num(moRow.targetQty),
       standardCycleTimeSec: Number(op.standardCycleTimeSec || 0),
       scrapNormPercent: num(op.scrapNormPercent),
       startDate: scheduledStartIso,
@@ -2978,8 +3351,32 @@ export async function loadMaterialIntoMoDb(params: {
         if (!targetOp) throw new WipServiceError('مرحله عملیاتی هدف در دستور تولید یافت نشد.', 404);
 
         const isFirstOp = ops[0]?.id === targetOp.id;
+        const isFirstOpCurrentlyEmpty =
+          isFirstOp &&
+          num(targetOp.waitingInputQty) <= 1e-6 &&
+          num(targetOp.inProgressQty) <= 1e-6 &&
+          num(targetOp.outputGoodQty) <= 1e-6 &&
+          num(mo.initialInputQty) <= 1e-6;
+        const requestedIssueMode = params.issueMode || (isFirstOp ? 'PRIMARY_INPUT' : 'BOM_COMPONENT_ISSUE');
         const effectiveIssueMode: 'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE' =
-          params.issueMode || (isFirstOp ? 'PRIMARY_INPUT' : 'BOM_COMPONENT_ISSUE');
+          isFirstOpCurrentlyEmpty && requestedIssueMode === 'BOM_COMPONENT_ISSUE'
+            ? 'PRIMARY_INPUT'
+            : requestedIssueMode;
+
+        if (effectiveIssueMode !== requestedIssueMode) {
+          logWipStageDiagnostic('WARN', 'OP1_PROMOTED_TO_PRIMARY_INPUT', {
+            moId: mo.id,
+            moNumber: mo.moNumber,
+            operationId: targetOp.id,
+            stepNumber: targetOp.stepNumber,
+            details: {
+              requestedIssueMode,
+              effectiveIssueMode,
+              quantity: qty,
+              sourceStockBalanceId: params.sourceStockBalanceId,
+            },
+          });
+        }
 
         await performBackedMaterialLoadInTx(tx, {
           mo,
@@ -3360,10 +3757,86 @@ export async function postWipProductionDb(input: {
           );
         }
 
-        const inProgress = num(op.inProgressQty);
-        const waitingInput = num(op.waitingInputQty);
-        const availableStationQty = round6(inProgress + waitingInput);
+        const opsSorted = [...mo.operations].sort(
+          (a: any, b: any) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
+        );
+        const opIndex = opsSorted.findIndex((o: any) => o.id === op.id);
+        const nextOp = opIndex >= 0 && opIndex + 1 < opsSorted.length ? opsSorted[opIndex + 1] : null;
+
+        let inProgress = num(op.inProgressQty);
+        let waitingInput = num(op.waitingInputQty);
+        let availableStationQty = round6(inProgress + waitingInput);
+
+        // Self-healing check for OP-1: if material was previously issued via 261 without staging OP-1 WIP,
+        // automatically recover the OP-1 waitingInputQty & staging StockBalance inside this Serializable tx.
+        if (opIndex === 0 && availableStationQty + 1e-6 < totalReported) {
+          const recovery = await computeRecoverableOp1StageQtyInTx(tx, mo, op);
+          if (recovery.recoverableQty > 0) {
+            await applyOp1StageBalanceRecoveryInTx(tx, {
+              mo,
+              firstOp: op,
+              recoverableQty: recovery.recoverableQty,
+              totalIssuedWeightKg: recovery.totalIssuedWeightKg,
+              sourceOwnership: recovery.sourceOwnership,
+              sourceContractId: recovery.sourceContractId,
+              sourceContractNumber: recovery.sourceContractNumber,
+              sourceMaterialLotId: recovery.sourceMaterialLotId,
+              sourcePhysicalCoilId: recovery.sourcePhysicalCoilId,
+              primaryDocumentId: recovery.primaryDocumentId,
+              derivationMethod: recovery.derivationMethod,
+              requestedUserId: input.operatorUserId || input.createdByUserId,
+              reason: `AUTO_ON_PRODUCTION_POST (reported=${totalReported}, priorAvailable=${availableStationQty})`,
+            });
+            const refreshedOp = await tx.productionOperation.findUnique({
+              where: { id: op.id },
+              include: { operation: true, routeOperation: { include: { operation: true } }, plannedDie: true },
+            });
+            if (refreshedOp) {
+              op.waitingInputQty = refreshedOp.waitingInputQty;
+              op.inProgressQty = refreshedOp.inProgressQty;
+              op.status = refreshedOp.status;
+              op.version = refreshedOp.version;
+            }
+            const refreshedMo = await tx.manufacturingOrder.findUnique({
+              where: { id: mo.id },
+              select: { version: true, status: true, initialInputQty: true },
+            });
+            if (refreshedMo) {
+              mo.version = refreshedMo.version;
+              mo.status = refreshedMo.status;
+              mo.initialInputQty = refreshedMo.initialInputQty;
+            }
+            inProgress = num(op.inProgressQty);
+            waitingInput = num(op.waitingInputQty);
+            availableStationQty = round6(inProgress + waitingInput);
+          } else {
+            logWipStageDiagnostic('WARN', 'OP1_ZERO_OR_INSUFFICIENT_BALANCE', {
+              moId: mo.id,
+              moNumber: mo.moNumber,
+              operationId: op.id,
+              stepNumber: op.stepNumber,
+              details: {
+                availableStationQty,
+                inProgress,
+                waitingInput,
+                totalReported,
+                issuedDocsCount: recovery.issuedDocsCount,
+                coilIssuesCount: recovery.coilIssuesCount,
+                planId: mo.planId || null,
+                planLineId: mo.planLineId || null,
+              },
+            });
+          }
+        }
+
         if (op.status === 'PENDING' && availableStationQty <= 0) {
+          logWipStageDiagnostic('WARN', 'OP_PENDING_ZERO_BALANCE_BLOCKED', {
+            moId: mo.id,
+            moNumber: mo.moNumber,
+            operationId: op.id,
+            stepNumber: op.stepNumber,
+            details: { opIndex, status: op.status, availableStationQty, totalReported },
+          });
           throw new WipServiceError(
             'عملیات هنوز آماده یا شروع نشده و موجودی در صف/پای دستگاه ندارد (قفل توالی مراحل).',
             409,
@@ -3380,6 +3853,13 @@ export async function postWipProductionDb(input: {
           );
         }
         if (totalReported > availableStationQty + 1e-6) {
+          logWipStageDiagnostic('WARN', 'REPORTED_EXCEEDS_STAGE_BALANCE', {
+            moId: mo.id,
+            moNumber: mo.moNumber,
+            operationId: op.id,
+            stepNumber: op.stepNumber,
+            details: { opIndex, inProgress, waitingInput, availableStationQty, totalReported },
+          });
           throw new WipServiceError(
             `مجموع قطعات اعلامی (${totalReported}) از مجموع موجودی قابل پردازش ایستگاه (پای دستگاه ${inProgress} + صف ورودی ${waitingInput} = ${availableStationQty}) بیشتر است.`,
             400,
@@ -3409,12 +3889,6 @@ export async function postWipProductionDb(input: {
         if (Number.isNaN(reportDate.getTime())) {
           throw new WipServiceError('تاریخ گزارش نامعتبر است.', 400);
         }
-
-        const opsSorted = [...mo.operations].sort(
-          (a: any, b: any) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
-        );
-        const opIndex = opsSorted.findIndex((o: any) => o.id === op.id);
-        const nextOp = opIndex >= 0 && opIndex + 1 < opsSorted.length ? opsSorted[opIndex + 1] : null;
 
         const sourceLocation = await resolveOperationStagingLocationInTx(tx, op);
         if (!sourceLocation) {
@@ -5823,4 +6297,285 @@ export async function repairMisplacedAssemblyWipBalancesDb() {
   await syncWipReadCacheFromPostgres();
   return result;
 }
+
+/**
+ * Inspects a Manufacturing Order and a specific operation to explain why stage balance is 0,
+ * verifying linkage between Production Plans -> MOs -> OP staging stock balances -> 261 issues.
+ */
+export async function getWipStageBalanceDiagnosticsDb(params: {
+  moId: string;
+  operationId?: string;
+}) {
+  const prisma = getWipPrisma();
+  const rawMoId = String(params.moId || '').trim();
+  if (!rawMoId) {
+    throw new WipServiceError('شناسه دستور تولید برای بررسی عیب‌یابی الزامی است.', 400);
+  }
+
+  let mo = await prisma.manufacturingOrder.findFirst({
+    where: { OR: [{ id: rawMoId }, { moNumber: rawMoId }] },
+    include: {
+      ...MO_INCLUDE,
+      plan: { select: { id: true, planNumber: true, title: true, status: true } },
+      planLine: { select: { id: true, plannedQty: true, partId: true } },
+    },
+  });
+  if (!mo) {
+    const link = await prisma.wipManufacturingOrderLink.findUnique({
+      where: { wipManufacturingOrderId: rawMoId },
+      select: { manufacturingOrderId: true },
+    });
+    if (link) {
+      mo = await prisma.manufacturingOrder.findUnique({
+        where: { id: link.manufacturingOrderId },
+        include: {
+          ...MO_INCLUDE,
+          plan: { select: { id: true, planNumber: true, title: true, status: true } },
+          planLine: { select: { id: true, plannedQty: true, partId: true } },
+        },
+      });
+    }
+  }
+  if (!mo) {
+    throw new WipServiceError('دستور تولید مورد نظر در پایگاه داده یافت نشد.', 404);
+  }
+
+  const opsSorted = [...(mo.operations || [])].sort(
+    (a: any, b: any) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
+  );
+  const targetOp = params.operationId
+    ? opsSorted.find((o: any) => o.id === params.operationId || o.stepCode === params.operationId)
+    : opsSorted[0];
+  if (!targetOp) {
+    throw new WipServiceError('عملیات هدف در مسیر تولید این دستور ساخت یافت نشد.', 404);
+  }
+
+  const opIndex = opsSorted.findIndex((o: any) => o.id === targetOp.id);
+  const isFirstOp = opIndex === 0;
+  const prevOp = opIndex > 0 ? opsSorted[opIndex - 1] : null;
+  const waitingInputQty = num(targetOp.waitingInputQty);
+  const inProgressQty = num(targetOp.inProgressQty);
+  const availableStationQty = round6(waitingInputQty + inProgressQty);
+
+  const stagingLoc = await resolveOperationStagingLocationInTx(prisma, targetOp);
+  const moScopedBalances = stagingLoc
+    ? await resolveMoScopedBalancesInTx(prisma, {
+        moId: mo.id,
+        partId: mo.partId,
+        warehouseId: stagingLoc.warehouseId,
+        locationId: stagingLoc.id,
+        qualityStatus: 'AVAILABLE',
+      })
+    : [];
+  const ledgerStagingQty = round6(moScopedBalances.reduce((sum, b) => sum + num(b.allowedQty), 0));
+
+  const recovery = isFirstOp
+    ? await computeRecoverableOp1StageQtyInTx(prisma, mo, targetOp)
+    : {
+        recoverableQty: 0,
+        issuedDocsCount: 0,
+        issuedDocumentNumbers: [],
+        coilIssuesCount: 0,
+        totalIssuedWeightKg: 0,
+        sourceOwnership: 'COMPANY_OWNED',
+        sourceContractId: null,
+        sourceContractNumber: null,
+        sourceMaterialLotId: null,
+        sourcePhysicalCoilId: null,
+        primaryDocumentId: null,
+        derivationMethod: 'NON_OP1',
+      };
+
+  let rootCauseCode = 'HEALTHY';
+  let rootCauseMessageFa = 'موجودی پای ایستگاه آماده ثبت گزارش تولید است.';
+
+  if (availableStationQty <= 0) {
+    if (isFirstOp && recovery.recoverableQty > 0) {
+      rootCauseCode = 'ISSUED_261_NOT_STAGED_TO_OP1';
+      rootCauseMessageFa = `تعداد ${recovery.issuedDocsCount} سند حواله ۲۶۱ (${recovery.issuedDocumentNumbers.join('، ') || 'مواد اولیه'}) برای این دستور ساخت ثبت شده اما به موجودی مرحله اول (OP-1) متصل نشده بود. ${recovery.recoverableQty.toLocaleString('fa-IR')} عدد قابل همگام‌سازی خودکار است.`;
+    } else if (isFirstOp && (recovery.issuedDocsCount > 0 || recovery.coilIssuesCount > 0)) {
+      rootCauseCode = 'OP1_CONSUMED_OR_WEIGHT_UNMAPPED';
+      rootCauseMessageFa = 'حواله ۲۶۱ برای این دستور ثبت شده اما کل موجودی قبلاً مصرف شده یا وزن ناخالص قطعه برای تبدیل کیلوگرم به تعداد تعریف نشده است.';
+    } else if (isFirstOp) {
+      rootCauseCode = 'NO_261_MATERIAL_ISSUE_FOR_MO';
+      rootCauseMessageFa = 'هنوز هیچ سند حواله ۲۶۱ (بارگذاری ورق/مواد اولیه) با شماره ارجاع این دستور تولید ثبت و نهایی نشده است.';
+    } else if (prevOp && num(prevOp.outputGoodQty) <= 0) {
+      rootCauseCode = 'UPSTREAM_OP_NO_OUTPUT';
+      rootCauseMessageFa = `مرحله قبلی (${prevOp.stepCode || `OP-${prevOp.stepNumber}`}) هنوز خروجی سالم ثبت نکرده است.`;
+    } else {
+      rootCauseCode = 'PENDING_TRANSFER_OR_CONSUMED';
+      rootCauseMessageFa = 'موجودی مرحله قبل هنوز به این ایستگاه تحویل (Transfer) نشده یا تمام موجودی این ایستگاه قبلاً گزارش شده است.';
+    }
+  } else if (ledgerStagingQty + 1e-6 < availableStationQty) {
+    rootCauseCode = 'LEDGER_STAGING_MISMATCH';
+    rootCauseMessageFa = `موجودی کاردکس ایستگاه (${ledgerStagingQty}) کمتر از موجودی صف عملیات (${availableStationQty}) است.`;
+  }
+
+  logWipStageDiagnostic(availableStationQty <= 0 ? 'WARN' : 'INFO', 'STAGE_BALANCE_DIAGNOSTIC_CHECK', {
+    moId: mo.id,
+    moNumber: mo.moNumber,
+    operationId: targetOp.id,
+    stepNumber: targetOp.stepNumber,
+    details: {
+      rootCauseCode,
+      availableStationQty,
+      ledgerStagingQty,
+      recoverableQty: recovery.recoverableQty,
+      issuedDocsCount: recovery.issuedDocsCount,
+      planLinked: Boolean(mo.planId),
+    },
+  });
+
+  return {
+    moId: mo.id,
+    moNumber: mo.moNumber,
+    moStatus: mo.status,
+    targetQty: num(mo.targetQty),
+    initialInputQty: num(mo.initialInputQty),
+    partId: mo.partId,
+    partCode: mo.part?.partNumber || '',
+    partName: mo.part?.name || '',
+    planLink: {
+      linked: Boolean(mo.planId),
+      planId: mo.planId || null,
+      planCode: mo.plan?.planNumber || null,
+      planTitle: mo.plan?.title || null,
+      planLineId: mo.planLineId || null,
+      planLinePlannedQty: mo.planLine ? num(mo.planLine.plannedQty) : null,
+    },
+    operation: {
+      id: targetOp.id,
+      stepNumber: targetOp.stepNumber,
+      stepCode: targetOp.stepCode,
+      stepName: targetOp.stepName || targetOp.operation?.name || '',
+      isFirstOp,
+      status: targetOp.status,
+      plannedQty: num(targetOp.plannedQty),
+      waitingInputQty,
+      inProgressQty,
+      availableStationQty,
+      outputGoodQty: num(targetOp.outputGoodQty),
+      outputScrapQty: num(targetOp.outputScrapQty),
+    },
+    stagingLocation: stagingLoc
+      ? {
+          warehouseId: stagingLoc.warehouseId,
+          locationId: stagingLoc.id,
+          locationCode: stagingLoc.code,
+          ledgerStagingQty,
+        }
+      : null,
+    upstreamOperation: prevOp
+      ? {
+          id: prevOp.id,
+          stepNumber: prevOp.stepNumber,
+          stepCode: prevOp.stepCode,
+          outputGoodQty: num(prevOp.outputGoodQty),
+          status: prevOp.status,
+        }
+      : null,
+    materialIssues: {
+      issuedDocsCount: recovery.issuedDocsCount,
+      issuedDocumentNumbers: recovery.issuedDocumentNumbers,
+      coilIssuesCount: recovery.coilIssuesCount,
+      totalIssuedWeightKg: recovery.totalIssuedWeightKg,
+      recoverableQty: recovery.recoverableQty,
+      derivationMethod: recovery.derivationMethod,
+    },
+    rootCauseCode,
+    rootCauseMessageFa,
+    canAutoReconcile: isFirstOp && recovery.recoverableQty > 0,
+    recentLogs: getRecentWipStageDiagnosticLogs({ moId: mo.id, limit: 15 }),
+  };
+}
+
+/**
+ * Reconciles OP-1 waitingInputQty & staging StockBalance from already-posted 261 material issues.
+ */
+export async function reconcileZeroStageBalanceFromIssuedMaterialsDb(params: {
+  moId: string;
+  operationId?: string;
+  requestedUserId?: string;
+}) {
+  const prisma = getWipPrisma();
+  const rawMoId = String(params.moId || '').trim();
+  if (!rawMoId) {
+    throw new WipServiceError('شناسه دستور تولید الزامی است.', 400);
+  }
+
+  const outcome = await prisma.$transaction(
+    async (tx: any) => {
+      let mo = await tx.manufacturingOrder.findFirst({
+        where: { OR: [{ id: rawMoId }, { moNumber: rawMoId }] },
+        include: MO_INCLUDE,
+      });
+      if (!mo) {
+        const link = await tx.wipManufacturingOrderLink.findUnique({
+          where: { wipManufacturingOrderId: rawMoId },
+          select: { manufacturingOrderId: true },
+        });
+        if (link) {
+          mo = await tx.manufacturingOrder.findUnique({
+            where: { id: link.manufacturingOrderId },
+            include: MO_INCLUDE,
+          });
+        }
+      }
+      if (!mo) throw new WipServiceError('دستور تولید یافت نشد.', 404);
+      assertMoMutable(mo);
+
+      const opsSorted = [...(mo.operations || [])].sort(
+        (a: any, b: any) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
+      );
+      const firstOp = opsSorted[0];
+      if (!firstOp) throw new WipServiceError('عملیات اول در مسیر تولید تعریف نشده است.', 400);
+
+      if (params.operationId && params.operationId !== firstOp.id && params.operationId !== firstOp.stepCode) {
+        throw new WipServiceError('همگام‌سازی از حواله ۲۶۱ فقط برای مرحله اول (OP-1) مجاز است.', 400);
+      }
+
+      const recovery = await computeRecoverableOp1StageQtyInTx(tx, mo, firstOp);
+      if (recovery.recoverableQty <= 0) {
+        throw new WipServiceError(
+          'حواله ۲۶۱ همگام‌سازی‌نشده‌ای برای مرحله اول این دستور ساخت یافت نشد. ابتدا حواله مصرف ۲۶۱ را ثبت کنید.',
+          409,
+        );
+      }
+
+      const applied = await applyOp1StageBalanceRecoveryInTx(tx, {
+        mo,
+        firstOp,
+        recoverableQty: recovery.recoverableQty,
+        totalIssuedWeightKg: recovery.totalIssuedWeightKg,
+        sourceOwnership: recovery.sourceOwnership,
+        sourceContractId: recovery.sourceContractId,
+        sourceContractNumber: recovery.sourceContractNumber,
+        sourceMaterialLotId: recovery.sourceMaterialLotId,
+        sourcePhysicalCoilId: recovery.sourcePhysicalCoilId,
+        primaryDocumentId: recovery.primaryDocumentId,
+        derivationMethod: recovery.derivationMethod,
+        requestedUserId: params.requestedUserId,
+        reason: 'MANUAL_DIAGNOSTIC_RECONCILE',
+      });
+
+      const updatedMo = await tx.manufacturingOrder.findUnique({
+        where: { id: mo.id },
+        include: MO_INCLUDE,
+      });
+
+      return {
+        reconciledQty: applied?.reconciledQty || 0,
+        stagingLocationCode: applied?.stagingLocationCode || '',
+        derivationMethod: applied?.derivationMethod || recovery.derivationMethod,
+        issuedDocumentNumbers: recovery.issuedDocumentNumbers,
+        mo: mapRelationalMoToWipDto(updatedMo),
+      };
+    },
+    { isolationLevel: 'Serializable', maxWait: 10000, timeout: 30000 },
+  );
+
+  await syncWipReadCacheFromPostgres();
+  return outcome;
+}
+
 

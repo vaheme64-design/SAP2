@@ -434,12 +434,17 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
         setSelectedOperationId(matchedOp.id);
       }
 
-      // 2. Auto-select issueMode: PRIMARY_INPUT ONLY for step 1 primary blanking sheet; BOM_COMPONENT_ISSUE for all secondary materials
+      // 2. Auto-select issueMode: PRIMARY_INPUT for step 1 primary blanking sheet OR whenever step 1 currently has 0 station WIP
       const firstOp = opsList[0];
+      const firstOpStepNum = firstOp ? Number(firstOp.stepNumber || 10) : 10;
+      const isOnFirstOp = Boolean(firstOp && matchedOp && matchedOp.id === firstOp.id);
+      const firstOpNeedsCharge = Number(firstOp?.availableStationQty || 0) <= 0;
       const isPrimarySheet =
-        Boolean(firstOp && matchedOp && matchedOp.id === firstOp.id) &&
-        Number(comp.stageJoinedStepNumber || 10) <= 10 &&
-        (comp.componentType === 'RAW_SHEET' || getLiveStockUnit(comp, sourcesList, partsList) === 'KG');
+        isOnFirstOp &&
+        Number(comp.stageJoinedStepNumber || firstOpStepNum) <= firstOpStepNum &&
+        (comp.componentType === 'RAW_SHEET' ||
+          getLiveStockUnit(comp, sourcesList, partsList) === 'KG' ||
+          firstOpNeedsCharge);
       setIssueMode(isPrimarySheet ? 'PRIMARY_INPUT' : 'BOM_COMPONENT_ISSUE');
 
       // 3. Pick best matching stock balance for this BOM component
@@ -526,7 +531,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
               stepNumber: Number(o.stepNumber || 10),
               stepCode: o.stepCode || `OP-${o.stepNumber || 10}`,
               stepName: o.stepName || o.operationName || `مرحله ${o.stepNumber}`,
-              availableStationQty: Number(o.waitingInputQty ?? o.availableStationQty ?? 0),
+              availableStationQty: Number(o.waitingInputQty || 0) + Number(o.inProgressQty || 0),
               version: Number(o.version ?? 1),
             }));
             setMoOperations(opsList);
@@ -1287,6 +1292,30 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                 {showAdvancedRouting ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
               </button>
             </div>
+
+            {/* Warning when Step 1 has 0 station WIP yet mode is BOM_COMPONENT_ISSUE */}
+            {sortedOperations[0] &&
+              activeOperation &&
+              sortedOperations[0].id === activeOperation.id &&
+              Number(activeOperation.availableStationQty || 0) <= 0 &&
+              issueMode === 'BOM_COMPONENT_ISSUE' && (
+                <FioriMessageStrip
+                  tone="warning"
+                  compact
+                  title={`صف ورودی مرحله اول (${activeOperation.stepCode}) در حال حاضر ۰ عدد است`}
+                  actions={
+                    <button
+                      type="button"
+                      onClick={() => setIssueMode('PRIMARY_INPUT')}
+                      className="sap-btn-emphasized px-2.5 py-1 text-[11px] cursor-pointer"
+                    >
+                      تغییر به شارژ ورودی مرحله اول ({formatNumber(parsedBatchQty || plannedQty)} عدد)
+                    </button>
+                  }
+                >
+                  در حالت «حواله جزء مونتاژی BOM»، تنها کسری انبار ثبت می‌شود و موجودی قابل پردازش ایستگاه (صف ورودی) افزایش نمی‌یابد. اگر این کالا ورودی اصلی شروع تولید در {activeOperation.stepCode} است، دکمه مقابل را بزنید تا ثبت گزارش تولید آزاد شود.
+                </FioriMessageStrip>
+              )}
 
             {/* Optional collapsible routing step & issue mode override */}
             {showAdvancedRouting && (

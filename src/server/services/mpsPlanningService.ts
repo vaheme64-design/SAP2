@@ -942,7 +942,7 @@ export async function getUnifiedPlanVsActualReportDb(
   };
   const dbPlanStatus = filters.status && filters.status !== 'ALL' ? planStatusMap[filters.status] : undefined;
 
-  const [plans, standaloneMos] = await Promise.all([
+  const [plans, proposals, standaloneMos] = await Promise.all([
     prisma.productionPlan.findMany({
       where: {
         ...(dbPlanStatus ? { status: dbPlanStatus as any } : { status: { not: 'CANCELLED' } }),
@@ -956,6 +956,39 @@ export async function getUnifiedPlanVsActualReportDb(
           : {}),
       },
       include: {
+        manufacturingOrders: {
+          where: { status: { not: 'CANCELLED' } },
+          select: {
+            id: true,
+            moNumber: true,
+            partId: true,
+            planLineId: true,
+            completedQty: true,
+            scrapQty: true,
+            status: true,
+            operations: {
+              select: {
+                id: true,
+                stepNumber: true,
+                outputGoodQty: true,
+                outputScrapQty: true,
+                standardCycleTimeSec: true,
+                routeOperation: { select: { standardCycleTimeSec: true } },
+              },
+              orderBy: { stepNumber: 'asc' },
+            },
+            reports: {
+              where: { postingStatus: 'POSTED', documentStatus: 'CONFIRMED' },
+              select: {
+                productionOperationId: true,
+                goodQuantity: true,
+                scrapQuantity: true,
+                runTimeMinutes: true,
+                downtimeMinutes: true,
+              },
+            },
+          },
+        },
         planLines: {
           where: filters.partId
             ? { OR: [{ partId: filters.partId }, { part: { is: { partNumber: filters.partId } } }] }
@@ -967,18 +1000,28 @@ export async function getUnifiedPlanVsActualReportDb(
               select: {
                 id: true,
                 moNumber: true,
+                partId: true,
+                planLineId: true,
                 completedQty: true,
                 scrapQty: true,
                 status: true,
                 operations: {
                   select: {
+                    id: true,
+                    stepNumber: true,
                     outputGoodQty: true,
+                    outputScrapQty: true,
                     standardCycleTimeSec: true,
                     routeOperation: { select: { standardCycleTimeSec: true } },
                   },
+                  orderBy: { stepNumber: 'asc' },
                 },
                 reports: {
+                  where: { postingStatus: 'POSTED', documentStatus: 'CONFIRMED' },
                   select: {
+                    productionOperationId: true,
+                    goodQuantity: true,
+                    scrapQuantity: true,
                     runTimeMinutes: true,
                     downtimeMinutes: true,
                   },
@@ -990,6 +1033,34 @@ export async function getUnifiedPlanVsActualReportDb(
         },
       },
       orderBy: [{ startDate: 'desc' }, { planNumber: 'asc' }],
+    }),
+    prisma.productionPlanProposal.findMany({
+      where: {
+        status: { in: ['DRAFT', 'APPROVED'] },
+        productionPlan: { is: null },
+      },
+      include: {
+        lines: {
+          where: {
+            ...(filters.partId
+              ? { OR: [{ partId: filters.partId }, { part: { is: { partNumber: filters.partId } } }] }
+              : {}),
+            ...(filters.startDate || filters.endDate
+              ? {
+                  AND: [
+                    ...(filters.startDate ? [{ plannedEndDate: { gte: new Date(`${filters.startDate.slice(0, 10)}T00:00:00.000Z`) } }] : []),
+                    ...(filters.endDate ? [{ plannedStartDate: { lte: new Date(`${filters.endDate.slice(0, 10)}T23:59:59.999Z`) } }] : []),
+                  ],
+                }
+              : {}),
+          },
+          include: {
+            part: { select: { id: true, partNumber: true, name: true } },
+          },
+          orderBy: [{ priority: 'desc' }, { plannedEndDate: 'asc' }],
+        },
+      },
+      orderBy: [{ generatedAt: 'desc' }],
     }),
     prisma.manufacturingOrder.findMany({
       where: {
@@ -1011,6 +1082,7 @@ export async function getUnifiedPlanVsActualReportDb(
         part: { select: { id: true, partNumber: true, name: true } },
         operations: {
           select: {
+            id: true,
             stepNumber: true,
             outputGoodQty: true,
             outputScrapQty: true,
@@ -1020,7 +1092,11 @@ export async function getUnifiedPlanVsActualReportDb(
           orderBy: { stepNumber: 'asc' },
         },
         reports: {
+          where: { postingStatus: 'POSTED', documentStatus: 'CONFIRMED' },
           select: {
+            productionOperationId: true,
+            goodQuantity: true,
+            scrapQuantity: true,
             runTimeMinutes: true,
             downtimeMinutes: true,
           },
@@ -1029,6 +1105,28 @@ export async function getUnifiedPlanVsActualReportDb(
       orderBy: [{ scheduledStartDate: 'desc' }, { createdAt: 'desc' }],
     }),
   ]);
+
+  const computeMoActuals = (mo: {
+    completedQty?: any;
+    scrapQty?: any;
+    operations?: Array<{ id?: string; stepNumber?: number; outputGoodQty?: any; outputScrapQty?: any }>;
+    reports?: Array<{ productionOperationId?: string; goodQuantity?: any; scrapQuantity?: any }>;
+  }) => {
+    const opsSorted = [...(mo.operations || [])].sort((a, b) => Number(a.stepNumber || 0) - Number(b.stepNumber || 0));
+    const finalOp = opsSorted.length > 0 ? opsSorted[opsSorted.length - 1] : null;
+    const finalOpGood = finalOp ? num(finalOp.outputGoodQty) : 0;
+    const finalOpReportGood = finalOp?.id
+      ? (mo.reports || [])
+          .filter(r => r.productionOperationId === finalOp.id)
+          .reduce((s, r) => s + num(r.goodQuantity), 0)
+      : 0;
+    const actualGood = Math.max(num(mo.completedQty), finalOpGood, finalOpReportGood);
+
+    const opsScrapSum = opsSorted.reduce((s, op) => s + num(op.outputScrapQty), 0);
+    const reportScrapSum = (mo.reports || []).reduce((s, r) => s + num(r.scrapQuantity), 0);
+    const actualScrap = Math.max(num(mo.scrapQty), opsScrapSum, reportScrapSum);
+    return { actualGood, actualScrap };
+  };
 
   const computeTimeMetrics = (
     mosList: Array<{
@@ -1075,19 +1173,32 @@ export async function getUnifiedPlanVsActualReportDb(
   for (const plan of plans) {
     const horizon = inferPlanHorizon(plan);
     const horizonFa = horizon === 'DAILY' ? 'روزانه' : horizon === 'WEEKLY' ? 'هفتگی' : 'ماهانه';
+    const claimedPlanMoIds = new Set<string>();
     for (const line of plan.planLines) {
-      const actualProducedQuantity = Math.max(
-        num(line.producedQty),
-        line.manufacturingOrders.reduce((sum, mo) => sum + num(mo.completedQty), 0),
+      for (const mo of line.manufacturingOrders || []) {
+        claimedPlanMoIds.add(mo.id);
+      }
+    }
+    for (const line of plan.planLines) {
+      // Also attach plan-level MOs for this part that weren't explicitly stamped with planLineId
+      const fallbackPlanMos = (plan.manufacturingOrders || []).filter(
+        (mo: any) => !claimedPlanMoIds.has(mo.id) && !mo.planLineId && mo.partId === line.partId,
       );
-      const actualScrapQuantity = line.manufacturingOrders.reduce((sum, mo) => sum + num(mo.scrapQty), 0);
+      for (const mo of fallbackPlanMos) {
+        claimedPlanMoIds.add(mo.id);
+      }
+      const linkedMos = [...(line.manufacturingOrders || []), ...fallbackPlanMos];
+
+      const moActualGoodSum = linkedMos.reduce((sum, mo) => sum + computeMoActuals(mo).actualGood, 0);
+      const actualProducedQuantity = Math.max(num(line.producedQty), moActualGoodSum);
+      const actualScrapQuantity = linkedMos.reduce((sum, mo) => sum + computeMoActuals(mo).actualScrap, 0);
       const plannedQuantity = num(line.plannedQty);
       const remainingQuantity = Math.max(0, plannedQuantity - actualProducedQuantity);
       const dueIso = toDateOnlyIso(line.plannedEndDate);
       const isOverdueCarryover = remainingQuantity > 0 && dueIso < todayIso;
       const effectivenessPercent =
         plannedQuantity > 0 ? Math.round((actualProducedQuantity / plannedQuantity) * 1000) / 10 : 0;
-      const timeMetrics = computeTimeMetrics(line.manufacturingOrders);
+      const timeMetrics = computeTimeMetrics(linkedMos);
 
       rows.push({
         planId: plan.id,
@@ -1115,15 +1226,65 @@ export async function getUnifiedPlanVsActualReportDb(
         status:
           plan.status === 'COMPLETED' || (plannedQuantity > 0 && actualProducedQuantity >= plannedQuantity)
             ? 'COMPLETED'
-            : line.manufacturingOrders.length > 0
+            : linkedMos.length > 0
             ? 'CONVERTED_TO_MO'
             : plan.status === 'DRAFT'
             ? 'DRAFT_SUGGESTION'
             : 'APPROVED',
         plannedStartDate: toDateOnlyIso(line.plannedStartDate),
         targetDueDate: line.plannedEndDate.toISOString(),
-        isEstimate: line.manufacturingOrders.length === 0,
-        linkedMoNumbers: line.manufacturingOrders.map((mo) => mo.moNumber),
+        isEstimate: linkedMos.length === 0,
+        linkedMoNumbers: linkedMos.map((mo) => mo.moNumber),
+      });
+    }
+  }
+
+  // 1b) Unreleased Production Plan Proposals (DRAFT / APPROVED not yet converted to a ProductionPlan)
+  for (const proposal of proposals || []) {
+    const mappedStatus: PlanVsActualItem['status'] =
+      proposal.status === 'APPROVED' ? 'APPROVED' : 'DRAFT_SUGGESTION';
+    if (filters.status && filters.status !== 'ALL' && mappedStatus !== filters.status) {
+      continue;
+    }
+    for (const line of proposal.lines || []) {
+      const plannedQuantity = num(line.plannedQty);
+      const dueIso = toDateOnlyIso(line.plannedEndDate);
+      const isOverdueCarryover = plannedQuantity > 0 && dueIso < todayIso;
+      const horizon = inferPlanHorizon({
+        planNumber: proposal.proposalNumber,
+        title: proposal.notes || proposal.proposalNumber,
+        startDate: line.plannedStartDate,
+        endDate: line.plannedEndDate,
+      });
+
+      rows.push({
+        planId: proposal.id,
+        planNumber: proposal.proposalNumber,
+        planVersion: `پیشنهاد v${proposal.version}`,
+        planTitle: proposal.notes || `پیشنهاد برنامه‌ریزی ${proposal.proposalNumber}`,
+        planSource: 'MPS_PLAN',
+        planHorizon: horizon,
+        partId: line.part.id,
+        partCode: line.part.partNumber,
+        partName: line.part.name,
+        plannedQuantity,
+        actualProducedQuantity: 0,
+        actualScrapQuantity: 0,
+        remainingQuantity: plannedQuantity,
+        carryoverQuantity: isOverdueCarryover ? plannedQuantity : 0,
+        isOverdueCarryover,
+        achievementRatePercent: 0,
+        effectivenessPercent: 0,
+        efficiencyPercent: null,
+        standardTimeMinutes: 0,
+        actualRunTimeMinutes: 0,
+        downtimeMinutes: 0,
+        varianceQuantity: -plannedQuantity,
+        status: mappedStatus,
+        plannedStartDate: toDateOnlyIso(line.plannedStartDate),
+        targetDueDate: line.plannedEndDate.toISOString(),
+        isEstimate: true,
+        linkedMoNumbers: [],
       });
     }
   }
@@ -1131,8 +1292,7 @@ export async function getUnifiedPlanVsActualReportDb(
   // 2) Standalone Manufacturing Orders (Direct MO without MPS Plan)
   for (const mo of standaloneMos) {
     const plannedQuantity = num(mo.targetQty);
-    const actualProducedQuantity = num(mo.completedQty);
-    const actualScrapQuantity = num(mo.scrapQty);
+    const { actualGood: actualProducedQuantity, actualScrap: actualScrapQuantity } = computeMoActuals(mo);
     const remainingQuantity = Math.max(0, plannedQuantity - actualProducedQuantity);
     const dueIso = toDateOnlyIso(mo.scheduledEndDate);
     const isCompleted = mo.status === 'COMPLETED' || mo.status === 'CLOSED';
@@ -1197,10 +1357,30 @@ export async function getUnifiedPlanVsActualReportDb(
   const standaloneRowsCount = filteredRows.filter((r) => r.planSource === 'STANDALONE_MO').length;
   const carryoverRowsCount = filteredRows.filter((r) => r.isOverdueCarryover).length;
 
+  const totalPlannedQuantity = filteredRows.reduce((s, r) => s + num(r.plannedQuantity), 0);
+  const totalActualProducedQuantity = filteredRows.reduce((s, r) => s + num(r.actualProducedQuantity), 0);
+  const totalActualScrapQuantity = filteredRows.reduce((s, r) => s + num(r.actualScrapQuantity), 0);
+  const totalRemainingQuantity = filteredRows.reduce((s, r) => s + num(r.remainingQuantity), 0);
+  const overallAchievementRatePercent =
+    totalPlannedQuantity > 0
+      ? Math.round((totalActualProducedQuantity / totalPlannedQuantity) * 1000) / 10
+      : 0;
+
   return {
-    source: 'POSTGRESQL_UNIFIED_MPS_AND_STANDALONE_MOS',
+    source: 'POSTGRESQL_UNIFIED_MPS_PROPOSALS_AND_STANDALONE_MOS',
+    summary: {
+      totalPlannedQuantity,
+      totalActualProducedQuantity,
+      totalActualScrapQuantity,
+      totalRemainingQuantity,
+      overallAchievementRatePercent,
+      mpsRowsCount,
+      standaloneRowsCount,
+      carryoverRowsCount,
+      activeProposalsCount: (proposals || []).length,
+    },
     meta: {
-      reportTitle: 'تطبیق برنامه تولید (MPS ماهانه/هفتگی/روزانه + دستورات کار مستقل) با عملکرد واقعی کارگاه',
+      reportTitle: 'تطبیق برنامه تولید (MPS ماهانه/هفتگی/روزانه، پیشنهادها + دستورات کار مستقل) با عملکرد واقعی کارگاه',
       generatedAt: new Date().toISOString(),
       totalRecordsCount: filteredRows.length,
       appliedFilters: filters,
@@ -1208,8 +1388,9 @@ export async function getUnifiedPlanVsActualReportDb(
       standaloneRowsCount,
       carryoverRowsCount,
       calculationBasisFa:
-        'مبنای محاسبه: ردیف‌های برنامه جامع تولید (MPS ماهانه، هفتگی و روزانه) به‌علاوه دستورات ساخت مستقل (MO بدون برنامه مادر) در برابر آمار تولید سالم و ضایعات واقعی ثبت‌شده در کنسول کارگاه و عملیات مراحل (Production Reports / MO Completed Qty). مانده کارهایی که از موعد برنامه‌ای عبور کرده‌اند به صورت «مانده انتقالی» مشخص می‌شوند.',
+        'مبنای محاسبه: ردیف‌های برنامه جامع تولید (MPS ماهانه، هفتگی و روزانه)، پیشنهادهای برنامه‌ریزی فعال و دستورات ساخت مستقل در برابر آمار تولید سالم و ضایعات واقعی ثبت‌شده در کنسول کارگاه و گزارش‌های تولید (Production Reports / Final OP / MO Completed Qty).',
     },
     data: filteredRows,
   };
 }
+

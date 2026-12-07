@@ -122,6 +122,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
   const [realMachines, setRealMachines] = useState<Array<{ id: string; code: string; name: string; location?: string; type?: string }>>([]);
   const [realMOs, setRealMOs] = useState<any[]>([]);
   const [oeeAnalytics, setOeeAnalytics] = useState<any | null>(null);
+  const [planningMetrics, setPlanningMetrics] = useState<any | null>(null);
 
   const [userDowntimes, setUserDowntimes] = useState<MachineDowntimeEvent[]>(() => {
     try {
@@ -180,10 +181,11 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
         startDate: activeWindow.startIso,
         endDate: activeWindow.endIso,
       });
-      const [mchRes, moRes, oeeRes] = await Promise.all([
+      const [mchRes, moRes, oeeRes, planRes] = await Promise.all([
         fetch('/api/machines'),
         fetch('/api/wip/manufacturing-orders'),
         fetch(`/api/oee/analytics?${qs.toString()}`),
+        fetch('/api/planning/dashboard-metrics'),
       ]);
 
       if (mchRes.ok) {
@@ -199,6 +201,10 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       if (oeeRes.ok) {
         const oeeJson = await oeeRes.json();
         setOeeAnalytics(oeeJson?.data || null);
+      }
+      if (planRes.ok) {
+        const planJson = await planRes.json();
+        setPlanningMetrics(planJson?.data || null);
       }
     } catch {
       // ignore network error
@@ -300,26 +306,40 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     }
   };
 
-  // Build real Schedule Adherence rows from real Manufacturing Orders in the selected date window
+  // Build real Schedule Adherence rows synchronized from BOTH /api/planning/dashboard-metrics (Production Plans & Proposals)
+  // and real Manufacturing Orders in the selected date window.
   const adherenceList: ScheduleAdherenceRecord[] = useMemo(() => {
-    return realMOs
+    const planRows: any[] = Array.isArray(planningMetrics?.planVsActualRows)
+      ? planningMetrics.planVsActualRows
+      : [];
+
+    const moRecords: ScheduleAdherenceRecord[] = realMOs
       .filter(mo => {
-        const rawDate = (mo.plannedStartDate || mo.createdAt || '').slice(0, 10);
-        if (!rawDate) return true;
-        // Include if plannedStartDate or plannedEndDate overlaps with activeWindow, or if active IN_PROGRESS/RELEASED
-        const endDate = (mo.plannedEndDate || rawDate).slice(0, 10);
-        const overlaps = rawDate <= activeWindow.endIso && endDate >= activeWindow.startIso;
-        return overlaps;
+        const rawStart = String(mo.startDate || mo.scheduledStartDate || mo.plannedStartDate || mo.createdAt || '').slice(0, 10);
+        if (!rawStart) return true;
+        const rawEnd = String(mo.dueDate || mo.scheduledEndDate || mo.plannedEndDate || rawStart).slice(0, 10);
+        const isActive = mo.status === 'IN_PROGRESS' || mo.status === 'RELEASED';
+        const overlaps = rawStart <= activeWindow.endIso && rawEnd >= activeWindow.startIso;
+        return overlaps || isActive;
       })
       .map(mo => {
         const ops: any[] = Array.isArray(mo.operations) ? mo.operations : [];
-        const sortedOps = [...ops].sort((a, b) => Number(a.sequenceNumber || 0) - Number(b.sequenceNumber || 0));
+        const sortedOps = [...ops].sort(
+          (a, b) => Number(a.stepNumber ?? a.sequenceNumber ?? 0) - Number(b.stepNumber ?? b.sequenceNumber ?? 0),
+        );
         const lastOp = sortedOps[sortedOps.length - 1];
-        const plannedQty = Math.max(1, Number(mo.targetQuantity) || 0);
-        const completedQty = Number(mo.completedQuantity) || Number(lastOp?.goodQuantity) || 0;
-        const maxOpGood = sortedOps.reduce((mx, op) => Math.max(mx, Number(op.goodQuantity) || 0), 0);
+        const plannedQty = Math.max(1, Number(mo.targetQuantity ?? mo.targetQty ?? 0));
+        const finalOpGood = Number(lastOp?.goodOutputQty ?? lastOp?.outputGoodQty ?? lastOp?.goodQuantity ?? 0);
+        const completedQty = Math.max(Number(mo.completedQuantity ?? mo.completedQty ?? 0), finalOpGood);
+        const maxOpGood = sortedOps.reduce(
+          (mx, op) => Math.max(mx, Number(op.goodOutputQty ?? op.outputGoodQty ?? op.goodQuantity ?? 0)),
+          0,
+        );
         const actualProducedQty = completedQty > 0 ? completedQty : maxOpGood;
-        const scrapQty = Number(mo.scrapQuantity) || sortedOps.reduce((s, op) => s + (Number(op.scrapQuantity) || 0), 0);
+        const scrapQty = Math.max(
+          Number(mo.scrapQuantity ?? mo.scrapQty ?? 0),
+          sortedOps.reduce((s, op) => s + Number(op.scrapQty ?? op.outputScrapQty ?? op.scrapQuantity ?? 0), 0),
+        );
         const adherencePercent = Math.round((actualProducedQty / plannedQty) * 1000) / 10;
         const varianceUnits = actualProducedQty - plannedQty;
         let status: ScheduleAdherenceRecord['status'] = 'ON_TRACK';
@@ -328,18 +348,22 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
         else if (adherencePercent >= 70) status = 'DELAYED';
         else status = 'CRITICAL_LAG';
 
-        const pStart = mo.plannedStartDate ? new Date(mo.plannedStartDate).toISOString().slice(0, 10) : '-';
-        const pEnd = mo.plannedEndDate ? new Date(mo.plannedEndDate).toISOString().slice(0, 10) : pStart;
-        const aStart = mo.actualStartDate ? new Date(mo.actualStartDate).toISOString().slice(0, 10) : pStart;
-        const aEnd = mo.actualEndDate ? new Date(mo.actualEndDate).toISOString().slice(0, 10) : 'در حال اجرا';
+        const pStartRaw = mo.startDate || mo.scheduledStartDate || mo.plannedStartDate;
+        const pEndRaw = mo.dueDate || mo.scheduledEndDate || mo.plannedEndDate || pStartRaw;
+        const pStart = pStartRaw ? String(pStartRaw).slice(0, 10) : '-';
+        const pEnd = pEndRaw ? String(pEndRaw).slice(0, 10) : pStart;
+        const aStart = mo.actualStartDate ? String(mo.actualStartDate).slice(0, 10) : pStart;
+        const aEnd = mo.actualEndDate ? String(mo.actualEndDate).slice(0, 10) : 'در حال اجرا';
 
         const activeOp = sortedOps.find(op => op.status === 'IN_PROGRESS') || lastOp;
+        const activeOpNo = activeOp?.stepNumber ?? activeOp?.sequenceNumber ?? 1;
+        const activeOpName = activeOp?.stepName || activeOp?.operationName || 'عملیات تولید';
 
         return {
           moId: mo.id,
           orderCode: mo.moNumber,
-          partCode: mo.part?.code || '-',
-          partName: mo.part?.name || 'قطعه تولیدی',
+          partCode: mo.partCode || mo.part?.partNumber || mo.part?.code || '-',
+          partName: mo.partName || mo.part?.name || 'قطعه تولیدی',
           carModel: mo.part?.vehicleModel || mo.part?.category || '-',
           plannedQty,
           actualProducedQty,
@@ -355,12 +379,70 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
             status === 'AHEAD' || status === 'ON_TRACK'
               ? 'منطبق با برنامه زمان‌بندی خط'
               : activeOp
-              ? `در انتظار تکمیل ایستگاه OP-${activeOp.sequenceNumber} (${activeOp.operationName})`
+              ? `در انتظار تکمیل ایستگاه OP-${activeOpNo} (${activeOpName})`
               : 'در جریان تولید کارگاه',
           shifts: 'شیفت فعال',
         };
       });
-  }, [realMOs, activeWindow]);
+
+    const coveredMoNumbers = new Set(moRecords.map(r => r.orderCode));
+
+    // Include Production Plan & Proposal lines from /api/planning/dashboard-metrics that do not yet have an MO row
+    const planOnlyRecords: ScheduleAdherenceRecord[] = planRows
+      .filter(row => {
+        if (row.planSource === 'STANDALONE_MO' && coveredMoNumbers.has(row.planNumber)) return false;
+        const linkedMos: string[] = Array.isArray(row.linkedMoNumbers) ? row.linkedMoNumbers : [];
+        if (linkedMos.length > 0 && linkedMos.every(code => coveredMoNumbers.has(code))) return false;
+        const pStart = String(row.plannedStartDate || '').slice(0, 10);
+        const pEnd = String(row.targetDueDate || pStart).slice(0, 10);
+        if (pStart && pEnd) {
+          return pStart <= activeWindow.endIso && pEnd >= activeWindow.startIso;
+        }
+        return true;
+      })
+      .map(row => {
+        const plannedQty = Math.max(1, Number(row.plannedQuantity || 0));
+        const actualProducedQty = Number(row.actualProducedQuantity || 0);
+        const scrapQty = Number(row.actualScrapQuantity || 0);
+        const adherencePercent = Math.round((actualProducedQty / plannedQty) * 1000) / 10;
+        const varianceUnits = actualProducedQty - plannedQty;
+        let status: ScheduleAdherenceRecord['status'] = 'ON_TRACK';
+        if (adherencePercent > 100) status = 'AHEAD';
+        else if (adherencePercent >= 95) status = 'ON_TRACK';
+        else if (adherencePercent >= 70) status = 'DELAYED';
+        else status = 'CRITICAL_LAG';
+
+        const pStart = row.plannedStartDate ? String(row.plannedStartDate).slice(0, 10) : '-';
+        const pEnd = row.targetDueDate ? String(row.targetDueDate).slice(0, 10) : pStart;
+
+        return {
+          moId: '',
+          orderCode: `${row.planNumber} (${row.planVersion || 'MPS'})`,
+          partCode: row.partCode || '-',
+          partName: row.partName || 'قطعه برنامه‌ریزی‌شده',
+          carModel: row.planTitle || 'برنامه تولید MPS',
+          plannedQty,
+          actualProducedQty,
+          scrapQty,
+          plannedStartHour: pStart,
+          plannedEndHour: pEnd,
+          actualStartHour: pStart,
+          actualEndHour: actualProducedQty >= plannedQty ? 'تکمیل‌شده' : 'در انتظار اجرا / صدور MO',
+          adherencePercent,
+          varianceUnits,
+          status,
+          delayRootCause:
+            row.isEstimate
+              ? 'برنامه مصوب/پیشنهادی (هنوز به دستور ساخت تبدیل نشده)'
+              : row.isOverdueCarryover
+              ? 'مانده انتقالی از موعد برنامه‌ای'
+              : 'همگام‌سازی‌شده با برنامه تولید (MPS)',
+          shifts: 'برنامه تولید',
+        };
+      });
+
+    return [...planOnlyRecords, ...moRecords];
+  }, [realMOs, planningMetrics, activeWindow]);
 
   const handleDeleteMoFromReport = async (record: ScheduleAdherenceRecord) => {
     if (!record.moId) return;

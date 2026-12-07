@@ -2739,9 +2739,41 @@ export async function postInventoryDocumentInTransaction(
                 OR: [{ id: explicitMoRef }, { moNumber: explicitMoRef }],
               },
               include: {
-                operations: { orderBy: [{ sequence: 'asc' }, { stepNumber: 'asc' }] },
+                part: { include: { unit: true } },
+                operations: {
+                  include: { operation: true },
+                  orderBy: [{ sequence: 'asc' }, { stepNumber: 'asc' }],
+                },
               },
             });
+            if (!linkedMo && typeof tx.wipManufacturingOrderLink?.findUnique === 'function') {
+              const moLink = await tx.wipManufacturingOrderLink.findUnique({
+                where: { wipManufacturingOrderId: explicitMoRef },
+                select: { manufacturingOrderId: true },
+              });
+              if (moLink?.manufacturingOrderId) {
+                linkedMo = await tx.manufacturingOrder.findUnique({
+                  where: { id: moLink.manufacturingOrderId },
+                  include: {
+                    part: { include: { unit: true } },
+                    operations: {
+                      include: { operation: true },
+                      orderBy: [{ sequence: 'asc' }, { stepNumber: 'asc' }],
+                    },
+                  },
+                });
+              }
+            }
+            if (!linkedMo && attemptDoc.documentType === 'ISSUE_RAW_MATERIAL') {
+              console.warn('[WIP-STAGE-DIAGNOSTIC] ISSUE_RAW_MATERIAL posted with unresolved MO reference:', {
+                documentNumber: attemptDoc.documentNumber,
+                explicitMoRef,
+                referenceType: attemptDoc.referenceType,
+                partCode: part.partNumber,
+                qty: Math.abs(qty),
+                kg: Math.abs(kg),
+              });
+            }
             if (linkedMo && attemptDoc.documentType === 'ISSUE_RAW_MATERIAL') {
               if (linkedMo.status === 'CANCELLED' || linkedMo.status === 'CLOSED') {
                 throw new InventoryPostingError(
@@ -2856,6 +2888,264 @@ export async function postInventoryDocumentInTransaction(
                 ...(linkedOpId ? { productionOperationId: linkedOpId } : {}),
               },
             });
+
+            // Sync OP-1 WIP stage balance & waitingInputQty when ISSUE_RAW_MATERIAL (261) is posted via /api/inventory/documents
+            if (
+              attemptDoc.documentType === 'ISSUE_RAW_MATERIAL' &&
+              Array.isArray(linkedMo.operations) &&
+              linkedMo.operations.length > 0 &&
+              typeof tx.productionOperation?.updateMany === 'function'
+            ) {
+              const firstOp = linkedMo.operations[0];
+              const targetOp =
+                linkedMo.operations.find((o: any) => o.id === linkedOpId) || firstOp;
+              const isFirstOp = targetOp?.id === firstOp?.id;
+              const explicitIssueMode = (line as any).issueMode || (attemptDoc as any).issueMode;
+              const firstOpIsEmpty =
+                Number(targetOp?.waitingInputQty || 0) <= EPS &&
+                Number(targetOp?.inProgressQty || 0) <= EPS &&
+                Number(targetOp?.outputGoodQty || 0) <= EPS;
+              const shouldChargeStage =
+                isFirstOp &&
+                targetOp.status !== 'COMPLETED' &&
+                targetOp.status !== 'SKIPPED' &&
+                (explicitIssueMode !== 'BOM_COMPONENT_ISSUE' || firstOpIsEmpty);
+
+              if (shouldChargeStage && linkedMo.part) {
+                const explicitPcs = Number(
+                  (line as any).stagedOutputQty ??
+                    (line as any).initialInputQuantityPcs ??
+                    0
+                );
+                let derivedPieces = 0;
+                if (Number.isFinite(explicitPcs) && explicitPcs > 0) {
+                  derivedPieces = Math.round(explicitPcs);
+                } else if (part.id === linkedMo.partId) {
+                  derivedPieces = Math.round(Math.abs(qty));
+                } else {
+                  let bomDerived = 0;
+                  if (typeof tx.bom?.findFirst === 'function') {
+                    const activeBom = await tx.bom.findFirst({
+                      where: { assemblyPartId: linkedMo.partId, isActive: true },
+                      include: { items: true },
+                    });
+                    const bomItem = activeBom?.items?.find(
+                      (bi: any) => bi.componentPartId === part.id
+                    );
+                    const qtyPerAsm = Number(bomItem?.quantityPerAssembly || 0);
+                    if (qtyPerAsm > 0) {
+                      const scrapMult = 1 + Math.max(0, Number(bomItem?.scrapAllowancePercent || 0)) / 100;
+                      const effectiveBasis =
+                        String(bomItem?.unitCode || '').toUpperCase() === 'KG' && Math.abs(kg) > 0
+                          ? Math.abs(kg)
+                          : Math.abs(qty);
+                      bomDerived = Math.floor(effectiveBasis / (qtyPerAsm * scrapMult));
+                    }
+                  }
+                  const partGrossKg = Number(
+                    linkedMo.part.weightGrossKg || linkedMo.part.weightNetKg || 0
+                  );
+                  if (bomDerived > 0) {
+                    derivedPieces = bomDerived;
+                  } else if (Math.abs(kg) > EPS && partGrossKg > EPS) {
+                    derivedPieces = Math.round(Math.abs(kg) / partGrossKg);
+                  } else if (firstOpIsEmpty && Number(linkedMo.targetQty || 0) > 0) {
+                    derivedPieces = Math.round(Number(linkedMo.targetQty || 0));
+                  }
+                }
+
+                const remainingMoToStage = Math.max(
+                  0,
+                  Math.round(Number(linkedMo.targetQty || 0) - Number(linkedMo.initialInputQty || 0))
+                );
+                const stagedPieces =
+                  explicitPcs > 0
+                    ? derivedPieces
+                    : remainingMoToStage > 0 && derivedPieces > remainingMoToStage
+                      ? remainingMoToStage
+                      : derivedPieces;
+
+                let opLocation: any = null;
+                if (typeof tx.warehouseLocation?.findUnique === 'function' && targetOp.locationId) {
+                  opLocation = await tx.warehouseLocation.findUnique({
+                    where: { id: targetOp.locationId },
+                    include: { warehouse: true },
+                  });
+                }
+                if (!opLocation && typeof tx.warehouseLocation?.findFirst === 'function') {
+                  const locCode =
+                    targetOp.warehouseLocationCode ||
+                    defaultProcessLocationCode(targetOp.operation?.processType);
+                  opLocation = await tx.warehouseLocation.findFirst({
+                    where: { OR: [{ id: locCode }, { code: locCode }], active: true },
+                    include: { warehouse: true },
+                  });
+                }
+                if (!opLocation && typeof tx.warehouseLocation?.findFirst === 'function') {
+                  opLocation = await tx.warehouseLocation.findFirst({
+                    where: {
+                      active: true,
+                      warehouse: { type: 'WIP', active: true },
+                    },
+                    include: { warehouse: true },
+                    orderBy: { code: 'asc' },
+                  });
+                }
+
+                if (stagedPieces > 0 && opLocation) {
+                  const moUnitNetKg = Number(
+                    linkedMo.part.weightNetKg || linkedMo.part.weightGrossKg || 0
+                  );
+                  const wipCreditKg = round6(
+                    moUnitNetKg > 0 ? stagedPieces * moUnitNetKg : Math.abs(kg)
+                  );
+                  const wipIdentity = {
+                    partId: linkedMo.partId,
+                    warehouseId: opLocation.warehouseId,
+                    locationId: opLocation.id,
+                    materialLotId: lotId,
+                    physicalCoilId: coilId,
+                    ownership: lineOwnership,
+                    contractId: lineContractId,
+                    contractNumber: lineContractNumber,
+                    qualityStatus: 'AVAILABLE' as const,
+                  };
+                  const existingWipSb = await tx.stockBalance.findFirst({
+                    where: {
+                      partId: wipIdentity.partId,
+                      warehouseId: wipIdentity.warehouseId,
+                      locationId: wipIdentity.locationId,
+                      materialLotId: wipIdentity.materialLotId,
+                      physicalCoilId: wipIdentity.physicalCoilId,
+                      ownership: wipIdentity.ownership,
+                      contractId: wipIdentity.contractId,
+                      qualityStatus: 'AVAILABLE',
+                    },
+                  });
+                  let wipQtyAfter = stagedPieces;
+                  let wipKgAfter = wipCreditKg;
+                  if (existingWipSb) {
+                    wipQtyAfter = round6(Number(existingWipSb.quantityOnHand || 0) + stagedPieces);
+                    wipKgAfter = round6(Number(existingWipSb.weightKgOnHand || 0) + wipCreditKg);
+                    await tx.stockBalance.update({
+                      where: { id: existingWipSb.id },
+                      data: {
+                        quantityOnHand: { increment: stagedPieces },
+                        quantityAvailable: { increment: stagedPieces },
+                        weightKgOnHand: { increment: wipCreditKg },
+                        weightKgAvailable: { increment: wipCreditKg },
+                        version: { increment: 1 },
+                        lastTransactionAt: now,
+                      },
+                    });
+                  } else {
+                    await tx.stockBalance.create({
+                      data: {
+                        ...wipIdentity,
+                        quantityOnHand: stagedPieces,
+                        quantityReserved: 0,
+                        quantityAvailable: stagedPieces,
+                        weightKgOnHand: wipCreditKg,
+                        weightKgReserved: 0,
+                        weightKgAvailable: wipCreditKg,
+                        version: 1,
+                        lastTransactionAt: now,
+                      },
+                    });
+                  }
+
+                  await tx.inventoryTransaction.create({
+                    data: {
+                      transactionNumber: `${document.documentNumber}-L${persistedLineSeq}-WIP-IN`,
+                      documentId: dbDocument.id,
+                      documentLineId: dbLine.id,
+                      partId: linkedMo.partId,
+                      materialLotId: lotId,
+                      physicalCoilId: coilId,
+                      productionOperationId: targetOp.id,
+                      warehouseId: opLocation.warehouseId,
+                      locationId: opLocation.id,
+                      transactionType: 'INBOUND',
+                      quantity: stagedPieces,
+                      quantitySigned: stagedPieces,
+                      unitId: linkedMo.part.unitId || unit.id,
+                      weightKg: wipCreditKg,
+                      weightKgSigned: wipCreditKg,
+                      ownership: lineOwnership,
+                      contractId: lineContractId,
+                      contractNumber: lineContractNumber,
+                      qualityStatus: 'AVAILABLE',
+                      balanceAfter: wipQtyAfter,
+                      balanceKgAfter: wipKgAfter,
+                      transactionDate: now,
+                      postingStatus: 'POSTED',
+                      createdByUserId: dbUser.id,
+                      manufacturingOrderId: linkedMo.id,
+                    },
+                  });
+
+                  await tx.productionOperation.updateMany({
+                    where: { id: targetOp.id },
+                    data: {
+                      waitingInputQty: { increment: stagedPieces },
+                      status: targetOp.status === 'PENDING' ? 'READY' : targetOp.status,
+                      lastActivityAt: now,
+                      version: { increment: 1 },
+                    },
+                  });
+
+                  await tx.manufacturingOrder.updateMany({
+                    where: {
+                      id: linkedMo.id,
+                      status: { notIn: ['CANCELLED', 'CLOSED'] },
+                    },
+                    data: {
+                      initialInputQty: { increment: stagedPieces },
+                      status: linkedMo.status === 'PLANNED' ? 'RELEASED' : linkedMo.status,
+                      version: { increment: 1 },
+                    },
+                  });
+
+                  if (typeof tx.productionActivityLog?.create === 'function') {
+                    await tx.productionActivityLog.create({
+                      data: {
+                        manufacturingOrderId: linkedMo.id,
+                        moNumber: linkedMo.moNumber,
+                        partId: linkedMo.partId,
+                        productionOperationId: targetOp.id,
+                        stepNumber: targetOp.stepNumber,
+                        stepName: targetOp.stepName || targetOp.operation?.name || '',
+                        activityType: 'INPUT_LOAD',
+                        quantity: stagedPieces,
+                        operatorName: user.displayName || 'انباردار',
+                        timestamp: now,
+                        notes: `شارژ خودکار صف ورودی ایستگاه از حواله ۲۶۱ (${document.documentNumber})`,
+                      },
+                    });
+                  }
+
+                  console.info('[WIP-STAGE-LINK] Charged OP-1 stage balance from ISSUE_RAW_MATERIAL:', {
+                    documentNumber: document.documentNumber,
+                    moId: linkedMo.id,
+                    moNumber: linkedMo.moNumber,
+                    operationId: targetOp.id,
+                    stepCode: targetOp.stepCode || `OP-${targetOp.stepNumber}`,
+                    stagedPieces,
+                    wipLocationCode: opLocation.code,
+                  });
+                } else {
+                  console.warn('[WIP-STAGE-DIAGNOSTIC] ISSUE_RAW_MATERIAL linked to MO did not charge stage:', {
+                    documentNumber: document.documentNumber,
+                    moNumber: linkedMo.moNumber,
+                    operationId: targetOp.id,
+                    stagedPieces,
+                    hasOpLocation: Boolean(opLocation),
+                    issuedQty: Math.abs(qty),
+                    issuedKg: Math.abs(kg),
+                  });
+                }
+              }
+            }
           }
 
           if (

@@ -6,12 +6,6 @@ import fs from 'fs';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { apiRouter, loadInventoryAppState, persistInventoryAppState, reconcileAllPartReferencesFromCatalog } from './src/server/apiRouter';
-import { isDatabaseUrlConfigured, probeDatabaseConnectivity, resolveDatabaseUrl } from './src/server/db/prisma';
-import { initializeProductionWipSeed, loadProductionWipState, persistProductionWipState } from './src/server/productionWipEngine';
-import { syncWipReadCacheFromPostgres } from './src/server/services/productionWipService';
-
-resolveDatabaseUrl();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,21 +28,43 @@ const safeEnvPort = isDev && process.env.NGINX_PORT && String(envPort) === Strin
 const PORT = portFromArgs || safeEnvPort || defaultAppPort || 3000;
 const HOST = hostFromArgs || process.env.HOST || '0.0.0.0';
 
-async function startServer() {
-  if (!isDatabaseUrlConfigured()) {
-    initializeProductionWipSeed();
+async function loadBackendModules() {
+  const [apiMod, prismaMod, wipEngineMod, wipServiceMod] = await Promise.all([
+    import('./src/server/apiRouter'),
+    import('./src/server/db/prisma'),
+    import('./src/server/productionWipEngine'),
+    import('./src/server/services/productionWipService'),
+  ]);
+  prismaMod.resolveDatabaseUrl();
+  if (!prismaMod.isDatabaseUrlConfigured()) {
+    wipEngineMod.initializeProductionWipSeed();
   }
+  return { apiMod, prismaMod, wipEngineMod, wipServiceMod };
+}
 
+async function startServer() {
   const app = express();
 
   // Support large Excel/CSV file imports (up to 50MB payloads)
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-  // Cloud Run / Kubernetes Health Check Endpoint
+  // Cloud Run / Kubernetes Health Check Endpoint — responds immediately once port 3000 binds
   app.get('/healthz', (_req, res) => {
     res.status(200).send('OK');
   });
+
+  // Start loading heavy backend modules asynchronously so port 3000 opens immediately
+  let loadedApiRouter: express.RequestHandler | null = null;
+  const backendInitPromise = loadBackendModules()
+    .then(mods => {
+      loadedApiRouter = mods.apiMod.apiRouter;
+      return mods;
+    })
+    .catch(err => {
+      console.error('Backend router initialization error:', err);
+      throw err;
+    });
 
   // Lightweight gzip compression for large JSON API responses (e.g. /api/inventory/stock-inquiry)
   app.use('/api', (req, res, next) => {
@@ -76,8 +92,18 @@ async function startServer() {
     return next();
   });
 
-  // Mount backend API router
-  app.use('/api', apiRouter);
+  // Mount backend API router (waits cleanly for lazy init on first API request if still loading)
+  app.use('/api', async (req, res, next) => {
+    try {
+      if (loadedApiRouter) {
+        return loadedApiRouter(req, res, next);
+      }
+      const { apiMod } = await backendInitPromise;
+      return apiMod.apiRouter(req, res, next);
+    } catch (err) {
+      return next(err);
+    }
+  });
 
   // Global JSON error handler for API routes to always return structured JSON instead of HTML
   app.use('/api', (err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -154,20 +180,21 @@ async function startServer() {
     console.log(`KPIMS Server successfully started and listening on http://${HOST}:${PORT}`);
     void (async () => {
       try {
-        await probeDatabaseConnectivity();
-        await loadInventoryAppState();
-        if (isDatabaseUrlConfigured()) {
-          await syncWipReadCacheFromPostgres();
-          const postWipHealed = reconcileAllPartReferencesFromCatalog();
+        const { apiMod, prismaMod, wipEngineMod, wipServiceMod } = await backendInitPromise;
+        await prismaMod.probeDatabaseConnectivity();
+        await apiMod.loadInventoryAppState();
+        if (prismaMod.isDatabaseUrlConfigured()) {
+          await wipServiceMod.syncWipReadCacheFromPostgres();
+          const postWipHealed = apiMod.reconcileAllPartReferencesFromCatalog();
           if (postWipHealed.totalUpdated > 0) {
-            await persistInventoryAppState();
+            await apiMod.persistInventoryAppState();
           }
         } else {
-          await loadProductionWipState();
-          const postWipHealed = reconcileAllPartReferencesFromCatalog();
+          await wipEngineMod.loadProductionWipState();
+          const postWipHealed = apiMod.reconcileAllPartReferencesFromCatalog();
           if (postWipHealed.totalUpdated > 0) {
-            await persistInventoryAppState();
-            await persistProductionWipState();
+            await apiMod.persistInventoryAppState();
+            await wipEngineMod.persistProductionWipState();
           }
         }
         console.log('[KPIMS Startup] Enterprise state hydrated & synchronized successfully.');

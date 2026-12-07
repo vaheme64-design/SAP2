@@ -5,6 +5,7 @@ import { DynamicSelect } from '../common/DynamicSelect';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { formatNumber } from '../../utils/formatters';
 import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
+import { WipStageBalanceRecoveryStrip } from './WipStageBalanceRecoveryStrip';
 
 interface OperationProductionModalProps {
   isOpen: boolean;
@@ -20,6 +21,7 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
   onSubmit,
 }) => {
   const [goodQty, setGoodQty] = useState('');
+  const [hasEditedGoodQty, setHasEditedGoodQty] = useState(false);
   const [scrapQty, setScrapQty] = useState('0');
   const [reworkQty, setReworkQty] = useState('0');
   const [rejectedQty, setRejectedQty] = useState('0');
@@ -39,8 +41,10 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
   const [relationalMachineId, setRelationalMachineId] = useState('');
   const [productionDate, setProductionDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [idempotencyKey, setIdempotencyKey] = useState('');
+  const [reconciledBoostQty, setReconciledBoostQty] = useState(0);
 
   useEffect(() => {
+    setReconciledBoostQty(0);
     if (!isOpen || !operation) return;
     let cancelled = false;
     setContextLoading(true);
@@ -89,13 +93,20 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
   useEffect(() => {
     if (!isOpen) {
       setIdempotencyKey('');
+      setHasEditedGoodQty(false);
     } else {
+      setHasEditedGoodQty(false);
+      setScrapQty('0');
+      setReworkQty('0');
+      setRejectedQty('0');
+      setScrapReason('');
+      setNotes('');
       setOperatorName('');
       setRunTimeMinutes('60');
       setDowntimeMinutes('0');
       setProductionDate(new Date().toISOString().slice(0, 10));
     }
-  }, [isOpen]);
+  }, [isOpen, operation?.id]);
 
   const selectedRelationalOrder = useMemo(
     () =>
@@ -132,11 +143,38 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
     }
   }, [isOpen, operation, selectedRelationalOperation, postingContext]);
 
-  if (!isOpen || !operation) return null;
-
-  const inProgressTotal = operation.inProgressQty || 0;
-  const waitingTotal = operation.waitingInputQty || 0;
+  const resolvedPlannedQty = Number(
+    operation?.plannedQty ||
+      selectedRelationalOperation?.plannedQty ||
+      selectedRelationalOrder?.targetQty ||
+      operation?.moTargetQuantity ||
+      0
+  );
+  const alreadyProducedGood = Number(operation?.goodOutputQty || 0);
+  const remainingToPlan =
+    resolvedPlannedQty > 0 ? Math.max(0, resolvedPlannedQty - alreadyProducedGood) : 0;
+  const inProgressTotal = Math.max(
+    Number(operation?.inProgressQty || 0),
+    Number((selectedRelationalOperation as any)?.inProgressQty || 0),
+  );
+  const waitingTotal = Math.max(
+    Number(operation?.waitingInputQty || 0),
+    Number((selectedRelationalOperation as any)?.waitingInputQty || 0),
+  ) + reconciledBoostQty;
   const effectiveAvailableTotal = inProgressTotal + waitingTotal;
+  const suggestedDefaultGood =
+    effectiveAvailableTotal > 0
+      ? remainingToPlan > 0
+        ? Math.min(effectiveAvailableTotal, remainingToPlan)
+        : effectiveAvailableTotal
+      : 0;
+
+  useEffect(() => {
+    if (!isOpen || !operation || hasEditedGoodQty) return;
+    setGoodQty(String(suggestedDefaultGood));
+  }, [isOpen, operation?.id, suggestedDefaultGood, hasEditedGoodQty]);
+
+  if (!isOpen || !operation) return null;
 
   const good = Math.max(0, Number(goodQty) || 0);
   const scrap = Math.max(0, Number(scrapQty) || 0);
@@ -251,6 +289,14 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
           <span className="fiori-ltr-code font-mono font-semibold text-[var(--fiori-brand)]">
             {operation.moNumber}
           </span>
+          {resolvedPlannedQty > 0 && (
+            <>
+              {' · '}برنامه:{' '}
+              <span className="font-mono font-semibold tabular-nums">
+                {formatNumber(resolvedPlannedQty)} عدد
+              </span>
+            </>
+          )}
         </span>
       }
       icon={<CheckCircle2 className="w-4 h-4" />}
@@ -293,33 +339,88 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
         </FioriMessageStrip>
       )}
 
-      {/* Current Station Balance Summary */}
-      <div className="p-3 bg-[var(--fiori-bg-subtle)] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div>
-          <span className="text-[var(--fiori-text-secondary)] text-[11px] block">
-            موجودی قابل پردازش ایستگاه (پای دستگاه: {formatNumber(inProgressTotal)} + صف ورودی:{' '}
-            {formatNumber(waitingTotal)})
-          </span>
-          <span className="font-mono font-semibold text-[var(--fiori-text-primary)] text-base tabular-nums">
-            {formatNumber(effectiveAvailableTotal)}{' '}
-            <span className="text-xs font-normal text-[var(--fiori-text-muted)]">عدد</span>
-          </span>
+      {/* Plan vs Station Balance Summary */}
+      <div className="space-y-2.5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 bg-[var(--fiori-bg-subtle)] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] text-xs">
+          <div>
+            <span className="text-[var(--fiori-text-secondary)] text-[11px] block">
+              ۱. مقدار برنامه (هدف)
+            </span>
+            <span className="font-mono font-semibold text-[var(--fiori-text-primary)] text-sm tabular-nums">
+              {formatNumber(resolvedPlannedQty)}{' '}
+              <span className="text-[11px] font-normal text-[var(--fiori-text-muted)]">عدد</span>
+            </span>
+          </div>
+          <div>
+            <span className="text-[var(--fiori-text-secondary)] text-[11px] block">
+              ۲. تولید سالم قبلی
+            </span>
+            <span className="font-mono font-semibold text-[var(--fiori-positive)] text-sm tabular-nums">
+              {formatNumber(alreadyProducedGood)}{' '}
+              <span className="text-[11px] font-normal text-[var(--fiori-text-muted)]">عدد</span>
+            </span>
+          </div>
+          <div>
+            <span className="text-[var(--fiori-text-secondary)] text-[11px] block">
+              ۳. مانده تا سقف برنامه
+            </span>
+            <span className="font-mono font-semibold text-[var(--fiori-critical)] text-sm tabular-nums">
+              {formatNumber(remainingToPlan)}{' '}
+              <span className="text-[11px] font-normal text-[var(--fiori-text-muted)]">عدد</span>
+            </span>
+          </div>
+          <div>
+            <span
+              className="text-[var(--fiori-text-secondary)] text-[11px] block"
+              title={`پای دستگاه: ${formatNumber(inProgressTotal)} + صف ورودی: ${formatNumber(waitingTotal)}`}
+            >
+              ۴. آماده پردازش ایستگاه
+            </span>
+            <span
+              className={`font-mono font-semibold text-sm tabular-nums ${
+                effectiveAvailableTotal > 0 ? 'text-[var(--fiori-brand)]' : 'text-[var(--fiori-negative)]'
+              }`}
+            >
+              {formatNumber(effectiveAvailableTotal)}{' '}
+              <span className="text-[11px] font-normal text-[var(--fiori-text-muted)]">عدد</span>
+            </span>
+          </div>
         </div>
-        <div className="text-left">
-          <span className="text-[var(--fiori-text-secondary)] text-[11px] block">
-            مانده پس از ثبت این فرم
-          </span>
-          <span
-            className={`font-mono font-semibold text-base tabular-nums ${
-              remainingInProgress >= 0
-                ? 'text-[var(--fiori-brand)]'
-                : 'text-[var(--fiori-negative)]'
-            }`}
-          >
-            {formatNumber(remainingInProgress)}{' '}
-            <span className="text-xs font-normal text-[var(--fiori-text-muted)]">عدد</span>
-          </span>
-        </div>
+
+        {effectiveAvailableTotal > 0 ? (
+          <div className="px-3 py-1.5 bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)] rounded-[var(--fiori-radius-sm)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="text-[var(--fiori-text-secondary)]">
+              جزئیات بافر ایستگاه: پای دستگاه{' '}
+              <strong className="font-mono text-[var(--fiori-text-primary)]">{formatNumber(inProgressTotal)}</strong>
+              {' + '}صف ورودی{' '}
+              <strong className="font-mono text-[var(--fiori-text-primary)]">{formatNumber(waitingTotal)}</strong>
+            </span>
+            <span>
+              مانده ایستگاه پس از ثبت:{' '}
+              <strong
+                className={`font-mono tabular-nums ${
+                  remainingInProgress >= 0 ? 'text-[var(--fiori-brand)]' : 'text-[var(--fiori-negative)]'
+                }`}
+              >
+                {formatNumber(remainingInProgress)} عدد
+              </strong>
+            </span>
+          </div>
+        ) : (
+          <WipStageBalanceRecoveryStrip
+            moId={operation.moId}
+            operationId={operation.id}
+            title="موجودی قابل پردازش پای این ایستگاه ۰ عدد است"
+            fallbackMessage={`در پایگاه داده، موجودی صف ورودی (${formatNumber(waitingTotal)}) و پای دستگاه (${formatNumber(inProgressTotal)}) صفر است. اگر این مرحله اول است، ابتدا دکمه «بارگذاری مواد (حواله ۲۶۱)» را بزنید تا موجودی ایستگاه شارژ شود؛ و در مراحل بعدی منتظر تکمیل و انتقال خروجی مرحله قبل باشید.`}
+            onReconciled={qty => {
+              if (qty > 0) {
+                setReconciledBoostQty(prev => prev + qty);
+                setHasEditedGoodQty(false);
+                window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+              }
+            }}
+          />
+        )}
       </div>
 
       <form id="op-production-form" onSubmit={handleSubmit} className="space-y-4 text-xs">
@@ -432,14 +533,32 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
         {/* 4 Output Quantity Buckets */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           <div className="space-y-1 bg-[var(--fiori-positive-bg)] p-2.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-positive-border)]">
-            <label className="text-[11px] font-semibold text-[var(--fiori-positive)] block">
-              تولید سالم <span className="text-[var(--fiori-negative)]">*</span>
-            </label>
+            <div className="flex items-center justify-between gap-1">
+              <label className="text-[11px] font-semibold text-[var(--fiori-positive)] block">
+                تولید سالم <span className="text-[var(--fiori-negative)]">*</span>
+              </label>
+              {effectiveAvailableTotal > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHasEditedGoodQty(true);
+                    setGoodQty(String(suggestedDefaultGood));
+                  }}
+                  className="text-[10px] font-semibold text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                  title="پر کردن خودکار بر اساس سقف برنامه و بافر موجود"
+                >
+                  پیشنهاد ({formatNumber(suggestedDefaultGood)})
+                </button>
+              )}
+            </div>
             <input
               type="number"
               min="0"
               value={goodQty}
-              onChange={e => setGoodQty(e.target.value)}
+              onChange={e => {
+                setHasEditedGoodQty(true);
+                setGoodQty(e.target.value);
+              }}
               placeholder="0"
               className="fiori-input w-full p-2 font-mono font-semibold text-left"
             />

@@ -47,6 +47,8 @@ export interface ManufacturingOperation {
   rejectedQty: number;         // قطعات نامنطبق در قرنطینه کیفی
   readyForTransferQty: number; // خروجی سالم نگه‌داشته‌شده برای جابه‌جایی دستی/استثنایی
   transferredQty: number;      // مقدار منتقل‌شده خودکار یا با جابه‌جایی دستی به مرحله بعد
+  plannedQty?: number;         // مقدار برنامه این مرحله (سقف مجاز تولید)
+  moTargetQuantity?: number;   // تیراژ هدف دستور ساخت مادر
 
   standardCycleTimeSec: number;
   scrapNormPercent: number;

@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { FioriErrorBoundary } from './components/fiori/ui';
+import { enqueueOfflineTransaction } from './utils/offlineTransactionQueue';
 import './index.css';
 
 interface ClientCachedApiEntry {
@@ -98,15 +99,61 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
       // Any mutating API call invalidates client read cache both before and after completion
       if (method !== 'GET' && method !== 'HEAD') {
         const isReadOnlyPost = method === 'POST' && CLIENT_READ_ONLY_POST_PATHS.has(pathOnly);
+        const bypassOfflineQueue = headers.get('x-offline-queue-bypass') === '1';
         if (!isReadOnlyPost) {
           clearClientApiCache();
         }
-        return nativeFetch(input, { ...init, headers }).then((res) => {
-          if (!isReadOnlyPost) {
-            clearClientApiCache();
-          }
-          return res;
-        });
+
+        const extractBodyText = (): string | null => {
+          if (typeof init?.body === 'string') return init.body;
+          return null;
+        };
+
+        const queueAndBuildOfflineResponse = (reason?: string) => {
+          const queued = enqueueOfflineTransaction({
+            url: urlStr,
+            method,
+            bodyText: extractBodyText(),
+            contentType: headers.get('content-type') || 'application/json',
+            idempotencyKey: headers.get('idempotency-key') || undefined,
+            errorReason: reason,
+          });
+          return new Response(
+            JSON.stringify({
+              success: false,
+              queuedOffline: Boolean(queued),
+              offlineTxId: queued?.id,
+              error:
+                'اتصال به سرور برقرار نیست. این تراکنش در صف آفلاین ذخیره شد و پس از برقراری اتصال می‌توانید از پنل صف آفلاین مجدداً آن را ارسال کنید.',
+            }),
+            {
+              status: 503,
+              statusText: 'Service Unavailable (Queued Offline)',
+              headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'X-KPIMS-Offline-Queued': queued ? '1' : '0',
+              },
+            },
+          );
+        };
+
+        if (!isReadOnlyPost && !bypassOfflineQueue && typeof navigator !== 'undefined' && !navigator.onLine) {
+          return Promise.resolve(queueAndBuildOfflineResponse());
+        }
+
+        return nativeFetch(input, { ...init, headers })
+          .then((res) => {
+            if (!isReadOnlyPost) {
+              clearClientApiCache();
+            }
+            return res;
+          })
+          .catch((err) => {
+            if (!isReadOnlyPost && !bypassOfflineQueue) {
+              return queueAndBuildOfflineResponse(err instanceof Error ? err.message : 'قطع ارتباط شبکه');
+            }
+            throw err;
+          });
       }
 
       if (method === 'HEAD' || shouldBypassClientCache(urlStr, headers)) {

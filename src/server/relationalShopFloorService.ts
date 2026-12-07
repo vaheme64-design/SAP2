@@ -633,7 +633,7 @@ export async function getRelationalShopFloorBoard(filters?: {
       const outputScrapQty = num(op.outputScrapQty);
       const outputReworkQty = num(op.outputReworkQty);
       const outputRejectedQty = num(op.outputRejectedQty);
-      const plannedQty = num(op.plannedQty);
+      const plannedQty = num(op.plannedQty) > 0 ? num(op.plannedQty) : num(mo.targetQty);
 
       const opReports = reportsByOpId.get(op.id) || [];
       const totalRunTimeMinutes = opReports.reduce((s, r) => s + Number(r.runTimeMinutes || 0), 0);

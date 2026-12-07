@@ -35,6 +35,7 @@ import {
 import { EmptyState } from '../common/EmptyState';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
+import { WipStageBalanceRecoveryStrip } from '../wip/WipStageBalanceRecoveryStrip';
 
 interface ShopFloorOperationDto {
   id: string;
@@ -588,7 +589,8 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
   };
 
   const openReportModal = (op: ShopFloorOperationDto) => {
-    const suggestedQty = Math.max(0, Math.min(op.availableStationQty, op.remainingQty || op.availableStationQty));
+    const cap = op.remainingQty > 0 ? Math.min(op.availableStationQty, op.remainingQty) : op.availableStationQty;
+    const suggestedQty = Math.max(0, cap);
     setReportTarget(op);
     setReportGoodQty(String(suggestedQty));
     setReportScrapQty('0');
@@ -2796,8 +2798,9 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
         subtitle={
           reportTarget ? (
             <span>
-              موجودی آماده در ایستگاه: <span className="font-mono font-bold">{formatNumber(reportTarget.availableStationQty)}</span> |{' '}
-              باقیمانده تا سقف برنامه: <span className="font-mono font-bold">{formatNumber(reportTarget.remainingQty)}</span>
+              مقدار برنامه: <span className="font-mono font-bold">{formatNumber(reportTarget.plannedQty)}</span> |{' '}
+              آماده در ایستگاه: <span className="font-mono font-bold">{formatNumber(reportTarget.availableStationQty)}</span> |{' '}
+              باقیمانده برنامه: <span className="font-mono font-bold">{formatNumber(reportTarget.remainingQty)}</span>
             </span>
           ) : undefined
         }
@@ -2828,6 +2831,73 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       >
         {reportTarget && (
           <form id="sf-report-form" onSubmit={submitReport} className="space-y-3 text-xs">
+            {/* 4-Metric Plan vs Station Balance Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] text-center tabular-nums">
+              <div>
+                <span className="block text-[10px] text-[var(--fiori-text-secondary)]">۱. مقدار برنامه (هدف)</span>
+                <strong className="font-mono text-xs text-[var(--fiori-text-primary)]">
+                  {formatNumber(reportTarget.plannedQty)} عدد
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] text-[var(--fiori-text-secondary)]">۲. تولید قبلی</span>
+                <strong className="font-mono text-xs text-[var(--fiori-positive)]">
+                  {formatNumber(reportTarget.outputGoodQty)} عدد
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] text-[var(--fiori-text-secondary)]">۳. مانده تا برنامه</span>
+                <strong className="font-mono text-xs text-[var(--fiori-critical)]">
+                  {formatNumber(reportTarget.remainingQty)} عدد
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] text-[var(--fiori-text-secondary)]">۴. آماده پای ایستگاه</span>
+                <strong
+                  className={`font-mono text-xs ${
+                    reportTarget.availableStationQty > 0
+                      ? 'text-[var(--fiori-brand)]'
+                      : 'text-[var(--fiori-negative)]'
+                  }`}
+                >
+                  {formatNumber(reportTarget.availableStationQty)} عدد
+                </strong>
+              </div>
+            </div>
+
+            {reportTarget.availableStationQty <= 0 && (
+              <WipStageBalanceRecoveryStrip
+                moId={reportTarget.moId}
+                operationId={reportTarget.id}
+                title="موجودی قابل پردازش پای این ایستگاه ۰ عدد است"
+                fallbackMessage="برای ثبت گزارش تولید در این مرحله، ابتدا باید مواد اولیه (حواله ۲۶۱) روی ایستگاه بارگذاری شود."
+                onOpenMaterialLoad={
+                  reportTarget.canLoadMaterial
+                    ? () => {
+                        const target = reportTarget;
+                        setReportTarget(null);
+                        setLoadMatTarget(target);
+                      }
+                    : undefined
+                }
+                onReconciled={async qty => {
+                  if (qty > 0) {
+                    setReportTarget(prev =>
+                      prev
+                        ? {
+                            ...prev,
+                            waitingInputQty: (prev.waitingInputQty || 0) + qty,
+                            availableStationQty: (prev.availableStationQty || 0) + qty,
+                          }
+                        : prev,
+                    );
+                  }
+                  await fetchBoard();
+                  window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+                }}
+              />
+            )}
+
             <div className="p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
               <JalaliDatePicker
                 label="تاریخ انجام واقعی تولید (قابل تنظیم برای ثبت معوق)"
@@ -2843,7 +2913,30 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div>
-                <label className="block font-semibold text-[var(--fiori-positive)] mb-1">تعداد سالم (Good)</label>
+                <div className="flex items-center justify-between gap-1 mb-1">
+                  <label className="block font-semibold text-[var(--fiori-positive)]">تعداد سالم (Good)</label>
+                  {reportTarget.availableStationQty > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cap =
+                          reportTarget.remainingQty > 0
+                            ? Math.min(reportTarget.availableStationQty, reportTarget.remainingQty)
+                            : reportTarget.availableStationQty;
+                        setReportGoodQty(String(Math.max(0, cap)));
+                      }}
+                      className="text-[10px] font-semibold text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                    >
+                      حداکثر مجاز (
+                      {formatNumber(
+                        reportTarget.remainingQty > 0
+                          ? Math.min(reportTarget.availableStationQty, reportTarget.remainingQty)
+                          : reportTarget.availableStationQty
+                      )}
+                      )
+                    </button>
+                  )}
+                </div>
                 <input
                   required
                   type="number"

@@ -3,6 +3,7 @@ import {
   readPersistedProductionWorkbenchState,
   savePersistedProductionWorkbenchState,
 } from '../../utils/workbenchSessionStorage';
+import { WipStageBalanceRecoveryStrip } from '../wip/WipStageBalanceRecoveryStrip';
 import {
   Factory,
   Layers,
@@ -46,6 +47,7 @@ import {
   BookOpen,
   Hammer,
   Trash2,
+  PackagePlus,
 } from 'lucide-react';
 import { Part, Routing, DetailedStockBalance, Machine, OperationDefinition } from '../../types/inventory';
 import { ManufacturingOrder } from '../../types/productionWip';
@@ -75,6 +77,8 @@ import { MoQuickTrackerWidget } from './MoQuickTrackerWidget';
 import { MoRelationalGuideModal } from './MoRelationalGuideModal';
 import { CreateMoModal } from '../wip/CreateMoModal';
 import { ShopFloorExecutionView } from './ShopFloorExecutionView';
+import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
+import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 
 export interface ScheduledOpStep {
@@ -249,6 +253,7 @@ function mapRealMoToScheduleItem(
 
   const ops: ScheduledOpStep[] = sortedOps.map((op, idx) => {
     const isFinal = idx === sortedOps.length - 1;
+    const stepPlannedTarget = Number(op.plannedQty || baseTarget);
     const machineObj = machines.find(
       m => m.id === op.machineId || m.code === op.machineId || (op.machineCode && m.code === op.machineCode)
     );
@@ -259,9 +264,7 @@ function mapRealMoToScheduleItem(
     const waitingQty = Number(op.waitingInputQty || 0);
     const inProgressQty = Number(op.inProgressQty || 0);
     const readyQty = Number(op.readyForTransferQty || 0);
-    const prevOp = idx > 0 ? sortedOps[idx - 1] : null;
     const nextOp = idx < sortedOps.length - 1 ? sortedOps[idx + 1] : null;
-    const prevGoodQty = prevOp ? Number(prevOp.goodOutputQty || 0) : baseTarget;
     const nextGoodQty = nextOp ? Number(nextOp.goodOutputQty || 0) : goodQty;
     const nextStationWaiting = nextOp
       ? Number(nextOp.waitingInputQty || 0) + Number(nextOp.inProgressQty || 0)
@@ -269,7 +272,7 @@ function mapRealMoToScheduleItem(
 
     const isEffectivelyCompleted =
       rawOpStatus === 'COMPLETED' ||
-      (baseTarget > 0 && goodQty >= baseTarget && waitingQty + inProgressQty === 0);
+      (stepPlannedTarget > 0 && goodQty >= stepPlannedTarget && waitingQty + inProgressQty === 0);
 
     const mappedStatus: ScheduledOpStep['status'] = isEffectivelyCompleted
       ? 'COMPLETED'
@@ -287,12 +290,8 @@ function mapRealMoToScheduleItem(
           ? 'شیفت شب'
           : 'شیفت صبح');
 
-    const stationInputWip =
-      waitingQty + inProgressQty > 0
-        ? waitingQty + inProgressQty
-        : idx === 0
-          ? Math.max(0, baseTarget - goodQty)
-          : Math.max(0, prevGoodQty - goodQty);
+    // Real DB station WIP (Single Source of Truth with /api/wip/operations/production and Shop Floor)
+    const stationInputWip = Math.max(0, waitingQty + inProgressQty);
 
     const stationOutputWip =
       readyQty > 0
@@ -309,7 +308,7 @@ function mapRealMoToScheduleItem(
       const parsed = new Date(`${resolvedScheduledDate}T12:00:00`);
       return Number.isNaN(parsed.getTime()) ? (ov?.scheduledDayIndex ?? todayIdx) : getTodayWorkDayIndex(parsed);
     })();
-    const remainingQty = Math.max(0, baseTarget - goodQty);
+    const remainingQty = Math.max(0, stepPlannedTarget - goodQty);
     const isCarryover =
       !isEffectivelyCompleted && remainingQty > 0 && resolvedScheduledDate < todayDateKey;
     const carryoverDays = isCarryover
@@ -348,9 +347,9 @@ function mapRealMoToScheduleItem(
       isCarryover,
       carryoverDays,
       shiftName: resolvedShiftName,
-      basePlannedQty: baseTarget,
+      basePlannedQty: stepPlannedTarget,
       carriedOverQty: isCarryover ? remainingQty : 0,
-      effectiveTargetQty: baseTarget,
+      effectiveTargetQty: stepPlannedTarget,
       completedGoodQty: goodQty,
       scrapQty: Number(op.scrapQty || 0),
       wipBufferBeforeOp: stationInputWip,
@@ -883,6 +882,10 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [logIdempotencyKey, setLogIdempotencyKey] = useState<string>('');
   const [rollForwardToDay, setRollForwardToDay] = useState<number>(2);
   const [isPostingReceipt, setIsPostingReceipt] = useState<boolean>(false);
+  const [loadMatModalContext, setLoadMatModalContext] = useState<{
+    partItem: MultiPartScheduleItem;
+    opStep?: ScheduledOpStep;
+  } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -1226,7 +1229,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       item.ops.forEach((op, oIdx) => {
         const dayObj = WORK_DAYS.find(d => d.index === op.scheduledDayIndex);
         const computedWip =
-          oIdx === 0
+          item.sourceType === 'REAL_MO'
+            ? Math.max(0, op.wipBufferBeforeOp)
+            : oIdx === 0
             ? Math.max(0, item.weeklyTargetQty - op.completedGoodQty)
             : Math.max(0, item.ops[oIdx - 1].completedGoodQty - op.completedGoodQty);
         const opDate = (op.scheduledDate || item.startDate || todayIso).slice(0, 10);
@@ -1801,11 +1806,14 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
     setActiveLogContext({ partItem: item, opStep: op });
     const currentRem = Math.max(0, op.effectiveTargetQty - op.completedGoodQty);
-    // Explicit sync with table:
-    // - «تولید سالم در جدول»: op.completedGoodQty
-    // - «مانده در جدول»: currentRem
+    const availableWip = calculateOpInputWip(item, opIdx);
+    const defaultShiftGood =
+      item.sourceType === 'REAL_MO'
+        ? Math.max(0, Math.min(currentRem, availableWip))
+        : currentRem;
+    // Explicit sync with DB station WIP & planned target:
     setLogGoodInput(String(op.completedGoodQty || 0));
-    setLogShiftGoodInput(String(currentRem)); // Default shift production to complete remaining target
+    setLogShiftGoodInput(String(defaultShiftGood));
     setLogInputMode('SHIFT_PRODUCTION');
     setLogScrapInput(String(op.scrapQty || 0));
     setLogRunTimeMinutes('60');
@@ -3410,10 +3418,17 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleIssueRawMaterialToLine(item)}
-                            className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
+                            onClick={() => {
+                              if (item.sourceType === 'REAL_MO' && item.moId) {
+                                setLoadMatModalContext({ partItem: item, opStep: item.ops[0] });
+                              } else {
+                                handleIssueRawMaterialToLine(item);
+                              }
+                            }}
+                            className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
                           >
-                            حواله ورق به OP10
+                            <PackagePlus className="w-3 h-3 text-[#007cc0]" />
+                            <span>{item.sourceType === 'REAL_MO' ? 'حواله مواد (۲۶۱)' : 'حواله ورق به OP10'}</span>
                           </button>
                           <button
                             type="button"
@@ -3594,7 +3609,14 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                                     {formatNumber(inputWip)} عدد
                                   </span>
                                   <span className="font-sans text-[10px] text-[#666666] mr-1.5">
-                                    · {isWipEmpty ? 'بدون بافر' : isWipSufficient ? 'کافی' : 'تغذیه جزئی'}
+                                    ·{' '}
+                                    {isWipEmpty
+                                      ? item.sourceType === 'REAL_MO' && oIdx === 0
+                                        ? 'نیازمند حواله ۲۶۱'
+                                        : 'بدون بافر'
+                                      : isWipSufficient
+                                      ? 'کافی'
+                                      : 'تغذیه جزئی'}
                                   </span>
                                 </td>
 
@@ -3619,21 +3641,38 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                                 </td>
 
                                 <td className="whitespace-nowrap text-left">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenOpExecutionModal(item, op)}
-                                    className={`px-2.5 py-1 rounded font-medium text-[11px] transition cursor-pointer ${
-                                      isLocked
-                                        ? 'bg-[#f5f5f5] hover:bg-[#e8e8e8] text-[#666666] border border-[#d9d9d9]'
-                                        : 'sap-btn-standard'
-                                    }`}
-                                  >
-                                    {isLocked
-                                      ? `قفل (${prevOp?.opCode})`
-                                      : op.isFinalOp
-                                      ? 'ثبت تولید + رسید انبار'
-                                      : 'ثبت کارکرد مرحله'}
-                                  </button>
+                                  <div className="inline-flex items-center gap-1">
+                                    {item.sourceType === 'REAL_MO' &&
+                                      item.moId &&
+                                      isWipEmpty &&
+                                      !isLocked &&
+                                      op.status !== 'COMPLETED' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setLoadMatModalContext({ partItem: item, opStep: op })}
+                                          className="px-2 py-1 rounded text-[11px] font-semibold bg-[#e5f3fa] hover:bg-[#d2eaf7] text-[#0057b8] border border-[#b3ddf2] inline-flex items-center gap-1 cursor-pointer"
+                                          title="بارگذاری مواد اولیه (حواله ۲۶۱) برای شارژ موجودی قابل پردازش این ایستگاه"
+                                        >
+                                          <PackagePlus className="w-3 h-3" />
+                                          <span>بارگذاری مواد</span>
+                                        </button>
+                                      )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenOpExecutionModal(item, op)}
+                                      className={`px-2.5 py-1 rounded font-medium text-[11px] transition cursor-pointer ${
+                                        isLocked
+                                          ? 'bg-[#f5f5f5] hover:bg-[#e8e8e8] text-[#666666] border border-[#d9d9d9]'
+                                          : 'sap-btn-standard'
+                                      }`}
+                                    >
+                                      {isLocked
+                                        ? `قفل (${prevOp?.opCode})`
+                                        : op.isFinalOp
+                                        ? 'ثبت تولید + رسید انبار'
+                                        : 'ثبت کارکرد مرحله'}
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -3995,9 +4034,27 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                               const opIdx = entry.partItem.ops.findIndex(o => o.opId === entry.op.opId);
                               const prevOp = opIdx > 0 ? entry.partItem.ops[opIdx - 1] : null;
                               const isLocked = prevOp !== null && prevOp.completedGoodQty === 0;
+                              const dispatchInputWip = calculateOpInputWip(entry.partItem, opIdx);
 
                               return (
                                 <div className="flex items-center gap-1 flex-wrap">
+                                  {entry.partItem.sourceType === 'REAL_MO' &&
+                                    entry.partItem.moId &&
+                                    dispatchInputWip <= 0 &&
+                                    !isLocked &&
+                                    entry.op.status !== 'COMPLETED' && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setLoadMatModalContext({ partItem: entry.partItem, opStep: entry.op })
+                                        }
+                                        className="px-2 py-1 rounded text-[10px] font-semibold bg-[#e5f3fa] hover:bg-[#d2eaf7] text-[#0057b8] border border-[#b3ddf2] inline-flex items-center gap-1 cursor-pointer"
+                                        title="موجودی پای این ایستگاه ۰ است — بارگذاری مواد (حواله ۲۶۱)"
+                                      >
+                                        <PackagePlus className="w-3 h-3" />
+                                        <span>حواله ۲۶۱</span>
+                                      </button>
+                                    )}
                                   {/* 1. ثبت کارکرد */}
                                   <button
                                     type="button"
@@ -4227,13 +4284,29 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                                 {formatNumber(op.wipBufferAfterOp)} عدد
                               </strong>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => handleOpenOpExecutionModal(item, op)}
-                              className="w-full mt-1 py-1 sap-btn-emphasized text-[10px] font-sans cursor-pointer"
-                            >
-                              {op.isFinalOp ? 'ثبت تولید + رسید انبار' : 'ثبت کارکرد این OP'}
-                            </button>
+                            <div className="flex items-center gap-1 mt-1">
+                              {item.sourceType === 'REAL_MO' &&
+                                item.moId &&
+                                op.wipBufferBeforeOp <= 0 &&
+                                op.status !== 'COMPLETED' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setLoadMatModalContext({ partItem: item, opStep: op })}
+                                    className="py-1 px-2 rounded bg-[#e5f3fa] hover:bg-[#d2eaf7] text-[#0057b8] border border-[#b3ddf2] text-[10px] font-sans font-semibold cursor-pointer inline-flex items-center gap-1 shrink-0"
+                                    title="شارژ موجودی ایستگاه (حواله ۲۶۱)"
+                                  >
+                                    <PackagePlus className="w-3 h-3" />
+                                    <span>مواد</span>
+                                  </button>
+                                )}
+                              <button
+                                type="button"
+                                onClick={() => handleOpenOpExecutionModal(item, op)}
+                                className="flex-1 py-1 sap-btn-emphasized text-[10px] font-sans cursor-pointer"
+                              >
+                                {op.isFinalOp ? 'ثبت تولید + رسید انبار' : 'ثبت کارکرد این OP'}
+                              </button>
+                            </div>
                           </div>
                         </div>
                       ))}
@@ -5570,41 +5643,83 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
               return (
                 <div className="space-y-3">
-                  <div className="grid grid-cols-3 gap-2 p-2.5 rounded-sm bg-[#e5f3fa] border border-[#b3ddf2] text-center">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 rounded-sm bg-[#e5f3fa] border border-[#b3ddf2] text-center">
                     <div>
-                      <span className="text-[#666666] block text-[10px]">۱. هدف کل مرحله (جدول)</span>
+                      <span className="text-[#666666] block text-[10px]">۱. مقدار برنامه (هدف)</span>
                       <strong className="font-mono text-[#333333] font-bold text-xs tabular-nums">
                         {formatNumber(opStep.effectiveTargetQty)} عدد
                       </strong>
                     </div>
                     <div>
-                      <span className="text-[#107e3e] block text-[10px] font-bold">۲. تولید سالم در جدول</span>
+                      <span className="text-[#107e3e] block text-[10px] font-bold">۲. تولید سالم قبلی</span>
                       <strong className="font-mono text-[#107e3e] font-bold text-xs tabular-nums">
                         {formatNumber(opStep.completedGoodQty)} عدد
                       </strong>
                     </div>
                     <div>
-                      <span className="text-[#e9730c] block text-[10px] font-bold">۳. مانده مرحله در جدول</span>
+                      <span className="text-[#e9730c] block text-[10px] font-bold">۳. مانده تا برنامه</span>
                       <strong className="font-mono text-[#e9730c] font-bold text-xs tabular-nums">
                         {formatNumber(currentRemInTable)} عدد
                       </strong>
                     </div>
+                    <div>
+                      <span className="text-[#007cc0] block text-[10px] font-bold">۴. موجودی پای ایستگاه</span>
+                      <strong
+                        className={`font-mono font-bold text-xs tabular-nums ${
+                          availableWip > 0 ? 'text-[#007cc0]' : 'text-[#bb0000]'
+                        }`}
+                      >
+                        {formatNumber(availableWip)} عدد
+                      </strong>
+                    </div>
                   </div>
 
-                  <div className="px-3 py-2 bg-[#f7f7f7] border border-[#d9d9d9] rounded-sm text-[11px] text-[#333333] flex items-center justify-between">
-                    <span className="flex items-center gap-1.5 font-medium">
-                      <Layers className="w-3.5 h-3.5 text-[#007cc0] inline" />
-                      <span>بافر ورودی آماده (تولید سالم مرحله قبل - مصرف این OP):</span>
-                    </span>
-                    <strong className="font-mono font-bold text-[#007cc0] tabular-nums">
-                      {formatNumber(availableWip)} عدد
-                      {prevOp && (
-                        <span className="text-[10px] text-[#666666] font-normal mr-1">
-                          (از خروجی {prevOp.opCode})
-                        </span>
-                      )}
-                    </strong>
-                  </div>
+                  {partItem.sourceType === 'REAL_MO' && availableWip <= 0 && (
+                    <WipStageBalanceRecoveryStrip
+                      moId={partItem.moId}
+                      operationId={opStep.opId}
+                      title="موجودی قابل پردازش پای این ایستگاه در پایگاه داده ۰ عدد است"
+                      fallbackMessage={
+                        opIdx === 0
+                          ? `برای ثبت کارکرد در مرحله اول (${opStep.opCode})، ابتدا باید از فرم حواله ۲۶۱ موجودی ورق/مواد اولیه به این ایستگاه بارگذاری شود (ورودی اصلی خط).`
+                          : `صف ورودی و پای دستگاه ${opStep.opCode} در پایگاه داده خالی است؛ ابتدا تولید و انتقال مرحله قبل (${prevOp?.opCode || 'قبلی'}) یا بارگذاری مواد را تکمیل کنید.`
+                      }
+                      onOpenMaterialLoad={
+                        partItem.moId
+                          ? () => {
+                              setActiveLogContext(null);
+                              setLoadMatModalContext({ partItem, opStep });
+                            }
+                          : undefined
+                      }
+                      onReconciled={async qty => {
+                        if (qty > 0) {
+                          setActiveLogContext(prev => {
+                            if (!prev) return prev;
+                            const updatedOps = prev.partItem.ops.map((o, idx) =>
+                              idx === opIdx
+                                ? { ...o, wipBufferBeforeOp: (o.wipBufferBeforeOp || 0) + qty }
+                                : o,
+                            );
+                            return {
+                              ...prev,
+                              partItem: {
+                                ...prev.partItem,
+                                ops: updatedOps,
+                              },
+                              opStep: {
+                                ...prev.opStep,
+                                wipBufferBeforeOp: (prev.opStep.wipBufferBeforeOp || 0) + qty,
+                              },
+                            };
+                          });
+                        }
+                        await fetchRealManufacturingOrders();
+                        onRefreshData?.();
+                        window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+                      }}
+                    />
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-[#f7f7f7] p-2.5 rounded-sm border border-[#d9d9d9]">
                     <div>
@@ -6279,6 +6394,52 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         onClose={() => setIsVisualMoGuideOpen(false)}
         onOpenCreateMo={() => router.openCreateMoModal()}
       />
+
+      {/* Unified BOM-Driven Material Load Modal (MvT 261) */}
+      {loadMatModalContext && loadMatModalContext.partItem.moId && (
+        <UnifiedMaterialLoadModal
+          isOpen={Boolean(loadMatModalContext)}
+          onClose={() => setLoadMatModalContext(null)}
+          moId={loadMatModalContext.partItem.moId}
+          moNumber={loadMatModalContext.partItem.orderCode}
+          partId={loadMatModalContext.partItem.partId}
+          partCode={loadMatModalContext.partItem.partCode}
+          partName={loadMatModalContext.partItem.partName}
+          plannedQty={loadMatModalContext.partItem.weeklyTargetQty}
+          targetOperation={
+            loadMatModalContext.opStep
+              ? {
+                  id: loadMatModalContext.opStep.opId,
+                  stepNumber: loadMatModalContext.opStep.opNo,
+                  stepCode: loadMatModalContext.opStep.opCode,
+                  stepName: loadMatModalContext.opStep.opTitle,
+                  availableStationQty: loadMatModalContext.opStep.wipBufferBeforeOp,
+                }
+              : undefined
+          }
+          operations={loadMatModalContext.partItem.ops.map(o => ({
+            id: o.opId,
+            stepNumber: o.opNo,
+            stepCode: o.opCode,
+            stepName: o.opTitle,
+            availableStationQty: o.wipBufferBeforeOp,
+          }))}
+          operators={workbenchOperators}
+          currentUser={getActiveFactoryUser()}
+          onNavigateToInventory={() => router.navigate({ tab: 'inventory', inventorySubTab: 'MOVEMENT' })}
+          onSuccess={async msg => {
+            setToastNotice({
+              type: 'success',
+              title: `بارگذاری مواد و شارژ ایستگاه برای ${loadMatModalContext.partItem.orderCode} انجام شد`,
+              detail: msg,
+            });
+            await fetchRealManufacturingOrders();
+            onRefreshData?.();
+            window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+            window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+          }}
+        />
+      )}
     </div>
   );
 };

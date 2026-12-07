@@ -64,7 +64,7 @@ export const D3MaterialFlowDiagram: React.FC<D3MaterialFlowDiagramProps> = ({
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [logGoodQty, setLogGoodQty] = useState<number>(100);
+  const [logGoodQty, setLogGoodQty] = useState<number>(0);
   const [logScrapQty, setLogScrapQty] = useState<number>(0);
   const [logDurationMin, setLogDurationMin] = useState<number>(60);
   const [logProductionDate, setLogProductionDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
@@ -148,12 +148,7 @@ export const D3MaterialFlowDiagram: React.FC<D3MaterialFlowDiagramProps> = ({
       const transferredQty = Number(op.transferredQty || 0);
       const prevGood = prevOp ? Number(prevOp.goodOutputQty || 0) : targetQty;
 
-      const effectiveInputBuffer =
-        waitingQty + inProgressQty > 0
-          ? waitingQty + inProgressQty
-          : isFirst
-          ? Math.max(0, targetQty - goodQty - scrapQty)
-          : Math.max(0, prevGood - goodQty - scrapQty);
+      const effectiveInputBuffer = Math.max(0, waitingQty + inProgressQty);
 
       const isLocked = !isFirst && prevGood <= 0 && waitingQty + inProgressQty <= 0 && goodQty <= 0;
       const lockReason = isLocked
@@ -199,6 +194,17 @@ export const D3MaterialFlowDiagram: React.FC<D3MaterialFlowDiagramProps> = ({
     () => opsFlow.find(n => n.operation.id === selectedOpId) || opsFlow[0] || null,
     [opsFlow, selectedOpId]
   );
+
+  useEffect(() => {
+    if (!selectedOp || !selectedMo) {
+      setLogGoodQty(0);
+      return;
+    }
+    const targetPlan = Number(selectedOp.operation.plannedQty || selectedMo.targetQuantity || 0);
+    const remPlan = Math.max(0, targetPlan - selectedOp.goodOutputQty);
+    const avail = Math.max(0, selectedOp.waitingAndInProgressQty);
+    setLogGoodQty(avail > 0 ? (remPlan > 0 ? Math.min(avail, remPlan) : avail) : 0);
+  }, [selectedOp?.operation.id, selectedOp?.waitingAndInProgressQty, selectedOp?.goodOutputQty, selectedMo?.targetQuantity]);
 
   const bomRequirements = useMemo<RealBomRequirementRow[]>(() => {
     if (!selectedMo) return [];
@@ -670,10 +676,21 @@ export const D3MaterialFlowDiagram: React.FC<D3MaterialFlowDiagramProps> = ({
 
                 {/* Quick Live Production Log Form wired to /api/wip/operations/production */}
                 <form onSubmit={handleRegisterLiveLog} className="pt-2 border-t border-[#d9d9d9] space-y-2">
-                  <div className="font-semibold text-[#333333] flex items-center gap-1.5">
-                    <PlusCircle className="w-3.5 h-3.5 text-[#007cc0]" />
-                    <span>ثبت کارکرد مرحله {selectedOp.opCode} (همگام با کارگاه و OEE):</span>
+                  <div className="font-semibold text-[#333333] flex items-center justify-between gap-1.5 flex-wrap">
+                    <span className="inline-flex items-center gap-1.5">
+                      <PlusCircle className="w-3.5 h-3.5 text-[#007cc0]" />
+                      <span>ثبت کارکرد مرحله {selectedOp.opCode} (همگام با کارگاه و OEE):</span>
+                    </span>
+                    <span className="text-[11px] text-[#556b82] font-mono tabular-nums">
+                      برنامه: <strong className="text-[#333333]">{formatNumber(Number(selectedOp.operation.plannedQty || selectedMo.targetQuantity || 0))}</strong> عدد
+                      {' · '}آماده در ایستگاه: <strong className={selectedOp.waitingAndInProgressQty > 0 ? 'text-[#007cc0]' : 'text-[#bb0000]'}>{formatNumber(selectedOp.waitingAndInProgressQty)}</strong> عدد
+                    </span>
                   </div>
+                  {selectedOp.waitingAndInProgressQty <= 0 && !selectedOp.isPrecedenceLocked && (
+                    <div className="p-2 rounded bg-[#fff4e5] border border-[#f5cba7] text-[#9a4d06] text-[11px]">
+                      موجودی قابل پردازش پای این ایستگاه در پایگاه داده ۰ عدد است. ابتدا در کارگاه یا دستور ساخت مواد اولیه (حواله ۲۶۱) را روی این مرحله بارگذاری کنید.
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
                     <JalaliDatePicker
                       label="تاریخ انجام واقعی تولید (امکان ثبت تاریخ گذشته)"

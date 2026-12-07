@@ -142,6 +142,13 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
   // Report Data Stores
   const [planVsActualData, setPlanVsActualData] = useState<PlanVsActualItem[]>([]);
   const [planSourceFilter, setPlanSourceFilter] = useState<'ALL' | 'MPS_PLAN' | 'STANDALONE_MO'>('ALL');
+  const [planningDashboardPva, setPlanningDashboardPva] = useState<{
+    totalPlannedProductionPieces: number;
+    totalActualProducedPieces: number;
+    totalActualScrapPieces: number;
+    totalRemainingPlannedPieces: number;
+    overallPlanAchievementRatePercent: number;
+  } | null>(null);
   const [fulfillmentData, setFulfillmentData] = useState<CustomerOrderFulfillmentItem[]>([]);
   const [backlogData, setBacklogData] = useState<ProductionBacklogItem[]>([]);
   const [wipOpData, setWipOpData] = useState<WipByPartAndOperationItem[]>([]);
@@ -267,11 +274,47 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
           break;
       }
 
-      const res = await fetch(endpoint);
+      const [res, planningRes] = await Promise.all([
+        fetch(endpoint),
+        activeReport === 'plan_vs_actual' ? fetch('/api/planning/dashboard-metrics') : Promise.resolve(null),
+      ]);
       const data = await res.json();
+      let planningJson: any = null;
+      if (planningRes && planningRes.ok) {
+        planningJson = await planningRes.json().catch(() => null);
+      }
       if (res.ok && data.success) {
         setReportMeta(data.meta);
-        if (activeReport === 'plan_vs_actual') setPlanVsActualData(data.data);
+        if (activeReport === 'plan_vs_actual') {
+          const rows: PlanVsActualItem[] = Array.isArray(data.data) && data.data.length > 0
+            ? data.data
+            : Array.isArray(planningJson?.data?.planVsActualRows)
+              ? planningJson.data.planVsActualRows
+              : [];
+          setPlanVsActualData(rows);
+          if (planningJson?.success && planningJson.data) {
+            setPlanningDashboardPva({
+              totalPlannedProductionPieces: Number(planningJson.data.totalPlannedProductionPieces || 0),
+              totalActualProducedPieces: Number(planningJson.data.totalActualProducedPieces || 0),
+              totalActualScrapPieces: Number(planningJson.data.totalActualScrapPieces || 0),
+              totalRemainingPlannedPieces: Number(planningJson.data.totalRemainingPlannedPieces || 0),
+              overallPlanAchievementRatePercent: Number(planningJson.data.overallPlanAchievementRatePercent || 0),
+            });
+          } else {
+            const totalPlanned = rows.reduce((s, r) => s + Number(r.plannedQuantity || 0), 0);
+            const totalActual = rows.reduce((s, r) => s + Number(r.actualProducedQuantity || 0), 0);
+            const totalScrap = rows.reduce((s, r) => s + Number(r.actualScrapQuantity || 0), 0);
+            const totalRem = rows.reduce((s, r) => s + Number(r.remainingQuantity || 0), 0);
+            setPlanningDashboardPva({
+              totalPlannedProductionPieces: totalPlanned,
+              totalActualProducedPieces: totalActual,
+              totalActualScrapPieces: totalScrap,
+              totalRemainingPlannedPieces: totalRem,
+              overallPlanAchievementRatePercent:
+                totalPlanned > 0 ? Math.round((totalActual / totalPlanned) * 1000) / 10 : 0,
+            });
+          }
+        }
         else if (activeReport === 'fulfillment') setFulfillmentData(data.data);
         else if (activeReport === 'backlog') setBacklogData(data.data);
         else if (activeReport === 'wip_operation') setWipOpData(data.data);
@@ -1160,10 +1203,57 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
           {/* Unified FioriDataTable for All 16 Standard Reports */}
           {activeReport === 'plan_vs_actual' && (
             <div className="space-y-3">
+              {planningDashboardPva && (
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] px-3.5 py-2.5">
+                    <span className="text-[11px] text-[var(--fiori-text-secondary)] block">
+                      کل مقدار برنامه‌ریزی‌شده (MPS + MO)
+                    </span>
+                    <strong className="text-lg font-bold font-mono tabular-nums text-[var(--fiori-text-primary)]">
+                      {formatNumber(planningDashboardPva.totalPlannedProductionPieces)}{' '}
+                      <span className="text-[11px] font-normal text-[var(--fiori-text-muted)]">عدد</span>
+                    </strong>
+                  </div>
+                  <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] px-3.5 py-2.5">
+                    <span className="text-[11px] text-[var(--fiori-text-secondary)] block">
+                      مجموع تولید واقعی سالم
+                    </span>
+                    <strong className="text-lg font-bold font-mono tabular-nums text-[var(--fiori-positive)]">
+                      {formatNumber(planningDashboardPva.totalActualProducedPieces)}{' '}
+                      <span className="text-[11px] font-normal text-[var(--fiori-text-muted)]">عدد</span>
+                    </strong>
+                  </div>
+                  <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] px-3.5 py-2.5">
+                    <span className="text-[11px] text-[var(--fiori-text-secondary)] block">
+                      مانده کل برنامه تولید
+                    </span>
+                    <strong className="text-lg font-bold font-mono tabular-nums text-[var(--fiori-critical)]">
+                      {formatNumber(planningDashboardPva.totalRemainingPlannedPieces)}{' '}
+                      <span className="text-[11px] font-normal text-[var(--fiori-text-muted)]">عدد</span>
+                    </strong>
+                  </div>
+                  <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] px-3.5 py-2.5">
+                    <span className="text-[11px] text-[var(--fiori-text-secondary)] block">
+                      نرخ تحقق کل برنامه
+                    </span>
+                    <strong
+                      className={`text-lg font-bold font-mono tabular-nums ${
+                        planningDashboardPva.overallPlanAchievementRatePercent >= 85
+                          ? 'text-[var(--fiori-positive)]'
+                          : planningDashboardPva.overallPlanAchievementRatePercent >= 50
+                          ? 'text-[var(--fiori-critical)]'
+                          : 'text-[var(--fiori-negative)]'
+                      }`}
+                    >
+                      {toPersianDigits(planningDashboardPva.overallPlanAchievementRatePercent.toFixed(1))}٪
+                    </strong>
+                  </div>
+                </div>
+              )}
               <div className="bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
                 <div className="text-[var(--fiori-text-secondary)] leading-relaxed">
                   <strong className="text-[var(--fiori-text-primary)]">مبنای محاسبه گزارش: </strong>
-                  ردیف‌های برنامه جامع تولید (MPS ماهانه، هفتگی و روزانه) به‌همراه دستورات ساخت مستقل (MO بدون برنامه مادر) در برابر تولید سالم و ضایعات واقعی ثبت‌شده در کارگاه. کارهای تکمیل‌نشده پس از موعد به صورت «انتقالی» نمایش داده می‌شوند.
+                  ردیف‌های برنامه جامع تولید (MPS ماهانه، هفتگی و روزانه)، پیشنهادهای برنامه‌ریزی فعال و دستورات ساخت مستقل (MO بدون برنامه مادر) در برابر تولید سالم و ضایعات واقعی ثبت‌شده در کارگاه. کارهای تکمیل‌نشده پس از موعد به صورت «انتقالی» نمایش داده می‌شوند.
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                   {[

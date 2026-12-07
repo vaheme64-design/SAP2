@@ -41,6 +41,7 @@ import {
   FioriGroupedBarDatum,
   FioriHorizontalBarItem,
 } from '../fiori/ui';
+import { StockTrendD3Chart } from './StockTrendD3Chart';
 
 export interface DashboardReorderAlert {
   part: {
@@ -857,6 +858,14 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
             />
           </div>
         </div>
+
+        {/* 30-Day D3 Stock Level Trends for Proactive Reordering */}
+        <StockTrendD3Chart
+          balances={balances}
+          reorderAlerts={reorderAlerts}
+          selectedWarehouseId={selectedWarehouseId}
+          onOpenReceipt={onOpenReceipt}
+        />
 
         {/* Dense Industrial 12-Column Grid: Warehouse Distribution Table (8 cols) + SAPCO Contracts Ledger (4 cols) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
