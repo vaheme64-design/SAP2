@@ -49,3 +49,48 @@ export interface CloudSyncCheckResult {
   messageFa: string;
   error?: string;
 }
+
+export type DbSyncJobKind = 'PUSH' | 'PULL' | 'ACTIVE_SYNC';
+
+export type DbSyncJobStatus = 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+
+export type DbSyncStepStatus = 'PENDING' | 'RUNNING' | 'DONE' | 'WARNING' | 'FAILED';
+
+export interface DbSyncJobStep {
+  key: string;
+  title: string;
+  status: DbSyncStepStatus;
+  detail?: string;
+  durationMs?: number;
+  completedItems?: number;
+  totalItems?: number;
+}
+
+export interface DbSyncJobLog {
+  timestamp: string;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  stage: string;
+  message: string;
+}
+
+export interface DbSyncJobProgress {
+  id: string;
+  kind: DbSyncJobKind;
+  status: DbSyncJobStatus;
+  progressPercent: number;
+  currentStepKey: string;
+  currentStageLabel: string;
+  currentDetail?: string;
+  failedStage?: string;
+  error?: string;
+  warnings: string[];
+  message?: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  elapsedMs: number;
+  steps: DbSyncJobStep[];
+  logs: DbSyncJobLog[];
+  result?: any;
+}
+

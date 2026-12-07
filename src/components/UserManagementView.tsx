@@ -29,8 +29,14 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { UserRoleProfile } from '../types/inventory';
-import { CloudSyncCheckResult } from '../types/dbSync';
+import { CloudSyncCheckResult, DbSyncJobProgress } from '../types/dbSync';
 import { toPersianDigits } from '../utils/formatters';
+import {
+  fetchLatestDbSyncJob,
+  pollDbSyncJobUntilDone,
+  runAsyncDbSyncJob,
+} from '../utils/dbSyncJobClient';
+import { DbSyncProgressPanel } from './common/DbSyncProgressPanel';
 import { KpiCardsSkeleton } from './ui/Skeleton';
 import { useEnterpriseUx } from '../context/EnterpriseUxContext';
 import { usePersistedOpen } from '../hooks/usePersistedCollapse';
@@ -66,10 +72,12 @@ interface UserManagementViewProps {
   autoCheckCloudUpdates?: boolean;
   cloudCheckIntervalSec?: number;
   cloudSyncBusy?: 'CHECK' | 'PUSH' | 'PULL' | null;
+  cloudSyncJob?: DbSyncJobProgress | null;
+  onDismissCloudSyncJob?: () => void;
   onToggleAutoCloudCheck?: (enabled: boolean, intervalSec?: number) => Promise<void>;
   onCheckCloudUpdates?: (force?: boolean) => Promise<void>;
-  onCloudPush?: (deviceLabel?: string) => Promise<void>;
-  onCloudPull?: () => Promise<void>;
+  onCloudPush?: (deviceLabel?: string) => Promise<{ ok: boolean; message: string } | void>;
+  onCloudPull?: () => Promise<{ ok: boolean; message: string } | void>;
   onRefreshData?: () => Promise<void>;
 }
 
@@ -84,6 +92,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   autoCheckCloudUpdates = false,
   cloudCheckIntervalSec = 120,
   cloudSyncBusy = null,
+  cloudSyncJob = null,
+  onDismissCloudSyncJob,
   onToggleAutoCloudCheck,
   onCheckCloudUpdates,
   onCloudPush,
@@ -149,6 +159,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const [cloudTestResult, setCloudTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   const [smartSyncBusy, setSmartSyncBusy] = useState(false);
+  const [localSyncJob, setLocalSyncJob] = useState<DbSyncJobProgress | null>(null);
 
   useEffect(() => {
     setActiveSubTab(initialSubTab);
@@ -239,6 +250,19 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       await syncSavedDbSettingsWithBackend().catch(() => null);
       if (active) {
         await fetchDbStatus(true);
+        if (!cloudSyncJob) {
+          const latestJob = await fetchLatestDbSyncJob();
+          if (active && latestJob && latestJob.status === 'RUNNING') {
+            setLocalSyncJob(latestJob);
+            try {
+              await pollDbSyncJobUntilDone(latestJob.id, updated => {
+                if (active) setLocalSyncJob(updated);
+              });
+            } catch {
+              // Panel renders failed state cleanly
+            }
+          }
+        }
       }
     })();
     return () => {
@@ -404,11 +428,18 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const executeSyncToActiveDb = async () => {
     setSyncingDb(true);
     setDbFeedback(null);
+    setLocalSyncJob(null);
     try {
-      const res = await fetch('/api/db/sync', { method: 'POST' });
-      const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || 'خطا در همگام‌سازی داده‌ها');
-      setDbFeedback({ ok: true, text: json.message });
+      const finalJob = await runAsyncDbSyncJob({
+        endpoint: '/api/db/sync',
+        onProgress: job => setLocalSyncJob(job),
+      });
+      setLocalSyncJob(finalJob);
+      const resData = (finalJob.result || {}) as Record<string, any>;
+      setDbFeedback({
+        ok: (finalJob.warnings?.length || 0) === 0,
+        text: resData.message || finalJob.message || 'همگام‌سازی داده‌ها انجام شد.',
+      });
       await fetchDbStatus(false);
     } catch (err) {
       setDbFeedback({
@@ -440,13 +471,21 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     }
     if (mode === 'PUSH' && onCloudPush) {
       setLocalCheckOverride(null);
-      await onCloudPush(deviceLabel.trim() || undefined);
+      setLocalSyncJob(null);
+      const result = await onCloudPush(deviceLabel.trim() || undefined);
+      if (result && typeof result.message === 'string') {
+        setDbFeedback({ ok: result.ok, text: result.message });
+      }
       await fetchDbStatus(false);
       return;
     }
     if (mode === 'PULL' && onCloudPull) {
       setLocalCheckOverride(null);
-      await onCloudPull();
+      setLocalSyncJob(null);
+      const result = await onCloudPull();
+      if (result && typeof result.message === 'string') {
+        setDbFeedback({ ok: result.ok, text: result.message });
+      }
       await fetchDbStatus(false);
       return;
     }
@@ -460,23 +499,34 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         setLocalCheckOverride(json.data);
         setDbFeedback({ ok: true, text: json.data?.messageFa || 'بررسی انجام شد.' });
       } else if (mode === 'PUSH') {
-        const res = await fetch('/api/db/sync/push', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ deviceLabel: deviceLabel.trim() || undefined }),
+        setLocalSyncJob(null);
+        const finalJob = await runAsyncDbSyncJob({
+          endpoint: '/api/db/sync/push',
+          body: { deviceLabel: deviceLabel.trim() || undefined },
+          onProgress: job => setLocalSyncJob(job),
         });
-        const json = await res.json();
-        if (!res.ok || !json.success) throw new Error(json.error || 'خطا در آپلود به دیتابیس آنلاین');
-        if (json.checkResult) setLocalCheckOverride(json.checkResult);
-        setDbFeedback({ ok: !json.relationalSyncWarning, text: json.message });
+        setLocalSyncJob(finalJob);
+        const resData = (finalJob.result || {}) as Record<string, any>;
+        if (resData.checkResult) setLocalCheckOverride(resData.checkResult as CloudSyncCheckResult);
+        const hasWarn = Boolean(resData.relationalSyncWarning) || (finalJob.warnings?.length || 0) > 0;
+        setDbFeedback({
+          ok: !hasWarn,
+          text: resData.message || finalJob.message || 'آپلود به دیتابیس آنلاین انجام شد.',
+        });
         await fetchDbStatus(false);
       } else if (mode === 'PULL') {
-        const res = await fetch('/api/db/sync/pull', { method: 'POST' });
-        const json = await res.json();
-        if (!res.ok || !json.success) throw new Error(json.error || 'خطا در به‌روزرسانی از دیتابیس آنلاین');
-        if (json.checkResult) setLocalCheckOverride(json.checkResult);
-        const warnText = json.localPgWarning ? ` (هشدار دیتابیس محلی: ${json.localPgWarning})` : '';
-        setDbFeedback({ ok: !json.localPgWarning, text: `${json.message}${warnText}` });
+        setLocalSyncJob(null);
+        const finalJob = await runAsyncDbSyncJob({
+          endpoint: '/api/db/sync/pull',
+          onProgress: job => setLocalSyncJob(job),
+        });
+        setLocalSyncJob(finalJob);
+        const resData = (finalJob.result || {}) as Record<string, any>;
+        if (resData.checkResult) setLocalCheckOverride(resData.checkResult as CloudSyncCheckResult);
+        const warnText = resData.localPgWarning ? ` (هشدار دیتابیس محلی: ${resData.localPgWarning})` : '';
+        const baseMsg = resData.message || finalJob.message || 'دریافت از دیتابیس آنلاین انجام شد.';
+        const hasWarn = Boolean(resData.localPgWarning) || (finalJob.warnings?.length || 0) > 0;
+        setDbFeedback({ ok: !hasWarn, text: `${baseMsg}${warnText}` });
         await onRefreshData?.();
         window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'CLOUD_PULL' } }));
         await fetchDbStatus(false);
@@ -512,6 +562,9 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
   const activeSyncCheck = localCheckOverride || cloudSyncCheck || null;
   const activeGitBusy = cloudSyncBusy || localGitBusy;
+  const activeSyncJob = localSyncJob || cloudSyncJob || null;
+  const activeSyncPercent =
+    activeSyncJob?.status === 'RUNNING' ? toPersianDigits(Math.round(activeSyncJob.progressPercent || 0)) : null;
 
   if (loadingDb && !dbStatus) {
     return <KpiCardsSkeleton count={6} columns={6} theme="light" />;
@@ -1422,10 +1475,12 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                   <button
                     type="button"
                     onClick={handleSyncToActiveDb}
-                    disabled={syncingDb}
+                    disabled={syncingDb || activeSyncJob?.status === 'RUNNING'}
                     className="sap-btn-standard text-xs px-3.5 py-1.5 cursor-pointer disabled:opacity-50"
                   >
-                    {syncingDb ? 'در حال همگام‌سازی...' : 'ذخیره داده‌ها در پایگاه داده فعال'}
+                    {syncingDb
+                      ? `در حال همگام‌سازی${activeSyncJob?.kind === 'ACTIVE_SYNC' && activeSyncPercent ? ` (${activeSyncPercent}٪)` : '...'}`
+                      : 'ذخیره داده‌ها در پایگاه داده فعال'}
                   </button>
                 </div>
               </div>
@@ -1556,21 +1611,29 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 <button
                   type="button"
                   onClick={() => handleGitAction('PUSH')}
-                  disabled={Boolean(activeGitBusy) || smartSyncBusy}
+                  disabled={Boolean(activeGitBusy) || smartSyncBusy || activeSyncJob?.status === 'RUNNING'}
                   className="sap-btn-standard text-xs px-3.5 py-1.5 flex items-center gap-1.5 cursor-pointer text-[#007cc0] border-[#007cc0] bg-white hover:bg-[#e5f3fa] disabled:opacity-50 whitespace-nowrap"
                 >
                   <CloudUpload className="w-4 h-4" />
-                  <span>{activeGitBusy === 'PUSH' ? 'در حال آپلود به آنلاین...' : '۲. آپلود از این سیستم به آنلاین (Push ↑)'}</span>
+                  <span>
+                    {activeGitBusy === 'PUSH' || (activeSyncJob?.status === 'RUNNING' && activeSyncJob.kind === 'PUSH')
+                      ? `در حال آپلود به آنلاین${activeSyncPercent ? ` (${activeSyncPercent}٪)` : '...'}`
+                      : '۲. آپلود از این سیستم به آنلاین (Push ↑)'}
+                  </span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => handleGitAction('PULL')}
-                  disabled={Boolean(activeGitBusy) || smartSyncBusy}
+                  disabled={Boolean(activeGitBusy) || smartSyncBusy || activeSyncJob?.status === 'RUNNING'}
                   className="sap-btn-standard text-xs px-3.5 py-1.5 flex items-center gap-1.5 cursor-pointer text-[#107e3e] border-[#107e3e] bg-white hover:bg-[#ebf7ef] disabled:opacity-50 whitespace-nowrap"
                 >
                   <CloudDownload className="w-4 h-4" />
-                  <span>{activeGitBusy === 'PULL' ? 'در حال به‌روزرسانی سیستم...' : '۳. دریافت از آنلاین به محلی (Pull ↓)'}</span>
+                  <span>
+                    {activeGitBusy === 'PULL' || (activeSyncJob?.status === 'RUNNING' && activeSyncJob.kind === 'PULL')
+                      ? `در حال به‌روزرسانی سیستم${activeSyncPercent ? ` (${activeSyncPercent}٪)` : '...'}`
+                      : '۳. دریافت از آنلاین به محلی (Pull ↓)'}
+                  </span>
                 </button>
               </div>
 
@@ -1580,6 +1643,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 <strong className="font-mono text-[#107e3e]">Session Pooler (پورت ۵۴۳۲)</strong> را وارد کنید تا ساخت خودکار جداول رابطه‌ای بدون محدودیت انجام شود.
               </div>
             </div>
+
+            {activeSyncJob && (
+              <DbSyncProgressPanel
+                job={activeSyncJob}
+                onDismiss={() => {
+                  setLocalSyncJob(null);
+                  onDismissCloudSyncJob?.();
+                }}
+              />
+            )}
 
             {dbFeedback && (
               <div className={`text-xs p-3 rounded-sm border flex items-center gap-2 ${

@@ -69,6 +69,11 @@ import {
   syncPartToEmbeddedSapPpStore,
   reconcileEmbeddedSapPpItems,
 } from './db/prisma';
+import type {
+  DbSyncJobKind,
+  DbSyncJobProgress,
+  DbSyncJobStep,
+} from '../types/dbSync';
 import { CreateProductionPlanSchema, CreateSapcoReceiptSchema } from './validation/index';
 import { formatToJalali } from '../utils/jalali';
 import { linkWipManufacturingOrderToRelational } from './wipIdentityBridge';
@@ -923,7 +928,7 @@ export async function syncCustomersToPostgres(customersToSync: CustomerDefinitio
 export async function syncPartsToPostgres(
   partsToSync: Part[],
   codeRenameMap?: Map<string, string>,
-  options?: { deactivateMissing?: boolean }
+  options?: { deactivateMissing?: boolean; onProgress?: (detail: string, fraction: number) => void }
 ): Promise<PostgresSyncResult> {
   if (!isDatabaseUrlConfigured()) return { attempted: false, syncedCount: 0 };
   if (!partsToSync.length && !options?.deactivateMissing) return { attempted: false, syncedCount: 0 };
@@ -1072,49 +1077,173 @@ export async function syncPartsToPostgres(
     const activeTargetIds = new Set<string>();
     const activeTargetUpperCodes = new Set<string>(preparedRows.map(r => r.partNumber.toUpperCase()));
 
-    // Batch update / upsert parts in chunks of 50 inside transactions for fast 1,461+ row sync
-    const CHUNK_SIZE = 50;
-    for (let i = 0; i < preparedRows.length; i += CHUNK_SIZE) {
-      const chunk = preparedRows.slice(i, i + CHUNK_SIZE);
-      const txResults = await prisma.$transaction(
-        chunk.map(row => {
-          const existingById = row.idCandidate ? dbPartById.get(row.idCandidate) : undefined;
-          const existingByOld = row.oldPartNumber
-            ? dbPartByExactCode.get(row.oldPartNumber) || dbPartByCode.get(row.oldPartNumber.toUpperCase())
-            : undefined;
-          const existingByCurrentCode =
-            dbPartByExactCode.get(row.partNumber) || dbPartByCode.get(row.partNumber.toUpperCase());
-          const existingRow = existingById || existingByOld || existingByCurrentCode;
+    const resolvedRows = preparedRows.map(row => {
+      const existingById = row.idCandidate ? dbPartById.get(row.idCandidate) : undefined;
+      const existingByOld = row.oldPartNumber
+        ? dbPartByExactCode.get(row.oldPartNumber) || dbPartByCode.get(row.oldPartNumber.toUpperCase())
+        : undefined;
+      const existingByCurrentCode =
+        dbPartByExactCode.get(row.partNumber) || dbPartByCode.get(row.partNumber.toUpperCase());
+      const existingRow = existingById || existingByOld || existingByCurrentCode;
+      return {
+        ...row,
+        existingRow,
+        targetId:
+          existingRow?.id ||
+          (row.idCandidate && !dbPartById.has(row.idCandidate) ? row.idCandidate : crypto.randomUUID()),
+      };
+    });
 
-          const updatePayload = {
-            partNumber: row.partNumber,
-            supplierPartNumber: row.supplierPartNumber,
-            name: row.name,
-            category: row.category,
-            carModel: row.carModel,
-            unitId: row.unitId,
-            materialId: row.materialId,
-            thicknessMm: row.thicknessMm,
-            weightNetKg: row.weightNetKg,
-            weightGrossKg: row.weightGrossKg,
-            minSafetyStock: row.minSafetyStock,
-            maxStock: row.maxStock,
-            leadTimeDays: row.leadTimeDays,
-            active: true,
-          };
+    if (resolvedRows.length > 20 && typeof (prisma as any).$executeRawUnsafe === 'function') {
+      const rowsToUpdate = resolvedRows.filter(r => Boolean(r.existingRow));
+      const rowsToInsert = resolvedRows.filter(r => !r.existingRow);
+      const BULK_CHUNK = 800;
 
-          if (existingRow) {
-            return prisma.part.update({
-              where: { id: existingRow.id },
-              data: updatePayload,
-              select: { id: true },
-            });
-          }
+      if (options?.deactivateMissing) {
+        const keepIds = resolvedRows.map(r => r.targetId);
+        const keepNumbers = resolvedRows.map(r => r.partNumber);
+        if (keepIds.length > 0) {
+          const deactRes = await prisma.part.updateMany({
+            where: { active: true, id: { notIn: keepIds } },
+            data: { active: false },
+          });
+          deactivatedCount = deactRes.count;
+          await (prisma as any).$executeRawUnsafe(
+            `UPDATE "parts"
+             SET "partNumber" = "partNumber" || '__OBSOLETE__' || LEFT("id", 8),
+                 "active" = false,
+                 "updatedAt" = CURRENT_TIMESTAMP
+             WHERE NOT ("id" = ANY($1::text[]))
+               AND "partNumber" = ANY($2::text[])`,
+            keepIds,
+            keepNumbers,
+          );
+        }
+      }
 
-          return prisma.part.upsert({
-            where: { partNumber: row.partNumber },
-            create: {
-              id: row.idCandidate && !dbPartById.has(row.idCandidate) ? row.idCandidate : undefined,
+      const totalBulkSteps = Math.max(1, rowsToUpdate.length + rowsToInsert.length);
+      for (let i = 0; i < rowsToUpdate.length; i += BULK_CHUNK) {
+        const chunk = rowsToUpdate.slice(i, i + BULK_CHUNK);
+        options?.onProgress?.(
+          `به‌روزرسانی دسته‌ای قطعات (${Math.min(i + chunk.length, rowsToUpdate.length)} از ${rowsToUpdate.length})...`,
+          Math.min(1, (syncedCount + chunk.length) / totalBulkSteps),
+        );
+        await (prisma as any).$executeRawUnsafe(
+          `UPDATE "parts" AS t
+           SET "partNumber" = v.part_number,
+               "supplierPartNumber" = v.supplier_part_number,
+               "name" = v.name,
+               "category" = v.category,
+               "carModel" = v.car_model,
+               "unitId" = v.unit_id,
+               "materialId" = v.material_id,
+               "thicknessMm" = v.thickness_mm,
+               "weightNetKg" = v.weight_net_kg,
+               "weightGrossKg" = v.weight_gross_kg,
+               "minSafetyStock" = v.min_safety_stock,
+               "maxStock" = v.max_stock,
+               "leadTimeDays" = v.lead_time_days,
+               "active" = true,
+               "updatedAt" = CURRENT_TIMESTAMP
+           FROM unnest(
+             $1::text[], $2::text[], $3::text[], $4::text[], $5::"PartCategory"[],
+             $6::text[], $7::text[], $8::text[], $9::numeric[], $10::numeric[],
+             $11::numeric[], $12::numeric[], $13::numeric[], $14::int4[]
+           ) AS v(
+             id, part_number, supplier_part_number, name, category,
+             car_model, unit_id, material_id, thickness_mm, weight_net_kg,
+             weight_gross_kg, min_safety_stock, max_stock, lead_time_days
+           )
+           WHERE t."id" = v.id`,
+          chunk.map(r => r.targetId),
+          chunk.map(r => r.partNumber),
+          chunk.map(r => r.supplierPartNumber),
+          chunk.map(r => r.name),
+          chunk.map(r => r.category),
+          chunk.map(r => r.carModel),
+          chunk.map(r => r.unitId),
+          chunk.map(r => r.materialId),
+          chunk.map(r => r.thicknessMm),
+          chunk.map(r => r.weightNetKg),
+          chunk.map(r => r.weightGrossKg),
+          chunk.map(r => r.minSafetyStock),
+          chunk.map(r => r.maxStock),
+          chunk.map(r => r.leadTimeDays),
+        );
+        for (const r of chunk) activeTargetIds.add(r.targetId);
+        syncedCount += chunk.length;
+      }
+
+      for (let i = 0; i < rowsToInsert.length; i += BULK_CHUNK) {
+        const chunk = rowsToInsert.slice(i, i + BULK_CHUNK);
+        options?.onProgress?.(
+          `درج دسته‌ای قطعات جدید (${Math.min(i + chunk.length, rowsToInsert.length)} از ${rowsToInsert.length})...`,
+          Math.min(1, (syncedCount + chunk.length) / totalBulkSteps),
+        );
+        await (prisma as any).$executeRawUnsafe(
+          `INSERT INTO "parts" (
+             "id", "partNumber", "supplierPartNumber", "name", "category",
+             "carModel", "unitId", "materialId", "thicknessMm", "weightNetKg",
+             "weightGrossKg", "scrapNormPercent", "minSafetyStock", "maxStock",
+             "leadTimeDays", "active", "createdAt", "updatedAt"
+           )
+           SELECT
+             v.id, v.part_number, v.supplier_part_number, v.name, v.category,
+             v.car_model, v.unit_id, v.material_id, v.thickness_mm, v.weight_net_kg,
+             v.weight_gross_kg, 0, v.min_safety_stock, v.max_stock,
+             v.lead_time_days, true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+           FROM unnest(
+             $1::text[], $2::text[], $3::text[], $4::text[], $5::"PartCategory"[],
+             $6::text[], $7::text[], $8::text[], $9::numeric[], $10::numeric[],
+             $11::numeric[], $12::numeric[], $13::numeric[], $14::int4[]
+           ) AS v(
+             id, part_number, supplier_part_number, name, category,
+             car_model, unit_id, material_id, thickness_mm, weight_net_kg,
+             weight_gross_kg, min_safety_stock, max_stock, lead_time_days
+           )
+           ON CONFLICT ("partNumber") DO UPDATE SET
+             "supplierPartNumber" = EXCLUDED."supplierPartNumber",
+             "name" = EXCLUDED."name",
+             "category" = EXCLUDED."category",
+             "carModel" = EXCLUDED."carModel",
+             "unitId" = EXCLUDED."unitId",
+             "materialId" = EXCLUDED."materialId",
+             "thicknessMm" = EXCLUDED."thicknessMm",
+             "weightNetKg" = EXCLUDED."weightNetKg",
+             "weightGrossKg" = EXCLUDED."weightGrossKg",
+             "minSafetyStock" = EXCLUDED."minSafetyStock",
+             "maxStock" = EXCLUDED."maxStock",
+             "leadTimeDays" = EXCLUDED."leadTimeDays",
+             "active" = true,
+             "updatedAt" = CURRENT_TIMESTAMP`,
+          chunk.map(r => r.targetId),
+          chunk.map(r => r.partNumber),
+          chunk.map(r => r.supplierPartNumber),
+          chunk.map(r => r.name),
+          chunk.map(r => r.category),
+          chunk.map(r => r.carModel),
+          chunk.map(r => r.unitId),
+          chunk.map(r => r.materialId),
+          chunk.map(r => r.thicknessMm),
+          chunk.map(r => r.weightNetKg),
+          chunk.map(r => r.weightGrossKg),
+          chunk.map(r => r.minSafetyStock),
+          chunk.map(r => r.maxStock),
+          chunk.map(r => r.leadTimeDays),
+        );
+        for (const r of chunk) activeTargetIds.add(r.targetId);
+        syncedCount += chunk.length;
+      }
+    } else {
+      // Batch update / upsert parts in chunks of 50 inside transactions for smaller edits
+      const CHUNK_SIZE = 50;
+      for (let i = 0; i < resolvedRows.length; i += CHUNK_SIZE) {
+        const chunk = resolvedRows.slice(i, i + CHUNK_SIZE);
+        const txResults = await prisma.$transaction(
+          chunk.map(row => {
+            const existingRow = row.existingRow;
+
+            const updatePayload = {
               partNumber: row.partNumber,
               supplierPartNumber: row.supplierPartNumber,
               name: row.name,
@@ -1125,36 +1254,65 @@ export async function syncPartsToPostgres(
               thicknessMm: row.thicknessMm,
               weightNetKg: row.weightNetKg,
               weightGrossKg: row.weightGrossKg,
-              scrapNormPercent: 0,
               minSafetyStock: row.minSafetyStock,
               maxStock: row.maxStock,
               leadTimeDays: row.leadTimeDays,
               active: true,
-            },
-            update: updatePayload,
-            select: { id: true },
-          });
-        }),
-      );
-      for (const r of txResults) activeTargetIds.add(r.id);
-      syncedCount += chunk.length;
-    }
+            };
 
-    if (options?.deactivateMissing) {
-      const toDeactivateIds = existingDbParts
-        .filter(
-          row =>
-            row.active &&
-            !activeTargetIds.has(row.id) &&
-            !activeTargetUpperCodes.has(row.partNumber.toUpperCase()),
-        )
-        .map(row => row.id);
-      if (toDeactivateIds.length > 0) {
-        const res = await prisma.part.updateMany({
-          where: { id: { in: toDeactivateIds } },
-          data: { active: false },
-        });
-        deactivatedCount = res.count;
+            if (existingRow) {
+              return prisma.part.update({
+                where: { id: existingRow.id },
+                data: updatePayload,
+                select: { id: true },
+              });
+            }
+
+            return prisma.part.upsert({
+              where: { partNumber: row.partNumber },
+              create: {
+                id: row.idCandidate && !dbPartById.has(row.idCandidate) ? row.idCandidate : undefined,
+                partNumber: row.partNumber,
+                supplierPartNumber: row.supplierPartNumber,
+                name: row.name,
+                category: row.category,
+                carModel: row.carModel,
+                unitId: row.unitId,
+                materialId: row.materialId,
+                thicknessMm: row.thicknessMm,
+                weightNetKg: row.weightNetKg,
+                weightGrossKg: row.weightGrossKg,
+                scrapNormPercent: 0,
+                minSafetyStock: row.minSafetyStock,
+                maxStock: row.maxStock,
+                leadTimeDays: row.leadTimeDays,
+                active: true,
+              },
+              update: updatePayload,
+              select: { id: true },
+            });
+          }),
+        );
+        for (const r of txResults) activeTargetIds.add(r.id);
+        syncedCount += chunk.length;
+      }
+
+      if (options?.deactivateMissing) {
+        const toDeactivateIds = existingDbParts
+          .filter(
+            row =>
+              row.active &&
+              !activeTargetIds.has(row.id) &&
+              !activeTargetUpperCodes.has(row.partNumber.toUpperCase()),
+          )
+          .map(row => row.id);
+        if (toDeactivateIds.length > 0) {
+          const res = await prisma.part.updateMany({
+            where: { id: { in: toDeactivateIds } },
+            data: { active: false },
+          });
+          deactivatedCount = res.count;
+        }
       }
     }
 
@@ -7528,6 +7686,11 @@ async function writeFullSnapshotBundleToPgUrl(
   wipPayload: ReturnType<typeof exportProductionWipSnapshotPayload>,
   manifestOrBuilder: CloudSyncManifest | ((remoteExistingManifest: CloudSyncManifest | null) => CloudSyncManifest),
   alsoSyncRelationalParts = true,
+  onProgress?: (update: {
+    phase: 'connect_schema' | 'upload_snapshots' | 'sync_parts';
+    detail: string;
+    subPercent?: number;
+  }) => void,
 ): Promise<{
   relationalPartsSynced: number;
   deactivatedPartsCount: number;
@@ -7540,7 +7703,18 @@ async function writeFullSnapshotBundleToPgUrl(
     targetUrl,
     95_000,
     async (pgClient, enrichedUrl) => {
-      const schemaEnsure = await ensureTargetFullSchemaBestEffort(pgClient, enrichedUrl);
+      onProgress?.({
+        phase: 'connect_schema',
+        detail: 'اتصال برقرار شد؛ در حال بررسی ساختار جداول...',
+        subPercent: 0.2,
+      });
+      const schemaEnsure = await ensureTargetFullSchemaBestEffort(pgClient, enrichedUrl, stepMsg => {
+        onProgress?.({
+          phase: 'connect_schema',
+          detail: stepMsg,
+          subPercent: stepMsg.includes('prisma db push') ? 0.65 : 0.4,
+        });
+      });
       const schemaReady = schemaEnsure.ready;
       await ensureTargetSnapshotTables(pgClient);
 
@@ -7564,18 +7738,34 @@ async function writeFullSnapshotBundleToPgUrl(
         manifest = manifestOrBuilder;
       }
 
+      const invJsonText = JSON.stringify(inventoryPayload);
+      const wipJsonText = JSON.stringify(wipPayload);
+      const totalKb = Math.round((Buffer.byteLength(invJsonText, 'utf8') + Buffer.byteLength(wipJsonText, 'utf8')) / 1024);
+
+      onProgress?.({
+        phase: 'upload_snapshots',
+        detail: `ارسال اسنپ‌شات انبار و تولید (${totalKb.toLocaleString('fa-IR')} کیلوبایت)...`,
+        subPercent: 0.25,
+      });
+
       await pgClient.query(
         `INSERT INTO "inventory_app_state_snapshots" ("id", "payload", "updatedAt")
          VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP)
          ON CONFLICT ("id") DO UPDATE SET "payload" = EXCLUDED."payload", "updatedAt" = CURRENT_TIMESTAMP`,
-        [INVENTORY_APP_SNAPSHOT_ID, JSON.stringify(inventoryPayload)],
+        [INVENTORY_APP_SNAPSHOT_ID, invJsonText],
       );
+
+      onProgress?.({
+        phase: 'upload_snapshots',
+        detail: 'ذخیره اسنپ‌شات تولید و ایستگاه‌های WIP...',
+        subPercent: 0.65,
+      });
 
       await pgClient.query(
         `INSERT INTO "wip_state_snapshots" ("id", "payload", "version", "updatedAt")
          VALUES ($1, $2::jsonb, $3, CURRENT_TIMESTAMP)
          ON CONFLICT ("id") DO UPDATE SET "payload" = EXCLUDED."payload", "version" = EXCLUDED."version", "updatedAt" = CURRENT_TIMESTAMP`,
-        ['production-wip-state', JSON.stringify(wipPayload), manifest.revision],
+        ['production-wip-state', wipJsonText, manifest.revision],
       );
 
       await pgClient.query(
@@ -7585,11 +7775,22 @@ async function writeFullSnapshotBundleToPgUrl(
         [CLOUD_SYNC_MANIFEST_ID, JSON.stringify(manifest)],
       );
 
+      onProgress?.({
+        phase: 'upload_snapshots',
+        detail: `اسنپ‌شات نسخه #${manifest.revision} روی پایگاه داده مقصد ذخیره شد.`,
+        subPercent: 1,
+      });
+
       let relationalPartsSynced = 0;
       let deactivatedPartsCount = 0;
       let relationalSyncWarning: string | undefined;
 
       if (alsoSyncRelationalParts && schemaReady && Array.isArray(inventoryPayload?.parts)) {
+        onProgress?.({
+          phase: 'sync_parts',
+          detail: `همگام‌سازی واحدها، گریدها و ${inventoryPayload.parts.length} قطعه...`,
+          subPercent: 0.15,
+        });
         try {
           // 1. Bulk sync Units of Measure in max 2 queries
           const existingUomRes = await pgClient.query(`SELECT "id", "code" FROM "units_of_measure"`);
@@ -8006,6 +8207,768 @@ async function writeFullSnapshotBundleToPgUrl(
   );
 }
 
+const MAX_DB_SYNC_JOBS = 15;
+const dbSyncJobsMap = new Map<string, DbSyncJobProgress & { _stepStartMs: number; _startMs: number }>();
+let latestDbSyncJobId: string | null = null;
+
+function buildDbSyncJobSteps(kind: DbSyncJobKind): DbSyncJobStep[] {
+  if (kind === 'PUSH') {
+    return [
+      { key: 'prepare_local', title: 'آماده‌سازی و استخراج داده‌های محلی', status: 'RUNNING' },
+      { key: 'connect_schema', title: 'اتصال به دیتابیس آنلاین و بررسی ساختار جداول', status: 'PENDING' },
+      { key: 'upload_snapshots', title: 'آپلود بسته Snapshot انبار و تولید', status: 'PENDING' },
+      { key: 'sync_parts', title: 'همگام‌سازی انبوه واحدها و کاتالوگ قطعات', status: 'PENDING' },
+      { key: 'sync_relational', title: 'همگام‌سازی جداول رابطه‌ای (BOM، مسیر، دستور کار، اسناد)', status: 'PENDING' },
+      { key: 'finalize', title: 'ثبت نسخه مانیفست و تایید نهایی', status: 'PENDING' },
+    ];
+  }
+  if (kind === 'PULL') {
+    return [
+      { key: 'download_cloud', title: 'اتصال و دریافت بسته Snapshot از دیتابیس آنلاین', status: 'RUNNING' },
+      { key: 'apply_local', title: 'بروزرسانی حافظه و دیسک محلی', status: 'PENDING' },
+      { key: 'sync_active_pg', title: 'بروزرسانی جداول رابطه‌ای پایگاه داده فعال', status: 'PENDING' },
+      { key: 'sync_local_pg', title: 'بروزرسانی PostgreSQL محلی (در صورت تنظیم)', status: 'PENDING' },
+      { key: 'finalize', title: 'ثبت نسخه دریافت‌شده و بروزرسانی وضعیت', status: 'PENDING' },
+    ];
+  }
+  return [
+    { key: 'persist_snapshots', title: 'ذخیره Snapshot و کاتالوگ در پایگاه داده فعال', status: 'RUNNING' },
+    { key: 'sync_master', title: 'همگام‌سازی واحدها، انبارها، قطعات، قراردادها و کلاف‌ها', status: 'PENDING' },
+    { key: 'sync_relational', title: 'همگام‌سازی جداول رابطه‌ای (BOM، مسیر، دستور کار، اسناد)', status: 'PENDING' },
+    { key: 'finalize', title: 'بروزرسانی مانیفست و تایید نهایی', status: 'PENDING' },
+  ];
+}
+
+function serializeDbSyncJob(
+  raw: (DbSyncJobProgress & { _stepStartMs: number; _startMs: number }) | undefined,
+): DbSyncJobProgress | null {
+  if (!raw) return null;
+  const { _stepStartMs: _ignored1, _startMs, ...rest } = raw;
+  const elapsedMs = raw.finishedAt ? raw.elapsedMs : Math.max(0, Date.now() - _startMs);
+  return {
+    ...rest,
+    elapsedMs,
+    steps: rest.steps.map(s => ({ ...s })),
+    logs: [...rest.logs],
+    warnings: [...rest.warnings],
+  };
+}
+
+function createDbSyncJobTracker(kind: DbSyncJobKind) {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const id = `SYNC-${kind}-${Date.now()}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+  const steps = buildDbSyncJobSteps(kind);
+  const job: DbSyncJobProgress & { _stepStartMs: number; _startMs: number } = {
+    id,
+    kind,
+    status: 'RUNNING',
+    progressPercent: 2,
+    currentStepKey: steps[0].key,
+    currentStageLabel: steps[0].title,
+    currentDetail: 'شروع فرآیند همگام‌سازی...',
+    warnings: [],
+    startedAt: nowIso,
+    updatedAt: nowIso,
+    elapsedMs: 0,
+    steps,
+    logs: [
+      {
+        timestamp: nowIso,
+        level: 'INFO',
+        stage: steps[0].title,
+        message: 'عملیات آغاز شد.',
+      },
+    ],
+    _stepStartMs: now.getTime(),
+    _startMs: now.getTime(),
+  };
+
+  dbSyncJobsMap.set(id, job);
+  latestDbSyncJobId = id;
+  if (dbSyncJobsMap.size > MAX_DB_SYNC_JOBS) {
+    const oldestKey = dbSyncJobsMap.keys().next().value;
+    if (oldestKey && oldestKey !== id) {
+      dbSyncJobsMap.delete(oldestKey);
+    }
+  }
+
+  const appendLog = (level: 'INFO' | 'WARN' | 'ERROR', stage: string, message: string) => {
+    job.logs.unshift({
+      timestamp: new Date().toISOString(),
+      level,
+      stage,
+      message,
+    });
+    if (job.logs.length > 40) {
+      job.logs.length = 40;
+    }
+  };
+
+  return {
+    id,
+    getSnapshot: () => serializeDbSyncJob(job)!,
+    setStage(stepKey: string, percent: number, detail?: string, logMsg?: string) {
+      const tNow = Date.now();
+      for (const s of job.steps) {
+        if (s.status === 'RUNNING' && s.key !== stepKey) {
+          s.status = 'DONE';
+          s.durationMs = Math.max(1, tNow - job._stepStartMs);
+        }
+      }
+      const target = job.steps.find(s => s.key === stepKey);
+      if (target) {
+        target.status = 'RUNNING';
+        if (detail) target.detail = detail;
+        job.currentStepKey = target.key;
+        job.currentStageLabel = target.title;
+      }
+      job._stepStartMs = tNow;
+      job.progressPercent = Math.max(job.progressPercent, Math.min(99, Math.round(percent)));
+      if (detail !== undefined) job.currentDetail = detail;
+      job.updatedAt = new Date(tNow).toISOString();
+      job.elapsedMs = Math.max(0, tNow - job._startMs);
+      if (logMsg) {
+        appendLog('INFO', target?.title || stepKey, logMsg);
+      }
+    },
+    updateProgress(
+      percent: number,
+      detail?: string,
+      completedItems?: number,
+      totalItems?: number,
+    ) {
+      const tNow = Date.now();
+      job.progressPercent = Math.max(job.progressPercent, Math.min(99, Math.round(percent)));
+      if (detail !== undefined) job.currentDetail = detail;
+      const cur = job.steps.find(s => s.key === job.currentStepKey);
+      if (cur) {
+        if (detail !== undefined) cur.detail = detail;
+        if (completedItems !== undefined) cur.completedItems = completedItems;
+        if (totalItems !== undefined) cur.totalItems = totalItems;
+      }
+      job.updatedAt = new Date(tNow).toISOString();
+      job.elapsedMs = Math.max(0, tNow - job._startMs);
+    },
+    addWarning(stage: string, warningMsg: string) {
+      if (!warningMsg) return;
+      job.warnings.push(warningMsg);
+      const cur = job.steps.find(s => s.key === job.currentStepKey);
+      if (cur) cur.status = 'WARNING';
+      appendLog('WARN', stage, warningMsg);
+    },
+    complete(message: string, result: any) {
+      const tNow = Date.now();
+      for (const s of job.steps) {
+        if (s.status === 'RUNNING' || s.status === 'PENDING') {
+          if (s.status === 'RUNNING') {
+            s.durationMs = Math.max(1, tNow - job._stepStartMs);
+          }
+          s.status = 'DONE';
+        }
+      }
+      job.status = 'SUCCEEDED';
+      job.progressPercent = 100;
+      job.currentStageLabel = 'همگام‌سازی با موفقیت تکمیل شد';
+      job.currentDetail = message;
+      job.message = message;
+      job.result = result;
+      job.finishedAt = new Date(tNow).toISOString();
+      job.updatedAt = job.finishedAt;
+      job.elapsedMs = Math.max(0, tNow - job._startMs);
+      appendLog('INFO', 'تکمیل نهایی', message);
+    },
+    fail(errorMsg: string, explicitStage?: string) {
+      const tNow = Date.now();
+      const failedStep = job.steps.find(s => s.key === job.currentStepKey);
+      if (failedStep) {
+        failedStep.status = 'FAILED';
+        failedStep.detail = errorMsg;
+        failedStep.durationMs = Math.max(1, tNow - job._stepStartMs);
+      }
+      job.status = 'FAILED';
+      job.failedStage = explicitStage || failedStep?.title || job.currentStageLabel;
+      job.error = errorMsg;
+      job.currentDetail = errorMsg;
+      job.finishedAt = new Date(tNow).toISOString();
+      job.updatedAt = job.finishedAt;
+      job.elapsedMs = Math.max(0, tNow - job._startMs);
+      appendLog('ERROR', job.failedStage, errorMsg);
+    },
+  };
+}
+
+function findRunningDbSyncJob(kind?: DbSyncJobKind) {
+  for (const job of dbSyncJobsMap.values()) {
+    if (job.status === 'RUNNING' && (!kind || job.kind === kind)) {
+      return job;
+    }
+  }
+  return null;
+}
+
+async function connectTempPrismaWithTimeout(
+  url: string,
+  timeoutMs = 20_000,
+): Promise<PrismaClient> {
+  const client = new PrismaClient({
+    datasources: { db: { url: enrichPoolerParameters(url) } },
+  });
+  try {
+    await Promise.race([
+      client.$connect(),
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error('مهلت زمانی اتصال Prisma به دیتابیس مقصد (۲۰ ثانیه) به پایان رسید.')),
+          timeoutMs,
+        ),
+      ),
+    ]);
+    return client;
+  } catch (err) {
+    await client.$disconnect().catch(() => {});
+    throw err;
+  }
+}
+
+type DbSyncTracker = ReturnType<typeof createDbSyncJobTracker>;
+
+async function executeCloudPushWorkflow(
+  customDeviceLabelInput?: string,
+  tracker?: DbSyncTracker,
+) {
+  const cfg = readDualDbStoredConfig();
+  if (!isValidPostgresUrlSyntax(cfg.cloudDbUrl)) {
+    const msg = 'لینک پایگاه داده آنلاین (Cloud DB) هنوز تنظیم نشده است. لطفاً ابتدا آن را در تنظیمات وارد و ذخیره کنید.';
+    const err: any = new Error(msg);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const customDeviceLabel =
+    typeof customDeviceLabelInput === 'string' && customDeviceLabelInput.trim()
+      ? customDeviceLabelInput.trim().slice(0, 48)
+      : cfg.deviceLabel || getDefaultDeviceLabel();
+
+  tracker?.setStage(
+    'prepare_local',
+    5,
+    'خواندن آخرین داده‌ها از پایگاه داده فعال و تولید Snapshot...',
+    'شروع جمع‌آوری داده‌های محلی برای آپلود.',
+  );
+
+  // Refresh in-memory stores from active PostgreSQL relational tables first so Push uploads authoritative data
+  await refreshInMemoryStoresFromActivePostgres();
+  tracker?.updateProgress(9, 'یکپارچه‌سازی کد قطعات و محاسبه Hash نسخه...');
+
+  // Ensure all cross-module references reflect the latest part catalog before snapshotting & pushing
+  const healedBeforePush = reconcileAllPartReferencesFromCatalog();
+  if (healedBeforePush.totalUpdated > 0) {
+    await persistInventoryAppState();
+    await persistProductionWipState();
+  }
+
+  const localInfo = computeLocalSyncSnapshotInfo();
+  writeInventoryDiskSnapshot(localInfo.inventoryPayload);
+  tracker?.updateProgress(
+    12,
+    `${localInfo.counts.parts} قطعه، ${localInfo.counts.manufacturingOrders} دستور کار و ${localInfo.counts.inventoryDocs} سند آماده ارسال شد.`,
+  );
+
+  tracker?.setStage('connect_schema', 15, 'در حال اتصال به دیتابیس آنلاین...');
+  const writeRes = await writeFullSnapshotBundleToPgUrl(
+    cfg.cloudDbUrl,
+    localInfo.inventoryPayload,
+    localInfo.wipPayload,
+    remoteManifest => {
+      const nextRevision =
+        Math.max(
+          remoteManifest?.revision || 0,
+          cfg.lastSyncedCloudRevision || 0,
+          cfg.lastLocalRevision || 0,
+        ) + 1;
+      return {
+        schemaVersion: 1,
+        revision: nextRevision,
+        contentHash: localInfo.hash,
+        updatedAt: new Date().toISOString(),
+        deviceLabel: customDeviceLabel,
+        counts: localInfo.counts,
+      };
+    },
+    true,
+    pgProgress => {
+      if (pgProgress.phase === 'connect_schema') {
+        const pct = 15 + Math.round((pgProgress.subPercent ?? 0.5) * 10);
+        tracker?.updateProgress(pct, pgProgress.detail);
+      } else if (pgProgress.phase === 'upload_snapshots') {
+        if (tracker?.getSnapshot().currentStepKey !== 'upload_snapshots') {
+          tracker?.setStage('upload_snapshots', 26, pgProgress.detail, pgProgress.detail);
+        } else {
+          const pct = 26 + Math.round((pgProgress.subPercent ?? 0.5) * 14);
+          tracker?.updateProgress(pct, pgProgress.detail);
+        }
+      } else if (pgProgress.phase === 'sync_parts') {
+        if (tracker?.getSnapshot().currentStepKey !== 'sync_parts') {
+          tracker?.setStage('sync_parts', 41, pgProgress.detail, pgProgress.detail);
+        } else {
+          const pct = 41 + Math.round((pgProgress.subPercent ?? 0.5) * 11);
+          tracker?.updateProgress(pct, pgProgress.detail);
+        }
+      }
+    },
+  );
+
+  if (writeRes.relationalSyncWarning) {
+    tracker?.addWarning('همگام‌سازی قطعات', writeRes.relationalSyncWarning);
+  }
+
+  tracker?.setStage(
+    'sync_relational',
+    53,
+    'اتصال به موتور رابطه‌ای برای همگام‌سازی BOM، مسیرها و دستورات تولید...',
+    `اسنپ‌شات و ${writeRes.relationalPartsSynced} قطعه ثبت شد؛ شروع همگام‌سازی جداول رابطه‌ای.`,
+  );
+
+  // Also synchronize full relational tables (operations, machines, dies, routings, BOMs, contracts, etc.) to Cloud DB
+  let cloudRelationalSync: RelationalSyncSummary | null = null;
+  let cloudRelationalSyncWarning: string | undefined;
+  try {
+    const activeDbStatus = await checkDatabaseConnection(false);
+    const relProgressCb = (relUpd: {
+      phase: string;
+      label: string;
+      detail?: string;
+      fraction: number;
+      completed?: number;
+      total?: number;
+    }) => {
+      const pct = 53 + Math.round(relUpd.fraction * 39);
+      const detailText = relUpd.detail ? `${relUpd.label} (${relUpd.detail})` : relUpd.label;
+      tracker?.updateProgress(pct, detailText, relUpd.completed, relUpd.total);
+    };
+
+    if (activeDbStatus.dualLinks?.resolvedTarget === 'CLOUD' && isDatabaseUrlConfigured()) {
+      cloudRelationalSync = await syncSnapshotBundleToRelationalPostgres(
+        getPrismaClient(),
+        localInfo.inventoryPayload,
+        localInfo.wipPayload,
+        relProgressCb,
+      );
+    } else {
+      const tempCloudPrisma = await connectTempPrismaWithTimeout(cfg.cloudDbUrl, 20_000);
+      try {
+        cloudRelationalSync = await syncSnapshotBundleToRelationalPostgres(
+          tempCloudPrisma,
+          localInfo.inventoryPayload,
+          localInfo.wipPayload,
+          relProgressCb,
+        );
+      } finally {
+        await tempCloudPrisma.$disconnect().catch(() => {});
+      }
+    }
+    if (cloudRelationalSync?.warnings?.length) {
+      cloudRelationalSyncWarning = cloudRelationalSync.warnings.slice(0, 3).join(' | ');
+      tracker?.addWarning('جداول رابطه‌ای', cloudRelationalSyncWarning);
+    }
+  } catch (relPushErr) {
+    cloudRelationalSyncWarning =
+      relPushErr instanceof Error ? relPushErr.message : String(relPushErr);
+    console.warn('[KPIMS Cloud Push] Relational entity sync warning:', cloudRelationalSyncWarning);
+    tracker?.addWarning('جداول رابطه‌ای', cloudRelationalSyncWarning);
+  }
+
+  tracker?.setStage('finalize', 94, 'ثبت مانیفست نهایی و بروزرسانی وضعیت همگام‌سازی...');
+
+  const deactivatedNote =
+    writeRes.deactivatedPartsCount > 0 ? `، ${writeRes.deactivatedPartsCount} قطعه حذف‌شده غیرفعال شد` : '';
+  const relDetailsNote = cloudRelationalSync
+    ? ` + جداول رابطه‌ای (${cloudRelationalSync.contractsSynced} قرارداد، ${cloudRelationalSync.bomsSynced} BOM، ${cloudRelationalSync.routingsSynced} مسیر، ${cloudRelationalSync.operationsSynced} عملیات، ${cloudRelationalSync.manufacturingOrdersSynced} دستور کار)`
+    : '';
+  const combinedWarning = [writeRes.relationalSyncWarning, cloudRelationalSyncWarning]
+    .filter(Boolean)
+    .join(' | ');
+  const warningNote = combinedWarning ? ` [هشدار جدول رابطه‌ای: ${combinedWarning}]` : '';
+  const summary = `آپلود کامل (Push #${writeRes.manifest.revision}) از «${customDeviceLabel}» به دیتابیس آنلاین انجام شد (${localInfo.counts.parts} قطعه، ${localInfo.counts.manufacturingOrders} دستور تولید، ${localInfo.counts.inventoryDocs} سند انبار${deactivatedNote}${relDetailsNote}).${warningNote}`;
+  recordCloudSyncCompleted(writeRes.manifest, localInfo.hash, summary);
+  setCloudManifestCache(cfg.cloudDbUrl, writeRes.manifest, writeRes.latencyMs);
+
+  const checkResult = await evaluateCloudSyncStatus(false, { skipPgRefresh: true });
+  const payload = {
+    success: true,
+    message: summary,
+    manifest: writeRes.manifest,
+    relationalPartsSynced: writeRes.relationalPartsSynced,
+    deactivatedPartsCount: writeRes.deactivatedPartsCount,
+    relationalSync: cloudRelationalSync,
+    relationalSyncWarning: combinedWarning || undefined,
+    checkResult,
+    status: await checkDatabaseConnection(false),
+  };
+  tracker?.complete(summary, payload);
+  return payload;
+}
+
+async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
+  const cfg = readDualDbStoredConfig();
+  if (!isValidPostgresUrlSyntax(cfg.cloudDbUrl)) {
+    const err: any = new Error('لینک پایگاه داده آنلاین (Cloud DB) هنوز تنظیم نشده است.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  tracker?.setStage('download_cloud', 10, 'اتصال به دیتابیس آنلاین و دریافت آخرین نسخه...');
+  const started = Date.now();
+  const pulled = await withNodePgClient(
+    cfg.cloudDbUrl,
+    45_000,
+    async pgClient => {
+      const regRes = await pgClient.query(
+        `SELECT to_regclass('public.inventory_app_state_snapshots')::text AS snap, to_regclass('public.wip_state_snapshots')::text AS wip`,
+      );
+      const regRow = regRes.rows?.[0] as { snap: string | null; wip: string | null } | undefined;
+      if (!regRow?.snap) {
+        return null;
+      }
+
+      tracker?.updateProgress(18, 'دریافت اسنپ‌شات انبار و مانیفست آنلاین...');
+      const invRes = await pgClient.query(
+        `SELECT "payload", "updatedAt" FROM "inventory_app_state_snapshots" WHERE "id" = $1 LIMIT 1`,
+        [INVENTORY_APP_SNAPSHOT_ID],
+      );
+      const manifestRes = await pgClient.query(
+        `SELECT "payload", "updatedAt" FROM "inventory_app_state_snapshots" WHERE "id" = $1 LIMIT 1`,
+        [CLOUD_SYNC_MANIFEST_ID],
+      );
+
+      let wipRows: Array<{ payload: any; version: number }> = [];
+      if (regRow.wip) {
+        tracker?.updateProgress(25, 'دریافت اسنپ‌شات تولید و مراحل WIP...');
+        const wipRes = await pgClient.query(
+          `SELECT "payload", "version" FROM "wip_state_snapshots" WHERE "id" = $1 LIMIT 1`,
+          ['production-wip-state'],
+        );
+        wipRows = (wipRes.rows || []) as Array<{ payload: any; version: number }>;
+      }
+
+      const parseJson = (val: any) => (typeof val === 'string' ? JSON.parse(val) : val);
+      const invRow = invRes.rows?.[0] as { payload: any; updatedAt: Date | string } | undefined;
+      const manifestRow = manifestRes.rows?.[0] as { payload: any; updatedAt: Date | string } | undefined;
+
+      const invPayload = invRow?.payload ? parseJson(invRow.payload) : null;
+      const wipPayload = wipRows?.[0]?.payload ? parseJson(wipRows[0].payload) : null;
+      const manifestPayload = manifestRow?.payload ? (parseJson(manifestRow.payload) as CloudSyncManifest) : null;
+
+      return {
+        invPayload,
+        invUpdatedAt: invRow?.updatedAt ? new Date(invRow.updatedAt).toISOString() : undefined,
+        wipPayload,
+        wipVersion: wipRows?.[0]?.version,
+        manifestPayload,
+      };
+    },
+    { retries: 1 },
+  );
+  const pullLatencyMs = Date.now() - started;
+
+  if (!pulled || (!pulled.invPayload && !pulled.wipPayload)) {
+    const err: any = new Error('در پایگاه داده آنلاین هنوز نسخه‌ای برای دریافت (Pull) آپلود نشده است.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  tracker?.setStage('apply_local', 32, 'اعمال داده‌های دریافت‌شده روی حافظه و دیسک محلی...');
+  if (pulled.invPayload) {
+    applyHydratedInventoryPayload(pulled.invPayload);
+  }
+  if (pulled.wipPayload) {
+    replaceProductionWipStateFromSync(pulled.wipPayload, pulled.wipVersion);
+  }
+  const healedOnPull = reconcileAllPartReferencesFromCatalog();
+  lastLocalPartMutationMs = Date.now();
+
+  const activeStatusBeforeSync = await checkDatabaseConnection(false);
+  const activeIsCloud = activeStatusBeforeSync.dualLinks?.resolvedTarget === 'CLOUD';
+
+  if (activeIsCloud) {
+    writeInventoryDiskSnapshot(buildInventoryAppStatePayload());
+  } else {
+    if (pulled.invPayload || healedOnPull.totalUpdated > 0) {
+      await persistInventoryAppState();
+    }
+    if (healedOnPull.totalUpdated > 0 || pulled.wipPayload) {
+      await persistProductionWipState();
+    }
+  }
+
+  const postPullInfo = computeLocalSyncSnapshotInfo();
+  const resolvedManifest: CloudSyncManifest = pulled.manifestPayload || {
+    schemaVersion: 1,
+    revision: (cfg.lastSyncedCloudRevision || 0) + 1,
+    contentHash: postPullInfo.hash,
+    updatedAt: pulled.invUpdatedAt || new Date().toISOString(),
+    deviceLabel: 'سرور آنلاین',
+    counts: postPullInfo.counts,
+  };
+
+  let activeRelationalSync: RelationalSyncSummary | null = null;
+  let activeRelationalWarning: string | undefined;
+  tracker?.setStage('sync_active_pg', 45, 'همگام‌سازی جداول رابطه‌ای پایگاه داده فعال...');
+  if (!activeIsCloud && isDatabaseUrlConfigured()) {
+    try {
+      await syncPartsToPostgres(partsStore, undefined, { deactivateMissing: true });
+      activeRelationalSync = await syncSnapshotBundleToRelationalPostgres(
+        getPrismaClient(),
+        pulled.invPayload || postPullInfo.inventoryPayload,
+        pulled.wipPayload || postPullInfo.wipPayload,
+        relUpd => {
+          const pct = 45 + Math.round(relUpd.fraction * 25);
+          tracker?.updateProgress(pct, relUpd.detail ? `${relUpd.label} (${relUpd.detail})` : relUpd.label, relUpd.completed, relUpd.total);
+        },
+      );
+      if (activeRelationalSync.warnings.length > 0) {
+        activeRelationalWarning = activeRelationalSync.warnings.slice(0, 3).join(' | ');
+        tracker?.addWarning('دیتابیس فعال', activeRelationalWarning);
+      }
+    } catch (relErr) {
+      activeRelationalWarning = relErr instanceof Error ? relErr.message : String(relErr);
+      console.warn('[KPIMS Cloud Pull] Active PostgreSQL relational sync warning:', activeRelationalWarning);
+      tracker?.addWarning('دیتابیس فعال', activeRelationalWarning);
+    }
+  }
+
+  let localPgUpdated = false;
+  let localPgWarning: string | undefined;
+  let localRelationalSynced = 0;
+  let localDeactivatedCount = 0;
+  let localRelationalSync: RelationalSyncSummary | null = null;
+  tracker?.setStage('sync_local_pg', 72, 'بروزرسانی PostgreSQL محلی (در صورت تنظیم)...');
+  if (isValidPostgresUrlSyntax(cfg.localDbUrl)) {
+    try {
+      const localWriteRes = await writeFullSnapshotBundleToPgUrl(
+        cfg.localDbUrl,
+        postPullInfo.inventoryPayload,
+        postPullInfo.wipPayload,
+        resolvedManifest,
+        true,
+      );
+      localPgUpdated = true;
+      localRelationalSynced = localWriteRes.relationalPartsSynced;
+      localDeactivatedCount = localWriteRes.deactivatedPartsCount;
+      if (localWriteRes.relationalSyncWarning) {
+        localPgWarning = localWriteRes.relationalSyncWarning;
+      }
+      if (activeIsCloud || !activeRelationalSync) {
+        const tempLocalPrisma = await connectTempPrismaWithTimeout(cfg.localDbUrl, 20_000);
+        try {
+          localRelationalSync = await syncSnapshotBundleToRelationalPostgres(
+            tempLocalPrisma,
+            pulled.invPayload || postPullInfo.inventoryPayload,
+            pulled.wipPayload || postPullInfo.wipPayload,
+            relUpd => {
+              const pct = 74 + Math.round(relUpd.fraction * 18);
+              tracker?.updateProgress(pct, relUpd.detail ? `${relUpd.label} (${relUpd.detail})` : relUpd.label, relUpd.completed, relUpd.total);
+            },
+          );
+          if (localRelationalSync.warnings.length > 0) {
+            const relWarn = localRelationalSync.warnings.slice(0, 3).join(' | ');
+            localPgWarning = [localPgWarning, relWarn].filter(Boolean).join(' | ');
+          }
+        } finally {
+          await tempLocalPrisma.$disconnect().catch(() => {});
+        }
+      }
+    } catch (localErr) {
+      localPgWarning = localErr instanceof Error ? localErr.message : String(localErr);
+      tracker?.addWarning('دیتابیس محلی', localPgWarning);
+    }
+  }
+
+  tracker?.setStage('finalize', 94, 'ثبت وضعیت نهایی و بروزرسانی مانیفست...');
+  const effectiveRelationalSync = activeRelationalSync || localRelationalSync;
+  const hasRelationalSyncSucceeded = Boolean(
+    (activeRelationalSync && !activeRelationalWarning) ||
+    (localPgUpdated && !localPgWarning),
+  );
+  skipDbPartsMergeAfterPull = !activeIsCloud && !hasRelationalSyncSucceeded;
+
+  const deactivatedNote = localDeactivatedCount > 0 ? `، ${localDeactivatedCount} قطعه حذف‌شده پاکسازی شد` : '';
+  const relSyncNote = effectiveRelationalSync
+    ? ` + به‌روزرسانی جداول رابطه‌ای (${effectiveRelationalSync.contractsSynced} قرارداد، ${effectiveRelationalSync.bomsSynced} BOM، ${effectiveRelationalSync.routingsSynced} مسیر، ${effectiveRelationalSync.operationsSynced} عملیات، ${effectiveRelationalSync.manufacturingOrdersSynced} دستور کار)`
+    : '';
+  const combinedPullWarning = [activeRelationalWarning, localPgWarning].filter(Boolean).join(' | ') || undefined;
+  const summary = `به‌روزرسانی محلی (Pull #${resolvedManifest.revision}) از «${resolvedManifest.deviceLabel}» با موفقیت انجام شد (${postPullInfo.counts.parts} قطعه، ${postPullInfo.counts.manufacturingOrders} دستور تولید${relSyncNote}${localPgUpdated ? ` + ذخیره در PostgreSQL محلی${deactivatedNote}` : ''}).`;
+  recordCloudSyncCompleted(resolvedManifest, postPullInfo.hash, summary);
+  setCloudManifestCache(cfg.cloudDbUrl, resolvedManifest, pullLatencyMs);
+
+  const checkResult = await evaluateCloudSyncStatus(false, { skipPgRefresh: true });
+  const payload = {
+    success: true,
+    message: summary,
+    manifest: resolvedManifest,
+    localPgUpdated,
+    localRelationalSynced,
+    localDeactivatedCount,
+    localPgWarning: combinedPullWarning,
+    relationalSync: effectiveRelationalSync,
+    counts: postPullInfo.counts,
+    checkResult,
+    status: await checkDatabaseConnection(false),
+  };
+  tracker?.complete(summary, payload);
+  return payload;
+}
+
+async function executeActiveDbSyncWorkflow(tracker?: DbSyncTracker) {
+  tracker?.setStage('persist_snapshots', 10, 'ذخیره Snapshot انبار و تولید در حافظه پایدار...');
+  skipDbPartsMergeAfterPull = false;
+  lastLocalPartMutationMs = Date.now();
+  await persistInventoryAppState();
+  await persistProductionWipState();
+  const status = await checkDatabaseConnection(false);
+
+  if (!isDatabaseUrlConfigured()) {
+    const summary = `همگام‌سازی کامل روی دیسک پایدار انجام شد (${partsStore.length} قطعه، ${physicalCoilsStore.length} کلاف، ${manufacturingOrdersStore.length} دستور کار). PostgreSQL در این لحظه متصل نیست.`;
+    recordDualDbSyncResult(summary);
+    const payload = {
+      success: true,
+      target: 'HYBRID_DISK',
+      postgresSynced: false,
+      message: summary,
+      counts: {
+        parts: partsStore.length,
+        contracts: contractsStore.length,
+        coils: physicalCoilsStore.length,
+        orders: customerOrdersStore.length,
+        manufacturingOrders: manufacturingOrdersStore.length,
+        inventoryDocs: inventoryDocsStore.length,
+      },
+      status: await checkDatabaseConnection(false),
+    };
+    tracker?.complete(summary, payload);
+    return payload;
+  }
+
+  tracker?.setStage('sync_master', 25, 'همگام‌سازی واحدها، انبارها، مشتریان و قطعات...');
+  reconcileAllPartReferencesFromCatalog();
+  const uRes = await syncUnitsToPostgres(unitsStore);
+  const wRes = await syncWarehousesToPostgres(warehousesStore);
+  const cuRes = await syncCustomersToPostgres(customersStore);
+  tracker?.updateProgress(35, `همگام‌سازی ${partsStore.length} قطعه در PostgreSQL...`);
+  const pRes = await syncPartsToPostgres(partsStore, undefined, {
+    deactivateMissing: true,
+    onProgress: (detail, frac) => {
+      tracker?.updateProgress(35 + Math.round(frac * 9), detail);
+    },
+  });
+  tracker?.updateProgress(45, 'همگام‌سازی قراردادها و کلاف‌ها...');
+  const cRes = await syncContractsToPostgres(contractsStore);
+  const coilRes = await syncCoilsToPostgres(physicalCoilsStore);
+
+  tracker?.setStage('sync_relational', 50, 'همگام‌سازی جداول رابطه‌ای (BOM، مسیر، دستور کار، اسناد)...');
+  const currentLocalInfo = computeLocalSyncSnapshotInfo();
+  let relationalSync: RelationalSyncSummary | null = null;
+  try {
+    relationalSync = await syncSnapshotBundleToRelationalPostgres(
+      getPrismaClient(),
+      currentLocalInfo.inventoryPayload,
+      currentLocalInfo.wipPayload,
+      relUpd => {
+        const pct = 50 + Math.round(relUpd.fraction * 40);
+        tracker?.updateProgress(pct, relUpd.detail ? `${relUpd.label} (${relUpd.detail})` : relUpd.label, relUpd.completed, relUpd.total);
+      },
+    );
+    if (relationalSync?.warnings?.length) {
+      tracker?.addWarning('جداول رابطه‌ای', relationalSync.warnings.slice(0, 3).join(' | '));
+    }
+  } catch (relErr) {
+    console.warn('[KPIMS Sync] Relational bundle sync warning:', relErr);
+    tracker?.addWarning('جداول رابطه‌ای', relErr instanceof Error ? relErr.message : String(relErr));
+  }
+
+  tracker?.setStage('finalize', 93, 'ذخیره مانیفست نهایی و بررسی سلامت پایگاه داده...');
+  await persistInventoryAppState();
+  await persistProductionWipState();
+
+  const localInfo = computeLocalSyncSnapshotInfo();
+  const cfg = readDualDbStoredConfig();
+  if (status.dualLinks?.resolvedTarget === 'CLOUD' && isValidPostgresUrlSyntax(cfg.cloudDbUrl)) {
+    const manifest: CloudSyncManifest = {
+      schemaVersion: 1,
+      revision: Math.max(cfg.lastSyncedCloudRevision || 0, cfg.lastLocalRevision || 0) + 1,
+      contentHash: localInfo.hash,
+      updatedAt: new Date().toISOString(),
+      deviceLabel: cfg.deviceLabel || getDefaultDeviceLabel(),
+      counts: localInfo.counts,
+    };
+    try {
+      await getPrismaClient().inventoryAppStateSnapshot.upsert({
+        where: { id: CLOUD_SYNC_MANIFEST_ID },
+        create: { id: CLOUD_SYNC_MANIFEST_ID, payload: manifest as any },
+        update: { payload: manifest as any },
+      });
+      recordCloudSyncCompleted(manifest, localInfo.hash, `همگام‌سازی مستقیم با Cloud DB (#${manifest.revision})`);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  const relSummaryNote = relationalSync
+    ? `، ${relationalSync.bomsSynced} BOM، ${relationalSync.routingsSynced} مسیر تولید، ${relationalSync.operationsSynced} عملیات و ${relationalSync.manufacturingOrdersSynced} دستور کار`
+    : '';
+  const summary = `همگام‌سازی کامل با PostgreSQL (${status.dualLinks?.resolvedTarget || 'PG'}): ${pRes.syncedCount} قطعه، ${Math.max(cRes.syncedCount, relationalSync?.contractsSynced || 0)} قرارداد، ${coilRes.syncedCount} کلاف${relSummaryNote} و Snapshot تولید/انبار ثبت شد.`;
+  recordDualDbSyncResult(summary);
+
+  const payload = {
+    success: true,
+    target: status.dualLinks?.resolvedTarget || 'POSTGRESQL',
+    postgresSynced: true,
+    message: summary,
+    relationalSync,
+    counts: {
+      units: uRes.syncedCount,
+      warehouses: wRes.syncedCount,
+      customers: cuRes.syncedCount,
+      parts: pRes.syncedCount,
+      contracts: Math.max(cRes.syncedCount, relationalSync?.contractsSynced || 0),
+      coils: coilRes.syncedCount,
+      boms: relationalSync?.bomsSynced || 0,
+      routings: relationalSync?.routingsSynced || 0,
+      operations: relationalSync?.operationsSynced || 0,
+      orders: customerOrdersStore.length,
+      manufacturingOrders: manufacturingOrdersStore.length,
+    },
+    status: await checkDatabaseConnection(false),
+  };
+  tracker?.complete(summary, payload);
+  return payload;
+}
+
+// Live progress job polling endpoints for Cloud Push, Pull, and Active DB Sync
+apiRouter.get('/db/sync/jobs/latest', (_req: Request, res: Response) => {
+  const running = findRunningDbSyncJob();
+  const target = running || (latestDbSyncJobId ? dbSyncJobsMap.get(latestDbSyncJobId) : undefined);
+  res.json({
+    success: true,
+    job: serializeDbSyncJob(target),
+  });
+});
+
+apiRouter.get('/db/sync/jobs/:jobId', (req: Request, res: Response) => {
+  const job = dbSyncJobsMap.get(String(req.params.jobId || ''));
+  if (!job) {
+    return res.status(404).json({
+      success: false,
+      error: 'وضعیت عملیات همگام‌سازی یافت نشد (ممکن است سرور مجدداً راه‌اندازی شده باشد).',
+    });
+  }
+  return res.json({
+    success: true,
+    job: serializeDbSyncJob(job),
+  });
+});
+
 // Lightweight Git-like Update Checker (zero heavy payload transfer)
 apiRouter.get('/db/sync/check', async (req: Request, res: Response) => {
   try {
@@ -8020,9 +8983,10 @@ apiRouter.get('/db/sync/check', async (req: Request, res: Response) => {
   }
 });
 
-// Explicit Push: Laptop / Current Machine -> Cloud (Online) DB (Single pure-Node pg connection)
+// Explicit Push: Laptop / Current Machine -> Cloud (Online) DB (supports async live progress)
 apiRouter.post('/db/sync/push', async (req: Request, res: Response) => {
-  try {
+  const wantAsync = req.query.async === 'true' || req.body?.async === true;
+  if (wantAsync) {
     const cfg = readDualDbStoredConfig();
     if (!isValidPostgresUrlSyntax(cfg.cloudDbUrl)) {
       return res.status(400).json({
@@ -8030,118 +8994,51 @@ apiRouter.post('/db/sync/push', async (req: Request, res: Response) => {
         error: 'لینک پایگاه داده آنلاین (Cloud DB) هنوز تنظیم نشده است. لطفاً ابتدا آن را در تنظیمات وارد و ذخیره کنید.',
       });
     }
-
-    const customDeviceLabel =
-      typeof req.body?.deviceLabel === 'string' && req.body.deviceLabel.trim()
-        ? req.body.deviceLabel.trim().slice(0, 48)
-        : cfg.deviceLabel || getDefaultDeviceLabel();
-
-    // Refresh in-memory stores from active PostgreSQL relational tables first so Push uploads authoritative data
-    await refreshInMemoryStoresFromActivePostgres();
-
-    // Ensure all cross-module references reflect the latest part catalog before snapshotting & pushing
-    const healedBeforePush = reconcileAllPartReferencesFromCatalog();
-    if (healedBeforePush.totalUpdated > 0) {
-      await persistInventoryAppState();
-      await persistProductionWipState();
-    }
-
-    const localInfo = computeLocalSyncSnapshotInfo();
-    writeInventoryDiskSnapshot(localInfo.inventoryPayload);
-
-    const writeRes = await writeFullSnapshotBundleToPgUrl(
-      cfg.cloudDbUrl,
-      localInfo.inventoryPayload,
-      localInfo.wipPayload,
-      remoteManifest => {
-        const nextRevision =
-          Math.max(
-            remoteManifest?.revision || 0,
-            cfg.lastSyncedCloudRevision || 0,
-            cfg.lastLocalRevision || 0,
-          ) + 1;
-        return {
-          schemaVersion: 1,
-          revision: nextRevision,
-          contentHash: localInfo.hash,
-          updatedAt: new Date().toISOString(),
-          deviceLabel: customDeviceLabel,
-          counts: localInfo.counts,
-        };
-      },
-      true,
-    );
-
-    // Also synchronize full relational tables (operations, machines, dies, routings, BOMs, contracts, etc.) to Cloud DB
-    let cloudRelationalSync: RelationalSyncSummary | null = null;
-    let cloudRelationalSyncWarning: string | undefined;
-    try {
-      const activeDbStatus = await checkDatabaseConnection(false);
-      if (activeDbStatus.dualLinks?.resolvedTarget === 'CLOUD' && isDatabaseUrlConfigured()) {
-        cloudRelationalSync = await syncSnapshotBundleToRelationalPostgres(
-          getPrismaClient(),
-          localInfo.inventoryPayload,
-          localInfo.wipPayload,
-        );
-      } else {
-        const tempCloudPrisma = new PrismaClient({
-          datasources: { db: { url: enrichPoolerParameters(cfg.cloudDbUrl) } },
+    const anyRunning = findRunningDbSyncJob();
+    if (anyRunning) {
+      if (anyRunning.kind === 'PUSH') {
+        return res.status(202).json({
+          success: true,
+          async: true,
+          alreadyRunning: true,
+          jobId: anyRunning.id,
+          job: serializeDbSyncJob(anyRunning),
         });
-        try {
-          cloudRelationalSync = await syncSnapshotBundleToRelationalPostgres(
-            tempCloudPrisma,
-            localInfo.inventoryPayload,
-            localInfo.wipPayload,
-          );
-        } finally {
-          await tempCloudPrisma.$disconnect().catch(() => {});
-        }
       }
-      if (cloudRelationalSync?.warnings?.length) {
-        cloudRelationalSyncWarning = cloudRelationalSync.warnings.slice(0, 3).join(' | ');
-      }
-    } catch (relPushErr) {
-      cloudRelationalSyncWarning =
-        relPushErr instanceof Error ? relPushErr.message : String(relPushErr);
-      console.warn('[KPIMS Cloud Push] Relational entity sync warning:', cloudRelationalSyncWarning);
+      return res.status(409).json({
+        success: false,
+        error: `همگام‌سازی دیگری («${anyRunning.currentStageLabel}»، ${Math.round(anyRunning.progressPercent)}٪) در حال اجرا است؛ لطفاً چند ثانیه تا اتمام آن صبر کنید.`,
+      });
     }
-
-    const deactivatedNote =
-      writeRes.deactivatedPartsCount > 0 ? `، ${writeRes.deactivatedPartsCount} قطعه حذف‌شده غیرفعال شد` : '';
-    const relDetailsNote = cloudRelationalSync
-      ? ` + جداول رابطه‌ای (${cloudRelationalSync.contractsSynced} قرارداد، ${cloudRelationalSync.bomsSynced} BOM، ${cloudRelationalSync.routingsSynced} مسیر، ${cloudRelationalSync.operationsSynced} عملیات، ${cloudRelationalSync.manufacturingOrdersSynced} دستور کار)`
-      : '';
-    const combinedWarning = [writeRes.relationalSyncWarning, cloudRelationalSyncWarning]
-      .filter(Boolean)
-      .join(' | ');
-    const warningNote = combinedWarning ? ` [هشدار جدول رابطه‌ای: ${combinedWarning}]` : '';
-    const summary = `آپلود کامل (Push #${writeRes.manifest.revision}) از «${customDeviceLabel}» به دیتابیس آنلاین انجام شد (${localInfo.counts.parts} قطعه، ${localInfo.counts.manufacturingOrders} دستور تولید، ${localInfo.counts.inventoryDocs} سند انبار${deactivatedNote}${relDetailsNote}).${warningNote}`;
-    recordCloudSyncCompleted(writeRes.manifest, localInfo.hash, summary);
-    setCloudManifestCache(cfg.cloudDbUrl, writeRes.manifest, writeRes.latencyMs);
-
-    const checkResult = await evaluateCloudSyncStatus(false, { skipPgRefresh: true });
-    res.json({
-      success: true,
-      message: summary,
-      manifest: writeRes.manifest,
-      relationalPartsSynced: writeRes.relationalPartsSynced,
-      deactivatedPartsCount: writeRes.deactivatedPartsCount,
-      relationalSync: cloudRelationalSync,
-      relationalSyncWarning: combinedWarning || undefined,
-      checkResult,
-      status: await checkDatabaseConnection(false),
+    const tracker = createDbSyncJobTracker('PUSH');
+    const customDeviceLabel = typeof req.body?.deviceLabel === 'string' ? req.body.deviceLabel : undefined;
+    void executeCloudPushWorkflow(customDeviceLabel, tracker).catch(err => {
+      tracker.fail(err instanceof Error ? err.message : 'خطا در آپلود داده‌ها به پایگاه داده آنلاین (Push)');
     });
-  } catch (error) {
-    res.status(500).json({
+    return res.status(202).json({
+      success: true,
+      async: true,
+      jobId: tracker.id,
+      job: tracker.getSnapshot(),
+    });
+  }
+
+  try {
+    const customDeviceLabel = typeof req.body?.deviceLabel === 'string' ? req.body.deviceLabel : undefined;
+    const payload = await executeCloudPushWorkflow(customDeviceLabel);
+    return res.json(payload);
+  } catch (error: any) {
+    return res.status(error?.statusCode || 500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در آپلود داده‌ها به پایگاه داده آنلاین (Push)',
     });
   }
 });
 
-// Explicit Pull: Cloud (Online) DB -> Current Machine (Memory + Disk + Active Relational PostgreSQL)
-apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
-  try {
+// Explicit Pull: Cloud (Online) DB -> Current Machine (supports async live progress)
+apiRouter.post('/db/sync/pull', async (req: Request, res: Response) => {
+  const wantAsync = req.query.async === 'true' || req.body?.async === true;
+  if (wantAsync) {
     const cfg = readDualDbStoredConfig();
     if (!isValidPostgresUrlSyntax(cfg.cloudDbUrl)) {
       return res.status(400).json({
@@ -8149,311 +9046,81 @@ apiRouter.post('/db/sync/pull', async (_req: Request, res: Response) => {
         error: 'لینک پایگاه داده آنلاین (Cloud DB) هنوز تنظیم نشده است.',
       });
     }
-
-    const started = Date.now();
-    const pulled = await withNodePgClient(
-      cfg.cloudDbUrl,
-      45_000,
-      async pgClient => {
-        const regRes = await pgClient.query(
-          `SELECT to_regclass('public.inventory_app_state_snapshots')::text AS snap, to_regclass('public.wip_state_snapshots')::text AS wip`,
-        );
-        const regRow = regRes.rows?.[0] as { snap: string | null; wip: string | null } | undefined;
-        if (!regRow?.snap) {
-          return null;
-        }
-
-        const invRes = await pgClient.query(
-          `SELECT "payload", "updatedAt" FROM "inventory_app_state_snapshots" WHERE "id" = $1 LIMIT 1`,
-          [INVENTORY_APP_SNAPSHOT_ID],
-        );
-        const manifestRes = await pgClient.query(
-          `SELECT "payload", "updatedAt" FROM "inventory_app_state_snapshots" WHERE "id" = $1 LIMIT 1`,
-          [CLOUD_SYNC_MANIFEST_ID],
-        );
-
-        let wipRows: Array<{ payload: any; version: number }> = [];
-        if (regRow.wip) {
-          const wipRes = await pgClient.query(
-            `SELECT "payload", "version" FROM "wip_state_snapshots" WHERE "id" = $1 LIMIT 1`,
-            ['production-wip-state'],
-          );
-          wipRows = (wipRes.rows || []) as Array<{ payload: any; version: number }>;
-        }
-
-        const parseJson = (val: any) => (typeof val === 'string' ? JSON.parse(val) : val);
-        const invRow = invRes.rows?.[0] as { payload: any; updatedAt: Date | string } | undefined;
-        const manifestRow = manifestRes.rows?.[0] as { payload: any; updatedAt: Date | string } | undefined;
-
-        const invPayload = invRow?.payload ? parseJson(invRow.payload) : null;
-        const wipPayload = wipRows?.[0]?.payload ? parseJson(wipRows[0].payload) : null;
-        const manifestPayload = manifestRow?.payload ? (parseJson(manifestRow.payload) as CloudSyncManifest) : null;
-
-        return {
-          invPayload,
-          invUpdatedAt: invRow?.updatedAt ? new Date(invRow.updatedAt).toISOString() : undefined,
-          wipPayload,
-          wipVersion: wipRows?.[0]?.version,
-          manifestPayload,
-        };
-      },
-      { retries: 1 },
-    );
-    const pullLatencyMs = Date.now() - started;
-
-    if (!pulled || (!pulled.invPayload && !pulled.wipPayload)) {
-      return res.status(404).json({
+    const anyRunning = findRunningDbSyncJob();
+    if (anyRunning) {
+      if (anyRunning.kind === 'PULL') {
+        return res.status(202).json({
+          success: true,
+          async: true,
+          alreadyRunning: true,
+          jobId: anyRunning.id,
+          job: serializeDbSyncJob(anyRunning),
+        });
+      }
+      return res.status(409).json({
         success: false,
-        error: 'در پایگاه داده آنلاین هنوز نسخه‌ای برای دریافت (Pull) آپلود نشده است.',
+        error: `همگام‌سازی دیگری («${anyRunning.currentStageLabel}»، ${Math.round(anyRunning.progressPercent)}٪) در حال اجرا است؛ لطفاً چند ثانیه تا اتمام آن صبر کنید.`,
       });
     }
-
-    if (pulled.invPayload) {
-      applyHydratedInventoryPayload(pulled.invPayload);
-    }
-    if (pulled.wipPayload) {
-      replaceProductionWipStateFromSync(pulled.wipPayload, pulled.wipVersion);
-    }
-    const healedOnPull = reconcileAllPartReferencesFromCatalog();
-    lastLocalPartMutationMs = Date.now();
-
-    const activeStatusBeforeSync = await checkDatabaseConnection(false);
-    const activeIsCloud = activeStatusBeforeSync.dualLinks?.resolvedTarget === 'CLOUD';
-
-    if (activeIsCloud) {
-      // Active DB IS the Cloud DB we just pulled from — persist to local disk without re-uploading snapshot back to Cloud
-      writeInventoryDiskSnapshot(buildInventoryAppStatePayload());
-    } else {
-      if (pulled.invPayload || healedOnPull.totalUpdated > 0) {
-        await persistInventoryAppState();
-      }
-      if (healedOnPull.totalUpdated > 0 || pulled.wipPayload) {
-        await persistProductionWipState();
-      }
-    }
-
-    const postPullInfo = computeLocalSyncSnapshotInfo();
-    const resolvedManifest: CloudSyncManifest = pulled.manifestPayload || {
-      schemaVersion: 1,
-      revision: (cfg.lastSyncedCloudRevision || 0) + 1,
-      contentHash: postPullInfo.hash,
-      updatedAt: pulled.invUpdatedAt || new Date().toISOString(),
-      deviceLabel: 'سرور آنلاین',
-      counts: postPullInfo.counts,
-    };
-
-    // Synchronize pulled snapshot entities (contracts, BOMs, routings, operations, machines, dies, etc.)
-    // into the active Local PostgreSQL relational tables so all PostgreSQL-backed endpoints immediately serve the pulled data.
-    // When activeIsCloud is true, we already pulled from Cloud DB so we avoid redundantly writing back to Cloud DB.
-    let activeRelationalSync: RelationalSyncSummary | null = null;
-    let activeRelationalWarning: string | undefined;
-    if (!activeIsCloud && isDatabaseUrlConfigured()) {
-      try {
-        await syncPartsToPostgres(partsStore, undefined, { deactivateMissing: true });
-        activeRelationalSync = await syncSnapshotBundleToRelationalPostgres(
-          getPrismaClient(),
-          pulled.invPayload || postPullInfo.inventoryPayload,
-          pulled.wipPayload || postPullInfo.wipPayload,
-        );
-        if (activeRelationalSync.warnings.length > 0) {
-          activeRelationalWarning = activeRelationalSync.warnings.slice(0, 3).join(' | ');
-        }
-      } catch (relErr) {
-        activeRelationalWarning = relErr instanceof Error ? relErr.message : String(relErr);
-        console.warn('[KPIMS Cloud Pull] Active PostgreSQL relational sync warning:', activeRelationalWarning);
-      }
-    }
-
-    // If a Local PostgreSQL URL is configured and reachable on this PC, push the pulled state & relational rows into it too!
-    let localPgUpdated = false;
-    let localPgWarning: string | undefined;
-    let localRelationalSynced = 0;
-    let localDeactivatedCount = 0;
-    let localRelationalSync: RelationalSyncSummary | null = null;
-    if (isValidPostgresUrlSyntax(cfg.localDbUrl)) {
-      try {
-        const localWriteRes = await writeFullSnapshotBundleToPgUrl(
-          cfg.localDbUrl,
-          postPullInfo.inventoryPayload,
-          postPullInfo.wipPayload,
-          resolvedManifest,
-          true,
-        );
-        localPgUpdated = true;
-        localRelationalSynced = localWriteRes.relationalPartsSynced;
-        localDeactivatedCount = localWriteRes.deactivatedPartsCount;
-        if (localWriteRes.relationalSyncWarning) {
-          localPgWarning = localWriteRes.relationalSyncWarning;
-        }
-        // Run relational sync against Local PostgreSQL whenever active DB is Cloud or active relational sync didn't run
-        // (e.g. HYBRID_DISK fallback mode), so Local PostgreSQL relational tables always match the pulled data.
-        if (activeIsCloud || !activeRelationalSync) {
-          const tempLocalPrisma = new PrismaClient({
-            datasources: { db: { url: enrichPoolerParameters(cfg.localDbUrl) } },
-          });
-          try {
-            localRelationalSync = await syncSnapshotBundleToRelationalPostgres(
-              tempLocalPrisma,
-              pulled.invPayload || postPullInfo.inventoryPayload,
-              pulled.wipPayload || postPullInfo.wipPayload,
-            );
-            if (localRelationalSync.warnings.length > 0) {
-              const relWarn = localRelationalSync.warnings.slice(0, 3).join(' | ');
-              localPgWarning = [localPgWarning, relWarn].filter(Boolean).join(' | ');
-            }
-          } finally {
-            await tempLocalPrisma.$disconnect().catch(() => {});
-          }
-        }
-      } catch (localErr) {
-        localPgWarning = localErr instanceof Error ? localErr.message : String(localErr);
-      }
-    }
-
-    const effectiveRelationalSync = activeRelationalSync || localRelationalSync;
-    const hasRelationalSyncSucceeded = Boolean(
-      (activeRelationalSync && !activeRelationalWarning) ||
-      (localPgUpdated && !localPgWarning),
-    );
-    // Protect freshly-pulled snapshot from being overwritten by un-updated local relational "parts" rows if sync had warnings
-    skipDbPartsMergeAfterPull = !activeIsCloud && !hasRelationalSyncSucceeded;
-
-    const deactivatedNote = localDeactivatedCount > 0 ? `، ${localDeactivatedCount} قطعه حذف‌شده پاکسازی شد` : '';
-    const relSyncNote = effectiveRelationalSync
-      ? ` + به‌روزرسانی جداول رابطه‌ای (${effectiveRelationalSync.contractsSynced} قرارداد، ${effectiveRelationalSync.bomsSynced} BOM، ${effectiveRelationalSync.routingsSynced} مسیر، ${effectiveRelationalSync.operationsSynced} عملیات، ${effectiveRelationalSync.manufacturingOrdersSynced} دستور کار)`
-      : '';
-    const combinedPullWarning = [activeRelationalWarning, localPgWarning].filter(Boolean).join(' | ') || undefined;
-    const summary = `به‌روزرسانی محلی (Pull #${resolvedManifest.revision}) از «${resolvedManifest.deviceLabel}» با موفقیت انجام شد (${postPullInfo.counts.parts} قطعه، ${postPullInfo.counts.manufacturingOrders} دستور تولید${relSyncNote}${localPgUpdated ? ` + ذخیره در PostgreSQL محلی${deactivatedNote}` : ''}).`;
-    recordCloudSyncCompleted(resolvedManifest, postPullInfo.hash, summary);
-    setCloudManifestCache(cfg.cloudDbUrl, resolvedManifest, pullLatencyMs);
-
-    const checkResult = await evaluateCloudSyncStatus(false, { skipPgRefresh: true });
-    res.json({
-      success: true,
-      message: summary,
-      manifest: resolvedManifest,
-      localPgUpdated,
-      localRelationalSynced,
-      localDeactivatedCount,
-      localPgWarning: combinedPullWarning,
-      relationalSync: effectiveRelationalSync,
-      counts: postPullInfo.counts,
-      checkResult,
-      status: await checkDatabaseConnection(false),
+    const tracker = createDbSyncJobTracker('PULL');
+    void executeCloudPullWorkflow(tracker).catch(err => {
+      tracker.fail(err instanceof Error ? err.message : 'خطا در به‌روزرسانی دیتابیس محلی از آنلاین (Pull)');
     });
-  } catch (error) {
-    res.status(500).json({
+    return res.status(202).json({
+      success: true,
+      async: true,
+      jobId: tracker.id,
+      job: tracker.getSnapshot(),
+    });
+  }
+
+  try {
+    const payload = await executeCloudPullWorkflow();
+    return res.json(payload);
+  } catch (error: any) {
+    return res.status(error?.statusCode || 500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در به‌روزرسانی دیتابیس محلی از آنلاین (Pull)',
     });
   }
 });
 
-apiRouter.post('/db/sync', async (_req: Request, res: Response) => {
-  try {
-    skipDbPartsMergeAfterPull = false;
-    lastLocalPartMutationMs = Date.now();
-    await persistInventoryAppState();
-    await persistProductionWipState();
-    const status = await checkDatabaseConnection(false);
-
-    if (!isDatabaseUrlConfigured()) {
-      const summary = `همگام‌سازی کامل روی دیسک پایدار انجام شد (${partsStore.length} قطعه، ${physicalCoilsStore.length} کلاف، ${manufacturingOrdersStore.length} دستور کار). PostgreSQL در این لحظه متصل نیست.`;
-      recordDualDbSyncResult(summary);
-      return res.json({
-        success: true,
-        target: 'HYBRID_DISK',
-        postgresSynced: false,
-        message: summary,
-        counts: {
-          parts: partsStore.length,
-          contracts: contractsStore.length,
-          coils: physicalCoilsStore.length,
-          orders: customerOrdersStore.length,
-          manufacturingOrders: manufacturingOrdersStore.length,
-          inventoryDocs: inventoryDocsStore.length,
-        },
-        status: await checkDatabaseConnection(false),
+apiRouter.post('/db/sync', async (req: Request, res: Response) => {
+  const wantAsync = req.query.async === 'true' || req.body?.async === true;
+  if (wantAsync) {
+    const anyRunning = findRunningDbSyncJob();
+    if (anyRunning) {
+      if (anyRunning.kind === 'ACTIVE_SYNC') {
+        return res.status(202).json({
+          success: true,
+          async: true,
+          alreadyRunning: true,
+          jobId: anyRunning.id,
+          job: serializeDbSyncJob(anyRunning),
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        error: `همگام‌سازی دیگری («${anyRunning.currentStageLabel}»، ${Math.round(anyRunning.progressPercent)}٪) در حال اجرا است؛ لطفاً چند ثانیه تا اتمام آن صبر کنید.`,
       });
     }
-
-    reconcileAllPartReferencesFromCatalog();
-    const uRes = await syncUnitsToPostgres(unitsStore);
-    const wRes = await syncWarehousesToPostgres(warehousesStore);
-    const cuRes = await syncCustomersToPostgres(customersStore);
-    const pRes = await syncPartsToPostgres(partsStore, undefined, { deactivateMissing: true });
-    const cRes = await syncContractsToPostgres(contractsStore);
-    const coilRes = await syncCoilsToPostgres(physicalCoilsStore);
-
-    // Also sync full relational tables (operations, machines, dies, routings, BOMs, contracts, etc.)
-    const currentLocalInfo = computeLocalSyncSnapshotInfo();
-    let relationalSync: RelationalSyncSummary | null = null;
-    try {
-      relationalSync = await syncSnapshotBundleToRelationalPostgres(
-        getPrismaClient(),
-        currentLocalInfo.inventoryPayload,
-        currentLocalInfo.wipPayload,
-      );
-    } catch (relErr) {
-      console.warn('[KPIMS Sync] Relational bundle sync warning:', relErr);
-    }
-
-    await persistInventoryAppState();
-    await persistProductionWipState();
-
-    // Update Cloud sync manifest if active DB is CLOUD so Git checker recognizes it immediately
-    const localInfo = computeLocalSyncSnapshotInfo();
-    const cfg = readDualDbStoredConfig();
-    if (status.dualLinks?.resolvedTarget === 'CLOUD' && isValidPostgresUrlSyntax(cfg.cloudDbUrl)) {
-      const manifest: CloudSyncManifest = {
-        schemaVersion: 1,
-        revision: Math.max(cfg.lastSyncedCloudRevision || 0, cfg.lastLocalRevision || 0) + 1,
-        contentHash: localInfo.hash,
-        updatedAt: new Date().toISOString(),
-        deviceLabel: cfg.deviceLabel || getDefaultDeviceLabel(),
-        counts: localInfo.counts,
-      };
-      try {
-        await getPrismaClient().inventoryAppStateSnapshot.upsert({
-          where: { id: CLOUD_SYNC_MANIFEST_ID },
-          create: { id: CLOUD_SYNC_MANIFEST_ID, payload: manifest as any },
-          update: { payload: manifest as any },
-        });
-        recordCloudSyncCompleted(manifest, localInfo.hash, `همگام‌سازی مستقیم با Cloud DB (#${manifest.revision})`);
-      } catch {
-        // non-fatal
-      }
-    }
-
-    const relSummaryNote = relationalSync
-      ? `، ${relationalSync.bomsSynced} BOM، ${relationalSync.routingsSynced} مسیر تولید، ${relationalSync.operationsSynced} عملیات و ${relationalSync.manufacturingOrdersSynced} دستور کار`
-      : '';
-    const summary = `همگام‌سازی کامل با PostgreSQL (${status.dualLinks?.resolvedTarget || 'PG'}): ${pRes.syncedCount} قطعه، ${Math.max(cRes.syncedCount, relationalSync?.contractsSynced || 0)} قرارداد، ${coilRes.syncedCount} کلاف${relSummaryNote} و Snapshot تولید/انبار ثبت شد.`;
-    recordDualDbSyncResult(summary);
-
-    res.json({
-      success: true,
-      target: status.dualLinks?.resolvedTarget || 'POSTGRESQL',
-      postgresSynced: true,
-      message: summary,
-      relationalSync,
-      counts: {
-        units: uRes.syncedCount,
-        warehouses: wRes.syncedCount,
-        customers: cuRes.syncedCount,
-        parts: pRes.syncedCount,
-        contracts: Math.max(cRes.syncedCount, relationalSync?.contractsSynced || 0),
-        coils: coilRes.syncedCount,
-        boms: relationalSync?.bomsSynced || 0,
-        routings: relationalSync?.routingsSynced || 0,
-        operations: relationalSync?.operationsSynced || 0,
-        orders: customerOrdersStore.length,
-        manufacturingOrders: manufacturingOrdersStore.length,
-      },
-      status: await checkDatabaseConnection(false),
+    const tracker = createDbSyncJobTracker('ACTIVE_SYNC');
+    void executeActiveDbSyncWorkflow(tracker).catch(err => {
+      tracker.fail(err instanceof Error ? err.message : 'خطا در همگام‌سازی داده‌ها');
     });
+    return res.status(202).json({
+      success: true,
+      async: true,
+      jobId: tracker.id,
+      job: tracker.getSnapshot(),
+    });
+  }
+
+  try {
+    const payload = await executeActiveDbSyncWorkflow();
+    return res.json(payload);
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در همگام‌سازی داده‌ها',
     });

@@ -191,6 +191,17 @@ function collectBomComponentCodes(components: any[]): Array<{ id?: string; code?
   return refs;
 }
 
+export interface RelationalSyncProgressUpdate {
+  phase: string;
+  label: string;
+  detail?: string;
+  fraction: number;
+  completed?: number;
+  total?: number;
+}
+
+export type RelationalSyncProgressCallback = (update: RelationalSyncProgressUpdate) => void;
+
 /**
  * Synchronizes a snapshot bundle (`inventoryPayload` + `wipPayload`) into
  * PostgreSQL relational tables idempotently.
@@ -198,8 +209,30 @@ function collectBomComponentCodes(components: any[]): Array<{ id?: string; code?
 export async function syncSnapshotBundleToRelationalPostgres(
   prisma: PrismaClient,
   inventoryPayload: Record<string, any>,
-  wipPayload: Record<string, any> = {}
+  wipPayload: Record<string, any> = {},
+  onProgress?: RelationalSyncProgressCallback,
 ): Promise<RelationalSyncSummary> {
+  const emitProgress = (
+    phase: string,
+    label: string,
+    fraction: number,
+    detail?: string,
+    completed?: number,
+    total?: number,
+  ) => {
+    try {
+      onProgress?.({
+        phase,
+        label,
+        fraction: Math.max(0, Math.min(1, fraction)),
+        detail,
+        completed,
+        total,
+      });
+    } catch {
+      // never fail sync due to progress callback
+    }
+  };
   const summary: RelationalSyncSummary = {
     unitsSynced: 0,
     materialsSynced: 0,
@@ -220,9 +253,11 @@ export async function syncSnapshotBundleToRelationalPostgres(
   };
 
   if (!inventoryPayload || typeof inventoryPayload !== 'object') {
+    emitProgress('done', 'پایان همگام‌سازی رابطه‌ای', 1);
     return summary;
   }
 
+  emitProgress('units', 'همگام‌سازی واحدهای اندازه‌گیری...', 0.03);
   // 1. Units of Measure
   const units: any[] = Array.isArray(inventoryPayload.units) ? inventoryPayload.units : [];
   for (const u of units) {
@@ -256,6 +291,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('materials', 'همگام‌سازی گریدهای متریال...', 0.08);
   // 2. Materials (from materialGrades + any grade referenced by contracts)
   const materialGrades: any[] = Array.isArray(inventoryPayload.materialGrades)
     ? inventoryPayload.materialGrades
@@ -344,6 +380,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('warehouses', 'همگام‌سازی انبارها و موقعیت‌ها...', 0.14);
   // 3. Warehouses & WarehouseLocations (matches Prisma Warehouse schema: address, managerName, active — no `location` column)
   const warehouses: any[] = Array.isArray(inventoryPayload.warehouses) ? inventoryPayload.warehouses : [];
   for (const w of warehouses) {
@@ -428,6 +465,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('customers', 'همگام‌سازی مشتریان و تأمین‌کنندگان...', 0.2);
   // 4. Customers
   const customers: any[] = Array.isArray(inventoryPayload.customers) ? inventoryPayload.customers : [];
   const existingCustomers = await prisma.customer.findMany();
@@ -499,6 +537,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('shifts', 'همگام‌سازی شیفت‌های کاری...', 0.26);
   // 5. Shifts (matches Prisma Shift schema: startTime, endTime, breakDurationMin, productiveHours, active — no `effectiveMinutes`)
   const shifts: any[] = Array.isArray(inventoryPayload.shifts) ? inventoryPayload.shifts : [];
   for (const s of shifts) {
@@ -557,10 +596,20 @@ export async function syncSnapshotBundleToRelationalPostgres(
     return null;
   };
 
+  emitProgress('operations', 'همگام‌سازی عملیات استاندارد...', 0.32);
   // 6. Standard Operations
   const operations: any[] = Array.isArray(inventoryPayload.operations) ? inventoryPayload.operations : [];
-  for (const op of operations) {
+  for (let opIdx = 0; opIdx < operations.length; opIdx++) {
+    const op = operations[opIdx];
     if (!op?.code || !op?.name) continue;
+    emitProgress(
+      'operations',
+      'همگام‌سازی عملیات استاندارد...',
+      0.32 + 0.06 * ((opIdx + 1) / Math.max(1, operations.length)),
+      `${opIdx + 1} از ${operations.length} (${op.code})`,
+      opIdx + 1,
+      operations.length,
+    );
     try {
       await upsertMasterOperationInDb(op, op.id ? String(op.id) : undefined, prisma);
       summary.operationsSynced += 1;
@@ -571,16 +620,42 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('machines', 'همگام‌سازی ماشین‌آلات و قابلیت‌ها...', 0.4);
   // 7. Machines & Machine Capabilities
   const machines: any[] = Array.isArray(inventoryPayload.machines) ? inventoryPayload.machines : [];
   const existingMachines = await prisma.machine.findMany();
   const machineByCodeUpper = new Map(existingMachines.map(m => [m.code.trim().toUpperCase(), m]));
   const machineById = new Map(existingMachines.map(m => [m.id, m]));
   const allDbOperationsForCapabilities = await prisma.operation.findMany();
+  const existingMachineCapRows =
+    typeof (prisma as any).machineCapability?.findMany === 'function'
+      ? await (prisma as any).machineCapability.findMany({
+          select: { machineId: true, operationId: true },
+        })
+      : [];
+  const existingMachineCapSet = new Set<string>(
+    existingMachineCapRows.map((c: any) => `${c.machineId}::${c.operationId}`),
+  );
+  const missingMachineCaps: Array<{
+    machineId: string;
+    operationId: string;
+    maxTonnage: any;
+    efficiencyFactor: Prisma.Decimal;
+    isPreferred: boolean;
+  }> = [];
 
-  for (const m of machines) {
+  for (let mIdx = 0; mIdx < machines.length; mIdx++) {
+    const m = machines[mIdx];
     const code = String(m.code || m.id || '').trim().toUpperCase();
     if (!code) continue;
+    emitProgress(
+      'machines',
+      'همگام‌سازی ماشین‌آلات و قابلیت‌ها...',
+      0.4 + 0.07 * ((mIdx + 1) / Math.max(1, machines.length)),
+      `دستگاه ${mIdx + 1} از ${machines.length} (${code})`,
+      mIdx + 1,
+      machines.length,
+    );
     const existingMachine = machineByCodeUpper.get(code) || (m.id ? machineById.get(String(m.id)) : undefined);
     try {
       const tonnage =
@@ -635,21 +710,17 @@ export async function syncSnapshotBundleToRelationalPostgres(
             rawCapProcessTypes.has(String(op.processType || '').trim().toUpperCase())
           );
           for (const op of matchingOps) {
-            await prisma.machineCapability.upsert({
-              where: {
-                machineId_operationId: {
-                  machineId: savedDbMachine.id,
-                  operationId: op.id,
-                },
-              },
-              update: {},
-              create: {
-                machineId: savedDbMachine.id,
-                operationId: op.id,
-                maxTonnage: savedDbMachine.tonnageCapacity,
-                efficiencyFactor: toDec(1),
-                isPreferred: String(m.processType || '').trim().toUpperCase() === String(op.processType || '').trim().toUpperCase(),
-              },
+            const capKey = `${savedDbMachine.id}::${op.id}`;
+            if (existingMachineCapSet.has(capKey)) continue;
+            existingMachineCapSet.add(capKey);
+            missingMachineCaps.push({
+              machineId: savedDbMachine.id,
+              operationId: op.id,
+              maxTonnage: savedDbMachine.tonnageCapacity,
+              efficiencyFactor: toDec(1),
+              isPreferred:
+                String(m.processType || '').trim().toUpperCase() ===
+                String(op.processType || '').trim().toUpperCase(),
             });
           }
         }
@@ -660,15 +731,47 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  if (missingMachineCaps.length > 0) {
+    if (typeof (prisma as any).machineCapability?.createMany === 'function') {
+      await (prisma as any).machineCapability.createMany({
+        data: missingMachineCaps,
+        skipDuplicates: true,
+      });
+    } else {
+      for (const cap of missingMachineCaps) {
+        await prisma.machineCapability.upsert({
+          where: {
+            machineId_operationId: {
+              machineId: cap.machineId,
+              operationId: cap.operationId,
+            },
+          },
+          update: {},
+          create: cap,
+        });
+      }
+    }
+  }
+
+  emitProgress('dies', 'همگام‌سازی قالب‌ها و ابزارآلات...', 0.48);
   // 8. Dies (skip orphan legacy dies whose part no longer exists in DB)
   const dies: any[] = Array.isArray(inventoryPayload.dies) ? inventoryPayload.dies : [];
   const existingDies = await prisma.die.findMany();
   const dieByCodeUpper = new Map(existingDies.map(d => [d.code.trim().toUpperCase(), d]));
   const dieById = new Map(existingDies.map(d => [d.id, d]));
 
-  for (const d of dies) {
+  for (let dIdx = 0; dIdx < dies.length; dIdx++) {
+    const d = dies[dIdx];
     const code = String(d.code || d.id || '').trim().toUpperCase();
     if (!code) continue;
+    emitProgress(
+      'dies',
+      'همگام‌سازی قالب‌ها و ابزارآلات...',
+      0.48 + 0.07 * ((dIdx + 1) / Math.max(1, dies.length)),
+      `قالب ${dIdx + 1} از ${dies.length} (${code})`,
+      dIdx + 1,
+      dies.length,
+    );
     const existingDie = dieByCodeUpper.get(code) || (d.id ? dieById.get(String(d.id)) : undefined);
     const part = resolveExistingDbPart(d.partId, d.partCode);
     if (!existingDie && !part) {
@@ -724,9 +827,11 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('routings', 'همگام‌سازی مسیرهای تولید (Routings)...', 0.56);
   // 9. Part Routes & Route Operations (only for parts existing in DB)
   const routings: any[] = Array.isArray(inventoryPayload.routings) ? inventoryPayload.routings : [];
-  for (const rtg of routings) {
+  for (let rIdx = 0; rIdx < routings.length; rIdx++) {
+    const rtg = routings[rIdx];
     const part = resolveExistingDbPart(rtg.partId, rtg.partCode);
     if (!part) {
       summary.skippedOrphans.push(
@@ -735,6 +840,14 @@ export async function syncSnapshotBundleToRelationalPostgres(
       continue;
     }
     if (!Array.isArray(rtg.operations) || rtg.operations.length === 0) continue;
+    emitProgress(
+      'routings',
+      'همگام‌سازی مسیرهای تولید (Routings)...',
+      0.56 + 0.1 * ((rIdx + 1) / Math.max(1, routings.length)),
+      `مسیر ${rIdx + 1} از ${routings.length} (${part.partNumber})`,
+      rIdx + 1,
+      routings.length,
+    );
     try {
       await upsertRoutingInDb(
         {
@@ -755,11 +868,13 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('boms', 'همگام‌سازی ساختار درخت محصول (BOM)...', 0.67);
   // 10. Advanced Multi-Level BOMs -> PostgreSQL `boms` + `bom_items` (only when assembly & all components exist in DB)
   const advancedBoms: any[] = Array.isArray(inventoryPayload.advancedBoms)
     ? inventoryPayload.advancedBoms
     : [];
-  for (const bom of advancedBoms) {
+  for (let bIdx = 0; bIdx < advancedBoms.length; bIdx++) {
+    const bom = advancedBoms[bIdx];
     const assemblyPart = resolveExistingDbPart(bom.assemblyPartId, bom.assemblyPartCode);
     if (!assemblyPart) {
       summary.skippedOrphans.push(
@@ -779,6 +894,14 @@ export async function syncSnapshotBundleToRelationalPostgres(
       continue;
     }
 
+    emitProgress(
+      'boms',
+      'همگام‌سازی ساختار درخت محصول (BOM)...',
+      0.67 + 0.08 * ((bIdx + 1) / Math.max(1, advancedBoms.length)),
+      `BOM ${bIdx + 1} از ${advancedBoms.length} (${assemblyPart.partNumber})`,
+      bIdx + 1,
+      advancedBoms.length,
+    );
     try {
       await upsertBomInDb(
         {
@@ -799,14 +922,24 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('contracts', 'همگام‌سازی قراردادهای متریال...', 0.76);
   // 11. Material Contracts & Commercial Lines
   const existingContracts = await prisma.materialContract.findMany();
   const contractByNumber = new Map(existingContracts.map(c => [c.contractNumber.trim(), c]));
   const contractById = new Map(existingContracts.map(c => [c.id, c]));
 
-  for (const c of contracts) {
+  for (let cIdx = 0; cIdx < contracts.length; cIdx++) {
+    const c = contracts[cIdx];
     const contractNumber = String(c.contractNumber || c.id || '').trim();
     if (!contractNumber) continue;
+    emitProgress(
+      'contracts',
+      'همگام‌سازی قراردادهای متریال...',
+      0.76 + 0.05 * ((cIdx + 1) / Math.max(1, contracts.length)),
+      `قرارداد ${cIdx + 1} از ${contracts.length} (${contractNumber})`,
+      cIdx + 1,
+      contracts.length,
+    );
     try {
       let dbContract =
         contractByNumber.get(contractNumber) || (c.id ? contractById.get(String(c.id)) : undefined);
@@ -932,6 +1065,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('manufacturing_orders', 'همگام‌سازی دستورات تولید و مراحل WIP...', 0.82);
   // 11.5 Manufacturing Orders, Production Operations & WIP Transfers
   // Fault-isolated per MO and supports both CREATE and idempotent UPDATE so real shop-floor MOs
   // always synchronize reliably between PC and VPS even if another snapshot entity has an issue.
@@ -977,9 +1111,18 @@ export async function syncSnapshotBundleToRelationalPostgres(
       return aChild - bChild;
     });
 
-    for (const mo of orderedMos) {
+    for (let moIdx = 0; moIdx < orderedMos.length; moIdx++) {
+      const mo = orderedMos[moIdx];
       const moNumber = String(mo?.moNumber || mo?.id || '').trim();
       if (!moNumber) continue;
+      emitProgress(
+        'manufacturing_orders',
+        'همگام‌سازی دستورات تولید و مراحل WIP...',
+        0.82 + 0.08 * ((moIdx + 1) / Math.max(1, orderedMos.length)),
+        `دستور تولید ${moIdx + 1} از ${orderedMos.length} (${moNumber})`,
+        moIdx + 1,
+        orderedMos.length,
+      );
       const moNumberKey = moNumber.toUpperCase();
 
       const part = resolveExistingDbPart(mo.partId, mo.partCode);
@@ -1302,6 +1445,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('transactional_backfill', 'همگام‌سازی اسناد انبار، سفارشات و کاردکس...', 0.91);
   // 12. Remaining transactional entities (physicalCoils, customerOrders, inventoryDocuments, reservations)
   const hasTransactionalEntities =
     (Array.isArray(inventoryPayload.physicalCoils) && inventoryPayload.physicalCoils.length > 0) ||
@@ -1339,6 +1483,7 @@ export async function syncSnapshotBundleToRelationalPostgres(
     }
   }
 
+  emitProgress('coils_and_logs', 'همگام‌سازی کلاف‌ها و لاگ‌های کارگاهی...', 0.96);
   // 13. Fault-isolated sync of Physical Coils, CoilIssueReturnRecords (کلاف تحویلی به دستور ساخت),
   // and ProductionActivityLogs so cross-device Push/Pull ALWAYS preserves issued coil weights & shop-floor logs
   // even if Step 12 transactional backfill was skipped or had no new documents.
@@ -1648,5 +1793,6 @@ export async function syncSnapshotBundleToRelationalPostgres(
     );
   }
 
+  emitProgress('done', 'همگام‌سازی جداول رابطه‌ای تکمیل شد.', 1);
   return summary;
 }

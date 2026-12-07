@@ -9,8 +9,10 @@ import {
   CloudDownload,
   GitBranch,
 } from 'lucide-react';
-import { CloudSyncCheckResult } from '../types/dbSync';
+import { CloudSyncCheckResult, DbSyncJobProgress } from '../types/dbSync';
 import { toPersianDigits } from '../utils/formatters';
+import { runAsyncDbSyncJob } from '../utils/dbSyncJobClient';
+import { DbSyncProgressPanel } from './common/DbSyncProgressPanel';
 
 interface ErpSyncModalProps {
   isOpen: boolean;
@@ -21,10 +23,12 @@ interface ErpSyncModalProps {
   cloudSyncCheck?: CloudSyncCheckResult | null;
   autoCheckCloudUpdates?: boolean;
   cloudSyncBusy?: 'CHECK' | 'PUSH' | 'PULL' | null;
+  cloudSyncJob?: DbSyncJobProgress | null;
+  onDismissCloudSyncJob?: () => void;
   onToggleAutoCloudCheck?: (enabled: boolean) => Promise<void>;
   onCheckCloudUpdates?: (force?: boolean) => Promise<void>;
-  onCloudPush?: () => Promise<void>;
-  onCloudPull?: () => Promise<void>;
+  onCloudPush?: () => Promise<{ ok: boolean; message: string } | void>;
+  onCloudPull?: () => Promise<{ ok: boolean; message: string } | void>;
 }
 
 export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
@@ -36,6 +40,8 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
   cloudSyncCheck,
   autoCheckCloudUpdates = false,
   cloudSyncBusy = null,
+  cloudSyncJob = null,
+  onDismissCloudSyncJob,
   onToggleAutoCloudCheck,
   onCheckCloudUpdates,
   onCloudPush,
@@ -44,6 +50,7 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
   const [syncing, setSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState<{ ok: boolean; message: string } | null>(null);
   const [liveDbInfo, setLiveDbInfo] = useState<any>(null);
+  const [localSyncJob, setLocalSyncJob] = useState<DbSyncJobProgress | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -61,34 +68,33 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
 
   const handleRealServerCheck = async () => {
     setSyncing(true);
+    setLocalSyncJob(null);
     setSyncStatus({
       ok: true,
       message: 'در حال همگام‌سازی داده‌ها با پایگاه داده فعال و بررسی سلامت سرور...',
     });
     try {
-      const [syncRes, repRes] = await Promise.all([
-        fetch('/api/db/sync', { method: 'POST' }).then(r => r.json()),
-        fetch('/api/reports/dashboard-summary').then(r => r.json()),
+      const [finalJob, repRes] = await Promise.all([
+        runAsyncDbSyncJob({
+          endpoint: '/api/db/sync',
+          onProgress: job => setLocalSyncJob(job),
+        }),
+        fetch('/api/reports/dashboard-summary').then(r => r.json()).catch(() => null),
       ]);
+
+      setLocalSyncJob(finalJob);
+      const syncRes = (finalJob.result || {}) as Record<string, any>;
 
       if (syncRes?.status?.data || syncRes?.status) {
         setLiveDbInfo(syncRes.status.data || syncRes.status);
-      }
-
-      if (!syncRes?.success) {
-        setSyncStatus({
-          ok: false,
-          message: syncRes?.error || 'خطا در همگام‌سازی داده‌ها با سرور.',
-        });
-        return;
       }
 
       const liveOrders = repRes?.data?.activeCustomerOrdersCount ?? 0;
       const liveMos = repRes?.data?.activeManufacturingOrdersCount ?? 0;
 
       setSyncStatus({
-        ok: true,
-        message: `${syncRes.message} (${partsCount} قطعه، ${txCount} سند کاردکس، ${liveOrders} سفارش و ${liveMos} دستور تولید).`,
+        ok: (finalJob.warnings?.length || 0) === 0,
+        message: `${syncRes.message || finalJob.message || 'همگام‌سازی انجام شد.'} (${partsCount} قطعه، ${txCount} سند کاردکس، ${liveOrders} سفارش و ${liveMos} دستور تولید).`,
       });
     } catch (err) {
       setSyncStatus({
@@ -100,6 +106,9 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
     }
   };
 
+  const activeSyncJob = localSyncJob || cloudSyncJob || null;
+  const activeSyncPercent =
+    activeSyncJob?.status === 'RUNNING' ? toPersianDigits(Math.round(activeSyncJob.progressPercent || 0)) : null;
   const isPgLive = liveDbInfo?.storageMode === 'POSTGRESQL_LIVE' && liveDbInfo?.isConnected;
   const dualLinks = liveDbInfo?.dualLinks;
   const gitState = cloudSyncCheck?.state;
@@ -258,27 +267,52 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
               {onCloudPush && (
                 <button
                   type="button"
-                  onClick={onCloudPush}
-                  disabled={Boolean(cloudSyncBusy) || !hasCloudConfigured}
+                  onClick={() => {
+                    setLocalSyncJob(null);
+                    void onCloudPush();
+                  }}
+                  disabled={Boolean(cloudSyncBusy) || activeSyncJob?.status === 'RUNNING' || !hasCloudConfigured}
                   className="sap-btn-standard text-[11px] px-2.5 py-1 flex items-center gap-1 cursor-pointer text-[#007cc0] border-[#b3ddf2] bg-[#eef7fc] hover:bg-[#dceefa] disabled:opacity-50"
                 >
                   <CloudUpload className="w-3.5 h-3.5" />
-                  <span>{cloudSyncBusy === 'PUSH' ? 'در حال آپلود...' : 'آپلود به آنلاین (Push)'}</span>
+                  <span>
+                    {cloudSyncBusy === 'PUSH' || (activeSyncJob?.status === 'RUNNING' && activeSyncJob.kind === 'PUSH')
+                      ? `در حال آپلود${activeSyncPercent ? ` (${activeSyncPercent}٪)` : '...'}`
+                      : 'آپلود به آنلاین (Push)'}
+                  </span>
                 </button>
               )}
               {onCloudPull && (
                 <button
                   type="button"
-                  onClick={onCloudPull}
-                  disabled={Boolean(cloudSyncBusy) || !hasCloudConfigured}
+                  onClick={() => {
+                    setLocalSyncJob(null);
+                    void onCloudPull();
+                  }}
+                  disabled={Boolean(cloudSyncBusy) || activeSyncJob?.status === 'RUNNING' || !hasCloudConfigured}
                   className="sap-btn-emphasized text-[11px] px-3 py-1 flex items-center gap-1 cursor-pointer disabled:opacity-50"
                 >
                   <CloudDownload className="w-3.5 h-3.5" />
-                  <span>{cloudSyncBusy === 'PULL' ? 'در حال به‌روزرسانی...' : 'به‌روزرسانی محلی از آنلاین (Pull)'}</span>
+                  <span>
+                    {cloudSyncBusy === 'PULL' || (activeSyncJob?.status === 'RUNNING' && activeSyncJob.kind === 'PULL')
+                      ? `در حال به‌روزرسانی${activeSyncPercent ? ` (${activeSyncPercent}٪)` : '...'}`
+                      : 'به‌روزرسانی محلی از آنلاین (Pull)'}
+                  </span>
                 </button>
               )}
             </div>
           </div>
+
+          {activeSyncJob && (
+            <DbSyncProgressPanel
+              job={activeSyncJob}
+              compact
+              onDismiss={() => {
+                setLocalSyncJob(null);
+                onDismissCloudSyncJob?.();
+              }}
+            />
+          )}
 
           {syncStatus && (
             <div
@@ -322,11 +356,15 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
               <button
                 type="button"
                 onClick={handleRealServerCheck}
-                disabled={syncing}
+                disabled={syncing || activeSyncJob?.status === 'RUNNING'}
                 className="sap-btn-standard text-xs flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                <span>{syncing ? 'در حال همگام‌سازی...' : 'ذخیره در پایگاه داده فعال'}</span>
+                <span>
+                  {syncing
+                    ? `در حال همگام‌سازی${activeSyncJob?.kind === 'ACTIVE_SYNC' && activeSyncPercent ? ` (${activeSyncPercent}٪)` : '...'}`
+                    : 'ذخیره در پایگاه داده فعال'}
+                </span>
               </button>
             </div>
           </div>

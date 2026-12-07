@@ -2036,9 +2036,12 @@ export async function ensureTargetSnapshotTables(client: PgClient): Promise<void
 export async function ensureTargetFullSchemaBestEffort(
   client: PgClient,
   targetUrl: string,
+  onStep?: (label: string) => void,
 ): Promise<{ ready: boolean; warning?: string }> {
+  onStep?.('بررسی جداول اسنپ‌شات در پایگاه داده مقصد...');
   await ensureTargetSnapshotTables(client);
   try {
+    onStep?.('بررسی وجود جداول رابطه‌ای (parts, units)...');
     const res = await client.query(
       `SELECT to_regclass('public.units_of_measure')::text AS uom, to_regclass('public.parts')::text AS parts`,
     );
@@ -2046,6 +2049,7 @@ export async function ensureTargetFullSchemaBestEffort(
     if (row?.uom && row?.parts) {
       return { ready: true };
     }
+    onStep?.('ساخت خودکار جداول رابطه‌ای در دیتابیس آنلاین (prisma db push — لطفاً منتظر بمانید)...');
     const pushed = await runPrismaDbPush(targetUrl);
     if (pushed.ok) {
       return { ready: true };

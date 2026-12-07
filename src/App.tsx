@@ -40,7 +40,12 @@ import {
   ProductionPlan,
   SapcoCoilReceipt,
 } from './types/inventory';
-import { CloudSyncCheckResult } from './types/dbSync';
+import { CloudSyncCheckResult, DbSyncJobProgress } from './types/dbSync';
+import {
+  fetchLatestDbSyncJob,
+  pollDbSyncJobUntilDone,
+  runAsyncDbSyncJob,
+} from './utils/dbSyncJobClient';
 import { toPersianDigits } from './utils/formatters';
 import {
   saveDbConnectionSettings,
@@ -165,6 +170,7 @@ function AppContent() {
   const [cloudCheckIntervalSec, setCloudCheckIntervalSec] = useState(120);
   const [cloudSyncCheck, setCloudSyncCheck] = useState<CloudSyncCheckResult | null>(null);
   const [cloudSyncBusy, setCloudSyncBusy] = useState<'CHECK' | 'PUSH' | 'PULL' | null>(null);
+  const [cloudSyncJob, setCloudSyncJob] = useState<DbSyncJobProgress | null>(null);
   const [dismissedRemoteHash, setDismissedRemoteHash] = useState<string | null>(null);
   const [cloudSyncToast, setCloudSyncToast] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -661,26 +667,32 @@ function AppContent() {
   const handleCloudPush = useCallback(async (customDeviceLabel?: string) => {
     setCloudSyncBusy('PUSH');
     try {
-      const res = await fetch('/api/db/sync/push', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(customDeviceLabel ? { deviceLabel: customDeviceLabel } : {}),
+      const finalJob = await runAsyncDbSyncJob({
+        endpoint: '/api/db/sync/push',
+        body: customDeviceLabel ? { deviceLabel: customDeviceLabel } : {},
+        onProgress: job => setCloudSyncJob(job),
       });
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || 'خطا در آپلود اطلاعات به دیتابیس آنلاین');
-      }
-      if (json.checkResult) setCloudSyncCheck(json.checkResult);
+      setCloudSyncJob(finalJob);
+      const resData = (finalJob.result || {}) as Record<string, any>;
+      if (resData.checkResult) setCloudSyncCheck(resData.checkResult as CloudSyncCheckResult);
       setDismissedRemoteHash(null);
+      const msg =
+        (typeof resData.message === 'string' && resData.message) ||
+        finalJob.message ||
+        'آپلود داده‌ها به دیتابیس آنلاین انجام شد.';
+      const hasWarn = Boolean(resData.relationalSyncWarning) || (finalJob.warnings?.length || 0) > 0;
       setCloudSyncToast({
-        ok: !json.relationalSyncWarning,
-        text: json.message,
+        ok: !hasWarn,
+        text: msg,
       });
+      return { ok: !hasWarn, message: msg };
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'خطا در آپلود به دیتابیس آنلاین (Push)';
       setCloudSyncToast({
         ok: false,
-        text: err instanceof Error ? err.message : 'خطا در آپلود به دیتابیس آنلاین (Push)',
+        text: msg,
       });
+      return { ok: false, message: msg };
     } finally {
       setCloudSyncBusy(null);
     }
@@ -689,25 +701,75 @@ function AppContent() {
   const handleCloudPull = useCallback(async () => {
     setCloudSyncBusy('PULL');
     try {
-      const res = await fetch('/api/db/sync/pull', { method: 'POST' });
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || 'خطا در دریافت نسخه آنلاین');
-      }
-      if (json.checkResult) setCloudSyncCheck(json.checkResult);
+      const finalJob = await runAsyncDbSyncJob({
+        endpoint: '/api/db/sync/pull',
+        onProgress: job => setCloudSyncJob(job),
+      });
+      setCloudSyncJob(finalJob);
+      const resData = (finalJob.result || {}) as Record<string, any>;
+      if (resData.checkResult) setCloudSyncCheck(resData.checkResult as CloudSyncCheckResult);
       setDismissedRemoteHash(null);
       await loadAllData('all', { force: true });
       window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'CLOUD_PULL' } }));
-      const warnText = json.localPgWarning ? ` (هشدار دیتابیس محلی: ${json.localPgWarning})` : '';
-      setCloudSyncToast({ ok: !json.localPgWarning, text: `${json.message}${warnText}` });
+      const warnText = resData.localPgWarning ? ` (هشدار دیتابیس محلی: ${resData.localPgWarning})` : '';
+      const baseMsg =
+        (typeof resData.message === 'string' && resData.message) ||
+        finalJob.message ||
+        'دریافت نسخه آنلاین با موفقیت انجام شد.';
+      const msg = `${baseMsg}${warnText}`;
+      const hasWarn = Boolean(resData.localPgWarning) || (finalJob.warnings?.length || 0) > 0;
+      setCloudSyncToast({ ok: !hasWarn, text: msg });
+      return { ok: !hasWarn, message: msg };
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'خطا در به‌روزرسانی دیتابیس محلی از آنلاین (Pull)';
       setCloudSyncToast({
         ok: false,
-        text: err instanceof Error ? err.message : 'خطا در به‌روزرسانی دیتابیس محلی از آنلاین (Pull)',
+        text: msg,
       });
+      return { ok: false, message: msg };
     } finally {
       setCloudSyncBusy(null);
     }
+  }, [loadAllData]);
+
+  // Resume any in-flight DB sync job if the page was refreshed mid-upload
+  useEffect(() => {
+    let active = true;
+    fetchLatestDbSyncJob()
+      .then(async job => {
+        if (!active || !job || job.status !== 'RUNNING') return;
+        setCloudSyncJob(job);
+        if (job.kind === 'PUSH') setCloudSyncBusy('PUSH');
+        else if (job.kind === 'PULL') setCloudSyncBusy('PULL');
+        try {
+          const finalJob = await pollDbSyncJobUntilDone(job.id, updated => {
+            if (active) setCloudSyncJob(updated);
+          });
+          if (!active) return;
+          const resData = (finalJob.result || {}) as Record<string, any>;
+          if (resData.checkResult) setCloudSyncCheck(resData.checkResult as CloudSyncCheckResult);
+          if (finalJob.kind === 'PULL') {
+            await loadAllData('all', { force: true });
+            window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'CLOUD_PULL' } }));
+          }
+          setCloudSyncToast({
+            ok: (finalJob.warnings?.length || 0) === 0,
+            text: finalJob.message || 'عملیات همگام‌سازی کامل شد.',
+          });
+        } catch (err) {
+          if (!active) return;
+          setCloudSyncToast({
+            ok: false,
+            text: err instanceof Error ? err.message : 'خطا در پیگیری عملیات همگام‌سازی',
+          });
+        } finally {
+          if (active) setCloudSyncBusy(null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [loadAllData]);
 
   // Global Ctrl+Space Shortcut for Context-Aware AI Assistant (Upgrade 5)
@@ -1783,6 +1845,8 @@ function AppContent() {
                 autoCheckCloudUpdates={autoCheckCloudUpdates}
                 cloudCheckIntervalSec={cloudCheckIntervalSec}
                 cloudSyncBusy={cloudSyncBusy}
+                cloudSyncJob={cloudSyncJob}
+                onDismissCloudSyncJob={() => setCloudSyncJob(null)}
                 onToggleAutoCloudCheck={handleToggleAutoCloudCheck}
                 onCheckCloudUpdates={handleCheckCloudUpdates}
                 onCloudPush={handleCloudPush}
@@ -1818,8 +1882,12 @@ function AppContent() {
         cloudSyncBusy={cloudSyncBusy}
         onToggleAutoCloudCheck={handleToggleAutoCloudCheck}
         onCheckCloudUpdates={handleCheckCloudUpdates}
-        onCloudPull={handleCloudPull}
-        onCloudPush={() => handleCloudPush()}
+        onCloudPull={async () => {
+          await handleCloudPull();
+        }}
+        onCloudPush={async () => {
+          await handleCloudPush();
+        }}
       >
         {mainContentElement}
       </FioriAppShell>
@@ -1851,9 +1919,11 @@ function AppContent() {
         cloudSyncCheck={cloudSyncCheck}
         autoCheckCloudUpdates={autoCheckCloudUpdates}
         cloudSyncBusy={cloudSyncBusy}
+        cloudSyncJob={cloudSyncJob}
+        onDismissCloudSyncJob={() => setCloudSyncJob(null)}
         onToggleAutoCloudCheck={enabled => handleToggleAutoCloudCheck(enabled)}
         onCheckCloudUpdates={handleCheckCloudUpdates}
-        onCloudPush={() => handleCloudPush()}
+        onCloudPush={handleCloudPush}
         onCloudPull={handleCloudPull}
       />
 
