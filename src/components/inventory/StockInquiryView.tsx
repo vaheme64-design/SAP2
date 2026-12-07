@@ -23,6 +23,8 @@ import {
   ClipboardList,
   ListTree,
   Wrench,
+  BarChart3,
+  PieChart,
 } from 'lucide-react';
 import {
   DetailedStockBalance,
@@ -55,6 +57,10 @@ import {
   FioriMessageStrip,
   FioriDialog,
   FioriIconTabBar,
+  FioriDonutChart,
+  FioriHorizontalBarList,
+  FioriDonutSlice,
+  FioriHorizontalBarItem,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
 import {
@@ -474,6 +480,7 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
     collapseAll: collapseAllGroups,
   } = usePersistedExpandMap('stock_inquiry_groups', {});
   const [showColumnPicker, setShowColumnPicker] = useState(false);
+  const [showVisualFilters, setShowVisualFilters] = useState(true);
   const [savedViewNotice, setSavedViewNotice] = useState(false);
 
   // Fetch inventory documents for Cardex calculation
@@ -720,6 +727,187 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
   const totalQiKg = filteredBalances.reduce((sum, b) => sum + (b.qualityInspectionKg || 0), 0);
   const totalBlockedKg = filteredBalances.reduce((sum, b) => sum + (b.blockedKg || 0), 0);
   const totalReservedKg = filteredBalances.reduce((sum, b) => sum + b.reservedKg, 0);
+
+  // SAP ALP Visual Filter Bar datasets (cross-filtered so each dimension stays clickable)
+  const alpVisualFilters = useMemo(() => {
+    const formatCompactKg = (kg: number) => {
+      if (kg >= 1000) {
+        return `${toPersianDigits((Math.round((kg / 1000) * 10) / 10).toLocaleString('en-US'))} تن`;
+      }
+      return `${formatNumber(Math.round(kg))} kg`;
+    };
+
+    const matchesSearchAndBase = (item: DetailedStockBalance) => {
+      if (
+        hideZeroStock &&
+        (item.physicalKg || 0) <= 0 &&
+        (item.physicalQty || 0) <= 0 &&
+        (item.reservedKg || 0) <= 0
+      ) {
+        return false;
+      }
+      if (onlyAvailable && (item.unrestrictedKg || 0) <= 0 && (item.unrestrictedQty || 0) <= 0) {
+        return false;
+      }
+      if (selectedPartFilter !== 'ALL' && item.partId !== selectedPartFilter) return false;
+      if (selectedGradeFilter !== 'ALL' && (item.materialGrade || '') !== selectedGradeFilter) return false;
+      if (selectedThicknessFilter !== 'ALL' && String(item.thicknessMm || '') !== selectedThicknessFilter) return false;
+      if (selectedContractFilter !== 'ALL' && (item.contractNumber || '') !== selectedContractFilter) return false;
+      if (selectedLotFilter !== 'ALL' && (item.lotNumber || '') !== selectedLotFilter) return false;
+      if (searchTerm.trim()) {
+        const q = searchTerm.trim().toLowerCase();
+        const hay = `${item.partName} ${item.partCode} ${item.lotNumber || ''} ${item.heatNumber || ''} ${item.contractNumber || ''} ${item.materialGrade || ''} ${item.warehouseName}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    };
+
+    // 1. Top-5 Warehouses (respecting ownership + QM filters, NOT warehouse filter)
+    const whMap = new Map<string, { id: string; name: string; kg: number; nonWeightQty: number; rows: number }>();
+    for (const item of balances) {
+      if (!matchesSearchAndBase(item)) continue;
+      if (selectedOwnershipFilter !== 'ALL' && item.ownership !== selectedOwnershipFilter) continue;
+      if (qmStatusFilter === 'UNRESTRICTED' && (item.unrestrictedKg || 0) <= 0 && (item.unrestrictedQty || 0) <= 0) continue;
+      if (qmStatusFilter === 'QI' && (item.qualityInspectionKg || 0) <= 0 && (item.qualityInspectionQty || 0) <= 0) continue;
+      if (qmStatusFilter === 'BLOCKED' && (item.blockedKg || 0) <= 0 && (item.blockedQty || 0) <= 0) continue;
+
+      const entry = whMap.get(item.warehouseId) || {
+        id: item.warehouseId,
+        name: item.warehouseName,
+        kg: 0,
+        nonWeightQty: 0,
+        rows: 0,
+      };
+      entry.kg += item.physicalKg || 0;
+      if ((item.unit || '').toUpperCase() !== 'KG') {
+        entry.nonWeightQty += item.physicalQty || 0;
+      }
+      entry.rows += 1;
+      whMap.set(item.warehouseId, entry);
+    }
+
+    const warehouseBars: FioriHorizontalBarItem[] = Array.from(whMap.values())
+      .sort((a, b) => (b.kg - a.kg) || (b.rows - a.rows))
+      .slice(0, 5)
+      .map(entry => ({
+        key: entry.id,
+        label: entry.name,
+        value: entry.kg > 0 ? entry.kg : entry.nonWeightQty > 0 ? entry.nonWeightQty : entry.rows,
+        displayValue:
+          entry.kg > 0
+            ? formatCompactKg(entry.kg)
+            : `${formatNumber(Math.round(entry.nonWeightQty * 100) / 100)} (${toPersianDigits(entry.rows)} ردیف)`,
+        color: '#0070f2',
+      }));
+
+    // 2. QM Status Donut (respecting warehouse + ownership filters, NOT QM filter)
+    let qmUnrestrictedKg = 0;
+    let qmQiKg = 0;
+    let qmBlockedKg = 0;
+    for (const item of balances) {
+      if (!matchesSearchAndBase(item)) continue;
+      if (selectedWarehouseFilter !== 'ALL' && item.warehouseId !== selectedWarehouseFilter) continue;
+      if (selectedOwnershipFilter !== 'ALL' && item.ownership !== selectedOwnershipFilter) continue;
+      qmUnrestrictedKg += item.unrestrictedKg || 0;
+      qmQiKg += item.qualityInspectionKg || 0;
+      qmBlockedKg += item.blockedKg || 0;
+    }
+    const qmTotalKg = qmUnrestrictedKg + qmQiKg + qmBlockedKg;
+    const qmSlices: FioriDonutSlice[] = [
+      {
+        key: 'UNRESTRICTED',
+        label: 'آزاد (ATP)',
+        value: qmUnrestrictedKg,
+        displayValue: formatCompactKg(qmUnrestrictedKg),
+        color: '#256f3a',
+      },
+      {
+        key: 'QI',
+        label: 'قرنطینه (QI)',
+        value: qmQiKg,
+        displayValue: formatCompactKg(qmQiKg),
+        color: '#e76500',
+      },
+      {
+        key: 'BLOCKED',
+        label: 'مسدود (Blocked)',
+        value: qmBlockedKg,
+        displayValue: formatCompactKg(qmBlockedKg),
+        color: '#aa0808',
+      },
+    ];
+
+    // 3. Ownership Horizontal Bars (respecting warehouse + QM filters, NOT ownership filter)
+    const ownershipTotals: Record<string, number> = {
+      SAPCO_SUPPLIER_OWNED: 0,
+      COMPANY_OWNED: 0,
+      CUSTOMER_SUPPLIED: 0,
+    };
+    for (const item of balances) {
+      if (!matchesSearchAndBase(item)) continue;
+      if (selectedWarehouseFilter !== 'ALL' && item.warehouseId !== selectedWarehouseFilter) continue;
+      if (qmStatusFilter === 'UNRESTRICTED' && (item.unrestrictedKg || 0) <= 0 && (item.unrestrictedQty || 0) <= 0) continue;
+      if (qmStatusFilter === 'QI' && (item.qualityInspectionKg || 0) <= 0 && (item.qualityInspectionQty || 0) <= 0) continue;
+      if (qmStatusFilter === 'BLOCKED' && (item.blockedKg || 0) <= 0 && (item.blockedQty || 0) <= 0) continue;
+
+      const key =
+        item.ownership === 'SAPCO_SUPPLIER_OWNED'
+          ? 'SAPCO_SUPPLIER_OWNED'
+          : item.ownership === 'COMPANY_OWNED'
+          ? 'COMPANY_OWNED'
+          : 'CUSTOMER_SUPPLIED';
+      ownershipTotals[key] += item.physicalKg || 0;
+    }
+
+    const ownershipBars: FioriHorizontalBarItem[] = [
+      {
+        key: 'SAPCO_SUPPLIER_OWNED',
+        label: 'امانی ساپکو',
+        value: ownershipTotals.SAPCO_SUPPLIER_OWNED,
+        displayValue: formatCompactKg(ownershipTotals.SAPCO_SUPPLIER_OWNED),
+        color: '#e9730c',
+      },
+      {
+        key: 'COMPANY_OWNED',
+        label: 'ملکی شرکت کوثر',
+        value: ownershipTotals.COMPANY_OWNED,
+        displayValue: formatCompactKg(ownershipTotals.COMPANY_OWNED),
+        color: '#0070f2',
+      },
+      ...(ownershipTotals.CUSTOMER_SUPPLIED > 0
+        ? [
+            {
+              key: 'CUSTOMER_SUPPLIED',
+              label: 'امانی مشتری',
+              value: ownershipTotals.CUSTOMER_SUPPLIED,
+              displayValue: formatCompactKg(ownershipTotals.CUSTOMER_SUPPLIED),
+              color: '#5b738b',
+            },
+          ]
+        : []),
+    ];
+
+    return {
+      warehouseBars,
+      qmSlices,
+      qmTotalKg,
+      qmCenterValue: formatCompactKg(qmTotalKg),
+      ownershipBars,
+    };
+  }, [
+    balances,
+    hideZeroStock,
+    onlyAvailable,
+    searchTerm,
+    selectedPartFilter,
+    selectedGradeFilter,
+    selectedThicknessFilter,
+    selectedContractFilter,
+    selectedLotFilter,
+    selectedWarehouseFilter,
+    selectedOwnershipFilter,
+    qmStatusFilter,
+  ]);
 
   // Grouped View Calculation
   const groupedData = useMemo(() => {
@@ -1693,6 +1881,127 @@ export const StockInquiryView: React.FC<StockInquiryViewProps> = ({
       <FioriAnalyticalListPage
         title="استعلام موجودی انبار به تفکیک وضعیت کیفی SAP MM & QM"
         subtitle="تفکیک دقیق موجودی بین آزاد (Unrestricted)، کنترل کیفی / قرنطینه (QI) و مسدود (Blocked)؛ موجودی QI و Blocked اجازه تخصیص به دستور کار ندارد"
+        headerActions={
+          <div className="inline-flex border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] overflow-hidden bg-[var(--fiori-bg-subtle)]">
+            <button
+              type="button"
+              onClick={() => setShowVisualFilters(false)}
+              className={`px-2.5 py-1 text-[11px] font-semibold cursor-pointer whitespace-nowrap transition ${
+                !showVisualFilters
+                  ? 'bg-[var(--fiori-brand)] text-white'
+                  : 'text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)]'
+              }`}
+            >
+              فیلتر فشرده
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowVisualFilters(true)}
+              className={`px-2.5 py-1 text-[11px] font-semibold cursor-pointer whitespace-nowrap transition inline-flex items-center gap-1 ${
+                showVisualFilters
+                  ? 'bg-[var(--fiori-brand)] text-white'
+                  : 'text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)]'
+              }`}
+            >
+              <BarChart3 className="w-3 h-3" />
+              <span>فیلتر بصری (ALP)</span>
+            </button>
+          </div>
+        }
+        visualFilterStrip={
+          showVisualFilters ? (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
+              {/* Visual Filter 1: Top-5 Warehouses */}
+              <div className="bg-[var(--fiori-bg-subtle)]/45 border border-[var(--fiori-border-subtle)] rounded-[var(--fiori-radius-sm)] p-2.5">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <span className="text-[11px] font-bold text-[var(--fiori-text-primary)] inline-flex items-center gap-1">
+                    <Building2 className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                    <span>موجودی به تفکیک انبار (۵ انبار اول)</span>
+                  </span>
+                  {selectedWarehouseFilter !== 'ALL' && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedWarehouseFilter('ALL')}
+                      className="text-[10px] text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                    >
+                      همه انبارها
+                    </button>
+                  )}
+                </div>
+                <FioriHorizontalBarList
+                  items={alpVisualFilters.warehouseBars}
+                  activeKey={selectedWarehouseFilter === 'ALL' ? null : selectedWarehouseFilter}
+                  onSelectKey={whId =>
+                    setSelectedWarehouseFilter(prev => (prev === whId ? 'ALL' : whId))
+                  }
+                  emptyLabel="موجودی در انبارها یافت نشد"
+                />
+              </div>
+
+              {/* Visual Filter 2: QM Status Donut */}
+              <div className="bg-[var(--fiori-bg-subtle)]/45 border border-[var(--fiori-border-subtle)] rounded-[var(--fiori-radius-sm)] p-2.5">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <span className="text-[11px] font-bold text-[var(--fiori-text-primary)] inline-flex items-center gap-1">
+                    <PieChart className="w-3.5 h-3.5 text-[var(--fiori-positive)]" />
+                    <span>وضعیت کیفی موجودی (SAP QM)</span>
+                  </span>
+                  {qmStatusFilter !== 'ALL' && (
+                    <button
+                      type="button"
+                      onClick={() => setQmStatusFilter('ALL')}
+                      className="text-[10px] text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                    >
+                      همه وضعیت‌ها
+                    </button>
+                  )}
+                </div>
+                <FioriDonutChart
+                  slices={alpVisualFilters.qmSlices}
+                  centerValue={alpVisualFilters.qmCenterValue}
+                  centerLabel="کل وزنی"
+                  size={84}
+                  strokeWidth={11}
+                  activeKey={qmStatusFilter === 'ALL' ? null : qmStatusFilter}
+                  onSelectKey={key =>
+                    setQmStatusFilter(prev =>
+                      prev === key ? 'ALL' : (key as 'UNRESTRICTED' | 'QI' | 'BLOCKED')
+                    )
+                  }
+                  emptyLabel="موجودی کیفی یافت نشد"
+                />
+              </div>
+
+              {/* Visual Filter 3: Ownership Split */}
+              <div className="bg-[var(--fiori-bg-subtle)]/45 border border-[var(--fiori-border-subtle)] rounded-[var(--fiori-radius-sm)] p-2.5">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <span className="text-[11px] font-bold text-[var(--fiori-text-primary)] inline-flex items-center gap-1">
+                    <Layers className="w-3.5 h-3.5 text-[var(--fiori-critical)]" />
+                    <span>موجودی به تفکیک مالکیت</span>
+                  </span>
+                  {selectedOwnershipFilter !== 'ALL' && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedOwnershipFilter('ALL')}
+                      className="text-[10px] text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                    >
+                      همه مالکیت‌ها
+                    </button>
+                  )}
+                </div>
+                <FioriHorizontalBarList
+                  items={alpVisualFilters.ownershipBars}
+                  activeKey={selectedOwnershipFilter === 'ALL' ? null : selectedOwnershipFilter}
+                  onSelectKey={key =>
+                    setSelectedOwnershipFilter(prev =>
+                      prev === key ? 'ALL' : (key as StockOwnership)
+                    )
+                  }
+                  emptyLabel="موجودی ثبت نشده است"
+                />
+              </div>
+            </div>
+          ) : undefined
+        }
         searchValue={searchTerm}
         onSearchChange={setSearchTerm}
         searchPlaceholder="جستجوی نام کالا، کد، کویل‌پک، ذوب، قرارداد یا انبار..."

@@ -8,6 +8,7 @@ import {
   Gauge,
   Hammer,
   Layers,
+  LayoutGrid,
   Lock,
   PackagePlus,
   Pause,
@@ -15,6 +16,7 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  User,
   Wrench,
 } from 'lucide-react';
 import { formatDateTime, formatNumber, toPersianDigits } from '../../utils/formatters';
@@ -382,7 +384,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
   const [board, setBoard] = useState<ShopFloorBoardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [subView, setSubView] = useState<'OPERATOR' | 'SUPERVISOR'>('OPERATOR');
+  const [subView, setSubView] = useState<'OPERATOR' | 'STATIONS_BOARD' | 'SUPERVISOR'>('OPERATOR');
 
   // Filters
   const [filterMoId, setFilterMoId] = useState<string>('ALL');
@@ -1670,7 +1672,19 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                   : 'text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)]'
               }`}
             >
-              کنسول اجرای اپراتور ({toPersianDigits(activeOpsCount)})
+              کنسول جدولی اپراتور ({toPersianDigits(activeOpsCount)})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('STATIONS_BOARD')}
+              className={`px-3 py-1.5 text-xs font-semibold cursor-pointer whitespace-nowrap transition inline-flex items-center gap-1.5 border-x border-[var(--fiori-border-input)] ${
+                subView === 'STATIONS_BOARD'
+                  ? 'bg-[var(--fiori-brand)] text-white'
+                  : 'text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)]'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              <span>نمای زنده ایستگاه‌ها ({toPersianDigits(operationsQueue.length)})</span>
             </button>
             <button
               type="button"
@@ -1781,7 +1795,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       }
       kpiStrip={
         board && kpis ? (
-          subView === 'OPERATOR' ? (
+          subView === 'OPERATOR' || subView === 'STATIONS_BOARD' ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
               <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3 py-2">
                 <div className="text-[11px] text-[var(--fiori-text-secondary)]">دستورات فعال</div>
@@ -1984,6 +1998,413 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
               />
             }
           />
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* VIEW 1B: PRODSMART LIVE STATIONS BOARD                             */}
+      {/* ================================================================== */}
+      {board && subView === 'STATIONS_BOARD' && (
+        <div className="space-y-3">
+          {/* Interactive Status Filter Legend Strip */}
+          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { key: 'ALL', label: 'همه ایستگاه‌ها', dot: 'bg-[var(--fiori-text-secondary)]' },
+                  { key: 'IN_PROGRESS', label: 'در حال اجرا', dot: 'bg-[#256f3a]' },
+                  { key: 'PAUSED', label: 'متوقف موقت', dot: 'bg-[#d97706]' },
+                  { key: 'READY', label: 'آماده شروع', dot: 'bg-[#475569]' },
+                  { key: 'PENDING', label: 'در صف انتظار', dot: 'bg-[#94a3b8]' },
+                  { key: 'COMPLETED', label: 'تکمیل‌شده', dot: 'bg-[#0070f2]' },
+                ] as const
+              ).map(item => {
+                const isSelected = filterExecState === item.key;
+                const count =
+                  item.key === 'ALL'
+                    ? board.operationsQueue.length
+                    : board.operationsQueue.filter(o => o.executionState === item.key).length;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setFilterExecState(item.key)}
+                    className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'border-[var(--fiori-brand)] bg-[var(--fiori-bg-selected)] text-[var(--fiori-brand)] font-semibold'
+                        : 'border-[var(--fiori-border-subtle)] bg-white text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-bg-hover)]'
+                    }`}
+                  >
+                    <span className={`w-2 h-2 rounded-full ${item.dot}`} />
+                    <span>{item.label}</span>
+                    <span className="font-mono tabular-nums text-[10px] text-[var(--fiori-text-muted)]">
+                      ({toPersianDigits(count)})
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="text-[11px] text-[var(--fiori-text-secondary)] tabular-nums">
+              نمایش {toPersianDigits(operationsQueue.length)} ایستگاه عملیاتی
+            </div>
+          </div>
+
+          {operationsQueue.length === 0 ? (
+            <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-6">
+              <EmptyState
+                variant={activeFiltersCount > 0 ? 'FILTER_NO_MATCH' : 'NO_DATA'}
+                title="ایستگاه عملیاتی مطابق فیلتر انتخاب‌شده یافت نشد"
+                actionLabel={activeFiltersCount > 0 ? 'پاکسازی فیلترها' : undefined}
+                onAction={activeFiltersCount > 0 ? handleResetFilters : undefined}
+                compact
+              />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
+              {operationsQueue.map(op => {
+                const headerBgClass =
+                  op.executionState === 'IN_PROGRESS'
+                    ? 'bg-[#256f3a] text-white'
+                    : op.executionState === 'PAUSED'
+                    ? 'bg-[#d97706] text-white'
+                    : op.executionState === 'COMPLETED'
+                    ? 'bg-[#0070f2] text-white'
+                    : op.executionState === 'READY'
+                    ? 'bg-[#475569] text-white'
+                    : 'bg-[#64748b] text-white';
+
+                const progressBarClass =
+                  op.executionState === 'IN_PROGRESS'
+                    ? 'bg-[#256f3a]'
+                    : op.executionState === 'PAUSED'
+                    ? 'bg-[#d97706]'
+                    : op.executionState === 'COMPLETED'
+                    ? 'bg-[#0070f2]'
+                    : 'bg-[#475569]';
+
+                const stateMeta = STATE_META[op.executionState] || STATE_META.PENDING;
+                const stepItems = op.stepBomMaterials || [];
+                const stepAllAllocated =
+                  stepItems.length > 0 && stepItems.every(item => item.status === 'ALLOCATED');
+                const stepHasPending =
+                  stepItems.length > 0 && stepItems.some(item => item.status !== 'ALLOCATED');
+                const moAllAllocated =
+                  stepItems.length === 0 &&
+                  (op.moBomSummary?.totalCount || 0) > 0 &&
+                  op.moBomSummary?.allocatedCount === op.moBomSummary?.totalCount;
+                const isMaterialAllocated = stepAllAllocated || moAllAllocated;
+
+                const tooltipLines = [
+                  `ایستگاه: ${op.stepCode} — ${op.stepName}`,
+                  `دستور ساخت: ${op.moNumber} (${op.partCode})`,
+                  `ماشین: ${op.machineCode ? `${op.machineCode} — ${op.machineName || ''}` : 'تعیین نشده'}`,
+                  `اپراتور: ${op.assignedOperatorName || 'تخصیص نیافته'} | شیفت: ${op.shiftName || '—'}`,
+                  op.dieCode ? `قالب: ${op.dieCode} (${op.dieName || ''})` : null,
+                  op.scheduledDate ? `تاریخ برنامه: ${formatToJalali(op.scheduledDate)}` : null,
+                  `کارکرد: ${toPersianDigits(op.totalRunTimeMinutes)} دقیقه | توقف: ${toPersianDigits(op.totalDowntimeMinutes)} دقیقه`,
+                ]
+                  .filter(Boolean)
+                  .join('\n');
+
+                return (
+                  <div
+                    key={op.id}
+                    className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden flex flex-col justify-between transition-colors hover:border-[var(--fiori-brand)]/60"
+                  >
+                    {/* Prodsmart Solid Color-Coded Station Header */}
+                    <div
+                      title={tooltipLines}
+                      className={`px-3 py-2 flex items-center justify-between gap-2 ${headerBgClass}`}
+                    >
+                      <div className="min-w-0 flex items-center gap-1.5">
+                        <span className="font-mono text-[11px] font-bold fiori-ltr-code shrink-0 bg-black/15 px-1.5 py-0.5 rounded-[3px]">
+                          {op.stepCode}
+                        </span>
+                        <span className="text-xs font-bold truncate">{op.stepName}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0 text-[11px] font-mono tabular-nums">
+                        <span className="font-semibold opacity-95">{stateMeta.label}</span>
+                        <span className="bg-black/15 px-1.5 py-0.5 rounded-[3px] font-bold">
+                          {toPersianDigits(op.completionPercent)}٪
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Station Operational Body */}
+                    <div className="p-3 space-y-2.5 flex-1">
+                      {/* MO & Part */}
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => setFilterMoId(filterMoId === op.moId ? 'ALL' : op.moId)}
+                              title="فیلتر روی این دستور ساخت"
+                              className="text-xs font-bold font-mono fiori-ltr-code text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                            >
+                              {op.moNumber}
+                            </button>
+                            <span className="text-[11px] text-[var(--fiori-text-muted)]">·</span>
+                            <span className="text-[11px] font-mono fiori-ltr-code font-semibold text-[var(--fiori-text-primary)]">
+                              {op.partCode}
+                            </span>
+                          </div>
+                          <div className="text-xs text-[var(--fiori-text-secondary)] truncate mt-0.5" title={op.partName}>
+                            {op.partName}
+                          </div>
+                        </div>
+                        {op.scheduledDate && (
+                          <span className="text-[10px] font-mono tabular-nums text-[var(--fiori-text-muted)] shrink-0">
+                            {formatToJalali(op.scheduledDate)}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Machine, Operator, Shift & Die Info */}
+                      <div
+                        title={tooltipLines}
+                        className="px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)]/70 border border-[var(--fiori-border-subtle)] text-[11px] space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 text-[var(--fiori-text-primary)] font-medium truncate">
+                            <Hammer className="w-3 h-3 text-[var(--fiori-brand)] shrink-0" />
+                            <span className="truncate">
+                              {op.machineCode
+                                ? `${op.machineCode} — ${op.machineName || ''}`
+                                : 'ماشین تعیین نشده'}
+                            </span>
+                          </span>
+                          {op.dieCode && (
+                            <span className="font-mono text-[10px] text-[var(--fiori-text-muted)] fiori-ltr-code shrink-0">
+                              قالب: {op.dieCode}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--fiori-text-secondary)]">
+                          <span className="inline-flex items-center gap-1 truncate">
+                            <User className="w-3 h-3 text-[var(--fiori-text-muted)] shrink-0" />
+                            <span className="truncate">{op.assignedOperatorName || 'اپراتور تخصیص نیافته'}</span>
+                          </span>
+                          <span className="shrink-0">{op.shiftName || 'بدون شیفت'}</span>
+                        </div>
+                      </div>
+
+                      {/* Live BOM Material Allocation Sync */}
+                      {stepItems.length > 0 ? (
+                        <div className="space-y-1 border-t border-[var(--fiori-border-subtle)] pt-2">
+                          <div className="text-[10px] font-semibold text-[var(--fiori-text-secondary)] flex items-center justify-between">
+                            <span>مواد BOM این مرحله (حواله ۲۶۱)</span>
+                            <span className="font-mono tabular-nums">
+                              {toPersianDigits(stepItems.filter(i => i.status === 'ALLOCATED').length)} /{' '}
+                              {toPersianDigits(stepItems.length)}
+                            </span>
+                          </div>
+                          {stepItems.map(item => {
+                            const isDone = item.status === 'ALLOCATED';
+                            const isPartial = item.status === 'PARTIAL';
+                            const unitFa = getUomShortLabelFa(item.issuedUnit || item.stockUnit || item.bomUnit);
+                            return (
+                              <div
+                                key={item.id}
+                                title={`${item.componentPartName}${
+                                  item.documentNumbers.length > 0
+                                    ? ` · سند: ${item.documentNumbers.join(', ')}`
+                                    : ''
+                                }`}
+                                className="flex items-center justify-between gap-1.5 text-[11px]"
+                              >
+                                <span className="inline-flex items-center gap-1 min-w-0">
+                                  {isDone ? (
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-[var(--fiori-positive)] shrink-0" />
+                                  ) : isPartial ? (
+                                    <Clock className="w-3.5 h-3.5 text-[var(--fiori-critical)] shrink-0" />
+                                  ) : (
+                                    <Circle className="w-3 h-3 text-[var(--fiori-text-muted)] shrink-0" />
+                                  )}
+                                  <span className="font-mono fiori-ltr-code font-semibold text-[var(--fiori-text-primary)] shrink-0">
+                                    {item.componentPartCode}
+                                  </span>
+                                  <span className="text-[10px] text-[var(--fiori-text-muted)] truncate">
+                                    {item.componentPartName}
+                                  </span>
+                                </span>
+                                <span
+                                  className={`font-mono tabular-nums text-[10px] font-semibold shrink-0 ${
+                                    isDone
+                                      ? 'text-[var(--fiori-positive)]'
+                                      : isPartial
+                                      ? 'text-[var(--fiori-critical)]'
+                                      : 'text-[var(--fiori-text-muted)]'
+                                  }`}
+                                >
+                                  {isDone
+                                    ? `${formatNumber(item.issuedQty)} ${unitFa}`
+                                    : isPartial
+                                    ? `${formatNumber(item.issuedQty)}/${formatNumber(item.requiredTotalQty)} ${unitFa}`
+                                    : 'منتظر حواله'}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : op.moBomSummary && op.moBomSummary.totalCount > 0 ? (
+                        <div className="border-t border-[var(--fiori-border-subtle)] pt-2 flex items-center justify-between text-[11px]">
+                          <span className="text-[var(--fiori-text-secondary)]">وضعیت کل مواد دستور</span>
+                          <span
+                            className={`font-mono tabular-nums font-semibold ${
+                              op.moBomSummary.allocatedCount === op.moBomSummary.totalCount
+                                ? 'text-[var(--fiori-positive)]'
+                                : 'text-[var(--fiori-text-primary)]'
+                            }`}
+                          >
+                            {toPersianDigits(op.moBomSummary.allocatedCount)} از{' '}
+                            {toPersianDigits(op.moBomSummary.totalCount)} قلم تخصیص‌یافته
+                          </span>
+                        </div>
+                      ) : null}
+
+                      {/* Output Progress Bar & Live WIP */}
+                      <div className="border-t border-[var(--fiori-border-subtle)] pt-2 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                          <span className="text-[var(--fiori-text-secondary)]">
+                            تولید سالم:{' '}
+                            <strong className="text-[var(--fiori-text-primary)]">
+                              {formatNumber(op.outputGoodQty)}
+                            </strong>{' '}
+                            / {formatNumber(op.plannedQty)}
+                          </span>
+                          <span className="text-[10px] text-[var(--fiori-brand)] font-semibold">
+                            WIP پای خط: {formatNumber(op.availableStationQty)}
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 bg-[var(--fiori-border-subtle)] rounded-[2px] overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${progressBarClass}`}
+                            style={{ width: `${Math.min(100, op.completionPercent)}%` }}
+                          />
+                        </div>
+                        {(op.outputScrapQty > 0 || op.outputReworkQty > 0) && (
+                          <div className="flex items-center gap-3 text-[10px] font-mono tabular-nums text-[var(--fiori-text-muted)]">
+                            {op.outputScrapQty > 0 && (
+                              <span className="text-[var(--fiori-negative)]">
+                                ضایعات: {formatNumber(op.outputScrapQty)}
+                              </span>
+                            )}
+                            {op.outputReworkQty > 0 && (
+                              <span className="text-[var(--fiori-critical)]">
+                                دوباره‌کاری: {formatNumber(op.outputReworkQty)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Contextual Pause / Predecessor Notice */}
+                      {op.isPaused && op.lastPauseReason && (
+                        <div className="text-[11px] text-[var(--fiori-critical)] bg-[var(--fiori-critical-bg)] border border-[var(--fiori-critical-border)] rounded-[var(--fiori-radius-sm)] px-2 py-1">
+                          علت توقف: {op.lastPauseReason}
+                        </div>
+                      )}
+                      {op.predecessorBlocked && (
+                        <div className="text-[11px] text-[var(--fiori-critical)] flex items-center gap-1">
+                          <Lock className="w-3 h-3 shrink-0" />
+                          <span>منتظر خروجی مرحله قبل</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Direct 1-Click Operator Action Footer */}
+                    <div className="px-3 py-2 border-t border-[var(--fiori-border-subtle)] bg-[var(--fiori-bg-subtle)]/40 flex items-center justify-between gap-1.5 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {op.canLoadMaterial && (
+                          <button
+                            type="button"
+                            onClick={() => openLoadMaterialModal(op)}
+                            className={`px-2 py-1 rounded-[var(--fiori-radius-sm)] border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                              isMaterialAllocated
+                                ? 'border-[var(--fiori-positive)]/45 bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)]'
+                                : stepHasPending || op.availableStationQty <= 0
+                                ? 'border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)]'
+                                : 'border-[var(--fiori-border-input)] bg-white text-[var(--fiori-text-primary)]'
+                            }`}
+                          >
+                            {isMaterialAllocated ? (
+                              <>
+                                <CheckCircle2 className="w-3 h-3" />
+                                <span>مواد تخصیص‌یافته</span>
+                              </>
+                            ) : (
+                              <>
+                                <PackagePlus className="w-3 h-3" />
+                                <span>بارگذاری مواد</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                        {op.canStart && (
+                          <button
+                            type="button"
+                            onClick={() => openStartModal(op)}
+                            className="sap-btn-emphasized px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <Play className="w-3 h-3" />
+                            <span>شروع</span>
+                          </button>
+                        )}
+                        {op.canPause && (
+                          <button
+                            type="button"
+                            onClick={() => openPauseModal(op)}
+                            className="px-2 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-critical-border)] bg-[var(--fiori-critical-bg)] text-[var(--fiori-critical)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <Pause className="w-3 h-3" />
+                            <span>توقف</span>
+                          </button>
+                        )}
+                        {op.canResume && (
+                          <button
+                            type="button"
+                            onClick={() => openResumeModal(op)}
+                            className="px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-positive-border)] bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <Play className="w-3 h-3" />
+                            <span>ادامه</span>
+                          </button>
+                        )}
+                        {op.canReport && (
+                          <button
+                            type="button"
+                            onClick={() => openReportModal(op)}
+                            className="px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                          >
+                            ثبت تولید
+                          </button>
+                        )}
+                        {op.canComplete && (
+                          <button
+                            type="button"
+                            onClick={() => openCompleteModal(op)}
+                            className="px-2 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-positive-border)] bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>تکمیل</span>
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openDowntimeModal(op)}
+                        title="ثبت توقف ماشین برای این عملیات"
+                        className="sap-btn-standard px-2 py-1 text-[11px] cursor-pointer shrink-0"
+                      >
+                        <Wrench className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

@@ -18,6 +18,7 @@ interface FioriAnalyticalListPageProps {
   subtitle?: string;
   headerActions?: React.ReactNode;
   kpiFilters?: AlpVisualKpiItem[];
+  visualFilterStrip?: React.ReactNode;
   searchValue?: string;
   onSearchChange?: (value: string) => void;
   searchPlaceholder?: string;
@@ -33,6 +34,7 @@ export const FioriAnalyticalListPage: React.FC<FioriAnalyticalListPageProps> = (
   subtitle,
   headerActions,
   kpiFilters = [],
+  visualFilterStrip,
   searchValue,
   onSearchChange,
   searchPlaceholder = 'جستجو در کد، شرح، شماره سند یا لات...',
@@ -114,6 +116,9 @@ export const FioriAnalyticalListPage: React.FC<FioriAnalyticalListPageProps> = (
             ))}
           </div>
         )}
+
+        {/* Interactive SAP ALP Visual Micro-Chart Filter Bar */}
+        {visualFilterStrip && <div>{visualFilterStrip}</div>}
 
         {/* Search & Smart Filter Bar */}
         {(onSearchChange || filterControls) && (

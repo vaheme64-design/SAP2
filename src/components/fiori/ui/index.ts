@@ -37,3 +37,18 @@ export type {
   FioriErrorBoundaryProps,
   FioriErrorBoundaryScope,
 } from './FioriErrorBoundary';
+
+export {
+  FioriDonutChart,
+  FioriGroupedBarChart,
+  FioriHorizontalBarList,
+} from './FioriMicroCharts';
+export type {
+  FioriDonutChartProps,
+  FioriDonutSlice,
+  FioriGroupedBarChartProps,
+  FioriGroupedBarDatum,
+  FioriHorizontalBarListProps,
+  FioriHorizontalBarItem,
+} from './FioriMicroCharts';
+

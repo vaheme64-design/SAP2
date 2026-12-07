@@ -554,11 +554,6 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
     };
   }, [stageBalances, routings]);
 
-  // Show shared Skeleton component during initial data loading phase
-  if (loading && orders.length === 0 && !metrics) {
-    return <WipModuleSkeleton />;
-  }
-
   // API Handlers
   const handleCreateMo = async (payload: any) => {
     try {
@@ -973,6 +968,11 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
     setStatusFilter('ALL');
     setOnlyActiveQueue(false);
   };
+
+  // Show shared Skeleton component during initial data loading phase (after all hooks)
+  if (loading && orders.length === 0 && !metrics) {
+    return <WipModuleSkeleton />;
+  }
 
   return (
     <FioriDynamicPage

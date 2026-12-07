@@ -1024,6 +1024,8 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
           contracts={contracts}
           warehouses={warehouses}
           balances={balances}
+          documents={documents}
+          reorderAlerts={reorderAlerts}
           loading={loading}
           onRefresh={() => loadInventoryData(true)}
           onOpenReceipt={() => setIsReceiptOpen(true)}
@@ -1037,9 +1039,10 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
           }}
           onOpenTransfer={() => setIsTransferOpen(true)}
           onOpenAdjustment={() => setIsAdjustmentOpen(true)}
-          onNavigateToInquiry={() => setActiveSubTab('INQUIRY')}
-          onNavigateToSapco={() => setActiveSubTab('CONTRACTS')}
-          onNavigateToLedger={() => setActiveSubTab('MOVEMENT')}
+          onNavigateToInquiry={() => handleSelectSubTab('INQUIRY')}
+          onNavigateToSapco={() => handleSelectSubTab('CONTRACTS')}
+          onNavigateToLedger={() => handleSelectSubTab('MOVEMENT')}
+          onNavigateToAlerts={() => handleSelectSubTab('ALERTS')}
         />
       )}
 
