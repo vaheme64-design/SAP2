@@ -11,6 +11,7 @@ interface OperationProductionModalProps {
   isOpen: boolean;
   onClose: () => void;
   operation: ManufacturingOperation | null;
+  onOpenMaterialLoad?: () => void;
   onSubmit: (payload: any) => Promise<{ success: boolean; error?: string }>;
 }
 
@@ -18,6 +19,7 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
   isOpen,
   onClose,
   operation,
+  onOpenMaterialLoad,
   onSubmit,
 }) => {
   const [goodQty, setGoodQty] = useState('');
@@ -412,11 +414,23 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
             operationId={operation.id}
             title="موجودی قابل پردازش پای این ایستگاه ۰ عدد است"
             fallbackMessage={`در پایگاه داده، موجودی صف ورودی (${formatNumber(waitingTotal)}) و پای دستگاه (${formatNumber(inProgressTotal)}) صفر است. اگر این مرحله اول است، ابتدا دکمه «بارگذاری مواد (حواله ۲۶۱)» را بزنید تا موجودی ایستگاه شارژ شود؛ و در مراحل بعدی منتظر تکمیل و انتقال خروجی مرحله قبل باشید.`}
-            onReconciled={qty => {
+            onOpenMaterialLoad={onOpenMaterialLoad}
+            onReconciled={async qty => {
               if (qty > 0) {
                 setReconciledBoostQty(prev => prev + qty);
                 setHasEditedGoodQty(false);
                 window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+                try {
+                  const ctxRes = await fetch(
+                    `/api/wip/production-posting-context?wipMoId=${encodeURIComponent(operation.moId)}`,
+                  );
+                  const ctxJson = await ctxRes.json();
+                  if (ctxJson?.success && ctxJson.data) {
+                    setPostingContext(ctxJson.data);
+                  }
+                } catch {
+                  // non-blocking context refresh
+                }
               }
             }}
           />

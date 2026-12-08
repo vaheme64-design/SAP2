@@ -5,14 +5,14 @@
   "autoCheckCloudUpdates": false,
   "cloudCheckIntervalSec": 120,
   "deviceLabel": "localhost",
-  "lastSyncedCloudHash": "0da5d863d8dd3980708d440b",
-  "lastSyncedLocalHash": "0da5d863d8dd3980708d440b",
-  "lastSyncedCloudRevision": 50,
-  "lastSyncedCloudAt": "2026-12-07T19:59:12.162Z",
-  "lastLocalHash": "0da5d863d8dd3980708d440b",
-  "lastLocalRevision": 50,
-  "lastLocalUpdatedAt": "2026-12-07T19:59:12.317Z",
-  "lastSyncAt": "2026-12-07T19:59:12.317Z",
+  "lastSyncedCloudHash": "10e5f2f70470bef3e4e45d16",
+  "lastSyncedLocalHash": "10e5f2f70470bef3e4e45d16",
+  "lastSyncedCloudRevision": 53,
+  "lastSyncedCloudAt": "2026-12-07T20:44:14.450Z",
+  "lastLocalHash": "10e5f2f70470bef3e4e45d16",
+  "lastLocalRevision": 53,
+  "lastLocalUpdatedAt": "2026-12-07T20:44:14.608Z",
+  "lastSyncAt": "2026-12-07T20:44:14.609Z",
   "lastSyncSummary": "همگام‌سازی کامل با PostgreSQL (CLOUD): 1466 قطعه، 5 قرارداد، 5 کلاف، 4 BOM، 4 مسیر تولید، 25 عملیات و 3 دستور کار و Snapshot تولید/انبار ثبت شد.",
-  "updatedAt": "2026-12-07T19:34:23.477Z"
+  "updatedAt": "2026-12-07T20:16:40.194Z"
 }

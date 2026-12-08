@@ -183,6 +183,10 @@ async function computeRecoverableOp1StageQtyInTx(
         })
       : null;
 
+  // Group lines per component partId first so multiple issue docs for the SAME component sum accurately,
+  // while DISTINCT BOM components (e.g., sheet + bolt + rivet) take the max parent yield rather than adding up.
+  const issuedByPartId = new Map<string, { qty: number; weightKg: number }>();
+
   for (const doc of postedIssueDocs || []) {
     if (!primaryDocumentId) primaryDocumentId = doc.id;
     for (const line of doc.lines || []) {
@@ -195,21 +199,48 @@ async function computeRecoverableOp1StageQtyInTx(
       if (!sourcePhysicalCoilId && line.physicalCoilId) sourcePhysicalCoilId = line.physicalCoilId;
       if (line.ownership) sourceOwnership = String(line.ownership);
 
-      if (line.partId === mo.partId && lineQty > 0) {
-        computedPieces = round6(computedPieces + lineQty);
-        derivationMethod = 'SAME_PART_ISSUE_LINE';
-      } else {
-        const bomItem = (activeBom?.items || []).find((bi: any) => bi.componentPartId === line.partId);
-        const bomQtyPerParent = num(bomItem?.quantityPerAssembly ?? bomItem?.quantityPerParent);
-        if (bomQtyPerParent > 0 && lineQty > 0) {
-          computedPieces = round6(computedPieces + Math.floor(lineQty / bomQtyPerParent));
-          derivationMethod = 'BOM_RATIO_CONVERSION';
-        } else if (unitWeightKg > 0 && lineWeightKg > 0) {
-          computedPieces = round6(computedPieces + Math.floor(lineWeightKg / unitWeightKg));
-          derivationMethod = 'PART_WEIGHT_CONVERSION';
+      const cur = issuedByPartId.get(line.partId) || { qty: 0, weightKg: 0 };
+      cur.qty = round6(cur.qty + Math.max(0, lineQty));
+      cur.weightKg = round6(cur.weightKg + Math.max(0, lineWeightKg));
+      issuedByPartId.set(line.partId, cur);
+    }
+  }
+
+  let samePartPieces = 0;
+  let maxBomComponentPieces = 0;
+  let maxWeightDerivedPieces = 0;
+
+  for (const [partIdKey, totals] of issuedByPartId.entries()) {
+    if (partIdKey === mo.partId && totals.qty > 0) {
+      samePartPieces = round6(samePartPieces + totals.qty);
+    } else {
+      const bomItem = (activeBom?.items || []).find((bi: any) => bi.componentPartId === partIdKey);
+      const bomQtyPerParent = num(bomItem?.quantityPerAssembly ?? bomItem?.quantityPerParent);
+      if (bomQtyPerParent > 0 && totals.qty > 0) {
+        const bomPieces = Math.floor((totals.qty + 1e-6) / bomQtyPerParent);
+        if (bomPieces > maxBomComponentPieces) {
+          maxBomComponentPieces = bomPieces;
+        }
+      } else if (unitWeightKg > 0 && totals.weightKg > 0) {
+        const wPieces = Math.floor((totals.weightKg + 1e-6) / unitWeightKg);
+        if (wPieces > maxWeightDerivedPieces) {
+          maxWeightDerivedPieces = wPieces;
         }
       }
     }
+  }
+
+  const moTargetQty = Math.max(num(firstOp?.plannedQty), num(mo.targetQty));
+
+  if (samePartPieces > 0) {
+    computedPieces = samePartPieces;
+    derivationMethod = 'SAME_PART_ISSUE_LINE';
+  } else if (maxBomComponentPieces > 0) {
+    computedPieces = moTargetQty > 0 ? Math.min(maxBomComponentPieces, moTargetQty) : maxBomComponentPieces;
+    derivationMethod = 'BOM_RATIO_CONVERSION';
+  } else if (maxWeightDerivedPieces > 0) {
+    computedPieces = moTargetQty > 0 ? Math.min(maxWeightDerivedPieces, moTargetQty) : maxWeightDerivedPieces;
+    derivationMethod = 'PART_WEIGHT_CONVERSION';
   }
 
   if (computedPieces <= 0 && (coilIssues || []).length > 0) {
@@ -220,7 +251,8 @@ async function computeRecoverableOp1StageQtyInTx(
         sourcePhysicalCoilId = coilIssues[0].coilId || coilIssues[0].physicalCoilId;
       }
       if (unitWeightKg > 0) {
-        computedPieces = Math.floor(coilWeight / unitWeightKg);
+        const rawCoilPieces = Math.floor((coilWeight + 1e-6) / unitWeightKg);
+        computedPieces = moTargetQty > 0 ? Math.min(rawCoilPieces, moTargetQty) : rawCoilPieces;
         derivationMethod = 'COIL_ISSUE_WEIGHT_CONVERSION';
       }
     }
@@ -233,7 +265,6 @@ async function computeRecoverableOp1StageQtyInTx(
       num(firstOp?.outputGoodQty) +
       num(firstOp?.outputScrapQty),
   );
-  const moTargetQty = Math.max(num(firstOp?.plannedQty), num(mo.targetQty));
 
   if (computedPieces <= 0 && hasIssuedEvidence && opProcessedTotal <= 0 && moTargetQty > 0) {
     computedPieces = moTargetQty;
@@ -6343,8 +6374,23 @@ export async function getWipStageBalanceDiagnosticsDb(params: {
   const opsSorted = [...(mo.operations || [])].sort(
     (a: any, b: any) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
   );
-  const targetOp = params.operationId
-    ? opsSorted.find((o: any) => o.id === params.operationId || o.stepCode === params.operationId)
+  let resolvedOperationId = params.operationId;
+  if (resolvedOperationId && typeof prisma.wipOperationLink?.findUnique === 'function') {
+    const directMatch = opsSorted.some(
+      (o: any) => o.id === resolvedOperationId || o.stepCode === resolvedOperationId,
+    );
+    if (!directMatch) {
+      const opLink = await prisma.wipOperationLink.findUnique({
+        where: { wipOperationId: resolvedOperationId },
+        select: { productionOperationId: true },
+      });
+      if (opLink?.productionOperationId) {
+        resolvedOperationId = opLink.productionOperationId;
+      }
+    }
+  }
+  const targetOp = resolvedOperationId
+    ? opsSorted.find((o: any) => o.id === resolvedOperationId || o.stepCode === resolvedOperationId)
     : opsSorted[0];
   if (!targetOp) {
     throw new WipServiceError('عملیات هدف در مسیر تولید این دستور ساخت یافت نشد.', 404);
@@ -6392,7 +6438,11 @@ export async function getWipStageBalanceDiagnosticsDb(params: {
   if (availableStationQty <= 0) {
     if (isFirstOp && recovery.recoverableQty > 0) {
       rootCauseCode = 'ISSUED_261_NOT_STAGED_TO_OP1';
-      rootCauseMessageFa = `تعداد ${recovery.issuedDocsCount} سند حواله ۲۶۱ (${recovery.issuedDocumentNumbers.join('، ') || 'مواد اولیه'}) برای این دستور ساخت ثبت شده اما به موجودی مرحله اول (OP-1) متصل نشده بود. ${recovery.recoverableQty.toLocaleString('fa-IR')} عدد قابل همگام‌سازی خودکار است.`;
+      if (recovery.issuedDocsCount > 0) {
+        rootCauseMessageFa = `تعداد ${recovery.issuedDocsCount.toLocaleString('fa-IR')} سند حواله ۲۶۱ (${recovery.issuedDocumentNumbers.join('، ') || 'مواد اولیه'}) برای این دستور ساخت ثبت شده اما به موجودی مرحله اول (OP-1) متصل نشده بود. ${recovery.recoverableQty.toLocaleString('fa-IR')} عدد قابل همگام‌سازی خودکار است.`;
+      } else {
+        rootCauseMessageFa = `تعداد ${recovery.coilIssuesCount.toLocaleString('fa-IR')} رکورد حواله کلاف ساپکو (۲۶۱) به وزن ${recovery.totalIssuedWeightKg.toLocaleString('fa-IR')} کیلوگرم برای این دستور ساخت ثبت شده اما به موجودی مرحله اول (OP-1) متصل نشده بود. ${recovery.recoverableQty.toLocaleString('fa-IR')} عدد قابل همگام‌سازی خودکار است.`;
+      }
     } else if (isFirstOp && (recovery.issuedDocsCount > 0 || recovery.coilIssuesCount > 0)) {
       rootCauseCode = 'OP1_CONSUMED_OR_WEIGHT_UNMAPPED';
       rootCauseMessageFa = 'حواله ۲۶۱ برای این دستور ثبت شده اما کل موجودی قبلاً مصرف شده یا وزن ناخالص قطعه برای تبدیل کیلوگرم به تعداد تعریف نشده است.';
@@ -6530,7 +6580,18 @@ export async function reconcileZeroStageBalanceFromIssuedMaterialsDb(params: {
       const firstOp = opsSorted[0];
       if (!firstOp) throw new WipServiceError('عملیات اول در مسیر تولید تعریف نشده است.', 400);
 
-      if (params.operationId && params.operationId !== firstOp.id && params.operationId !== firstOp.stepCode) {
+      let resolvedOperationId = params.operationId;
+      if (resolvedOperationId && resolvedOperationId !== firstOp.id && resolvedOperationId !== firstOp.stepCode && typeof tx.wipOperationLink?.findUnique === 'function') {
+        const opLink = await tx.wipOperationLink.findUnique({
+          where: { wipOperationId: resolvedOperationId },
+          select: { productionOperationId: true },
+        });
+        if (opLink?.productionOperationId) {
+          resolvedOperationId = opLink.productionOperationId;
+        }
+      }
+
+      if (resolvedOperationId && resolvedOperationId !== firstOp.id && resolvedOperationId !== firstOp.stepCode) {
         throw new WipServiceError('همگام‌سازی از حواله ۲۶۱ فقط برای مرحله اول (OP-1) مجاز است.', 400);
       }
 

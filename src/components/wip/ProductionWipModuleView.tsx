@@ -2536,6 +2536,17 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
         isOpen={!!prodModalOp}
         onClose={() => setProdModalOp(null)}
         operation={prodModalOp}
+        onOpenMaterialLoad={
+          prodModalOp
+            ? () => {
+                const targetMo = orders.find(o => o.id === prodModalOp.moId) || null;
+                setProdModalOp(null);
+                if (targetMo) {
+                  setLoadMatModalMo(targetMo);
+                }
+              }
+            : undefined
+        }
         onSubmit={handleRecordProduction}
       />
 

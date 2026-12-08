@@ -1377,7 +1377,11 @@ function AppContent() {
               className="sap-btn-emphasized text-xs px-3.5 py-1.5 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <CloudDownload className="w-3.5 h-3.5" />
-              <span>{cloudSyncBusy === 'PULL' ? 'در حال به‌روزرسانی...' : 'به‌روزرسانی دیتابیس محلی (Pull)'}</span>
+              <span className="tabular-nums">
+                {cloudSyncBusy === 'PULL'
+                  ? `در حال به‌روزرسانی${cloudSyncJob?.status === 'RUNNING' ? ` (${toPersianDigits(Math.round(cloudSyncJob.progressPercent || 0))}٪)` : '...'}`
+                  : 'به‌روزرسانی دیتابیس محلی (Pull)'}
+              </span>
             </button>
 
             {cloudSyncCheck.state === 'DIVERGED' && (
@@ -1388,7 +1392,11 @@ function AppContent() {
                 className="sap-btn-standard text-xs px-3 py-1.5 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <CloudUpload className="w-3.5 h-3.5" />
-                <span>{cloudSyncBusy === 'PUSH' ? 'در حال آپلود...' : 'ارسال نسخه محلی (Push)'}</span>
+                <span className="tabular-nums">
+                  {cloudSyncBusy === 'PUSH'
+                    ? `در حال آپلود${cloudSyncJob?.status === 'RUNNING' ? ` (${toPersianDigits(Math.round(cloudSyncJob.progressPercent || 0))}٪)` : '...'}`
+                    : 'ارسال نسخه محلی (Push)'}
+                </span>
               </button>
             )}
 
@@ -1419,6 +1427,39 @@ function AppContent() {
             >
               <X className="w-3.5 h-3.5" />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Live Background Cloud Push/Pull Feedback */}
+      {cloudSyncBusy && cloudSyncBusy !== 'CHECK' && (
+        <div className="rounded-md border border-[#cde1f0] bg-[#f7f9fb] px-4 py-2.5 text-xs flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <RefreshCw className="w-4 h-4 text-[#007cc0] animate-spin shrink-0" />
+              <span className="font-semibold text-[#333333] truncate">
+                {cloudSyncBusy === 'PUSH' ? 'آپلود به دیتابیس آنلاین (Push)' : 'به‌روزرسانی محلی از آنلاین (Pull)'}
+                {cloudSyncJob?.currentStageLabel ? ` — ${cloudSyncJob.currentStageLabel}` : ''}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="font-mono font-bold text-[#007cc0] tabular-nums">
+                {toPersianDigits(Math.round(cloudSyncJob?.progressPercent ?? 8))}٪
+              </span>
+              <button
+                type="button"
+                onClick={() => setIsErpModalOpen(true)}
+                className="text-[11px] font-semibold text-[#007cc0] hover:underline cursor-pointer"
+              >
+                مشاهده جزئیات
+              </button>
+            </div>
+          </div>
+          <div className="h-1.5 w-full rounded bg-[#e2edf6] overflow-hidden">
+            <div
+              className="h-full bg-[#007cc0] transition-all duration-300"
+              style={{ width: `${Math.max(4, Math.min(100, cloudSyncJob?.progressPercent ?? 8))}%` }}
+            />
           </div>
         </div>
       )}

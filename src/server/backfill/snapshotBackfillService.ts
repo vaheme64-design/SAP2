@@ -711,9 +711,12 @@ async function executeBackfillCore(
   const commercialLineById = new Map(existingCommercialLines.map((l) => [l.id, l]));
   const lotByNumber = new Map(existingLots.map((l) => [l.lotNumber, l]));
   const preExistingLotIds = new Set(existingLots.map((l) => l.id));
+  const locationById = new Map(existingLocations.map((l) => [l.id, l]));
+  const lotById = new Map(existingLots.map((l) => [l.id, l]));
   const coilByCoilId = new Map(existingCoils.map((c) => [c.coilId, c]));
   const coilByPackNumber = new Map(existingCoils.map((c) => [c.coilPackNumber, c]));
   const coilById = new Map(existingCoils.map((c) => [c.id, c]));
+  const snapshotCoilIdToDbCoil = new Map<string, (typeof existingCoils)[number]>();
   const coilAllocKeys = new Map(existingCoilAllocations.map((a) => [`${a.contractId}::${a.coilId}`, a]));
   const orderByNumber = new Map(existingCustomerOrders.map((o) => [o.orderNumber, o]));
   const orderById = new Map(existingCustomerOrders.map((o) => [o.id, o]));
@@ -2047,7 +2050,11 @@ async function executeBackfillCore(
     }
 
     const existing = coilByCoilId.get(coilId) || (c.id ? coilById.get(c.id) : undefined);
-    const lot = lotByNumber.get(String(c.coilPackNumber || coilId));
+    if (existing && c.id) {
+      snapshotCoilIdToDbCoil.set(String(c.id), existing);
+    }
+    const packKey = String(c.coilPackNumber || coilId);
+    const lot = lotByNumber.get(packKey) || lotByNumber.get(`LOT-${packKey}`);
     if (!existing) {
       const part = resolvePart(c.partCode, c.partId, 'PhysicalCoil', coilId);
       const mat = (c.materialGrade && materialByGrade.get(String(c.materialGrade).trim().toUpperCase())) || undefined;
@@ -2949,8 +2956,8 @@ async function executeBackfillCore(
   for (const b of existingBalances) {
     const part = partById.get(b.partId);
     const wh = warehouseById.get(b.warehouseId);
-    const loc = b.locationId ? existingLocations.find((l) => l.id === b.locationId) : undefined;
-    const lot = b.materialLotId ? existingLots.find((l) => l.id === b.materialLotId) : undefined;
+    const loc = b.locationId ? locationById.get(b.locationId) : undefined;
+    const lot = b.materialLotId ? lotById.get(b.materialLotId) : undefined;
     const coil = b.physicalCoilId ? coilById.get(b.physicalCoilId) : undefined;
     const key = makeBalanceKey({
       partId: b.partId,
@@ -3117,7 +3124,42 @@ async function executeBackfillCore(
         contractNumber: candidates[0].contractNumber,
       };
     }
+    const compatibleContractCandidates = [...balanceBuckets.values()].filter(
+      (b) =>
+        b.partId === args.partId &&
+        b.warehouseId === args.warehouseId &&
+        b.ownership === args.ownership &&
+        b.qualityStatus === args.qualityStatus &&
+        b.contractId !== null &&
+        b.quantityOnHand.gt(DECIMAL_EPSILON) &&
+        (b.locationId === args.locationId || b.locationId === null || args.locationId === null) &&
+        (b.materialLotId === args.materialLotId || b.materialLotId === null || args.materialLotId === null) &&
+        (b.physicalCoilId === args.physicalCoilId || b.physicalCoilId === null || args.physicalCoilId === null),
+    );
+    if (compatibleContractCandidates.length === 1) {
+      const matched = compatibleContractCandidates[0];
+      conflicts.push({
+        code: 'LINE_CONTRACT_INHERITED_FROM_LOT_BUCKET',
+        severity: 'INFO',
+        entity: 'InventoryDocumentLine',
+        reference: args.docNumber,
+        message: `Document "${args.docNumber}" omitted contractId on movement; inherited contract "${matched.contractNumber}" from compatible positive stock bucket to preserve balance conservation.`,
+      });
+      return {
+        contractId: matched.contractId,
+        contractNumber: matched.contractNumber,
+      };
+    }
     return { contractId: null, contractNumber: null };
+  };
+
+  const skippedNetByScope = new Map<string, { qty: Prisma.Decimal; kg: Prisma.Decimal }>();
+  const recordSkippedNet = (partId: string, warehouseId: string, qualityStatus: string, signedQty: Prisma.Decimal, signedKg: Prisma.Decimal) => {
+    const scopeKey = `${partId}::${warehouseId}::${qualityStatus}`;
+    const cur = skippedNetByScope.get(scopeKey) || { qty: DECIMAL_ZERO, kg: DECIMAL_ZERO };
+    cur.qty = decimalAdd(cur.qty, signedQty);
+    cur.kg = decimalAdd(cur.kg, signedKg);
+    skippedNetByScope.set(scopeKey, cur);
   };
 
   for (const doc of orderedDocs) {
@@ -3223,10 +3265,21 @@ async function executeBackfillCore(
         targetWarehouse && ln.targetLocationCode
           ? locationByWhAndCode.get(`${targetWarehouse.id}::${String(ln.targetLocationCode).toUpperCase()}`)
           : null;
-      const lot = ln.lotNumber ? lotByNumber.get(String(ln.lotNumber).trim()) : null;
+      const lotNoRaw = ln.lotNumber ? String(ln.lotNumber).trim() : '';
+      const lotNoStripped = lotNoRaw.replace(/^LOT-/i, '');
+      const lot = lotNoRaw ? lotByNumber.get(lotNoRaw) || lotByNumber.get(`LOT-${lotNoStripped}`) : null;
+      const coilRef = ln.physicalCoilId ? String(ln.physicalCoilId).trim() : '';
       const coil =
-        (ln.physicalCoilId ? coilById.get(String(ln.physicalCoilId)) || coilByCoilId.get(String(ln.physicalCoilId)) : undefined) ||
-        (ln.lotNumber ? coilByPackNumber.get(String(ln.lotNumber).trim()) : undefined) ||
+        (coilRef
+          ? coilById.get(coilRef) ||
+            snapshotCoilIdToDbCoil.get(coilRef) ||
+            coilByCoilId.get(coilRef)
+          : undefined) ||
+        (lotNoRaw
+          ? coilByPackNumber.get(lotNoRaw) ||
+            coilByPackNumber.get(lotNoStripped) ||
+            coilByCoilId.get(lotNoStripped)
+          : undefined) ||
         null;
 
       const ownershipNorm = normalizeOwnership(ln.ownership, doc.ownership);
@@ -3311,6 +3364,7 @@ async function executeBackfillCore(
           existingTxMovementKeys.has(movementSig)
         ) {
           txSkips += 1;
+          recordSkippedNet(part.id, m.warehouseId, m.qualityStatus, m.signedQty, m.signedKg);
           return;
         }
         const resolvedContract = resolveContractForMovement({
@@ -3326,7 +3380,7 @@ async function executeBackfillCore(
           docNumber,
         });
 
-        const bucket = getOrCreateBucket({
+        let bucket = getOrCreateBucket({
           partId: part.id,
           partNumber: part.partNumber,
           warehouseId: m.warehouseId,
@@ -3343,8 +3397,88 @@ async function executeBackfillCore(
           qualityStatus: m.qualityStatus,
         });
 
-        const nextQty = decimalAdd(bucket.quantityOnHand, m.signedQty);
-        const nextKg = decimalAdd(bucket.weightKgOnHand, m.signedKg);
+        let nextQty = decimalAdd(bucket.quantityOnHand, m.signedQty);
+        let nextKg = decimalAdd(bucket.weightKgOnHand, m.signedKg);
+        if (nextQty.lt(DECIMAL_EPSILON.neg()) || nextKg.lt(DECIMAL_EPSILON.neg())) {
+          // 1) Try matching a compatible existing bucket for the same (part, warehouse, qualityStatus)
+          // where legacy rows may have null or normalized optional dimensions (coil/lot/location/contract).
+          const compatibleBuckets = [...balanceBuckets.values()]
+            .filter((b) => {
+              if (b.key === bucket.key) return false;
+              if (b.partId !== part.id || b.warehouseId !== m.warehouseId || b.qualityStatus !== m.qualityStatus) {
+                return false;
+              }
+              if (b.ownership !== ownershipNorm.value) return false;
+              const locCompat =
+                b.locationId === bucket.locationId || b.locationId === null || bucket.locationId === null;
+              const lotCompat =
+                b.materialLotId === bucket.materialLotId || b.materialLotId === null || bucket.materialLotId === null;
+              const coilCompat =
+                b.physicalCoilId === bucket.physicalCoilId || b.physicalCoilId === null || bucket.physicalCoilId === null;
+              const contractCompat =
+                b.contractId === bucket.contractId || b.contractId === null || bucket.contractId === null;
+              if (!locCompat || !lotCompat || !coilCompat || !contractCompat) return false;
+              const candQty = decimalAdd(b.quantityOnHand, m.signedQty);
+              const candKg = decimalAdd(b.weightKgOnHand, m.signedKg);
+              return candQty.gte(DECIMAL_EPSILON.neg()) && candKg.gte(DECIMAL_EPSILON.neg());
+            })
+            .sort((a, b) => {
+              const score = (x: BalanceBucket) =>
+                (x.physicalCoilId && x.physicalCoilId === bucket.physicalCoilId ? 8 : 0) +
+                (x.materialLotId && x.materialLotId === bucket.materialLotId ? 4 : 0) +
+                (x.contractId && x.contractId === bucket.contractId ? 2 : 0) +
+                (x.locationId && x.locationId === bucket.locationId ? 1 : 0) +
+                (existingBalanceDbIds.has(x.key) ? 1 : 0);
+              return score(b) - score(a);
+            });
+
+          if (compatibleBuckets.length > 0) {
+            const matchedBucket = compatibleBuckets[0];
+            conflicts.push({
+              code: 'LEGACY_BUCKET_COMPATIBILITY_MATCH',
+              severity: 'INFO',
+              entity: 'StockBalance',
+              reference: trxNumber,
+              message: `Routed outbound/adjustment "${trxNumber}" for part "${part.partNumber}" in "${m.warehouseCode}" to compatible existing StockBalance bucket (${matchedBucket.locationCode || 'NO_LOC'} / ${matchedBucket.coilId || matchedBucket.lotNumber || 'NO_COIL'}) to preserve conservation across pre-existing rows.`,
+            });
+            bucket = matchedBucket;
+            nextQty = decimalAdd(bucket.quantityOnHand, m.signedQty);
+            nextKg = decimalAdd(bucket.weightKgOnHand, m.signedKg);
+          } else {
+            // 2) If prior posted transactions in this ledger chain were skipped as already existing,
+            // check if target stock_balances fell behind the positive net sum of those skipped transactions.
+            const scopeKey = `${part.id}::${m.warehouseId}::${m.qualityStatus}`;
+            const skippedNet = skippedNetByScope.get(scopeKey);
+            if (skippedNet) {
+              let scopeQty = DECIMAL_ZERO;
+              let scopeKg = DECIMAL_ZERO;
+              for (const b of balanceBuckets.values()) {
+                if (b.partId === part.id && b.warehouseId === m.warehouseId && b.qualityStatus === m.qualityStatus) {
+                  scopeQty = decimalAdd(scopeQty, b.quantityOnHand);
+                  scopeKg = decimalAdd(scopeKg, b.weightKgOnHand);
+                }
+              }
+              const uncreditedQty = skippedNet.qty.gt(scopeQty) ? skippedNet.qty.sub(scopeQty) : DECIMAL_ZERO;
+              const uncreditedKg = skippedNet.kg.gt(scopeKg) ? skippedNet.kg.sub(scopeKg) : DECIMAL_ZERO;
+              const candidateQty = decimalAdd(decimalAdd(bucket.quantityOnHand, uncreditedQty), m.signedQty);
+              const candidateKg = decimalAdd(decimalAdd(bucket.weightKgOnHand, uncreditedKg), m.signedKg);
+              if (candidateQty.gte(DECIMAL_EPSILON.neg()) && candidateKg.gte(DECIMAL_EPSILON.neg())) {
+                bucket.quantityOnHand = decimalAdd(bucket.quantityOnHand, uncreditedQty);
+                bucket.weightKgOnHand = decimalAdd(bucket.weightKgOnHand, uncreditedKg);
+                nextQty = candidateQty;
+                nextKg = candidateKg;
+                conflicts.push({
+                  code: 'SKIPPED_TX_BALANCE_RECONCILED',
+                  severity: 'WARNING',
+                  entity: 'StockBalance',
+                  reference: trxNumber,
+                  message: `Reconciled pre-existing skipped-transaction stock delta (+${uncreditedQty.toString()} qty, +${uncreditedKg.toString()} kg) for part "${part.partNumber}" in "${m.warehouseCode}" (${m.qualityStatus}) prior to replaying "${trxNumber}".`,
+                });
+              }
+            }
+          }
+        }
+
         if (nextQty.lt(DECIMAL_EPSILON.neg()) || nextKg.lt(DECIMAL_EPSILON.neg())) {
           throw new Error(
             `Negative StockBalance violation while replaying "${trxNumber}" for part "${part.partNumber}" in "${m.warehouseCode}" (${m.qualityStatus}): resulting qty=${nextQty.toString()}, kg=${nextKg.toString()}.`,

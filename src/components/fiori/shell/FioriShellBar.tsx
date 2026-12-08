@@ -31,6 +31,7 @@ import {
 } from '../../../utils/userDirectoryStorage';
 import { formatToJalali } from '../../../utils/jalali';
 import { toPersianDigits } from '../../../utils/formatters';
+import { useGlobalProgress } from '../../../utils/globalProgressService';
 import {
   findActiveNavContext,
   getAccessibleNavItems,
@@ -244,6 +245,12 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
     reorderAlertsCount > 0 ||
     cloudSyncCheck?.state === 'REMOTE_AHEAD' ||
     cloudSyncCheck?.state === 'DIVERGED';
+
+  const globalProgress = useGlobalProgress();
+  const activeSyncPct =
+    globalProgress.isBusy && typeof globalProgress.overallPercent === 'number'
+      ? toPersianDigits(globalProgress.overallPercent)
+      : null;
 
   const closeAllPopovers = () => {
     setShowAppMatrix(false);
@@ -516,11 +523,11 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
           title="همگام‌سازی پایگاه داده محلی و ابری"
         >
           <RefreshCw className={`w-3 h-3 ${cloudSyncBusy ? 'animate-spin' : ''}`} />
-          <span className="hidden lg:inline">
+          <span className="hidden lg:inline tabular-nums">
             {cloudSyncBusy === 'PULL'
-              ? 'دریافت از آنلاین...'
+              ? `دریافت از آنلاین${activeSyncPct ? ` (${activeSyncPct}٪)` : '...'}`
               : cloudSyncBusy === 'PUSH'
-              ? 'ارسال به آنلاین...'
+              ? `ارسال به آنلاین${activeSyncPct ? ` (${activeSyncPct}٪)` : '...'}`
               : cloudSyncCheck?.state === 'REMOTE_AHEAD'
               ? 'آپدیت از آنلاین (Pull)'
               : cloudSyncCheck?.state === 'LOCAL_AHEAD'

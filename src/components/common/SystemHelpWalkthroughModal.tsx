@@ -21,6 +21,7 @@ import {
   MousePointerClick,
 } from 'lucide-react';
 import { toPersianDigits } from '../../utils/formatters';
+import { runAsyncDbSyncJob } from '../../utils/dbSyncJobClient';
 import { WizardScenarioId } from './AdvancedIndustrialScenarioWizardModal';
 import { PAGE_TRAINING_CATALOG } from '../../data/pageTrainingCatalog';
 import { usePersistedValue } from '../../hooks/usePersistedCollapse';
@@ -310,16 +311,15 @@ export const SystemHelpWalkthroughModal: React.FC<SystemHelpWalkthroughModalProp
     setSyncBusy(true);
     setSyncNotice(null);
     try {
-      const res = await fetch('/api/db/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target: 'ACTIVE' }),
+      const finalJob = await runAsyncDbSyncJob({
+        endpoint: '/api/db/sync',
+        body: { target: 'ACTIVE' },
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'همگام‌سازی ناموفق بود.');
-      }
-      setSyncNotice({ type: 'success', text: data.message || 'همگام‌سازی کامل با پایگاه داده انجام شد.' });
+      const data = (finalJob.result || {}) as Record<string, any>;
+      setSyncNotice({
+        type: 'success',
+        text: data.message || finalJob.message || 'همگام‌سازی کامل با پایگاه داده انجام شد.',
+      });
       fetch('/api/db/config')
         .then(r => r.json())
         .then(d => {

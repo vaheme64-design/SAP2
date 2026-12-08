@@ -2539,6 +2539,38 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       >
         {startTarget && (
           <form id="sf-start-form" onSubmit={submitStart} className="space-y-2.5 text-xs">
+            {startTarget.availableStationQty <= 0 && (
+              <WipStageBalanceRecoveryStrip
+                moId={startTarget.moId}
+                operationId={startTarget.id}
+                title="موجودی قابل پردازش پای این ایستگاه ۰ عدد است"
+                fallbackMessage="برای شروع و پردازش این عملیات، ابتدا باید موجودی مواد اولیه (حواله ۲۶۱) روی ایستگاه بارگذاری یا همگام‌سازی شود."
+                onOpenMaterialLoad={
+                  startTarget.canLoadMaterial
+                    ? () => {
+                        const target = startTarget;
+                        setStartTarget(null);
+                        setLoadMatTarget(target);
+                      }
+                    : undefined
+                }
+                onReconciled={async qty => {
+                  if (qty > 0) {
+                    setStartTarget(prev =>
+                      prev
+                        ? {
+                            ...prev,
+                            waitingInputQty: (prev.waitingInputQty || 0) + qty,
+                            availableStationQty: (prev.availableStationQty || 0) + qty,
+                          }
+                        : prev,
+                    );
+                  }
+                  await fetchBoard();
+                  window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+                }}
+              />
+            )}
             <div>
               <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">ماشین مجاز</label>
               <select

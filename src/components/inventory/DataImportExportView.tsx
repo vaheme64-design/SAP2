@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { formatNumber, toPersianDigits, exportToCsv } from '../../utils/formatters';
+import { globalProgressService } from '../../utils/globalProgressService';
 import {
   FioriDynamicPage,
   FioriIconTabBar,
@@ -295,14 +296,22 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
     setValidationResult(null);
     try {
       const normalizedRows = previewRows.map(r => normalizeUploadedRowKeys(r, templateType));
-      const res = await fetch('/api/inventory/import/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          batchType: templateType,
-          rows: normalizedRows,
-        }),
-      });
+      const res = await globalProgressService.trackFetch(
+        '/api/inventory/import/validate',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            batchType: templateType,
+            rows: normalizedRows,
+          }),
+        },
+        {
+          kind: 'IMPORT',
+          title: 'اعتبارسنجی فایل آپلودی اکسل/CSV',
+          stageLabel: `بررسی ${toPersianDigits(normalizedRows.length)} ردیف در سرور...`,
+        },
+      );
 
       const data = await safeParseResponse(res);
       if (!res.ok || !data.success) {
@@ -337,11 +346,19 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
     if (!validationResult?.missingMasterData) return;
     setIsCreatingMasterData(true);
     try {
-      const res = await fetch('/api/inventory/import/create-missing-master-data', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(validationResult.missingMasterData),
-      });
+      const res = await globalProgressService.trackFetch(
+        '/api/inventory/import/create-missing-master-data',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(validationResult.missingMasterData),
+        },
+        {
+          kind: 'IMPORT',
+          title: 'افزودن خودکار اطلاعات پایه فایل آپلودی',
+          stageLabel: 'ثبت اقلام و واحدهای جدید در پایگاه داده...',
+        },
+      );
 
       const data = await safeParseResponse(res);
       if (!res.ok || !data.success) {
@@ -367,16 +384,24 @@ export const DataImportExportView: React.FC<DataImportExportViewProps> = ({
     setIsConfirming(true);
     try {
       const normalizedRows = previewRows.map(r => normalizeUploadedRowKeys(r, templateType));
-      const res = await fetch('/api/inventory/import/confirm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          idempotencyKey: `BATCH-${Date.now()}`,
-          batchType: templateType,
-          rows: normalizedRows,
-          user: currentUser,
-        }),
-      });
+      const res = await globalProgressService.trackFetch(
+        '/api/inventory/import/confirm',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            idempotencyKey: `BATCH-${Date.now()}`,
+            batchType: templateType,
+            rows: normalizedRows,
+            user: currentUser,
+          }),
+        },
+        {
+          kind: 'UPLOAD',
+          title: 'ثبت نهایی فایل آپلودی در پایگاه داده',
+          stageLabel: `در حال ثبت ${toPersianDigits(normalizedRows.length)} ردیف...`,
+        },
+      );
 
       const data = await safeParseResponse(res);
       if (!res.ok || !data.success) {

@@ -7,6 +7,8 @@ import {
   getViewScrollPosition,
   saveViewScrollPosition,
 } from '../../../utils/workbenchSessionStorage';
+import { globalProgressService, useGlobalProgress } from '../../../utils/globalProgressService';
+import { toPersianDigits } from '../../../utils/formatters';
 import { TabKey } from '../../Sidebar';
 import { FioriShellBar } from './FioriShellBar';
 import { FioriSideNavigation } from './FioriSideNavigation';
@@ -70,6 +72,7 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
   children,
 }) => {
   const router = useErpRouter();
+  const globalProgress = useGlobalProgress();
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistedOpen(
     'fiori_shell_sidebar_collapsed',
     false
@@ -207,6 +210,90 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
         onCloudPull={onCloudPull}
         onCloudPush={onCloudPush}
       />
+
+      {globalProgress.activeTask && (
+        <div
+          role="progressbar"
+          aria-valuenow={
+            typeof globalProgress.activeTask.progressPercent === 'number'
+              ? Math.round(globalProgress.activeTask.progressPercent)
+              : undefined
+          }
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label={globalProgress.activeTask.title}
+          className={`sticky top-12 z-30 border-b px-3 sm:px-5 py-1.5 text-[11px] transition-colors ${
+            globalProgress.activeTask.status === 'FAILED'
+              ? 'bg-[var(--fiori-negative-bg)] border-[var(--fiori-negative-border)] text-[var(--fiori-negative)]'
+              : globalProgress.activeTask.status === 'WARNING'
+              ? 'bg-[var(--fiori-critical-bg)] border-[var(--fiori-critical-border)] text-[#7d3c0a]'
+              : globalProgress.activeTask.status === 'SUCCEEDED'
+              ? 'bg-[var(--fiori-positive-bg)] border-[var(--fiori-positive-border)] text-[var(--fiori-positive)]'
+              : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-default)] text-[var(--fiori-text-primary)]'
+          }`}
+        >
+          <div className="max-w-[1440px] mx-auto flex flex-col gap-1">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-semibold truncate">
+                  {globalProgress.activeTask.title}
+                </span>
+                <span className="text-[var(--fiori-text-secondary)] hidden sm:inline">·</span>
+                <span className="text-[var(--fiori-text-secondary)] truncate hidden sm:inline">
+                  {globalProgress.activeTask.stageLabel}
+                  {globalProgress.activeTask.detail ? ` — ${globalProgress.activeTask.detail}` : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-2.5 shrink-0 tabular-nums font-mono">
+                {typeof globalProgress.activeTask.progressPercent === 'number' && (
+                  <span className="font-bold text-[var(--fiori-brand)]">
+                    {toPersianDigits(Math.round(globalProgress.activeTask.progressPercent))}٪
+                  </span>
+                )}
+                {(globalProgress.activeTask.kind === 'UPLOAD' || globalProgress.activeTask.kind === 'SYNC') && (
+                  <button
+                    type="button"
+                    onClick={onOpenErpModal}
+                    className="font-sans text-[11px] font-semibold text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                  >
+                    جزئیات
+                  </button>
+                )}
+                {globalProgress.activeTask.status !== 'RUNNING' && (
+                  <button
+                    type="button"
+                    onClick={() => globalProgressService.dismissTask(globalProgress.activeTask!.id)}
+                    aria-label="بستن نوار پیشرفت"
+                    className="font-sans text-xs px-1 opacity-75 hover:opacity-100 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="h-1.5 w-full rounded-sm bg-black/10 overflow-hidden">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  globalProgress.activeTask.status === 'FAILED'
+                    ? 'bg-[var(--fiori-negative)]'
+                    : globalProgress.activeTask.status === 'WARNING'
+                    ? 'bg-[var(--fiori-critical)]'
+                    : globalProgress.activeTask.status === 'SUCCEEDED'
+                    ? 'bg-[var(--fiori-positive)]'
+                    : 'bg-[var(--fiori-brand)]'
+                }`}
+                style={{
+                  width: `${
+                    typeof globalProgress.activeTask.progressPercent === 'number'
+                      ? Math.max(4, Math.min(100, globalProgress.activeTask.progressPercent))
+                      : 65
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="flex-1 flex min-w-0">
         <FioriSideNavigation

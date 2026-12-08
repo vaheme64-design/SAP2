@@ -1535,6 +1535,17 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         isOpen={Boolean(activeProdOp)}
         onClose={() => setActiveProdOp(null)}
         operation={activeProdOp}
+        onOpenMaterialLoad={
+          activeProdOp
+            ? () => {
+                const targetMo = orders.find(o => o.id === activeProdOp.moId) || null;
+                setActiveProdOp(null);
+                if (targetMo) {
+                  setLoadMaterialOrder(targetMo);
+                }
+              }
+            : undefined
+        }
         onSubmit={handleRegisterOpProduction}
       />
 

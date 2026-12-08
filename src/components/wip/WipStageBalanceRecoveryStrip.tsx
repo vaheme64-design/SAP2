@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, PackagePlus, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { FioriMessageStrip } from '../fiori/ui';
 import { formatNumber } from '../../utils/formatters';
@@ -23,6 +23,8 @@ interface StageDiagnosticData {
   materialIssues?: {
     issuedDocsCount: number;
     issuedDocumentNumbers?: string[];
+    coilIssuesCount?: number;
+    totalIssuedWeightKg?: number;
     recoverableQty: number;
   };
   rootCauseCode: string;
@@ -49,38 +51,40 @@ export const WipStageBalanceRecoveryStrip: React.FC<WipStageBalanceRecoveryStrip
 }) => {
   const [diag, setDiag] = useState<StageDiagnosticData | null>(null);
   const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [reconciling, setReconciling] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'positive' | 'error'; text: string } | null>(null);
 
-  useEffect(() => {
+  const loadDiagnostic = useCallback(async () => {
     if (!moId) {
       setDiag(null);
+      setFetchError(null);
       return;
     }
-    let cancelled = false;
     setLoading(true);
-    setFeedback(null);
+    setFetchError(null);
     const params = new URLSearchParams({ moId });
     if (operationId) params.set('operationId', operationId);
 
-    fetch(`/api/wip/diagnostics/stage-balance?${params.toString()}`)
-      .then(res => res.json())
-      .then(json => {
-        if (!cancelled && json?.success && json.data) {
-          setDiag(json.data);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setDiag(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
+    try {
+      const res = await fetch(`/api/wip/diagnostics/stage-balance?${params.toString()}`);
+      const json = await res.json();
+      if (!res.ok || !json?.success || !json.data) {
+        throw new Error(json?.error || 'امکان بررسی وضعیت حواله ۲۶۱ فراهم نشد.');
+      }
+      setDiag(json.data);
+    } catch (err: any) {
+      setDiag(null);
+      setFetchError(err?.message || 'خطا در دریافت وضعیت موجودی ایستگاه');
+    } finally {
+      setLoading(false);
+    }
   }, [moId, operationId]);
+
+  useEffect(() => {
+    setFeedback(null);
+    void loadDiagnostic();
+  }, [loadDiagnostic]);
 
   const handleAutoReconcile = async () => {
     if (!moId || reconciling) return;
@@ -131,50 +135,28 @@ export const WipStageBalanceRecoveryStrip: React.FC<WipStageBalanceRecoveryStrip
     );
   }
 
+  const hasActionButtons = Boolean(diag?.canAutoReconcile || onOpenMaterialLoad || fetchError);
+
   return (
     <FioriMessageStrip
       tone="warning"
       compact
       title={title}
-      actions={
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {diag?.canAutoReconcile && (
-            <button
-              type="button"
-              onClick={handleAutoReconcile}
-              disabled={reconciling}
-              className="fiori-btn-positive px-2.5 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${reconciling ? 'animate-spin' : ''}`} />
-              <span>
-                {reconciling
-                  ? 'در حال همگام‌سازی...'
-                  : `همگام‌سازی خودکار حواله ۲۶۱ (${formatNumber(diag.materialIssues?.recoverableQty || 0)} عدد)`}
-              </span>
-            </button>
-          )}
-          {onOpenMaterialLoad && (
-            <button
-              type="button"
-              onClick={onOpenMaterialLoad}
-              className="sap-btn-emphasized px-2.5 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1"
-            >
-              <PackagePlus className="w-3.5 h-3.5" />
-              <span>بارگذاری مواد (حواله ۲۶۱)</span>
-            </button>
-          )}
-        </div>
-      }
     >
-      <div className="space-y-1.5">
+      <div className="space-y-2">
         <div>{diag?.rootCauseMessageFa || fallbackMessage}</div>
         {loading && (
           <div className="text-[10px] text-[var(--fiori-text-muted)]">
             در حال بررسی حواله‌های ۲۶۱ ثبت‌شده و وضعیت اتصال برنامه تولید...
           </div>
         )}
+        {fetchError && !loading && (
+          <div className="text-[11px] text-[var(--fiori-negative)] font-medium">
+            {fetchError}
+          </div>
+        )}
         {diag && !loading && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-[var(--fiori-text-secondary)] pt-0.5">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-[var(--fiori-text-secondary)]">
             {diag.materialIssues && diag.materialIssues.issuedDocsCount > 0 && (
               <span className="font-mono">
                 حواله ۲۶۱ ثبت‌شده: {formatNumber(diag.materialIssues.issuedDocsCount)} سند
@@ -183,8 +165,56 @@ export const WipStageBalanceRecoveryStrip: React.FC<WipStageBalanceRecoveryStrip
                   : ''}
               </span>
             )}
+            {diag.materialIssues &&
+              diag.materialIssues.issuedDocsCount === 0 &&
+              (diag.materialIssues.coilIssuesCount || 0) > 0 && (
+                <span className="font-mono">
+                  حواله کلاف ساپکو (۲۶۱): {formatNumber(diag.materialIssues.coilIssuesCount || 0)} رکورد ·{' '}
+                  {formatNumber(diag.materialIssues.totalIssuedWeightKg || 0)} کیلوگرم
+                </span>
+              )}
             {diag.planLink?.linked && diag.planLink.planCode && (
               <span className="font-mono">برنامه تولید: {diag.planLink.planCode}</span>
+            )}
+          </div>
+        )}
+        {hasActionButtons && (
+          <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-[var(--fiori-critical-border)]/60">
+            {diag?.canAutoReconcile && (
+              <button
+                type="button"
+                onClick={handleAutoReconcile}
+                disabled={reconciling}
+                className="fiori-btn-positive px-3 py-1.5 text-[11px] font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${reconciling ? 'animate-spin' : ''}`} />
+                <span>
+                  {reconciling
+                    ? 'در حال همگام‌سازی...'
+                    : `همگام‌سازی خودکار حواله ۲۶۱ (${formatNumber(diag.materialIssues?.recoverableQty || 0)} عدد)`}
+                </span>
+              </button>
+            )}
+            {onOpenMaterialLoad && (
+              <button
+                type="button"
+                onClick={onOpenMaterialLoad}
+                className="sap-btn-emphasized px-3 py-1.5 text-[11px] font-semibold cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <PackagePlus className="w-3.5 h-3.5" />
+                <span>بارگذاری مواد (حواله ۲۶۱)</span>
+              </button>
+            )}
+            {fetchError && (
+              <button
+                type="button"
+                onClick={() => void loadDiagnostic()}
+                disabled={loading}
+                className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1"
+              >
+                <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                <span>بررسی مجدد</span>
+              </button>
             )}
           </div>
         )}

@@ -12,6 +12,7 @@ import {
 import { CloudSyncCheckResult, DbSyncJobProgress } from '../types/dbSync';
 import { toPersianDigits } from '../utils/formatters';
 import { runAsyncDbSyncJob } from '../utils/dbSyncJobClient';
+import { useGlobalProgress } from '../utils/globalProgressService';
 import { DbSyncProgressPanel } from './common/DbSyncProgressPanel';
 
 interface ErpSyncModalProps {
@@ -51,6 +52,7 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
   const [syncStatus, setSyncStatus] = useState<{ ok: boolean; message: string } | null>(null);
   const [liveDbInfo, setLiveDbInfo] = useState<any>(null);
   const [localSyncJob, setLocalSyncJob] = useState<DbSyncJobProgress | null>(null);
+  const globalProgress = useGlobalProgress();
 
   useEffect(() => {
     if (!isOpen) return;
@@ -107,8 +109,13 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
   };
 
   const activeSyncJob = localSyncJob || cloudSyncJob || null;
-  const activeSyncPercent =
-    activeSyncJob?.status === 'RUNNING' ? toPersianDigits(Math.round(activeSyncJob.progressPercent || 0)) : null;
+  const effectivePct =
+    activeSyncJob?.status === 'RUNNING'
+      ? Math.round(activeSyncJob.progressPercent || 0)
+      : globalProgress.isBusy && typeof globalProgress.overallPercent === 'number'
+      ? Math.round(globalProgress.overallPercent)
+      : null;
+  const activeSyncPercent = effectivePct !== null ? toPersianDigits(effectivePct) : null;
   const isPgLive = liveDbInfo?.storageMode === 'POSTGRESQL_LIVE' && liveDbInfo?.isConnected;
   const dualLinks = liveDbInfo?.dualLinks;
   const gitState = cloudSyncCheck?.state;
@@ -303,7 +310,7 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
             </div>
           </div>
 
-          {activeSyncJob && (
+          {activeSyncJob ? (
             <DbSyncProgressPanel
               job={activeSyncJob}
               compact
@@ -312,6 +319,24 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
                 onDismissCloudSyncJob?.();
               }}
             />
+          ) : (cloudSyncBusy === 'PUSH' || cloudSyncBusy === 'PULL' || syncing) && (
+            <div className="p-3 rounded border border-[#cde1f0] bg-[#f7f9fb] space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-[#007cc0] flex items-center gap-1.5">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>{globalProgress.activeTask?.stageLabel || 'در حال برقراری ارتباط و آغاز همگام‌سازی...'}</span>
+                </span>
+                <span className="font-mono font-bold text-[#007cc0] tabular-nums">
+                  {activeSyncPercent ? `${activeSyncPercent}٪` : '...'}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded bg-[#e2edf6] overflow-hidden">
+                <div
+                  className="h-full bg-[#007cc0] transition-all duration-300"
+                  style={{ width: `${effectivePct ?? 12}%` }}
+                />
+              </div>
+            </div>
           )}
 
           {syncStatus && (
