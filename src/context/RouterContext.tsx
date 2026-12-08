@@ -20,7 +20,7 @@ export interface RouteState {
   wipSubTab?: WipSubTabKey;
   contractsSubTab?: 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS';
   masterSubSection?: MasterSubSection;
-  settingsSubTab?: 'rbac' | 'db_architecture' | 'data_integrity';
+  settingsSubTab?: 'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox';
   reportSubTab?: string;
   moId: string | null;
   drawerTab: DrawerTabKey | null;
@@ -41,7 +41,7 @@ export interface RouteNavigateParams {
   wipSubTab?: WipSubTabKey;
   contractsSubTab?: 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS';
   masterSubSection?: MasterSubSection;
-  settingsSubTab?: 'rbac' | 'db_architecture' | 'data_integrity';
+  settingsSubTab?: 'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox';
   reportSubTab?: string;
   moId?: string | null;
   drawerTab?: DrawerTabKey | null;
@@ -331,12 +331,14 @@ function parseUrlToRoute(): RouteState {
   const contractsSubTab: 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS' =
     rawContractsSubTab === 'CUSTOMER_ORDERS' ? 'CUSTOMER_ORDERS' : 'CONTRACTS_QUOTAS';
   const rawSettingsSubTab = searchParams.get('settingsTab');
-  const settingsSubTab: 'rbac' | 'db_architecture' | 'data_integrity' =
+  const settingsSubTab: 'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox' =
     rawSettingsSubTab === 'db_architecture'
       ? 'db_architecture'
       : rawSettingsSubTab === 'data_integrity'
         ? 'data_integrity'
-        : 'rbac';
+        : rawSettingsSubTab === 'offline_outbox'
+          ? 'offline_outbox'
+          : 'rbac';
   const reportSubTab = searchParams.get('reportTab') || 'plan_vs_actual';
 
   return {
@@ -564,6 +566,7 @@ export function formatRouteLabel(state: RouteState): string {
   }
   if (state.tab === 'settings') {
     if (state.settingsSubTab === 'db_architecture') return 'تنظیمات دو پایگاه داده و همگام‌سازی';
+    if (state.settingsSubTab === 'offline_outbox') return 'صف تراکنش‌های معلق (Offline Outbox)';
     if (state.settingsSubTab === 'data_integrity') return 'یکپارچگی داده‌ها و پاک‌سازی سیستم';
     return 'کاربران و سطوح دسترسی (RBAC)';
   }

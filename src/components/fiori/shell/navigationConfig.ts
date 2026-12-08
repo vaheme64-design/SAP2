@@ -918,10 +918,18 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
           {
             id: 'set-db',
             label: 'پایگاه داده و همگام‌سازی آنلاین',
-            keywords: 'پایگاه داده postgresql همگام سازی sync',
+            keywords: 'پایگاه داده postgresql همگام سازی sync local first',
             icon: Database,
             routeParams: { tab: 'settings', settingsSubTab: 'db_architecture' },
             isActive: route => route.tab === 'settings' && route.settingsSubTab === 'db_architecture',
+          },
+          {
+            id: 'set-outbox',
+            label: 'صف تراکنش‌های معلق (Offline Outbox)',
+            keywords: 'صف آفلاین outbox تراکنش معلق همگام سازی indexeddb کش',
+            icon: Database,
+            routeParams: { tab: 'settings', settingsSubTab: 'offline_outbox' },
+            isActive: route => route.tab === 'settings' && route.settingsSubTab === 'offline_outbox',
           },
           {
             id: 'set-integrity',

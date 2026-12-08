@@ -3,6 +3,12 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { FioriErrorBoundary } from './components/fiori/ui';
 import { enqueueOfflineTransaction } from './utils/offlineTransactionQueue';
+import {
+  getSyncPrefetchedApiEntry,
+  hydratePrefetchCacheMirror,
+  markIdbPrefetchCacheStale,
+  setIdbPrefetchedApiEntry,
+} from './utils/erpIndexedDbCache';
 import './index.css';
 
 interface ClientCachedApiEntry {
@@ -14,6 +20,7 @@ interface ClientCachedApiEntry {
 }
 
 const CLIENT_API_CACHE_TTL_MS = 20_000;
+const CLIENT_IDB_CACHE_TTL_MS = 60_000;
 const CLIENT_API_CACHE_MAX_ENTRIES = 180;
 const CLIENT_NEVER_CACHE_PREFIXES = [
   '/api/db/',
@@ -27,9 +34,11 @@ const CLIENT_READ_ONLY_POST_PATHS = new Set<string>([
   '/api/planning/validate-mo-compatibility',
 ]);
 
-// Propagate active operator RBAC context & provide mutation-aware instant read caching for /api/*
+// Propagate active operator RBAC context & provide mutation-aware instant read caching (Memory + IndexedDB) for /api/*
 if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
   try {
+    void hydratePrefetchCacheMirror();
+
     const nativeFetch = window.fetch.bind(window);
     const apiCache = new Map<string, ClientCachedApiEntry>();
     const inFlightGets = new Map<string, { epoch: number; promise: Promise<ClientCachedApiEntry | null> }>();
@@ -39,6 +48,7 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
       clientCacheEpoch += 1;
       apiCache.clear();
       inFlightGets.clear();
+      void markIdbPrefetchCacheStale();
     };
 
     (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache = clearClientApiCache;
@@ -160,14 +170,27 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
         return nativeFetch(input, { ...init, headers });
       }
 
-      // Fast path: serve unexpired response directly from memory (<1ms)
+      const isPrefetchCall = headers.get('x-kpims-prefetch') === '1';
+
+      // 1. Fast path: serve unexpired response directly from RAM memory (<1ms)
       const now = Date.now();
       const cached = apiCache.get(urlStr);
-      if (cached && cached.expiresAt > now) {
+      if (!isPrefetchCall && cached && cached.expiresAt > now) {
         return Promise.resolve(buildResponse(cached, 'HIT'));
       }
 
-      // Coalesce concurrent identical GET requests (e.g. multiple components mounting at once)
+      // 2. Second-tier fast path: serve prefetched/persisted IndexedDB snapshot instantly
+      const idbCached = getSyncPrefetchedApiEntry(urlStr);
+      if (!isPrefetchCall && idbCached) {
+        if (idbCached.expiresAt > now) {
+          return Promise.resolve(buildResponse(idbCached, 'IDB-PREFETCH-HIT'));
+        }
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          return Promise.resolve(buildResponse(idbCached, 'IDB-OFFLINE-FALLBACK'));
+        }
+      }
+
+      // 3. Coalesce concurrent identical GET requests (e.g. multiple components mounting at once)
       const startEpoch = clientCacheEpoch;
       const existing = inFlightGets.get(urlStr);
       if (existing && existing.epoch === startEpoch) {
@@ -185,12 +208,13 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
           const contentType = res.headers.get('content-type') || '';
           if (res.ok && contentType.includes('application/json')) {
             const bodyText = await res.text();
+            const fetchedAt = Date.now();
             const entry: ClientCachedApiEntry = {
               status: res.status,
               statusText: res.statusText,
               contentType,
               bodyText,
-              expiresAt: Date.now() + CLIENT_API_CACHE_TTL_MS,
+              expiresAt: fetchedAt + CLIENT_API_CACHE_TTL_MS,
             };
             if (clientCacheEpoch === startEpoch) {
               if (apiCache.size >= CLIENT_API_CACHE_MAX_ENTRIES) {
@@ -198,11 +222,27 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
                 if (oldestKey !== undefined) apiCache.delete(oldestKey);
               }
               apiCache.set(urlStr, entry);
+              void setIdbPrefetchedApiEntry({
+                url: urlStr,
+                status: entry.status,
+                statusText: entry.statusText,
+                contentType: entry.contentType,
+                bodyText: entry.bodyText,
+                cachedAt: fetchedAt,
+                expiresAt: fetchedAt + CLIENT_IDB_CACHE_TTL_MS,
+              });
             }
             return entry;
           }
           rawFallbackResponse = res;
           return null;
+        })
+        .catch((err) => {
+          // Graceful offline fallback from IndexedDB if network drops mid-request
+          if (idbCached) {
+            return idbCached;
+          }
+          throw err;
         })
         .finally(() => {
           const cur = inFlightGets.get(urlStr);

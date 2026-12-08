@@ -22,6 +22,7 @@ import { RouteNavigateParams, RouteState, useErpRouter } from '../../../context/
 import { TabKey } from '../../Sidebar';
 import { GlobalSearchPaletteModal } from '../../common/GlobalSearchPaletteModal';
 import { SystemZeroPointModal } from '../../common/SystemZeroPointModal';
+import { SyncStatusWidget } from '../../common/SyncStatusWidget';
 import { PWAInstallButton } from '../../pwa/PWAInstallButton';
 import {
   CustomFactoryUser,
@@ -497,6 +498,13 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
             <span className="hidden xl:inline">نقطه صفر و بکاپ</span>
           </button>
         )}
+
+        {/* Offline Outbox & Local-First Sync Status Widget */}
+        <SyncStatusWidget
+          onOpenOutboxSettings={() =>
+            onNavigateRoute({ tab: 'settings', settingsSubTab: 'offline_outbox', moId: null })
+          }
+        />
 
         {/* Cloud DB Sync Status Button */}
         <button

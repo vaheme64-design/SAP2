@@ -27,6 +27,8 @@ import {
   X,
   ChevronDown,
   ChevronUp,
+  Zap,
+  Inbox,
 } from 'lucide-react';
 import { UserRoleProfile } from '../types/inventory';
 import { CloudSyncCheckResult, DbSyncJobProgress } from '../types/dbSync';
@@ -42,6 +44,7 @@ import { useEnterpriseUx } from '../context/EnterpriseUxContext';
 import { usePersistedOpen } from '../hooks/usePersistedCollapse';
 import {
   clearSavedDbConnectionUrl,
+  DbActiveTarget,
   isMaskedDbUrl,
   isSameDbEndpointIgnoringPassword,
   loadSavedDbConnectionSettings,
@@ -60,14 +63,18 @@ import {
   upsertCustomUser,
 } from '../utils/userDirectoryStorage';
 import { DataIntegrityDashboardView } from './settings/DataIntegrityDashboardView';
+import { OfflineOutboxManagerPanel } from './settings/OfflineOutboxManagerPanel';
+import { useOfflineTransactionQueue } from '../utils/offlineTransactionQueue';
+
+type SettingsSubTabKey = 'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox';
 
 interface UserManagementViewProps {
   currentUser: UserRoleProfile;
   onRoleChange: (role: UserRoleProfile['role']) => void;
   onSelectUser?: (uid: string) => void;
   firebaseUser: any;
-  initialSubTab?: 'rbac' | 'db_architecture' | 'data_integrity';
-  onSubTabChange?: (sub: 'rbac' | 'db_architecture' | 'data_integrity') => void;
+  initialSubTab?: SettingsSubTabKey;
+  onSubTabChange?: (sub: SettingsSubTabKey) => void;
   cloudSyncCheck?: CloudSyncCheckResult | null;
   autoCheckCloudUpdates?: boolean;
   cloudCheckIntervalSec?: number;
@@ -101,7 +108,12 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   onRefreshData,
 }) => {
   const { requestConfirm } = useEnterpriseUx();
-  const [activeSubTab, setActiveSubTab] = useState<'rbac' | 'db_architecture' | 'data_integrity'>(initialSubTab);
+  const [activeSubTab, setActiveSubTab] = useState<SettingsSubTabKey>(initialSubTab);
+  const offlineOutboxItems = useOfflineTransactionQueue();
+  const pendingOutboxCount = offlineOutboxItems.filter(
+    item => item.status === 'PENDING' || item.status === 'RETRYING',
+  ).length;
+  const failedOutboxCount = offlineOutboxItems.filter(item => item.status === 'FAILED').length;
   const [dbStatus, setDbStatus] = useState<any>(null);
   const [loadingDb, setLoadingDb] = useState<boolean>(true);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
@@ -137,8 +149,14 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const [initialSavedCfg] = useState(() => loadSavedDbConnectionSettings());
   const [localDbUrl, setLocalDbUrl] = useState(initialSavedCfg.localDbUrl);
   const [cloudDbUrl, setCloudDbUrl] = useState(initialSavedCfg.cloudDbUrl);
-  const [activeTarget, setActiveTarget] = useState<'AUTO' | 'LOCAL' | 'CLOUD' | 'HYBRID_DISK'>(
-    initialSavedCfg.activeTarget || 'AUTO',
+  const [activeTarget, setActiveTarget] = useState<DbActiveTarget>(
+    initialSavedCfg.activeTarget || 'LOCAL_FIRST',
+  );
+  const [localFirstPriority, setLocalFirstPriority] = useState<boolean>(
+    initialSavedCfg.localFirstPriority !== false,
+  );
+  const [backgroundCloudSyncEnabled, setBackgroundCloudSyncEnabled] = useState<boolean>(
+    initialSavedCfg.backgroundCloudSyncEnabled !== false,
   );
   const [deviceLabel, setDeviceLabel] = useState(initialSavedCfg.deviceLabel);
   const [autoCheckPref, setAutoCheckPref] = useState<boolean>(
@@ -173,7 +191,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     setCheckIntervalPref(cloudCheckIntervalSec);
   }, [cloudCheckIntervalSec]);
 
-  const selectSubTab = (sub: 'rbac' | 'db_architecture' | 'data_integrity') => {
+  const selectSubTab = (sub: SettingsSubTabKey) => {
     setActiveSubTab(sub);
     onSubTabChange?.(sub);
     if (sub === 'db_architecture') {
@@ -213,7 +231,15 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             setCloudDbUrl(prev => (prev && !isMaskedDbUrl(prev) ? prev : dual.cloudDbUrlMasked || ''));
           }
 
-          setActiveTarget(saved.updatedAt ? saved.activeTarget : dual.activeTarget || 'AUTO');
+          setActiveTarget(saved.updatedAt ? saved.activeTarget : dual.activeTarget || 'LOCAL_FIRST');
+          if (typeof dual.localFirstPriority === 'boolean') {
+            setLocalFirstPriority(saved.updatedAt ? saved.localFirstPriority !== false : dual.localFirstPriority);
+          }
+          if (typeof dual.backgroundCloudSyncEnabled === 'boolean') {
+            setBackgroundCloudSyncEnabled(
+              saved.updatedAt ? saved.backgroundCloudSyncEnabled !== false : dual.backgroundCloudSyncEnabled,
+            );
+          }
           if (saved.deviceLabel || dual.deviceLabel) {
             setDeviceLabel(saved.deviceLabel || dual.deviceLabel);
           }
@@ -279,6 +305,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           localDbUrl,
           cloudDbUrl,
           activeTarget,
+          localFirstPriority,
+          backgroundCloudSyncEnabled,
           deviceLabel: deviceLabel.trim(),
           autoCheckCloudUpdates: autoCheckPref,
           cloudCheckIntervalSec: checkIntervalPref,
@@ -298,6 +326,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           localDbUrl,
           cloudDbUrl,
           activeTarget,
+          localFirstPriority,
+          backgroundCloudSyncEnabled,
           autoCheckCloudUpdates: autoCheckPref,
           cloudCheckIntervalSec: checkIntervalPref,
           deviceLabel: deviceLabel.trim() || undefined,
@@ -737,12 +767,13 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               </span>
               <select
                 value={activeSubTab}
-                onChange={e => selectSubTab(e.target.value as 'rbac' | 'db_architecture' | 'data_integrity')}
+                onChange={e => selectSubTab(e.target.value as SettingsSubTabKey)}
                 className="bg-transparent text-xs font-bold text-[#333333] focus:outline-none cursor-pointer pr-1 pl-4 py-0.5"
               >
                 <option value="rbac">۱. کاربران و سطوح دسترسی کارخانه (RBAC)</option>
                 <option value="db_architecture">۲. تنظیمات اتصال دو پایگاه داده (محلی + ابری) & Prisma</option>
                 <option value="data_integrity">۳. یکپارچگی داده‌ها، تشخیص رکوردهای یتیم و پاک‌سازی سیستم</option>
+                <option value="offline_outbox">۴. صف تراکنش‌های معلق و کش محلی (Offline Outbox)</option>
               </select>
             </div>
 
@@ -777,12 +808,36 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               >
                 یکپارچگی داده‌ها و پاک‌سازی سیستم
               </button>
+              <button
+                onClick={() => selectSubTab('offline_outbox')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-[11px] font-semibold transition cursor-pointer ${
+                  activeSubTab === 'offline_outbox'
+                    ? 'bg-[#e5f3fa] text-[#007cc0] border border-[#007cc0]'
+                    : 'bg-[#ffffff] text-[#333333] border border-[#d9d9d9] hover:bg-[#f5f5f5]'
+                }`}
+              >
+                <Inbox className="w-3.5 h-3.5" />
+                <span>صف تراکنش‌های معلق (Outbox)</span>
+                {pendingOutboxCount + failedOutboxCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-sm text-[10px] font-bold tabular-nums ${
+                      failedOutboxCount > 0
+                        ? 'bg-[#bb0000] text-white'
+                        : 'bg-[#e9730c] text-white'
+                    }`}
+                  >
+                    {toPersianDigits(pendingOutboxCount + failedOutboxCount)}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
         </div>
       </div>
 
-      {activeSubTab === 'data_integrity' ? (
+      {activeSubTab === 'offline_outbox' ? (
+        <OfflineOutboxManagerPanel />
+      ) : activeSubTab === 'data_integrity' ? (
         <DataIntegrityDashboardView currentUser={currentUser} onAfterCleanup={onRefreshData} />
       ) : activeSubTab === 'rbac' ? (
         <div className="space-y-4">
@@ -1400,18 +1455,126 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                   <select
                     value={activeTarget}
                     onChange={e => {
-                      const val = e.target.value as 'AUTO' | 'LOCAL' | 'CLOUD' | 'HYBRID_DISK';
+                      const val = e.target.value as DbActiveTarget;
                       setActiveTarget(val);
-                      saveDbConnectionSettings({ activeTarget: val });
+                      if (val === 'LOCAL_FIRST') {
+                        setLocalFirstPriority(true);
+                        saveDbConnectionSettings({ activeTarget: val, localFirstPriority: true });
+                      } else if (val === 'CLOUD') {
+                        setLocalFirstPriority(false);
+                        saveDbConnectionSettings({ activeTarget: val, localFirstPriority: false });
+                      } else {
+                        saveDbConnectionSettings({ activeTarget: val });
+                      }
                     }}
                     className="w-full px-2.5 py-1.5 text-xs font-semibold bg-white border border-[#bfbfbf] rounded-sm focus:outline-none focus:border-[#007cc0]"
                   >
-                    <option value="AUTO">خودکار (ابتدا محلی، سپس ابری، در صورت قطعی دیسک پایدار)</option>
-                    <option value="LOCAL">فقط پایگاه داده محلی (Local DB)</option>
-                    <option value="CLOUD">فقط پایگاه داده ابری (Cloud / Supabase DB)</option>
+                    <option value="LOCAL_FIRST">
+                      اتصال به دیتابیس محلی در اولویت + سینک پس‌زمینه ابری (Local-First — پیشنهادی)
+                    </option>
+                    <option value="AUTO">
+                      خودکار (ابتدا محلی / دیسک پایدار و در پس‌زمینه همگام با ابری)
+                    </option>
+                    <option value="LOCAL">فقط پایگاه داده محلی (Local Postgres DB)</option>
+                    <option value="CLOUD">فقط پایگاه داده ابری (مستقیم روی Cloud / Supabase DB)</option>
                     <option value="HYBRID_DISK">فقط ذخیره‌سازی دیسک محلی سرور (Hybrid Durable Disk)</option>
                   </select>
                 </div>
+              </div>
+
+              {/* Local-First Priority & Background Supabase Sync Card */}
+              <div className="bg-[#f0f9f4] border border-[#a9dfbf] rounded-sm p-3 space-y-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer select-none flex-1 min-w-[240px]">
+                    <input
+                      type="checkbox"
+                      checked={localFirstPriority}
+                      onChange={async e => {
+                        const next = e.target.checked;
+                        const nextTarget: DbActiveTarget = next
+                          ? activeTarget === 'CLOUD'
+                            ? 'LOCAL_FIRST'
+                            : activeTarget
+                          : activeTarget === 'LOCAL_FIRST'
+                          ? 'AUTO'
+                          : activeTarget;
+                        setLocalFirstPriority(next);
+                        setActiveTarget(nextTarget);
+                        saveDbConnectionSettings({
+                          localFirstPriority: next,
+                          activeTarget: nextTarget,
+                        });
+                        try {
+                          await fetch('/api/db/config', {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              activeTarget: nextTarget,
+                              localFirstPriority: next,
+                              backgroundCloudSyncEnabled,
+                            }),
+                          });
+                          await fetchDbStatus(false);
+                        } catch {
+                          // fallback saved in browser storage
+                        }
+                      }}
+                      className="w-4 h-4 mt-0.5 accent-[#107e3e] cursor-pointer"
+                    />
+                    <div>
+                      <div className="text-xs font-bold text-[#107e3e] flex items-center gap-1.5 flex-wrap">
+                        <Zap className="w-3.5 h-3.5 shrink-0" />
+                        <span>اتصال به دیتابیس محلی در اولویت (Local-First Priority)</span>
+                        <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded-sm bg-white text-[#107e3e] border border-[#a9dfbf]">
+                          حذف تأخیر ثبت اسناد و بارگذاری
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#2e5a3e] mt-0.5 leading-relaxed">
+                        تمامی عملیات خواندن و ثبت سند (POST / PUT / DELETE) ابتدا روی دیتابیس محلی (PostgreSQL محلی یا دیسک پایدار سرور) به‌صورت آنی انجام می‌شود و به هیچ وجه منتظر پاسخ Supabase ابری نمی‌ماند.
+                      </div>
+                    </div>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => selectSubTab('offline_outbox')}
+                    className="sap-btn-standard text-[11px] px-2.5 py-1 inline-flex items-center gap-1 cursor-pointer shrink-0 bg-white"
+                  >
+                    <Inbox className="w-3.5 h-3.5 text-[#007cc0]" />
+                    <span>مدیریت صف آفلاین (Outbox)</span>
+                  </button>
+                </div>
+
+                <label className="flex items-start gap-2 cursor-pointer select-none pt-2 border-t border-[#ccebd8]">
+                  <input
+                    type="checkbox"
+                    checked={backgroundCloudSyncEnabled}
+                    disabled={!localFirstPriority}
+                    onChange={async e => {
+                      const next = e.target.checked;
+                      setBackgroundCloudSyncEnabled(next);
+                      saveDbConnectionSettings({ backgroundCloudSyncEnabled: next });
+                      try {
+                        await fetch('/api/db/config', {
+                          method: 'PUT',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            localFirstPriority,
+                            backgroundCloudSyncEnabled: next,
+                          }),
+                        });
+                        await fetchDbStatus(false);
+                      } catch {
+                        // fallback saved in browser storage
+                      }
+                    }}
+                    className="w-3.5 h-3.5 mt-0.5 accent-[#007cc0] cursor-pointer disabled:opacity-50"
+                  />
+                  <div className="text-[11px] text-[#333333] leading-relaxed">
+                    <span className="font-bold">همگام‌سازی خودکار پس‌زمینه با Supabase Cloud:</span>{' '}
+                    پس از هر ثبت یا ویرایش محلی، تغییرات بدون ایجاد تأخیر برای کاربر در پس‌زمینه (با بازه تجمیع ۲.۵ ثانیه) به پایگاه داده ابری Supabase ارسال می‌شود.
+                  </div>
+                </label>
               </div>
 
               {/* Opt-in Auto Check Checkbox */}

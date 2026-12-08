@@ -1,9 +1,11 @@
-export type DbActiveTarget = 'AUTO' | 'LOCAL' | 'CLOUD' | 'HYBRID_DISK';
+export type DbActiveTarget = 'LOCAL_FIRST' | 'AUTO' | 'LOCAL' | 'CLOUD' | 'HYBRID_DISK';
 
 export interface SavedDbConnectionSettings {
   localDbUrl: string;
   cloudDbUrl: string;
   activeTarget: DbActiveTarget;
+  localFirstPriority: boolean;
+  backgroundCloudSyncEnabled: boolean;
   deviceLabel: string;
   autoCheckCloudUpdates: boolean;
   cloudCheckIntervalSec: number;
@@ -18,7 +20,9 @@ const IDB_RECORD_KEY = 'dual_db_config';
 const DEFAULT_SETTINGS: SavedDbConnectionSettings = {
   localDbUrl: '',
   cloudDbUrl: '',
-  activeTarget: 'AUTO',
+  activeTarget: 'LOCAL_FIRST',
+  localFirstPriority: true,
+  backgroundCloudSyncEnabled: true,
   deviceLabel: '',
   autoCheckCloudUpdates: false,
   cloudCheckIntervalSec: 120,
@@ -49,9 +53,9 @@ export const isSameDbEndpointIgnoringPassword = (a?: string | null, b?: string |
 };
 
 function normalizeTarget(raw: unknown): DbActiveTarget {
-  return raw === 'LOCAL' || raw === 'CLOUD' || raw === 'HYBRID_DISK' || raw === 'AUTO'
+  return raw === 'LOCAL_FIRST' || raw === 'LOCAL' || raw === 'CLOUD' || raw === 'HYBRID_DISK' || raw === 'AUTO'
     ? raw
-    : 'AUTO';
+    : 'LOCAL_FIRST';
 }
 
 function normalizeInterval(raw: unknown): number {
@@ -74,10 +78,22 @@ export function loadSavedDbConnectionSettings(): SavedDbConnectionSettings {
     if (!raw) return { ...DEFAULT_SETTINGS };
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_SETTINGS };
+    const activeTarget = normalizeTarget(parsed.activeTarget);
+    const localFirstPriority =
+      activeTarget === 'LOCAL_FIRST'
+        ? true
+        : activeTarget === 'CLOUD'
+        ? false
+        : typeof parsed.localFirstPriority === 'boolean'
+        ? parsed.localFirstPriority
+        : true;
     return {
       localDbUrl: sanitizeUrlCandidate(parsed.localDbUrl),
       cloudDbUrl: sanitizeUrlCandidate(parsed.cloudDbUrl),
-      activeTarget: normalizeTarget(parsed.activeTarget),
+      activeTarget,
+      localFirstPriority,
+      backgroundCloudSyncEnabled:
+        typeof parsed.backgroundCloudSyncEnabled === 'boolean' ? parsed.backgroundCloudSyncEnabled : true,
       deviceLabel: typeof parsed.deviceLabel === 'string' ? parsed.deviceLabel : '',
       autoCheckCloudUpdates: Boolean(parsed.autoCheckCloudUpdates),
       cloudCheckIntervalSec: normalizeInterval(parsed.cloudCheckIntervalSec),
@@ -124,10 +140,22 @@ async function readSettingsFromIdb(): Promise<SavedDbConnectionSettings | null> 
           resolve(null);
           return;
         }
+        const activeTarget = normalizeTarget(val.activeTarget);
+        const localFirstPriority =
+          activeTarget === 'LOCAL_FIRST'
+            ? true
+            : activeTarget === 'CLOUD'
+            ? false
+            : typeof val.localFirstPriority === 'boolean'
+            ? val.localFirstPriority
+            : true;
         resolve({
           localDbUrl: sanitizeUrlCandidate(val.localDbUrl),
           cloudDbUrl: sanitizeUrlCandidate(val.cloudDbUrl),
-          activeTarget: normalizeTarget(val.activeTarget),
+          activeTarget,
+          localFirstPriority,
+          backgroundCloudSyncEnabled:
+            typeof val.backgroundCloudSyncEnabled === 'boolean' ? val.backgroundCloudSyncEnabled : true,
           deviceLabel: typeof val.deviceLabel === 'string' ? val.deviceLabel : '',
           autoCheckCloudUpdates: Boolean(val.autoCheckCloudUpdates),
           cloudCheckIntervalSec: normalizeInterval(val.cloudCheckIntervalSec),
@@ -211,11 +239,26 @@ export function saveDbConnectionSettings(
     }
   }
 
+  const nextActiveTarget =
+    patch.activeTarget !== undefined ? normalizeTarget(patch.activeTarget) : current.activeTarget;
+  const nextLocalFirst =
+    nextActiveTarget === 'LOCAL_FIRST'
+      ? true
+      : nextActiveTarget === 'CLOUD'
+      ? false
+      : patch.localFirstPriority !== undefined
+      ? Boolean(patch.localFirstPriority)
+      : current.localFirstPriority;
+
   const next: SavedDbConnectionSettings = {
     localDbUrl: nextLocalDbUrl,
     cloudDbUrl: nextCloudDbUrl,
-    activeTarget:
-      patch.activeTarget !== undefined ? normalizeTarget(patch.activeTarget) : current.activeTarget,
+    activeTarget: nextActiveTarget,
+    localFirstPriority: nextLocalFirst,
+    backgroundCloudSyncEnabled:
+      patch.backgroundCloudSyncEnabled !== undefined
+        ? Boolean(patch.backgroundCloudSyncEnabled)
+        : current.backgroundCloudSyncEnabled,
     deviceLabel:
       patch.deviceLabel !== undefined ? String(patch.deviceLabel || '').trim() : current.deviceLabel,
     autoCheckCloudUpdates:
@@ -280,6 +323,8 @@ export async function syncSavedDbSettingsWithBackend(): Promise<{
     if (needsLocalRestore || needsCloudRestore) {
       const payload: Record<string, any> = {
         activeTarget: saved.activeTarget,
+        localFirstPriority: saved.localFirstPriority,
+        backgroundCloudSyncEnabled: saved.backgroundCloudSyncEnabled,
         autoCheckCloudUpdates: saved.autoCheckCloudUpdates,
         cloudCheckIntervalSec: saved.cloudCheckIntervalSec,
       };
@@ -305,6 +350,18 @@ export async function syncSavedDbSettingsWithBackend(): Promise<{
     // Server already has configuration; keep non-secret prefs in sync without wiping unmasked browser URLs
     const updatedSaved = saveDbConnectionSettings({
       activeTarget: saved.updatedAt ? saved.activeTarget : serverCfg.activeTarget,
+      localFirstPriority:
+        saved.updatedAt
+          ? saved.localFirstPriority
+          : typeof serverCfg.localFirstPriority === 'boolean'
+          ? serverCfg.localFirstPriority
+          : true,
+      backgroundCloudSyncEnabled:
+        saved.updatedAt
+          ? saved.backgroundCloudSyncEnabled
+          : typeof serverCfg.backgroundCloudSyncEnabled === 'boolean'
+          ? serverCfg.backgroundCloudSyncEnabled
+          : true,
       deviceLabel: saved.deviceLabel || serverCfg.deviceLabel || '',
       autoCheckCloudUpdates:
         saved.updatedAt ? saved.autoCheckCloudUpdates : Boolean(serverCfg.autoCheckCloudUpdates),

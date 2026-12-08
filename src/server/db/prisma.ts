@@ -586,7 +586,7 @@ const EMBEDDED_MODEL_MAP: Record<string, keyof EmbeddedSapPpStore> = {
 const DUAL_DB_CONFIG_PATH = path.resolve(process.cwd(), 'data', 'kpims-db-connections.json');
 const DUAL_DB_LOCAL_CONFIG_PATH = path.resolve(process.cwd(), 'data', 'kpims-db-connections.local.json');
 
-export type DbTargetMode = 'AUTO' | 'LOCAL' | 'CLOUD' | 'HYBRID_DISK';
+export type DbTargetMode = 'LOCAL_FIRST' | 'AUTO' | 'LOCAL' | 'CLOUD' | 'HYBRID_DISK';
 
 export const CLOUD_SYNC_MANIFEST_ID = 'KPIMS-SYNC-MANIFEST-V1';
 
@@ -646,6 +646,8 @@ export interface DualDbStoredConfig {
   localDbUrl: string;
   cloudDbUrl: string;
   activeTarget: DbTargetMode;
+  localFirstPriority?: boolean;
+  backgroundCloudSyncEnabled?: boolean;
   autoCheckCloudUpdates?: boolean;
   cloudCheckIntervalSec?: number;
   deviceLabel?: string;
@@ -676,6 +678,8 @@ export interface DualDbPublicStatus {
   hasLocalDbUrl: boolean;
   hasCloudDbUrl: boolean;
   activeTarget: DbTargetMode;
+  localFirstPriority: boolean;
+  backgroundCloudSyncEnabled: boolean;
   resolvedTarget: 'LOCAL' | 'CLOUD' | 'HYBRID_DISK';
   autoCheckCloudUpdates: boolean;
   cloudCheckIntervalSec: number;
@@ -875,12 +879,27 @@ export const readDualDbStoredConfig = (): DualDbStoredConfig => {
 
   const rawTarget = localParsed?.activeTarget ?? sharedParsed?.activeTarget;
   const activeTarget: DbTargetMode =
+    rawTarget === 'LOCAL_FIRST' ||
     rawTarget === 'LOCAL' ||
     rawTarget === 'CLOUD' ||
     rawTarget === 'HYBRID_DISK' ||
     rawTarget === 'AUTO'
       ? rawTarget
-      : 'AUTO';
+      : 'LOCAL_FIRST';
+
+  const rawLocalFirst = localParsed?.localFirstPriority ?? sharedParsed?.localFirstPriority;
+  const localFirstPriority: boolean =
+    activeTarget === 'LOCAL_FIRST'
+      ? true
+      : activeTarget === 'CLOUD'
+      ? false
+      : typeof rawLocalFirst === 'boolean'
+      ? rawLocalFirst
+      : true;
+
+  const rawBgSync = localParsed?.backgroundCloudSyncEnabled ?? sharedParsed?.backgroundCloudSyncEnabled;
+  const backgroundCloudSyncEnabled: boolean =
+    typeof rawBgSync === 'boolean' ? rawBgSync : true;
 
   const rawInterval = Number(localParsed?.cloudCheckIntervalSec ?? sharedParsed?.cloudCheckIntervalSec);
   const cloudCheckIntervalSec =
@@ -909,6 +928,8 @@ export const readDualDbStoredConfig = (): DualDbStoredConfig => {
     localDbUrl,
     cloudDbUrl,
     activeTarget,
+    localFirstPriority,
+    backgroundCloudSyncEnabled,
     autoCheckCloudUpdates: Boolean(
       localParsed?.autoCheckCloudUpdates ?? sharedParsed?.autoCheckCloudUpdates ?? false,
     ),
@@ -1072,7 +1093,25 @@ const getEffectiveRawDatabaseUrl = (): string => {
     return '';
   }
 
-  // AUTO: prefer configured Local DB first if present, then Cloud DB, then .env / env
+  // LOCAL_FIRST or AUTO with Local-First Priority:
+  // ALWAYS execute hot-path reads/writes locally (Local PostgreSQL if configured, else fast Local Durable Disk),
+  // NEVER block user operations on remote internet Cloud/Supabase PostgreSQL — Cloud sync runs asynchronously in background.
+  const isLocalFirstEffective =
+    cfg.activeTarget === 'LOCAL_FIRST' ||
+    (cfg.activeTarget === 'AUTO' && cfg.localFirstPriority !== false);
+
+  if (isLocalFirstEffective) {
+    if (isValidPostgresUrlSyntax(cfg.localDbUrl)) {
+      const enriched = enrichPoolerParameters(cfg.localDbUrl);
+      process.env.DATABASE_URL = enriched;
+      return enriched;
+    }
+    // No local Postgres URL configured -> immediately use ultra-fast Local Durable Disk (HYBRID_DISK)
+    // while keeping cloudDbUrl exclusively for background asynchronous sync.
+    return '';
+  }
+
+  // AUTO (with Local-First Priority explicitly disabled): Local DB first, then Cloud DB, then .env
   if (isValidPostgresUrlSyntax(cfg.localDbUrl)) {
     const enriched = enrichPoolerParameters(cfg.localDbUrl);
     process.env.DATABASE_URL = enriched;
@@ -1368,6 +1407,8 @@ export async function saveDualDbConfig(input: {
   localDbUrl?: string;
   cloudDbUrl?: string;
   activeTarget?: DbTargetMode;
+  localFirstPriority?: boolean;
+  backgroundCloudSyncEnabled?: boolean;
   autoCheckCloudUpdates?: boolean;
   cloudCheckIntervalSec?: number;
   deviceLabel?: string;
@@ -1392,14 +1433,32 @@ export async function saveDualDbConfig(input: {
       ? Math.max(30, Math.min(3600, Math.round(input.cloudCheckIntervalSec)))
       : existing.cloudCheckIntervalSec ?? 120;
 
+  const nextActiveTarget: DbTargetMode =
+    input.activeTarget && ['LOCAL_FIRST', 'AUTO', 'LOCAL', 'CLOUD', 'HYBRID_DISK'].includes(input.activeTarget)
+      ? input.activeTarget
+      : existing.activeTarget;
+
+  const nextLocalFirstPriority: boolean =
+    nextActiveTarget === 'LOCAL_FIRST'
+      ? true
+      : nextActiveTarget === 'CLOUD'
+      ? false
+      : typeof input.localFirstPriority === 'boolean'
+      ? input.localFirstPriority
+      : existing.localFirstPriority !== false;
+
+  const nextBackgroundCloudSyncEnabled: boolean =
+    typeof input.backgroundCloudSyncEnabled === 'boolean'
+      ? input.backgroundCloudSyncEnabled
+      : existing.backgroundCloudSyncEnabled !== false;
+
   const nextConfig: DualDbStoredConfig = {
     ...existing,
     localDbUrl: resolveUrlUpdate(input.localDbUrl, existing.localDbUrl, 'پایگاه داده محلی'),
     cloudDbUrl: resolveUrlUpdate(input.cloudDbUrl, existing.cloudDbUrl, 'پایگاه داده ابری'),
-    activeTarget:
-      input.activeTarget && ['AUTO', 'LOCAL', 'CLOUD', 'HYBRID_DISK'].includes(input.activeTarget)
-        ? input.activeTarget
-        : existing.activeTarget,
+    activeTarget: nextActiveTarget,
+    localFirstPriority: nextLocalFirstPriority,
+    backgroundCloudSyncEnabled: nextBackgroundCloudSyncEnabled,
     autoCheckCloudUpdates:
       typeof input.autoCheckCloudUpdates === 'boolean'
         ? input.autoCheckCloudUpdates
@@ -1415,7 +1474,8 @@ export async function saveDualDbConfig(input: {
   const connectionChanged =
     nextConfig.localDbUrl !== existing.localDbUrl ||
     nextConfig.cloudDbUrl !== existing.cloudDbUrl ||
-    nextConfig.activeTarget !== existing.activeTarget;
+    nextConfig.activeTarget !== existing.activeTarget ||
+    nextConfig.localFirstPriority !== existing.localFirstPriority;
 
   writeDualDbStoredConfig(nextConfig);
   clearCloudManifestCache();
@@ -1496,6 +1556,8 @@ export async function getDualDbPublicStatus(probeLinks = false): Promise<DualDbP
     hasLocalDbUrl: Boolean(cfg.localDbUrl),
     hasCloudDbUrl: Boolean(cfg.cloudDbUrl),
     activeTarget: cfg.activeTarget,
+    localFirstPriority: cfg.localFirstPriority !== false,
+    backgroundCloudSyncEnabled: cfg.backgroundCloudSyncEnabled !== false,
     resolvedTarget,
     autoCheckCloudUpdates: Boolean(cfg.autoCheckCloudUpdates),
     cloudCheckIntervalSec: cfg.cloudCheckIntervalSec || 120,

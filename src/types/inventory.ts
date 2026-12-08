@@ -263,6 +263,7 @@ export interface InventoryTransaction {
   createdByUid?: string;
   createdByName?: string;
   isDemo?: boolean;
+  syncStatus?: 'PENDING' | 'SYNCED' | 'FAILED';
   createdAt: string;
 }
 

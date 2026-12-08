@@ -1,3 +1,5 @@
+import { clearErpSnapshotsInIdb } from './erpIndexedDbCache';
+
 /**
  * Clears all operational, demo, and cached localStorage keys across the ERP client
  * so that sample/demo items never resurface after Demo Cleanup or Zero-Point Reset.
@@ -29,7 +31,9 @@ export function clearAllClientDemoAndOperationalCaches(): void {
     for (const key of CLIENT_OPERATIONAL_AND_DEMO_STORAGE_KEYS) {
       localStorage.removeItem(key);
     }
+    localStorage.removeItem('kpims_offline_erp_snapshot');
   } catch {
     // ignore storage errors
   }
+  void clearErpSnapshotsInIdb();
 }

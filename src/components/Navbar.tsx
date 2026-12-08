@@ -48,6 +48,7 @@ import { toPersianDigits } from '../utils/formatters';
 import { TabKey } from './Sidebar';
 import { InventorySubTab } from './inventory/InventoryModuleView';
 import { PWAInstallButton } from './pwa/PWAInstallButton';
+import { SyncStatusWidget } from './common/SyncStatusWidget';
 import { CloudSyncCheckResult } from '../types/dbSync';
 
 interface NavbarProps {
@@ -433,6 +434,10 @@ export const Navbar: React.FC<NavbarProps> = ({
             <span className="hidden md:inline">راهنمای سیستم و آموزش صفحات</span>
           </button>
         )}
+
+        <SyncStatusWidget
+          onOpenOutboxSettings={() => onNavigate?.('settings', 'offline_outbox')}
+        />
 
         <button
           type="button"

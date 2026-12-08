@@ -94,3 +94,18 @@ export interface DbSyncJobProgress {
   result?: any;
 }
 
+export interface BackgroundCloudSyncStatus {
+  status: 'IDLE' | 'SCHEDULED' | 'SYNCING' | 'ERROR';
+  localFirstPriority: boolean;
+  backgroundCloudSyncEnabled: boolean;
+  cloudConfigured: boolean;
+  resolvedTarget: 'LOCAL' | 'CLOUD' | 'HYBRID_DISK';
+  pendingChangesCount: number;
+  lastQueuedAt?: string;
+  lastSyncedAt?: string;
+  lastSummary?: string;
+  lastError?: string;
+  lastTriggerPath?: string;
+  retryCount: number;
+}
+

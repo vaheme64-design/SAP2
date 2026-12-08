@@ -66,6 +66,20 @@ import {
 } from './utils/erpDataCacheTags';
 import { clearAllClientDemoAndOperationalCaches } from './utils/systemResetStorage';
 import {
+  loadErpSnapshotFromIdb,
+  saveErpSnapshotPatchToIdb,
+  type ErpSnapshotBundle,
+} from './utils/erpIndexedDbCache';
+import {
+  recordModuleNavigation,
+  startBackgroundPrefetcher,
+} from './utils/backgroundPrefetcher';
+import {
+  recordLocalTransactionPending,
+  markLocalTransactionSynced,
+  markLocalTransactionFailed,
+} from './utils/offlineTransactionQueue';
+import {
   CloudDownload,
   CloudUpload,
   RefreshCw,
@@ -102,7 +116,7 @@ function AppContent() {
   const [activeMasterSubSection, setActiveMasterSubSection] = useState<MasterSubSection>(
     router.route.masterSubSection || 'PARTS'
   );
-  const [activeSettingsSubTab, setActiveSettingsSubTab] = useState<'rbac' | 'db_architecture' | 'data_integrity'>(
+  const [activeSettingsSubTab, setActiveSettingsSubTab] = useState<'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox'>(
     router.route.settingsSubTab || 'rbac'
   );
   const [activeReportSubTab, setActiveReportSubTab] = useState<string>(
@@ -174,54 +188,44 @@ function AppContent() {
   const [dismissedRemoteHash, setDismissedRemoteHash] = useState<string | null>(null);
   const [cloudSyncToast, setCloudSyncToast] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Hydrate instantly from last local snapshot so first paint is immediate while fresh server data loads
-  const initialSnap = useMemo(() => {
-    try {
-      const cached = localStorage.getItem('kpims_offline_erp_snapshot');
-      if (!cached) return null;
-      const parsed = JSON.parse(cached);
-      const dedup = <T extends { id?: string }>(arr: unknown): T[] => {
-        if (!Array.isArray(arr)) return [];
-        const map = new Map<string, T>();
-        for (const x of arr as T[]) {
-          const k = (x?.id || '').trim();
-          if (k) map.set(k, x);
-        }
-        return Array.from(map.values());
-      };
-      return {
-        summary: parsed.summary || null,
-        transactions: dedup<InventoryTransaction>(parsed.transactions),
-        parts: dedup<Part>(parsed.parts),
-        machines: dedup<Machine>(parsed.machines),
-        routings: dedup<Routing>(parsed.routings),
-        dies: dedup<DieMold>(parsed.dies),
-        operators: dedup<Operator>(parsed.operators),
-        halls: dedup<FactoryHall>(parsed.halls),
-        plans: dedup<ProductionPlan>(parsed.plans),
-        coils: dedup<SapcoCoilReceipt>(parsed.coils),
-      };
-    } catch {
-      return null;
-    }
-  }, []);
+  const hasHydratedDataRef = useRef<boolean>(false);
 
-  const hasHydratedDataRef = useRef<boolean>(
-    Boolean(initialSnap && (initialSnap.parts.length > 0 || initialSnap.machines.length > 0)),
-  );
-
-  // Core Data
-  const [parts, setParts] = useState<Part[]>(() => initialSnap?.parts ?? []);
-  const [machines, setMachines] = useState<Machine[]>(() => initialSnap?.machines ?? []);
-  const [routings, setRoutings] = useState<Routing[]>(() => initialSnap?.routings ?? []);
-  const [transactions, setTransactions] = useState<InventoryTransaction[]>(() => initialSnap?.transactions ?? []);
-  const [dies, setDies] = useState<DieMold[]>(() => initialSnap?.dies ?? []);
-  const [operators, setOperators] = useState<Operator[]>(() => initialSnap?.operators ?? []);
-  const [halls, setHalls] = useState<FactoryHall[]>(() => initialSnap?.halls ?? []);
-  const [plans, setPlans] = useState<ProductionPlan[]>(() => initialSnap?.plans ?? []);
-  const [coils, setCoils] = useState<SapcoCoilReceipt[]>(() => initialSnap?.coils ?? []);
+  // Core Data (hydrated asynchronously from IndexedDB snapshot store on boot for fast, non-blocking offline startup)
+  const [parts, setParts] = useState<Part[]>([]);
+  const [machines, setMachines] = useState<Machine[]>([]);
+  const [routings, setRoutings] = useState<Routing[]>([]);
+  const [transactions, setTransactions] = useState<InventoryTransaction[]>([]);
+  const [dies, setDies] = useState<DieMold[]>([]);
+  const [operators, setOperators] = useState<Operator[]>([]);
+  const [halls, setHalls] = useState<FactoryHall[]>([]);
+  const [plans, setPlans] = useState<ProductionPlan[]>([]);
+  const [coils, setCoils] = useState<SapcoCoilReceipt[]>([]);
   const [coilsFetchError, setCoilsFetchError] = useState<string | null>(null);
-  const [summary, setSummary] = useState<any>(() => initialSnap?.summary ?? null);
+  const [summary, setSummary] = useState<any>(null);
+
+  // Instant non-blocking IndexedDB snapshot hydration (auto-migrates legacy localStorage snapshot once)
+  useEffect(() => {
+    let active = true;
+    void loadErpSnapshotFromIdb().then(snap => {
+      if (!active || !snap) return;
+      if (snap.summary) setSummary((prev: any) => prev ?? snap.summary);
+      if (snap.parts?.length) setParts(prev => (prev.length > 0 ? prev : snap.parts!));
+      if (snap.machines?.length) setMachines(prev => (prev.length > 0 ? prev : snap.machines!));
+      if (snap.routings?.length) setRoutings(prev => (prev.length > 0 ? prev : snap.routings!));
+      if (snap.transactions?.length) setTransactions(prev => (prev.length > 0 ? prev : snap.transactions!));
+      if (snap.dies?.length) setDies(prev => (prev.length > 0 ? prev : snap.dies!));
+      if (snap.operators?.length) setOperators(prev => (prev.length > 0 ? prev : snap.operators!));
+      if (snap.halls?.length) setHalls(prev => (prev.length > 0 ? prev : snap.halls!));
+      if (snap.plans?.length) setPlans(prev => (prev.length > 0 ? prev : snap.plans!));
+      if (snap.coils?.length) setCoils(prev => (prev.length > 0 ? prev : snap.coils!));
+      if ((snap.parts?.length || 0) > 0 || (snap.machines?.length || 0) > 0) {
+        hasHydratedDataRef.current = true;
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Active real factory user & customizable access level (persisted in localStorage, no password required)
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -448,27 +452,14 @@ function AppContent() {
         await Promise.all(tagsToFetch.map(tag => fetchSlice(tag)));
 
         if (Object.keys(snapshotPatch).length > 0) {
-          try {
-            const rawPrev = localStorage.getItem('kpims_offline_erp_snapshot');
-            const prevSnap = rawPrev ? JSON.parse(rawPrev) : {};
-            localStorage.setItem(
-              'kpims_offline_erp_snapshot',
-              JSON.stringify({
-                ...prevSnap,
-                ...snapshotPatch,
-              }),
-            );
-          } catch {
-            // ignore quota errors
-          }
+          void saveErpSnapshotPatchToIdb(snapshotPatch as Partial<ErpSnapshotBundle>);
         }
         hasHydratedDataRef.current = true;
       } catch (err) {
-        console.warn('Network unavailable — loading factory data from offline snapshot:', err);
+        console.warn('Network unavailable — loading factory data from IndexedDB offline snapshot:', err);
         try {
-          const cached = localStorage.getItem('kpims_offline_erp_snapshot');
-          if (cached) {
-            const snap = JSON.parse(cached);
+          const snap = await loadErpSnapshotFromIdb();
+          if (snap) {
             if (snap.summary && tagsToFetch.includes('summary')) setSummary(snap.summary);
             if (snap.transactions && tagsToFetch.includes('transactions'))
               setTransactions(uniqueById(snap.transactions));
@@ -519,22 +510,9 @@ function AppContent() {
 
   useEffect(() => {
     let cancelled = false;
-    let warmTimer: number | null = null;
-    loadAllData('all', { force: true }).then(() => {
+    const stopPrefetcher = startBackgroundPrefetcher(activeTab);
+    loadAllData('all', { force: true }).catch(() => {
       if (cancelled) return;
-      // Gently warm the hottest module endpoints in background so first tab clicks are instant
-      warmTimer = window.setTimeout(() => {
-        if (cancelled || document.hidden) return;
-        const warmUrls = [
-          '/api/wip/manufacturing-orders',
-          '/api/wip/dashboard',
-          '/api/wip/transfers',
-          '/api/planning/dashboard-metrics',
-          '/api/planning/net-requirements',
-          '/api/inventory/documents',
-        ];
-        void Promise.allSettled(warmUrls.map(u => fetch(u).catch(() => null)));
-      }, 1200);
     });
 
     const handlePartsImported = () => {
@@ -559,12 +537,17 @@ function AppContent() {
     window.addEventListener(ERP_CACHE_INVALIDATE_EVENT, handleCacheInvalidate);
     return () => {
       cancelled = true;
-      if (warmTimer !== null) window.clearTimeout(warmTimer);
+      stopPrefetcher();
       window.removeEventListener('kpims-parts-imported', handlePartsImported);
       window.removeEventListener('kpims-wip-updated', handleWipUpdated);
       window.removeEventListener(ERP_CACHE_INVALIDATE_EVENT, handleCacheInvalidate);
     };
   }, [loadAllData, markSlicesDirty]);
+
+  // Track navigation history so the Smart Background Prefetcher keeps top modules warm in IndexedDB
+  useEffect(() => {
+    recordModuleNavigation(activeTab);
+  }, [activeTab]);
 
   // Hydrate browser-persisted DB credentials to backend if needed & read sync preference
   useEffect(() => {
@@ -786,8 +769,13 @@ function AppContent() {
 
 
 
-  // Handle Voucher Submission via relational POST /api/inventory/documents (autoPost + Idempotency-Key)
+  // Handle Voucher Submission with Local-First IndexedDB Persistence + Optimistic UI & Automatic Rollback
   const handleSubmitVoucher = async (payload: any) => {
+    const previousTransactions = transactions;
+    const previousSummary = summary;
+    let idempotencyKey = '';
+    let optimisticTxId = '';
+
     try {
       const part = parts.find(p => p.id === payload?.partId || p.code === payload?.partCode);
       const qty = Math.abs(Number(payload?.quantity || 0));
@@ -809,7 +797,7 @@ function AppContent() {
       const resolvedDocType = docTypeMap[txType] || payload?.documentType || 'ADJUSTMENT';
       const signedLineQty = txType === 'ADJUSTMENT_MINUS' ? -qty : qty;
       const signedLineKg = txType === 'ADJUSTMENT_MINUS' ? -weightKg : weightKg;
-      const idempotencyKey =
+      idempotencyKey =
         payload?.idempotencyKey ||
         `VOUCHER-${resolvedDocType}-${payload?.partId || 'PART'}-${qty}-${Date.now()}`;
 
@@ -849,26 +837,122 @@ function AppContent() {
             ],
           };
 
+      const bodyText = JSON.stringify(docPayload);
+      const firstLine = Array.isArray(docPayload.lines) ? docPayload.lines[0] : null;
+      optimisticTxId = `OPT-${idempotencyKey}`;
+      const nowIso = new Date().toISOString();
+
+      // 1. Persist transaction into local IndexedDB Outbox FIRST (status: 'PENDING')
+      recordLocalTransactionPending({
+        url: '/api/inventory/documents',
+        method: 'POST',
+        bodyText,
+        contentType: 'application/json',
+        idempotencyKey,
+        labelFa: 'ثبت سند انبار / حواله',
+        referenceHint: `${firstLine?.partCode || part?.code || docPayload.referenceNumber || resolvedDocType} (${Math.abs(Number(firstLine?.quantity ?? qty))})`,
+        optimisticTxId,
+      });
+
+      // 2. Optimistic UI Update BEFORE API call so the user feels instant document posting
+      const optimisticTx: InventoryTransaction = {
+        id: optimisticTxId,
+        voucherNumber: 'در حال همگام‌سازی...',
+        voucherType: (payload?.type as VoucherType) || 'RECEIPT',
+        partId: String(firstLine?.partId || part?.id || ''),
+        partCode: String(firstLine?.partCode || part?.code || '—'),
+        partName: String(firstLine?.partName || part?.name || 'سند انبار'),
+        stageId: String(docPayload.warehouseId || 'WH-RAW'),
+        stageName: docPayload.warehouseId === 'WH-FG' ? 'انبار محصول نهایی' : 'انبار مواد اولیه',
+        targetStageId: docPayload.targetWarehouseId,
+        quantity: Number(firstLine?.quantity ?? signedLineQty),
+        unit: (firstLine?.unit || part?.unit || 'PCS') as InventoryTransaction['unit'],
+        quantityKg: Number(firstLine?.quantityKg ?? signedLineKg),
+        referenceDoc: docPayload.referenceNumber,
+        operatorName: currentUser.displayName,
+        status: 'CONFIRMED',
+        notes: docPayload.auditNote || payload?.notes,
+        createdByUid: currentUser.uid,
+        createdByName: currentUser.displayName,
+        syncStatus: 'PENDING',
+        createdAt: nowIso,
+      };
+
+      setTransactions(prev => [optimisticTx, ...prev]);
+      setSummary((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              totalTransactions: (Number(prev.totalTransactions) || 0) + 1,
+            }
+          : prev,
+      );
+
+      // 3. Dispatch to Local-First backend API (bypassing main.tsx auto-queue to avoid duplicate outbox entry)
       const res = await fetch('/api/inventory/documents', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Idempotency-Key': idempotencyKey,
+          'X-Offline-Queue-Bypass': '1',
         },
-        body: JSON.stringify(docPayload),
+        body: bodyText,
       });
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
-        throw new Error(data?.error || 'خطا در ثبت قطعی سند در سرور');
+        const errMsg = data?.error || 'خطا در ثبت قطعی سند در سرور';
+        // Rollback Optimistic UI changes immediately on server rejection
+        setTransactions(previousTransactions);
+        setSummary(previousSummary);
+        markLocalTransactionFailed(idempotencyKey, errMsg, {
+          keepPending: res.status === 503 || (typeof navigator !== 'undefined' && !navigator.onLine),
+        });
+        return { success: false, message: errMsg };
       }
 
-      await loadAllData(['summary', 'transactions', 'coils'], { force: true });
+      // 4. Mark IndexedDB record as 'SYNCED' and promote optimistic row to synced state
+      const serverDocNumber =
+        data?.data?.documentNumber || data?.data?.voucherNumber || data?.documentNumber || 'ثبت شد';
+      markLocalTransactionSynced(idempotencyKey, { serverDocumentNumber: serverDocNumber });
+
+      setTransactions(prev =>
+        prev.map(tx =>
+          tx.id === optimisticTxId
+            ? {
+                ...tx,
+                id: data?.data?.id || tx.id,
+                voucherNumber: serverDocNumber,
+                syncStatus: 'SYNCED',
+              }
+            : tx,
+        ),
+      );
+
+      // Refresh authoritative slices silently without blocking the instant confirmation
+      void loadAllData(['summary', 'transactions', 'coils'], { force: true });
       return { success: true, message: data.message };
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'خطای ارتباط با سرور';
+      // Rollback Optimistic UI changes cleanly on network/unexpected failure
+      setTransactions(previousTransactions);
+      setSummary(previousSummary);
+      if (idempotencyKey) {
+        const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+        markLocalTransactionFailed(
+          idempotencyKey,
+          isOffline
+            ? 'اتصال شبکه قطع است — سند در صف آفلاین IndexedDB ذخیره شد و پس از اتصال خودکار ارسال می‌شود.'
+            : errMsg,
+          { keepPending: isOffline },
+        );
+      }
       return {
         success: false,
-        message: err instanceof Error ? err.message : 'خطای ارتباط با سرور',
+        message:
+          typeof navigator !== 'undefined' && !navigator.onLine
+            ? 'اتصال شبکه قطع است؛ سند در صف آفلاین IndexedDB ذخیره شد و با برقراری اتصال همگام‌سازی می‌شود.'
+            : errMsg,
       };
     }
   };
@@ -1122,12 +1206,14 @@ function AppContent() {
       router.navigate({ tab: 'planning', planningSubTab: 'mrp', docQuery: docQuery ?? null, moId: null });
     } else if (tab === 'users' || tab === 'settings') {
       resolvedTab = 'settings';
-      const settingsTarget: 'rbac' | 'db_architecture' | 'data_integrity' =
+      const settingsTarget: 'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox' =
         rawSub === 'db_architecture' || rawSub === 'db'
           ? 'db_architecture'
-          : rawSub === 'data_integrity' || rawSub === 'integrity' || rawSub === 'cleanup'
-            ? 'data_integrity'
-            : 'rbac';
+          : rawSub === 'offline_outbox' || rawSub === 'outbox'
+            ? 'offline_outbox'
+            : rawSub === 'data_integrity' || rawSub === 'integrity' || rawSub === 'cleanup'
+              ? 'data_integrity'
+              : 'rbac';
       setActiveTab('settings');
       setActiveSettingsSubTab(settingsTarget);
       router.navigate({ tab: 'settings', settingsSubTab: settingsTarget, moId: null });

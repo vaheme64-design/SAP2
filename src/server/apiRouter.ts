@@ -2896,6 +2896,169 @@ function syncErpRuntimeStores() {
   }
 }
 
+// ============================================================================
+// Local-First Non-Blocking Background Cloud Sync Engine (Local -> Supabase)
+// ============================================================================
+interface BackgroundCloudSyncState {
+  status: 'IDLE' | 'SCHEDULED' | 'SYNCING' | 'ERROR';
+  pendingChangesCount: number;
+  lastQueuedAt?: string;
+  lastSyncedAt?: string;
+  lastSummary?: string;
+  lastError?: string;
+  lastTriggerPath?: string;
+  retryCount: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  inFlight: boolean;
+  requeueNeeded: boolean;
+}
+
+const bgCloudSyncState: BackgroundCloudSyncState = {
+  status: 'IDLE',
+  pendingChangesCount: 0,
+  retryCount: 0,
+  timer: null,
+  inFlight: false,
+  requeueNeeded: false,
+};
+
+const BG_SYNC_EXCLUDED_PATHS = [
+  '/db/',
+  '/health',
+  '/planning/validate-mo-compatibility',
+  '/backup',
+  '/export',
+];
+
+function isLocalFirstBackgroundSyncEligible(): {
+  eligible: boolean;
+  localFirstPriority: boolean;
+  backgroundCloudSyncEnabled: boolean;
+  cloudConfigured: boolean;
+} {
+  const cfg = readDualDbStoredConfig();
+  const localFirstPriority =
+    cfg.activeTarget === 'LOCAL_FIRST' ||
+    (cfg.activeTarget === 'AUTO' && cfg.localFirstPriority !== false) ||
+    (cfg.activeTarget === 'LOCAL' && cfg.localFirstPriority !== false) ||
+    (cfg.activeTarget === 'HYBRID_DISK' && cfg.localFirstPriority !== false);
+  const backgroundCloudSyncEnabled = cfg.backgroundCloudSyncEnabled !== false;
+  const cloudConfigured = isValidPostgresUrlSyntax(cfg.cloudDbUrl);
+  return {
+    eligible:
+      cfg.activeTarget !== 'CLOUD' &&
+      localFirstPriority &&
+      backgroundCloudSyncEnabled &&
+      cloudConfigured,
+    localFirstPriority,
+    backgroundCloudSyncEnabled,
+    cloudConfigured,
+  };
+}
+
+function getBackgroundCloudSyncPublicStatus() {
+  const eligibility = isLocalFirstBackgroundSyncEligible();
+  const cfg = readDualDbStoredConfig();
+  let resolvedTarget: 'LOCAL' | 'CLOUD' | 'HYBRID_DISK' = 'HYBRID_DISK';
+  if (cfg.activeTarget === 'CLOUD' && isDatabaseUrlConfigured()) {
+    resolvedTarget = 'CLOUD';
+  } else if (isValidPostgresUrlSyntax(cfg.localDbUrl) && isDatabaseUrlConfigured()) {
+    resolvedTarget = 'LOCAL';
+  }
+  return {
+    status: bgCloudSyncState.status,
+    localFirstPriority: eligibility.localFirstPriority,
+    backgroundCloudSyncEnabled: eligibility.backgroundCloudSyncEnabled,
+    cloudConfigured: eligibility.cloudConfigured,
+    resolvedTarget,
+    pendingChangesCount: bgCloudSyncState.pendingChangesCount,
+    lastQueuedAt: bgCloudSyncState.lastQueuedAt,
+    lastSyncedAt: bgCloudSyncState.lastSyncedAt || cfg.lastSyncedCloudAt,
+    lastSummary: bgCloudSyncState.lastSummary || cfg.lastSyncSummary,
+    lastError: bgCloudSyncState.lastError,
+    lastTriggerPath: bgCloudSyncState.lastTriggerPath,
+    retryCount: bgCloudSyncState.retryCount,
+  };
+}
+
+function runBackgroundCloudSyncNow(): void {
+  const eligibility = isLocalFirstBackgroundSyncEligible();
+  if (!eligibility.eligible) {
+    bgCloudSyncState.status = 'IDLE';
+    bgCloudSyncState.pendingChangesCount = 0;
+    return;
+  }
+  if (bgCloudSyncState.inFlight) {
+    bgCloudSyncState.requeueNeeded = true;
+    return;
+  }
+
+  bgCloudSyncState.inFlight = true;
+  bgCloudSyncState.requeueNeeded = false;
+  bgCloudSyncState.status = 'SYNCING';
+  bgCloudSyncState.lastError = undefined;
+  const changesSnapshot = bgCloudSyncState.pendingChangesCount;
+
+  void (async () => {
+    try {
+      const result = await executeCloudPushWorkflow(undefined, undefined);
+      bgCloudSyncState.lastSyncedAt = new Date().toISOString();
+      bgCloudSyncState.lastSummary = result.message;
+      bgCloudSyncState.lastError = undefined;
+      bgCloudSyncState.retryCount = 0;
+      bgCloudSyncState.pendingChangesCount = Math.max(
+        0,
+        bgCloudSyncState.pendingChangesCount - changesSnapshot,
+      );
+      bgCloudSyncState.status = bgCloudSyncState.requeueNeeded ? 'SCHEDULED' : 'IDLE';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || 'خطا در همگام‌سازی پس‌زمینه ابری');
+      bgCloudSyncState.lastError = msg;
+      bgCloudSyncState.retryCount += 1;
+      bgCloudSyncState.status = 'ERROR';
+      console.warn('[KPIMS Local-First Background Cloud Sync] Deferred sync failed:', msg);
+      if (bgCloudSyncState.retryCount <= 3) {
+        const backoffMs = bgCloudSyncState.retryCount * 15_000;
+        if (bgCloudSyncState.timer) clearTimeout(bgCloudSyncState.timer);
+        bgCloudSyncState.timer = setTimeout(() => {
+          bgCloudSyncState.timer = null;
+          runBackgroundCloudSyncNow();
+        }, backoffMs);
+      }
+    } finally {
+      bgCloudSyncState.inFlight = false;
+      if (bgCloudSyncState.requeueNeeded) {
+        bgCloudSyncState.requeueNeeded = false;
+        scheduleBackgroundCloudSync(bgCloudSyncState.lastTriggerPath || 'coalesced', 2000);
+      }
+    }
+  })();
+}
+
+function scheduleBackgroundCloudSync(triggerPath: string, delayMs = 2500): boolean {
+  const eligibility = isLocalFirstBackgroundSyncEligible();
+  if (!eligibility.eligible) return false;
+
+  bgCloudSyncState.pendingChangesCount += 1;
+  bgCloudSyncState.lastQueuedAt = new Date().toISOString();
+  bgCloudSyncState.lastTriggerPath = triggerPath;
+
+  if (bgCloudSyncState.inFlight) {
+    bgCloudSyncState.requeueNeeded = true;
+    return true;
+  }
+
+  bgCloudSyncState.status = 'SCHEDULED';
+  if (bgCloudSyncState.timer) {
+    clearTimeout(bgCloudSyncState.timer);
+  }
+  bgCloudSyncState.timer = setTimeout(() => {
+    bgCloudSyncState.timer = null;
+    runBackgroundCloudSyncNow();
+  }, Math.max(250, delayMs));
+  return true;
+}
+
 // Initial sync at startup; subsequent syncs only run on mutating requests (not read-only GETs)
 let runtimeStoresInitialized = false;
 apiRouter.use((req, res, next) => {
@@ -2905,8 +3068,13 @@ apiRouter.use((req, res, next) => {
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     syncErpRuntimeStores();
+    const reqPath = req.path || '';
+    const isExcludedFromBgSync = BG_SYNC_EXCLUDED_PATHS.some(prefix => reqPath.startsWith(prefix));
     res.on('finish', () => {
       syncErpRuntimeStores();
+      if (!isExcludedFromBgSync && res.statusCode >= 200 && res.statusCode < 300) {
+        scheduleBackgroundCloudSync(`${req.method} ${reqPath}`);
+      }
     });
   }
   next();
@@ -7211,11 +7379,13 @@ apiRouter.put('/db/config', async (req: Request, res: Response) => {
       localDbUrl,
       cloudDbUrl,
       activeTarget,
+      localFirstPriority,
+      backgroundCloudSyncEnabled,
       autoCheckCloudUpdates,
       cloudCheckIntervalSec,
       deviceLabel,
     } = req.body || {};
-    const validTargets: DbTargetMode[] = ['AUTO', 'LOCAL', 'CLOUD', 'HYBRID_DISK'];
+    const validTargets: DbTargetMode[] = ['LOCAL_FIRST', 'AUTO', 'LOCAL', 'CLOUD', 'HYBRID_DISK'];
     if (activeTarget !== undefined && !validTargets.includes(activeTarget)) {
       return res.status(400).json({ success: false, error: 'حالت انتخاب‌شده برای پایگاه داده فعال معتبر نیست.' });
     }
@@ -7223,18 +7393,25 @@ apiRouter.put('/db/config', async (req: Request, res: Response) => {
       localDbUrl: typeof localDbUrl === 'string' ? localDbUrl : undefined,
       cloudDbUrl: typeof cloudDbUrl === 'string' ? cloudDbUrl : undefined,
       activeTarget,
+      localFirstPriority: typeof localFirstPriority === 'boolean' ? localFirstPriority : undefined,
+      backgroundCloudSyncEnabled:
+        typeof backgroundCloudSyncEnabled === 'boolean' ? backgroundCloudSyncEnabled : undefined,
       autoCheckCloudUpdates: typeof autoCheckCloudUpdates === 'boolean' ? autoCheckCloudUpdates : undefined,
       cloudCheckIntervalSec: typeof cloudCheckIntervalSec === 'number' ? cloudCheckIntervalSec : undefined,
       deviceLabel: typeof deviceLabel === 'string' ? deviceLabel : undefined,
     });
     const status = await checkDatabaseConnection(false);
+    const localFirstNote = updated.localFirstPriority
+      ? ' (حالت اولویت محلی فعال: ثبت اسناد آنی روی دیتابیس محلی و همگام‌سازی پس‌زمینه با Supabase)'
+      : '';
     res.json({
       success: true,
       message: status.isConnected
-        ? `تنظیمات دو پایگاه داده ذخیره و اتصال به ${status.dualLinks?.resolvedTarget === 'LOCAL' ? 'پایگاه داده محلی (Local)' : 'پایگاه داده ابری (Cloud)'} برقرار شد.`
-        : 'تنظیمات دو پایگاه داده و همگام‌سازی ذخیره شد؛ موتور پایدار دیسک محلی فعال است.',
+        ? `تنظیمات دو پایگاه داده ذخیره و اتصال به ${status.dualLinks?.resolvedTarget === 'LOCAL' ? 'پایگاه داده محلی (Local)' : 'پایگاه داده ابری (Cloud)'} برقرار شد.${localFirstNote}`
+        : `تنظیمات دو پایگاه داده و همگام‌سازی ذخیره شد؛ موتور سریع و پایدار محلی فعال است.${localFirstNote}`,
       data: updated,
       status,
+      backgroundSync: getBackgroundCloudSyncPublicStatus(),
     });
   } catch (error) {
     res.status(500).json({
@@ -7242,6 +7419,30 @@ apiRouter.put('/db/config', async (req: Request, res: Response) => {
       error: error instanceof Error ? error.message : 'خطا در ذخیره تنظیمات اتصال دو پایگاه داده',
     });
   }
+});
+
+apiRouter.get('/db/background-sync/status', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    data: getBackgroundCloudSyncPublicStatus(),
+  });
+});
+
+apiRouter.post('/db/background-sync/flush', (_req: Request, res: Response) => {
+  const eligibility = isLocalFirstBackgroundSyncEligible();
+  if (!eligibility.cloudConfigured) {
+    return res.status(400).json({
+      success: false,
+      error: 'لینک پایگاه داده ابری (Supabase Cloud) تنظیم نشده است.',
+      data: getBackgroundCloudSyncPublicStatus(),
+    });
+  }
+  scheduleBackgroundCloudSync('MANUAL_FLUSH', 250);
+  return res.json({
+    success: true,
+    message: 'همگام‌سازی پس‌زمینه با Supabase در صف اجرا قرار گرفت.',
+    data: getBackgroundCloudSyncPublicStatus(),
+  });
 });
 
 apiRouter.post('/db/test', async (req: Request, res: Response) => {
