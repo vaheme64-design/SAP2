@@ -432,9 +432,95 @@ export type PersistedRouting = Routing & {
   totalSetupTimeMin: number;
 };
 
+export interface RouteStepExtendedMeta {
+  description?: string;
+  isSharedOperation?: boolean;
+  sharedPartId?: string;
+  sharedPartCode?: string;
+  sharedPartName?: string;
+  sharedYieldRatio?: number;
+  sharedOperationNotes?: string;
+}
+
+const STEP_META_PREFIX = '\n<!--KPIMS_STEP_META:';
+const STEP_META_SUFFIX = '-->';
+
+export function parseStepMetaFromRouteNotes(rawNotes?: string | null): {
+  cleanNotes: string;
+  stepMetaByNumber: Record<number, RouteStepExtendedMeta>;
+} {
+  const text = typeof rawNotes === 'string' ? rawNotes : '';
+  const startIdx = text.indexOf(STEP_META_PREFIX);
+  if (startIdx === -1) {
+    return { cleanNotes: text, stepMetaByNumber: {} };
+  }
+  const endIdx = text.indexOf(STEP_META_SUFFIX, startIdx + STEP_META_PREFIX.length);
+  if (endIdx === -1) {
+    return { cleanNotes: text.slice(0, startIdx).trimEnd(), stepMetaByNumber: {} };
+  }
+  const jsonText = text.slice(startIdx + STEP_META_PREFIX.length, endIdx);
+  const cleanNotes = `${text.slice(0, startIdx)}${text.slice(endIdx + STEP_META_SUFFIX.length)}`.trim();
+  try {
+    const parsed = JSON.parse(jsonText);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const normalized: Record<number, RouteStepExtendedMeta> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        const numKey = Number(k);
+        if (Number.isFinite(numKey) && v && typeof v === 'object') {
+          normalized[numKey] = v as RouteStepExtendedMeta;
+        }
+      }
+      return { cleanNotes, stepMetaByNumber: normalized };
+    }
+  } catch {
+    // ignore malformed metadata block
+  }
+  return { cleanNotes, stepMetaByNumber: {} };
+}
+
+export function encodeStepMetaIntoRouteNotes(
+  userNotes: string | null | undefined,
+  rawSteps: Array<Record<string, any>>,
+): string | null {
+  const { cleanNotes } = parseStepMetaFromRouteNotes(userNotes);
+  const stepMeta: Record<number, RouteStepExtendedMeta> = {};
+  for (const step of rawSteps || []) {
+    const stepNum = Math.round(Number(step.stepNumber));
+    if (!Number.isFinite(stepNum) || stepNum <= 0) continue;
+    const isShared = Boolean(step.isSharedOperation);
+    const desc = typeof step.description === 'string' ? step.description.trim() : '';
+    const sharedNotes = typeof step.sharedOperationNotes === 'string' ? step.sharedOperationNotes.trim() : '';
+    if (isShared || desc || sharedNotes) {
+      stepMeta[stepNum] = {
+        ...(desc ? { description: desc } : {}),
+        ...(isShared
+          ? {
+              isSharedOperation: true,
+              sharedPartId: step.sharedPartId ? String(step.sharedPartId).trim() : undefined,
+              sharedPartCode: step.sharedPartCode ? String(step.sharedPartCode).trim() : undefined,
+              sharedPartName: step.sharedPartName ? String(step.sharedPartName).trim() : undefined,
+              sharedYieldRatio:
+                Number.isFinite(Number(step.sharedYieldRatio)) && Number(step.sharedYieldRatio) > 0
+                  ? Number(step.sharedYieldRatio)
+                  : 1,
+              ...(sharedNotes ? { sharedOperationNotes: sharedNotes } : {}),
+            }
+          : {}),
+      };
+    }
+  }
+  const hasMeta = Object.keys(stepMeta).length > 0;
+  if (!hasMeta) {
+    return cleanNotes || null;
+  }
+  const encoded = `${STEP_META_PREFIX}${JSON.stringify(stepMeta)}${STEP_META_SUFFIX}`;
+  return cleanNotes ? `${cleanNotes}${encoded}` : encoded.trimStart();
+}
+
 export function mapDbPartRouteToRouting(route: any): PersistedRouting {
   const rawOps = Array.isArray(route.operations) ? [...route.operations] : [];
   rawOps.sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber));
+  const { cleanNotes, stepMetaByNumber } = parseStepMetaFromRouteNotes(route.notes);
 
   const operations: Array<OperationStep & Record<string, any>> = rawOps.map((ro: any, index: number) => {
     const op = ro.operation || {};
@@ -449,6 +535,7 @@ export function mapDbPartRouteToRouting(route: any): PersistedRouting {
     const standardCycleTimeSec = Number(ro.standardCycleTimeSec ?? 45);
     const scrapNormPercent = Number(ro.scrapNormPercent ?? 1.5);
     const transferBatchQty = Number(ro.transferBatchQty ?? 100);
+    const meta = stepMetaByNumber[stepNum] || {};
 
     return {
       id: String(ro.id),
@@ -472,6 +559,13 @@ export function mapDbPartRouteToRouting(route: any): PersistedRouting {
       batchTransferQty: transferBatchQty,
       transferBatchQty,
       predecessorSteps: prevStep !== undefined ? [prevStep] : [],
+      description: meta.description || '',
+      isSharedOperation: Boolean(meta.isSharedOperation),
+      sharedPartId: meta.sharedPartId || '',
+      sharedPartCode: meta.sharedPartCode || '',
+      sharedPartName: meta.sharedPartName || '',
+      sharedYieldRatio: meta.sharedYieldRatio ?? 1,
+      sharedOperationNotes: meta.sharedOperationNotes || '',
     };
   });
 
@@ -489,7 +583,7 @@ export function mapDbPartRouteToRouting(route: any): PersistedRouting {
     isActive: statusStr === 'ACTIVE',
     status: statusStr,
     operations,
-    notes: route.notes ? String(route.notes) : '',
+    notes: cleanNotes,
     isDemo: false,
     totalCycleTimeSec,
     totalSetupTimeMin,
@@ -674,6 +768,11 @@ export async function upsertRoutingInDb(
       existingRoute = existingByPartVersion;
     }
 
+    const encodedRouteNotes = encodeStepMetaIntoRouteNotes(
+      payload.notes !== undefined ? payload.notes : existingRoute?.notes ?? null,
+      rawSteps,
+    );
+
     const routeRecord = existingRoute
       ? await tx.partRoute.update({
           where: { id: existingRoute.id },
@@ -682,7 +781,7 @@ export async function upsertRoutingInDb(
             version,
             status,
             isDefault: isActive,
-            notes: payload.notes ?? existingRoute.notes ?? null,
+            notes: encodedRouteNotes,
           },
         })
       : await tx.partRoute.create({
@@ -692,7 +791,7 @@ export async function upsertRoutingInDb(
             version,
             status,
             isDefault: isActive,
-            notes: payload.notes ?? null,
+            notes: encodedRouteNotes,
           },
         });
 

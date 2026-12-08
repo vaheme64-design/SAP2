@@ -230,6 +230,8 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     sharedYieldRatio: 1,
     sharedOperationNotes: '',
   });
+  const [sharedPartSearch, setSharedPartSearch] = useState('');
+  const [sharedPartDropdownOpen, setSharedPartDropdownOpen] = useState(false);
 
   const [formError, setFormError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -262,6 +264,20 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     }
     return filteredRoutings[0] || routings[0] || null;
   }, [routings, selectedRoutingId, filteredRoutings]);
+
+  const filteredSharedParts = useMemo(() => {
+    const q = sharedPartSearch.trim().toLowerCase();
+    const candidates = parts.filter(p => !activeRouting || p.id !== activeRouting.partId);
+    if (!q) return candidates.slice(0, 40);
+    return candidates
+      .filter(
+        p =>
+          p.code.toLowerCase().includes(q) ||
+          p.name.toLowerCase().includes(q) ||
+          (p.carModel && p.carModel.toLowerCase().includes(q)),
+      )
+      .slice(0, 60);
+  }, [parts, sharedPartSearch, activeRouting]);
 
   // ERP/MES Concept: Part-Die Correlation (همبستگی قطعه با قالب)
   // Only dies specifically tagged or correlated with this routing's part (by partId, partCode or name match)
@@ -392,6 +408,8 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
 
     setEditingStepIndex(null);
     setSelectedMasterOpId('');
+    setSharedPartSearch('');
+    setSharedPartDropdownOpen(false);
     setStepData({
       stepNumber: nextStepNum,
       stepCode: `OP${nextStepNum}_FORM`,
@@ -404,6 +422,12 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
       standardCycleTimeSec: 12,
       scrapNormPercent: 1.0,
       description: '',
+      isSharedOperation: false,
+      sharedPartId: '',
+      sharedPartCode: '',
+      sharedPartName: '',
+      sharedYieldRatio: 1,
+      sharedOperationNotes: '',
     });
     setFormError(null);
     setIsStepModalOpen(true);
@@ -411,7 +435,25 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
 
   const handleOpenEditStep = (step: OperationStep, index: number) => {
     setEditingStepIndex(index);
-    setStepData({ ...step });
+    const resolvedSharedPart =
+      step.isSharedOperation || step.sharedPartId || step.sharedPartCode
+        ? parts.find(
+            p =>
+              (step.sharedPartId && (p.id === step.sharedPartId || p.code === step.sharedPartId)) ||
+              (step.sharedPartCode && p.code.toLowerCase() === step.sharedPartCode.toLowerCase()),
+          )
+        : undefined;
+    setStepData({
+      ...step,
+      isSharedOperation: Boolean(step.isSharedOperation || resolvedSharedPart || step.sharedPartCode),
+      sharedPartId: resolvedSharedPart?.id || step.sharedPartId || '',
+      sharedPartCode: resolvedSharedPart?.code || step.sharedPartCode || '',
+      sharedPartName: resolvedSharedPart?.name || step.sharedPartName || '',
+      sharedYieldRatio: Number(step.sharedYieldRatio) > 0 ? Number(step.sharedYieldRatio) : 1,
+      sharedOperationNotes: step.sharedOperationNotes || '',
+    });
+    setSharedPartSearch('');
+    setSharedPartDropdownOpen(false);
     const matched = operationsLibrary.find(o => o.code === step.stepCode || o.name === step.stepName);
     setSelectedMasterOpId(matched?.id || '');
     setFormError(null);
@@ -479,6 +521,20 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
         d => d.id === stepData.dieMoldId || d.code === stepData.dieMoldId
       );
 
+      const resolvedSharedPart = stepData.isSharedOperation
+        ? parts.find(
+            p =>
+              (stepData.sharedPartId && (p.id === stepData.sharedPartId || p.code === stepData.sharedPartId)) ||
+              (stepData.sharedPartCode && p.code.toLowerCase() === stepData.sharedPartCode.trim().toLowerCase()),
+          )
+        : undefined;
+
+      if (stepData.isSharedOperation && !resolvedSharedPart && !stepData.sharedPartCode?.trim()) {
+        setFormError('در صورت فعال‌سازی عملیات مشترک (قالب ۲ کویته)، انتخاب قطعه دوم هم‌تولید الزامی است.');
+        setLoading(false);
+        return;
+      }
+
       const normalizedStep: OperationStep = {
         stepNumber: Number(stepData.stepNumber) || 10,
         stepCode: stepData.stepCode || `OP${stepData.stepNumber}`,
@@ -493,12 +549,16 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
         standardCycleTimeSec: Number(stepData.standardCycleTimeSec) || 10,
         scrapNormPercent: Number(stepData.scrapNormPercent) || 1,
         description: stepData.description || '',
-        isSharedOperation: stepData.isSharedOperation || false,
-        sharedPartId: stepData.sharedPartId,
-        sharedPartCode: stepData.sharedPartCode,
-        sharedPartName: stepData.sharedPartName,
-        sharedYieldRatio: Number(stepData.sharedYieldRatio) || 1,
-        sharedOperationNotes: stepData.sharedOperationNotes || '',
+        isSharedOperation: Boolean(stepData.isSharedOperation),
+        sharedPartId: stepData.isSharedOperation ? (resolvedSharedPart?.id || stepData.sharedPartId || '') : '',
+        sharedPartCode: stepData.isSharedOperation
+          ? (resolvedSharedPart?.code || stepData.sharedPartCode?.trim() || '')
+          : '',
+        sharedPartName: stepData.isSharedOperation
+          ? (resolvedSharedPart?.name || stepData.sharedPartName || '')
+          : '',
+        sharedYieldRatio: stepData.isSharedOperation ? Math.max(0.01, Number(stepData.sharedYieldRatio) || 1) : 1,
+        sharedOperationNotes: stepData.isSharedOperation ? (stepData.sharedOperationNotes || '') : '',
       };
 
       let newOps = [...activeRouting.operations];
@@ -1710,31 +1770,103 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
 
             {stepData.isSharedOperation && (
               <div className="space-y-2.5 pt-1 text-xs">
-                <div>
+                <div className="relative">
                   <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
-                    انتخاب قطعه دوم هم‌تولید (Co-Produced Part) *
+                    جستجو و انتخاب قطعه دوم هم‌تولید (Co-Produced Part) *
                   </label>
-                  <select
-                    value={stepData.sharedPartId || ''}
-                    onChange={e => {
-                      const pId = e.target.value;
-                      const found = parts.find(p => p.id === pId || p.code === pId);
-                      setStepData({
-                        ...stepData,
-                        sharedPartId: pId,
-                        sharedPartCode: found?.code || '',
-                        sharedPartName: found?.name || '',
-                      });
-                    }}
-                    className="fiori-input w-full px-3 py-1.5 font-medium"
-                  >
-                    <option value="">-- انتخاب قطعه مکمل (مثلاً پشت صندلی راست) --</option>
-                    {parts.map(p => (
-                      <option key={p.id} value={p.id}>
-                        [{p.code}] {p.name}
-                      </option>
-                    ))}
-                  </select>
+
+                  {stepData.sharedPartCode && (
+                    <div className="mb-1.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-brand)]">
+                      <div className="min-w-0 truncate">
+                        <span className="font-mono font-bold text-[var(--fiori-brand)] ml-1.5">
+                          [{stepData.sharedPartCode}]
+                        </span>
+                        <span className="font-semibold text-[var(--fiori-text-primary)]">
+                          {stepData.sharedPartName || 'قطعه انتخاب‌شده'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStepData({
+                            ...stepData,
+                            sharedPartId: '',
+                            sharedPartCode: '',
+                            sharedPartName: '',
+                          });
+                          setSharedPartSearch('');
+                          setSharedPartDropdownOpen(true);
+                        }}
+                        className="text-[11px] font-semibold text-[var(--fiori-negative)] hover:underline shrink-0 cursor-pointer"
+                      >
+                        تغییر / حذف
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={sharedPartSearch}
+                      onFocus={() => setSharedPartDropdownOpen(true)}
+                      onChange={e => {
+                        setSharedPartSearch(e.target.value);
+                        setSharedPartDropdownOpen(true);
+                      }}
+                      placeholder="جستجو با کد فنی، نام قطعه یا مدل خودرو (مثلاً چپ / راست / نیمه‌ساخته)..."
+                      className="fiori-input w-full pr-8 pl-3 py-1.5 font-medium"
+                    />
+                  </div>
+
+                  {sharedPartDropdownOpen && (
+                    <div className="mt-1 max-h-52 overflow-y-auto rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-surface)] shadow-md divide-y divide-[var(--fiori-border-subtle)]">
+                      {filteredSharedParts.length === 0 ? (
+                        <div className="px-3 py-2 text-[11px] text-[var(--fiori-text-secondary)]">
+                          قطعه‌ای با این عبارت یافت نشد.
+                        </div>
+                      ) : (
+                        filteredSharedParts.map(p => {
+                          const isSelected = p.id === stepData.sharedPartId || p.code === stepData.sharedPartCode;
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => {
+                                setStepData({
+                                  ...stepData,
+                                  sharedPartId: p.id,
+                                  sharedPartCode: p.code,
+                                  sharedPartName: p.name,
+                                });
+                                setSharedPartSearch('');
+                                setSharedPartDropdownOpen(false);
+                              }}
+                              className={`w-full text-right px-3 py-1.5 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)]'
+                                  : 'hover:bg-[var(--fiori-bg-hover)] text-[var(--fiori-text-primary)]'
+                              }`}
+                            >
+                              <div className="min-w-0 truncate">
+                                <span className="font-mono font-bold text-[11px] ml-1.5">[{p.code}]</span>
+                                <span className="text-[11px] font-medium">{p.name}</span>
+                              </div>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-sm bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-secondary)] border border-[var(--fiori-border-subtle)] shrink-0">
+                                {p.category === 'FINISHED_GOOD'
+                                  ? 'محصول نهایی'
+                                  : p.category === 'WIP_PART'
+                                    ? 'نیمه‌ساخته'
+                                    : p.category === 'RAW_MATERIAL'
+                                      ? 'ماده اولیه'
+                                      : p.category}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
@@ -1743,7 +1875,16 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                     <input
                       type="text"
                       value={stepData.sharedPartCode || ''}
-                      onChange={e => setStepData({ ...stepData, sharedPartCode: e.target.value })}
+                      onChange={e => {
+                        const codeVal = e.target.value;
+                        const found = parts.find(p => p.code.toLowerCase() === codeVal.trim().toLowerCase());
+                        setStepData({
+                          ...stepData,
+                          sharedPartCode: codeVal,
+                          sharedPartId: found?.id || stepData.sharedPartId || '',
+                          sharedPartName: found?.name || stepData.sharedPartName || '',
+                        });
+                      }}
                       placeholder="SAPCO-ST-BACK-RH"
                       className="fiori-input w-full px-3 py-1.5 font-mono fiori-ltr-code"
                     />
@@ -1752,13 +1893,18 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                     <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">نسبت خروجی در هر ضرب</label>
                     <input
                       type="number"
-                      min={1}
+                      min={0.01}
+                      step="any"
                       value={stepData.sharedYieldRatio || 1}
-                      onChange={e => setStepData({ ...stepData, sharedYieldRatio: parseInt(e.target.value, 10) || 1 })}
+                      onChange={e => setStepData({ ...stepData, sharedYieldRatio: parseFloat(e.target.value) || 1 })}
                       className="fiori-input w-full px-3 py-1.5 font-mono font-bold tabular-nums"
                     />
                   </div>
                 </div>
+
+                <p className="text-[11px] text-[var(--fiori-text-secondary)] leading-relaxed bg-[var(--fiori-bg-surface)]/80 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)]">
+                  با ثبت تولید (تعداد سالم) در این مرحله، قطعه دوم انتخاب‌شده به‌صورت خودکار به نسبت خروجی تولید شده و بر اساس دسته‌بندی خود در انبار محصول نهایی یا انبار نیمه‌ساخته (WIP) با حواله رسید تولید (MvT 101) رسید می‌شود.
+                </p>
               </div>
             )}
           </div>

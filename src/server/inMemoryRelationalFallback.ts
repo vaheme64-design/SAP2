@@ -1441,6 +1441,7 @@ export async function postFallbackWipOperationProduction(
   transactions: InventoryTransaction[],
   reservations: InventoryReservation[] = [],
   onPostedDocument?: (doc: InventoryDocument) => void,
+  routings: Routing[] = [],
 ) {
   const idempotencyKey = String(body.idempotencyKey || '').trim();
   const reqFingerprint = JSON.stringify({
@@ -1923,6 +1924,114 @@ export async function postFallbackWipOperationProduction(
         notes: `رسید خودکار تکمیل مرحله نهایی`,
         createdAt: nowIso,
       });
+    }
+
+    // Automatic Co-Product Goods Receipt (MvT 101) for Shared / 2-Cavity Symmetric Die Operations
+    const matchedRouting =
+      (mo.routingId ? routings.find(r => r.id === mo.routingId) : undefined) ||
+      routings.find(r => r.partId === mo.partId || r.partCode === mo.partCode);
+    const matchedRouteStep = matchedRouting?.operations?.find(
+      s => Number(s.stepNumber) === Number(op.stepNumber) || (s.stepCode && s.stepCode === op.stepCode),
+    );
+    if (
+      matchedRouteStep?.isSharedOperation &&
+      (matchedRouteStep.sharedPartId || matchedRouteStep.sharedPartCode)
+    ) {
+      const coPart = parts.find(
+        p =>
+          (matchedRouteStep.sharedPartId && (p.id === matchedRouteStep.sharedPartId || p.code === matchedRouteStep.sharedPartId)) ||
+          (matchedRouteStep.sharedPartCode && p.code.toLowerCase() === matchedRouteStep.sharedPartCode.toLowerCase()),
+      );
+      if (coPart && coPart.id !== mo.partId) {
+        const yieldRatio =
+          Number.isFinite(Number(matchedRouteStep.sharedYieldRatio)) && Number(matchedRouteStep.sharedYieldRatio) > 0
+            ? Number(matchedRouteStep.sharedYieldRatio)
+            : 1;
+        const coQty = Math.round(goodQty * yieldRatio * 1000) / 1000;
+        if (coQty > 0) {
+          const coIsFinished = coPart.category === 'FINISHED_GOOD';
+          const coWhId = coIsFinished ? 'WH-FINISHED' : 'WH-WIP-WELD';
+          const coWhName = coIsFinished
+            ? 'انبار محصولات نهایی آماده تحویل'
+            : 'انبار پای کار جوش و مونتاژ (WIP)';
+          const coLocCode = coIsFinished ? 'LOC-FIN-P1' : 'LOC-WIP-WELD-01';
+          const coUnitWeight = getGrossWeightKgForPart(coPart.code, parts, coPart.weightPerUnitKg || 0);
+          const coRecWeight = Number((coQty * coUnitWeight).toFixed(3));
+          const coDocNumber = `RCV-COPROD-${suffix}`;
+          const coDoc: InventoryDocument = {
+            id: `DOC-COPROD-RCV-${suffix}`,
+            documentNumber: coDocNumber,
+            documentType: 'RECEIPT_FINISHED_GOODS',
+            movementType: '101',
+            movementLabel: '۱۰۱ - رسید خودکار هم‌تولید (قالب ۲ کویته / عملیات مشترک)',
+            documentDate: nowIso,
+            documentStatus: 'DRAFT',
+            postingStatus: 'UNPOSTED',
+            warehouseId: coWhId,
+            warehouseName: coWhName,
+            ownership: 'COMPANY_OWNED',
+            referenceType: 'MANUFACTURING_ORDER',
+            referenceNumber: mo.moNumber,
+            auditNote: `رسید خودکار قطعه هم‌تولید «${coPart.name}» از عملیات مشترک مرحله ${op.stepNumber} (${op.stepName}) دستور ساخت ${mo.moNumber}`,
+            lines: [
+              {
+                id: `LN-COPROD-RCV-${suffix}`,
+                documentId: `DOC-COPROD-RCV-${suffix}`,
+                lineNumber: 1,
+                partId: coPart.id,
+                partCode: coPart.code,
+                partName: coPart.name,
+                lotNumber: `LOT-COPROD-${suffix}`,
+                heatNumber,
+                ownership: 'COMPANY_OWNED',
+                locationCode: coLocCode,
+                quantity: coQty,
+                unit: coPart.unit || 'PCS',
+                quantityKg: coRecWeight,
+                qualityStatus: 'AVAILABLE',
+                movementType: '101',
+                manufacturingOrderId: mo.id,
+                productionOperationId: op.id,
+                notes: `خروجی هم‌تولید (قالب ۲ کویته - نسبت ${yieldRatio}) از ${mo.moNumber} مرحله ${op.stepNumber}`,
+              },
+            ],
+            totalQuantity: coQty,
+            totalWeightKg: coRecWeight,
+            createdByUid: body.createdByUserId || 'USR-PROD',
+            createdByName: body.operatorName || 'اپراتور تولید',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          const coPostRes = atomicPostDocument(coDoc, inventoryDocs, reservations, parts, {
+            uid: body.createdByUserId || 'USR-PROD',
+            displayName: body.operatorName || 'اپراتور تولید',
+          });
+          if (coPostRes.success) {
+            postedTxCount += 1;
+            inventoryDocs.unshift(coDoc);
+            onPostedDocument?.(coDoc);
+            transactions.unshift({
+              id: `TX-COPROD-RCV-${suffix}`,
+              voucherNumber: coDocNumber,
+              voucherType: 'PRODUCTION_OUTPUT',
+              partId: coPart.id,
+              partCode: coPart.code,
+              partName: coPart.name,
+              stageId: coIsFinished ? 'STAGE_FINISHED_STORE' : 'STAGE_SPOT_WELD',
+              stageName: coWhName,
+              quantity: coQty,
+              unit: coPart.unit || 'PCS',
+              quantityKg: coRecWeight,
+              referenceDoc: `${mo.moNumber} / OP-${op.stepNumber}`,
+              operatorName: body.operatorName || 'اپراتور تولید',
+              shift: 'MORNING',
+              status: 'CONFIRMED',
+              notes: `رسید خودکار هم‌تولید (قالب ۲ کویته) هم‌زمان با ${mo.partCode}`,
+              createdAt: nowIso,
+            });
+          }
+        }
+      }
     }
   }
 

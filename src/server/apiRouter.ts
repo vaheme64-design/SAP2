@@ -4044,6 +4044,7 @@ const handleUpsertRouting = async (req: Request, res: Response, explicitId?: str
       updatedAt: now,
     };
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     return res.json({ success: true, message: 'مسیر تولید به‌روزرسانی شد.', data: routingsStore[existingIndex] });
   } else {
     const newRouting: Routing = {
@@ -4060,6 +4061,7 @@ const handleUpsertRouting = async (req: Request, res: Response, explicitId?: str
     };
     routingsStore.unshift(newRouting);
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     return res.status(201).json({ success: true, message: 'مسیر تولید جدید تعریف گردید.', data: newRouting });
   }
 };
@@ -18973,7 +18975,9 @@ apiRouter.post('/wip/operations/production', async (req: Request, res: Response)
         transactionsStore,
         reservationsStore,
         applyPostedDocumentSideEffects,
+        routingsStore,
       );
+      invalidateAllApiReadCache();
       await persistProductionWipState();
       await persistInventoryAppState();
       return res.status(resp.duplicate ? 200 : 201).json(resp);

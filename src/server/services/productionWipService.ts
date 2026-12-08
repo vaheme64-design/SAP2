@@ -19,7 +19,7 @@ import {
   productionLogsStore,
 } from '../productionWipEngine';
 import { consumeMoReservationsInTx, releaseMoReservationsInTx } from './inventoryLedgerService';
-import { resolveProcessType } from './engineeringMasterDataService';
+import { resolveProcessType, parseStepMetaFromRouteNotes } from './engineeringMasterDataService';
 import { validateRouteMachineCompatibilityInTx } from './machineCapabilityValidationService';
 import { getOrComputeCached } from './apiReadCache';
 import { isDbDieCompatExcluded } from '../../utils/factoryLineStandards';
@@ -4460,6 +4460,126 @@ export async function postWipProductionDb(input: {
                 : `انتقال خودکار ${goodQty} عدد به ${finalDestinationName} (${targetLocation.code})`,
             },
           });
+
+          // Automatic Co-Product Goods Receipt (MvT 101) when this routing step is a Shared / 2-Cavity Die operation
+          const partRouteRecord = mo.partRouteId
+            ? await tx.partRoute.findUnique({ where: { id: mo.partRouteId }, select: { notes: true } }).catch(() => null)
+            : await tx.partRoute
+                .findFirst({ where: { partId: part.id, isDefault: true }, select: { notes: true } })
+                .catch(() => null);
+          const { stepMetaByNumber } = parseStepMetaFromRouteNotes(partRouteRecord?.notes);
+          const stepSharedMeta = stepMetaByNumber[Number(op.stepNumber)];
+          if (stepSharedMeta?.isSharedOperation && (stepSharedMeta.sharedPartId || stepSharedMeta.sharedPartCode)) {
+            const coPart = await tx.part.findFirst({
+              where: {
+                OR: [
+                  ...(stepSharedMeta.sharedPartId ? [{ id: stepSharedMeta.sharedPartId }] : []),
+                  ...(stepSharedMeta.sharedPartCode ? [{ partNumber: stepSharedMeta.sharedPartCode }] : []),
+                ],
+              },
+              include: { unit: true },
+            });
+            if (coPart && coPart.id !== part.id) {
+              const coRatio =
+                Number.isFinite(Number(stepSharedMeta.sharedYieldRatio)) && Number(stepSharedMeta.sharedYieldRatio) > 0
+                  ? Number(stepSharedMeta.sharedYieldRatio)
+                  : 1;
+              const coQty = round6(goodQty * coRatio);
+              if (coQty > 0) {
+                const coDestLoc = await resolveOutputDestination(tx, mo, coPart);
+                if (coDestLoc) {
+                  const coUnitWeightKg = num(coPart.weightNetKg) > 0 ? num(coPart.weightNetKg) : num(coPart.weightGrossKg);
+                  const coWeightKg = round6(coQty * coUnitWeightKg);
+                  const coBalanceAfter = await adjustStockBalance(tx, {
+                    partId: coPart.id,
+                    warehouseId: coDestLoc.warehouseId,
+                    locationId: coDestLoc.id,
+                    materialLotId: null,
+                    physicalCoilId: null,
+                    ownership: 'COMPANY_OWNED',
+                    contractId: null,
+                    contractNumber: null,
+                    qualityStatus: 'AVAILABLE',
+                    quantity: coQty,
+                    weightKg: coWeightKg,
+                    direction: 1,
+                    now: reportDate,
+                  });
+                  const coDocNumber = `RCV-COPROD-${Date.now()}-${randomUUID().slice(0, 5).toUpperCase()}`;
+                  const coDoc = await tx.inventoryDocument.create({
+                    data: {
+                      documentNumber: coDocNumber,
+                      documentType: 'RECEIPT',
+                      documentDate: reportDate,
+                      documentStatus: 'CONFIRMED',
+                      postingStatus: 'POSTED',
+                      warehouseId: coDestLoc.warehouseId,
+                      referenceType: 'MANUFACTURING_ORDER',
+                      referenceNumber: mo.moNumber,
+                      createdByUserId: postingUser.id,
+                      postedByUserId: postingUser.id,
+                      postedAt: reportDate,
+                      notes: `رسید خودکار هم‌تولید (قالب ۲ کویته مرحله ${op.stepNumber}) هم‌زمان با ${mo.moNumber}`,
+                    },
+                  });
+                  const coDocLine = await tx.inventoryDocumentLine.create({
+                    data: {
+                      documentId: coDoc.id,
+                      lineNumber: 1,
+                      partId: coPart.id,
+                      productionOperationId: op.id,
+                      locationId: coDestLoc.id,
+                      targetLocationId: coDestLoc.id,
+                      quantity: coQty,
+                      unitId: coPart.unitId,
+                      weightKg: coWeightKg,
+                      ownership: 'COMPANY_OWNED',
+                      qualityStatus: 'AVAILABLE',
+                      notes: `خروجی هم‌تولید (نسبت ${coRatio}) از عملیات ${op.stepNumber} دستور ساخت ${mo.moNumber}`,
+                    },
+                  });
+                  await tx.inventoryTransaction.create({
+                    data: {
+                      transactionNumber: `${coDocNumber}-IN`,
+                      documentId: coDoc.id,
+                      documentLineId: coDocLine.id,
+                      transactionType: 'PRODUCTION_RECEIPT',
+                      direction: 'IN',
+                      partId: coPart.id,
+                      warehouseId: coDestLoc.warehouseId,
+                      locationId: coDestLoc.id,
+                      quantity: coQty,
+                      unitId: coPart.unitId,
+                      weightKg: coWeightKg,
+                      ownership: 'COMPANY_OWNED',
+                      qualityStatus: 'AVAILABLE',
+                      balanceAfterQty: coBalanceAfter.quantityAfter,
+                      balanceAfterWeightKg: coBalanceAfter.weightAfter,
+                      createdByUserId: postingUser.id,
+                      transactionDate: reportDate,
+                    },
+                  });
+                  await tx.productionActivityLog.create({
+                    data: {
+                      manufacturingOrderId: mo.id,
+                      moNumber: mo.moNumber,
+                      partId: coPart.id,
+                      productionOperationId: op.id,
+                      stepNumber: op.stepNumber,
+                      stepName: op.stepName || op.operation.name,
+                      activityType: 'AUTO_TRANSFER',
+                      quantity: coQty,
+                      operatorName: input.operatorName || postingUser.fullName || 'اپراتور تولید',
+                      machineId: effectiveMachineId,
+                      productionReportId: report.id,
+                      timestamp: reportDate,
+                      notes: `رسید خودکار هم‌تولید ${coQty} عدد از «${coPart.name}» (${coPart.partNumber}) به انبار (${coDestLoc.code}) — سند ${coDocNumber}`,
+                    },
+                  });
+                }
+              }
+            }
+          }
         }
 
         await tx.productionActivityLog.create({
