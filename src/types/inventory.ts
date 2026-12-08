@@ -608,6 +608,7 @@ export interface InventoryDocumentLine {
   qmStatusTarget?: 'UNRESTRICTED' | 'QUALITY_INSPECTION' | 'BLOCKED';
   unitCost?: number;
   manufacturingOrderId?: string;
+  productionOperationId?: string;
   purchaseRequisitionLineId?: string;
   prNumber?: string;
   prLineNumber?: number;

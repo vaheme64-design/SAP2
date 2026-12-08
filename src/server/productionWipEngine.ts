@@ -635,11 +635,12 @@ export function createManufacturingOrder(params: {
   return { success: true, data: newMo };
 }
 
-// Load initial raw material / blanks into MO (increases both mo.initialInputQuantity and OP waiting queue atomically)
+// Load initial raw material / blanks or BOM component issue into MO
 export function loadMaterialIntoManufacturingOrder(params: {
   moId: string;
   operationId?: string;
   quantity: number;
+  issueMode?: 'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE';
   operatorName: string;
   notes?: string;
 }): { success: boolean; data?: ManufacturingOrder; error?: string } {
@@ -657,15 +658,29 @@ export function loadMaterialIntoManufacturingOrder(params: {
     : sortedOps[0];
   if (!op) return { success: false, error: 'مرحله عملیاتی هدف یافت نشد.' };
 
+  const isFirstOp = sortedOps[0]?.id === op.id;
+  const isFirstOpCurrentlyEmpty =
+    isFirstOp &&
+    Number(op.waitingInputQty || 0) <= 1e-6 &&
+    Number(op.inProgressQty || 0) <= 1e-6 &&
+    Number(op.goodOutputQty || 0) <= 1e-6 &&
+    Number(mo.initialInputQuantity || 0) <= 1e-6;
+  const requestedIssueMode = params.issueMode || (isFirstOp ? 'PRIMARY_INPUT' : 'BOM_COMPONENT_ISSUE');
+  const effectiveIssueMode: 'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE' =
+    isFirstOpCurrentlyEmpty && requestedIssueMode === 'BOM_COMPONENT_ISSUE'
+      ? 'PRIMARY_INPUT'
+      : requestedIssueMode;
+
   const now = new Date().toISOString();
-  mo.initialInputQuantity += qty;
+  if (effectiveIssueMode === 'PRIMARY_INPUT') {
+    mo.initialInputQuantity += qty;
+    op.waitingInputQty += qty;
+    if (op.status === 'PENDING' || op.status === 'COMPLETED') {
+      op.status = 'READY';
+    }
+  }
   if (mo.status === 'PLANNED') mo.status = 'RELEASED';
   mo.updatedAt = now;
-
-  op.waitingInputQty += qty;
-  if (op.status === 'PENDING' || op.status === 'COMPLETED') {
-    op.status = 'READY';
-  }
   op.lastActivityAt = now;
 
   productionLogsStore.unshift({
@@ -682,7 +697,11 @@ export function loadMaterialIntoManufacturingOrder(params: {
     quantity: qty,
     operatorName: params.operatorName || 'انباردار رول و ورق',
     timestamp: now,
-    notes: params.notes || `ورود مواد/شیت جدید به صف انتظار ${op.stepName}`,
+    notes:
+      params.notes ||
+      (effectiveIssueMode === 'BOM_COMPONENT_ISSUE'
+        ? `حواله مصرف قطعه/ماده BOM به مرحله ${op.stepName}`
+        : `ورود مواد/شیت جدید به صف انتظار ${op.stepName}`),
   });
 
   return { success: true, data: mo };

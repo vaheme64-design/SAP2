@@ -17789,30 +17789,41 @@ apiRouter.get('/wip/material-sources', async (_req: Request, res: Response) => {
     }
     const { balances } = calculateDetailedStockBalances(inventoryDocsStore, reservationsStore, partsStore, serverQcHoldStore);
     const data = balances
-      .filter((b: any) => Number(b.availableQty || b.physicalQty || 0) > 0)
-      .map((b: any, idx: number) => ({
-        id: b.id || `FALLBACK-SB-${idx}`,
-        partId: b.partId,
-        partCode: b.partCode,
-        partName: b.partName,
-        partCategory: b.partCategory || 'RAW_MATERIAL',
-        unitCode: b.unit || 'PCS',
-        unitSymbol: b.unit || 'عدد',
-        warehouseId: b.warehouseId,
-        warehouseCode: b.warehouseCode || b.warehouseId,
-        warehouseName: b.warehouseName || b.warehouseId,
-        locationId: b.locationId || null,
-        locationCode: b.locationCode || null,
-        physicalCoilId: b.physicalCoilId || null,
-        coilNumber: b.coilId || null,
-        materialLotId: b.lotId || null,
-        lotNumber: b.lotNumber || null,
-        ownership: b.ownership || 'COMPANY_OWNED',
-        contractId: b.contractId || null,
-        contractNumber: b.contractNumber || null,
-        quantityAvailable: Number(b.availableQty ?? b.physicalQty ?? 0),
-        weightKgAvailable: Number(b.availableKg ?? b.physicalKg ?? 0),
-      }));
+      .filter((b: any) => Number(b.availableQty ?? 0) > 1e-6)
+      .map((b: any, idx: number) => {
+        const matchedCoil = b.lotNumber
+          ? physicalCoilsStore.find(
+              c =>
+                c.partId === b.partId &&
+                (c.coilId === b.lotNumber || c.coilPackNumber === b.lotNumber) &&
+                (!b.warehouseId || c.warehouseId === b.warehouseId),
+            )
+          : undefined;
+        const unitCode = b.unit || 'PCS';
+        return {
+          id: b.id || `FALLBACK-SB-${idx}`,
+          partId: b.partId,
+          partCode: b.partCode,
+          partName: b.partName,
+          partCategory: b.category || b.partCategory || 'RAW_MATERIAL',
+          unitCode,
+          unitSymbol: unitCode,
+          warehouseId: b.warehouseId,
+          warehouseCode: b.warehouseCode || b.warehouseId,
+          warehouseName: b.warehouseName || b.warehouseId,
+          locationId: b.locationId || b.locationCode || null,
+          locationCode: b.locationCode || null,
+          physicalCoilId: b.physicalCoilId || matchedCoil?.id || null,
+          coilNumber: b.coilId || matchedCoil?.coilId || null,
+          materialLotId: b.materialLotId || b.lotId || null,
+          lotNumber: b.lotNumber || null,
+          ownership: b.ownership || 'COMPANY_OWNED',
+          contractId: b.contractId || null,
+          contractNumber: b.contractNumber || null,
+          quantityAvailable: Number(b.availableQty ?? 0),
+          weightKgAvailable: Number(b.availableKg ?? 0),
+        };
+      });
     return res.json({ success: true, count: data.length, data });
   } catch (error) {
     return res.status(500).json({
@@ -17821,6 +17832,409 @@ apiRouter.get('/wip/material-sources', async (_req: Request, res: Response) => {
     });
   }
 });
+
+const fallbackMoMaterialLoadIdempotency = new Map<
+  string,
+  { fingerprint: string; documentNumber: string; moId: string }
+>();
+
+function getFallbackIssuedMaterialsForMo(moNumber: string, moId: string, operationIds: string[] = []) {
+  const opIdSet = new Set(operationIds);
+  const results: Array<{
+    id: string;
+    documentId: string;
+    documentNumber: string;
+    postedAt: string | null;
+    partId: string;
+    partCode: string;
+    partName: string;
+    unitCode: string;
+    quantity: number;
+    weightKg: number;
+    productionOperationId: string | null;
+    notes: string;
+  }> = [];
+
+  for (const doc of inventoryDocsStore) {
+    if (doc.postingStatus !== 'POSTED') continue;
+    const isIssueDoc =
+      doc.documentType === 'ISSUE_RAW_MATERIAL' ||
+      doc.documentType === 'ISSUE_FINISHED_GOODS' ||
+      (doc.documentType === 'TRANSFER' && doc.referenceType === 'MANUFACTURING_ORDER');
+    if (!isIssueDoc) continue;
+
+    const docMatchesMo =
+      (doc.referenceNumber && (doc.referenceNumber === moNumber || doc.referenceNumber === moId));
+
+    for (const line of doc.lines || []) {
+      const lineMatchesMo =
+        docMatchesMo ||
+        (line.manufacturingOrderId && (line.manufacturingOrderId === moId || line.manufacturingOrderId === moNumber)) ||
+        (line.productionOperationId && opIdSet.has(line.productionOperationId));
+      if (!lineMatchesMo) continue;
+
+      results.push({
+        id: line.id,
+        documentId: doc.id,
+        documentNumber: doc.documentNumber,
+        postedAt: doc.postedAt || doc.documentDate || null,
+        partId: line.partId,
+        partCode: line.partCode,
+        partName: line.partName,
+        unitCode: line.unit || 'PCS',
+        quantity: Number(line.quantity || 0),
+        weightKg: Number(line.quantityKg || 0),
+        productionOperationId: line.productionOperationId || null,
+        notes: line.notes || doc.auditNote || '',
+      });
+    }
+  }
+
+  return results;
+}
+
+async function performFallbackBackedMaterialLoad(params: {
+  moId: string;
+  operationId?: string;
+  quantity: number;
+  sourceStockBalanceId?: string;
+  sourceWeightKg?: number;
+  sourceDeductQty?: number;
+  issueMode?: 'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE';
+  bomComponentId?: string;
+  operatorName?: string;
+  createdByUserId?: string;
+  notes?: string;
+  idempotencyKey?: string;
+}) {
+  const qty = Number(params.quantity);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new WipServiceError('مقدار بارگذاری مواد باید عددی مثبت باشد.', 400);
+  }
+
+  const mo = getManufacturingOrderById(params.moId);
+  if (!mo) {
+    throw new WipServiceError('دستور تولید مورد نظر یافت نشد.', 404);
+  }
+  if (mo.status === 'COMPLETED' || mo.status === 'CANCELLED') {
+    throw new WipServiceError('امکان بارگذاری مواد روی دستور ساخت تکمیل‌شده یا لغوشده وجود ندارد.', 409);
+  }
+
+  const sortedOps = [...(mo.operations || [])].sort((a, b) => a.stepNumber - b.stepNumber);
+  const targetOp = params.operationId
+    ? sortedOps.find(o => o.id === params.operationId)
+    : sortedOps[0];
+  if (!targetOp) {
+    throw new WipServiceError('مرحله عملیاتی هدف در دستور تولید یافت نشد.', 404);
+  }
+
+  const sourceStockBalanceId = String(params.sourceStockBalanceId || '').trim();
+  if (!sourceStockBalanceId) {
+    throw new WipServiceError(
+      'برای بارگذاری مواد به دستور ساخت، انتخاب ردیف موجودی مبدأ از انبار (sourceStockBalanceId) الزامی است.',
+      400,
+    );
+  }
+
+  const cleanIdempotencyKey = params.idempotencyKey?.trim() || undefined;
+  const fingerprint = cleanIdempotencyKey
+    ? crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            op: 'MO_LOAD_MATERIAL_FALLBACK',
+            moId: mo.id,
+            operationId: targetOp.id,
+            quantity: qty,
+            sourceStockBalanceId,
+            sourceWeightKg: params.sourceWeightKg ?? null,
+            sourceDeductQty: params.sourceDeductQty ?? null,
+            issueMode: params.issueMode || 'PRIMARY_INPUT',
+          }),
+        )
+        .digest('hex')
+    : undefined;
+
+  if (cleanIdempotencyKey && fallbackMoMaterialLoadIdempotency.has(cleanIdempotencyKey)) {
+    const prior = fallbackMoMaterialLoadIdempotency.get(cleanIdempotencyKey)!;
+    if (prior.fingerprint !== fingerprint) {
+      throw new WipServiceError(
+        `کلید یکتای بارگذاری «${cleanIdempotencyKey}» قبلاً با اطلاعات متفاوتی استفاده شده است.`,
+        409,
+        true,
+      );
+    }
+    const existingMo = getManufacturingOrderById(prior.moId) || mo;
+    return {
+      mo: {
+        ...existingMo,
+        issuedMaterials: getFallbackIssuedMaterialsForMo(
+          existingMo.moNumber,
+          existingMo.id,
+          (existingMo.operations || []).map(o => o.id),
+        ),
+      },
+      documentNumber: prior.documentNumber,
+      replayed: true,
+    };
+  }
+
+  let { balances } = calculateDetailedStockBalances(inventoryDocsStore, reservationsStore, partsStore, serverQcHoldStore);
+  let source = balances.find(b => b.id === sourceStockBalanceId);
+  if (!source) {
+    throw new WipServiceError('ردیف موجودی مبدأ انتخاب‌شده در انبار یافت نشد یا موجودی آن به پایان رسیده است.', 404);
+  }
+
+  const moPart = partsStore.find(p => p.id === mo.partId || p.code === mo.partCode);
+  const sourcePart = partsStore.find(p => p.id === source!.partId || p.code === source!.partCode);
+  const isFirstOp = sortedOps[0]?.id === targetOp.id;
+  const isFirstOpCurrentlyEmpty =
+    isFirstOp &&
+    Number(targetOp.waitingInputQty || 0) <= 1e-6 &&
+    Number(targetOp.inProgressQty || 0) <= 1e-6 &&
+    Number(targetOp.goodOutputQty || 0) <= 1e-6 &&
+    Number(mo.initialInputQuantity || 0) <= 1e-6;
+  const requestedIssueMode = params.issueMode || (isFirstOp ? 'PRIMARY_INPUT' : 'BOM_COMPONENT_ISSUE');
+  const effectiveIssueMode: 'PRIMARY_INPUT' | 'BOM_COMPONENT_ISSUE' =
+    isFirstOpCurrentlyEmpty && requestedIssueMode === 'BOM_COMPONENT_ISSUE'
+      ? 'PRIMARY_INPUT'
+      : requestedIssueMode;
+  const isComponentIssueOnly = effectiveIssueMode === 'BOM_COMPONENT_ISSUE';
+
+  const isWeightBasedSource = (sourcePart?.unit || source.unit) === 'KG' && source.partId !== mo.partId;
+  const unitNetKg = Number(moPart?.weightPerUnitKg || 0) > 0 ? Number(moPart!.weightPerUnitKg) : 1;
+  const srcUnitWeightKg = Number(sourcePart?.weightPerUnitKg || 0);
+
+  const round6 = (v: number) => Math.round(v * 1_000_000) / 1_000_000;
+  const deductQty =
+    params.sourceDeductQty !== undefined && Number.isFinite(params.sourceDeductQty) && params.sourceDeductQty > 0
+      ? round6(params.sourceDeductQty)
+      : isWeightBasedSource
+        ? params.sourceWeightKg && params.sourceWeightKg > 0
+          ? round6(params.sourceWeightKg)
+          : round6(qty * unitNetKg)
+        : round6(qty);
+  const deductWeightKg =
+    params.sourceWeightKg !== undefined && Number.isFinite(params.sourceWeightKg) && params.sourceWeightKg > 0
+      ? round6(params.sourceWeightKg)
+      : isWeightBasedSource
+        ? deductQty
+        : round6(deductQty * (srcUnitWeightKg > 0 ? srcUnitWeightKg : isComponentIssueOnly ? 0 : unitNetKg));
+
+  // Unlock MO-bound active reservations on this exact material/warehouse/lot before free-balance check
+  let remainingToUnlock = deductQty;
+  const reservationSnapshots: Array<{
+    resv: InventoryReservation;
+    status: InventoryReservation['status'];
+    quantity: number;
+    quantityKg: number;
+  }> = [];
+  const restoreReservations = () => {
+    for (const snap of reservationSnapshots) {
+      snap.resv.status = snap.status;
+      snap.resv.quantity = snap.quantity;
+      snap.resv.quantityKg = snap.quantityKg;
+    }
+  };
+  for (const resv of reservationsStore) {
+    if (remainingToUnlock <= 1e-6) break;
+    if (resv.status !== 'ACTIVE') continue;
+    if (resv.partId !== source.partId || resv.warehouseId !== source.warehouseId) continue;
+    if (resv.reservedFor !== mo.moNumber && resv.reservedFor !== mo.id) continue;
+    if (resv.lotNumber && source.lotNumber && resv.lotNumber !== source.lotNumber) continue;
+
+    const take = Math.min(Number(resv.quantity || 0), remainingToUnlock);
+    if (take <= 0) continue;
+    reservationSnapshots.push({
+      resv,
+      status: resv.status,
+      quantity: resv.quantity,
+      quantityKg: resv.quantityKg,
+    });
+    const nextQty = round6(Number(resv.quantity || 0) - take);
+    const ratio = Number(resv.quantity || 0) > 0 ? nextQty / Number(resv.quantity || 0) : 0;
+    if (nextQty <= 1e-6) {
+      resv.status = 'CONSUMED';
+      resv.quantity = 0;
+      resv.quantityKg = 0;
+    } else {
+      resv.quantity = nextQty;
+      resv.quantityKg = round6(Number(resv.quantityKg || 0) * ratio);
+    }
+    remainingToUnlock = round6(remainingToUnlock - take);
+  }
+
+  if (reservationSnapshots.length > 0) {
+    balances = calculateDetailedStockBalances(inventoryDocsStore, reservationsStore, partsStore, serverQcHoldStore).balances;
+    source = balances.find(b => b.id === sourceStockBalanceId) || source;
+  }
+
+  if (Number(source.availableQty || 0) + 1e-6 < deductQty) {
+    restoreReservations();
+    throw new WipServiceError(
+      `موجودی آزاد در منبع انتخابی کافی نیست. موجودی آزاد: ${Number(source.availableQty || 0)} ${source.unit}، مقدار درخواستی: ${deductQty}.`,
+      409,
+    );
+  }
+  if (isWeightBasedSource && Number(source.availableKg || 0) + 1e-6 < deductWeightKg) {
+    restoreReservations();
+    throw new WipServiceError(
+      `وزن آزاد در منبع انتخابی کافی نیست. وزن آزاد: ${Number(source.availableKg || 0)} kg، وزن مورد نیاز: ${deductWeightKg} kg.`,
+      409,
+    );
+  }
+
+  const safeDeductWeightKg = Math.min(Math.max(0, Number(source.availableKg || 0)), deductWeightKg);
+  const matchedCoil = source.lotNumber
+    ? physicalCoilsStore.find(
+        c =>
+          c.partId === source!.partId &&
+          (c.coilId === source!.lotNumber || c.coilPackNumber === source!.lotNumber) &&
+          (!source!.warehouseId || c.warehouseId === source!.warehouseId),
+      )
+    : undefined;
+
+  const nowIso = new Date().toISOString();
+  const docNumber = `ISS-WIP-${Date.now()}-${crypto.randomUUID().slice(0, 5).toUpperCase()}`;
+  const docId = `DOC-WIP-ISS-${Date.now()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`;
+  const actorName = params.operatorName || 'انباردار / سرپرست خط';
+  const actorUid = params.createdByUserId || 'USR-WH-01';
+  const issueNote =
+    params.notes?.trim() ||
+    `حواله مصرف و بارگذاری مواد به دستور ساخت ${mo.moNumber} (مرحله ${targetOp.stepNumber} - ${targetOp.stepName})`;
+
+  const issueDoc: InventoryDocument = {
+    id: docId,
+    documentNumber: docNumber,
+    documentType: 'ISSUE_RAW_MATERIAL',
+    movementType: '261',
+    movementLabel: '۲۶۱ - حواله مصرف مواد به دستور ساخت (GI to Order)',
+    documentDate: nowIso,
+    documentStatus: 'CONFIRMED',
+    postingStatus: 'POSTED',
+    warehouseId: source.warehouseId,
+    warehouseName: source.warehouseName,
+    ownership: source.ownership,
+    contractId: source.contractId,
+    contractNumber: source.contractNumber,
+    referenceType: 'MANUFACTURING_ORDER',
+    referenceNumber: mo.moNumber,
+    auditNote: issueNote,
+    lines: [
+      {
+        id: `LN-WIP-ISS-${Date.now()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`,
+        documentId: docId,
+        lineNumber: 1,
+        partId: source.partId,
+        partCode: source.partCode,
+        partName: source.partName,
+        materialLotId: source.materialLotId,
+        lotNumber: source.lotNumber,
+        physicalCoilId: matchedCoil?.id,
+        coilId: matchedCoil?.coilId,
+        coilPackNumber: matchedCoil?.coilPackNumber,
+        heatNumber: source.heatNumber || matchedCoil?.heatNumber,
+        ownership: source.ownership,
+        contractId: source.contractId,
+        contractNumber: source.contractNumber,
+        locationCode: source.locationCode || 'LOC-01',
+        quantity: deductQty,
+        unit: source.unit,
+        quantityKg: safeDeductWeightKg > 0 ? safeDeductWeightKg : isWeightBasedSource ? deductQty : 0,
+        qualityStatus: 'AVAILABLE',
+        movementType: '261',
+        manufacturingOrderId: mo.id,
+        productionOperationId: targetOp.id,
+        notes: issueNote,
+      },
+    ],
+    totalQuantity: deductQty,
+    totalWeightKg: safeDeductWeightKg > 0 ? safeDeductWeightKg : isWeightBasedSource ? deductQty : 0,
+    createdByUid: actorUid,
+    createdByName: actorName,
+    postedByUid: actorUid,
+    postedByName: actorName,
+    postedAt: nowIso,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  // Update WIP operation state & production log first so any invalid state aborts before mutating inventory
+  const wipResult = await executePersistentWipMutation(() =>
+    loadMaterialIntoManufacturingOrder({
+      moId: mo.id,
+      operationId: targetOp.id,
+      quantity: qty,
+      issueMode: effectiveIssueMode,
+      operatorName: actorName,
+      notes: `${issueNote} [سند حواله ${docNumber}]`,
+    }),
+  );
+  if (!wipResult.success || !wipResult.data) {
+    throw new WipServiceError(wipResult.error || 'خطا در به‌روزرسانی وضعیت مرحله دستور ساخت', 400);
+  }
+
+  // Commit POSTED MvT 261 document, deduct physical/SAPCO coils, record transaction & audit trail
+  inventoryDocsStore.unshift(issueDoc);
+  applyPostedDocumentSideEffects(issueDoc);
+
+  transactionsStore.unshift({
+    id: `TX-WIP-ISS-${Date.now()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`,
+    voucherNumber: docNumber,
+    voucherType: 'ISSUE',
+    partId: source.partId,
+    partCode: source.partCode,
+    partName: source.partName,
+    stageId: 'STAGE_RAW_STORE',
+    stageName: source.warehouseName,
+    targetStageId: 'STAGE_BLANKING',
+    targetStageName: `خط تولید — ${targetOp.stepName}`,
+    quantity: deductQty,
+    unit: source.unit,
+    quantityKg: safeDeductWeightKg > 0 ? safeDeductWeightKg : isWeightBasedSource ? deductQty : 0,
+    referenceDoc: mo.moNumber,
+    operatorName: actorName,
+    shift: 'MORNING',
+    status: 'CONFIRMED',
+    notes: issueNote,
+    createdAt: nowIso,
+  });
+
+  auditLogsStore.unshift({
+    id: `AUD-WIP-ISS-${Date.now()}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`,
+    timestamp: nowIso,
+    action: 'MO_LOAD_MATERIAL_ISSUE_261',
+    entityName: 'InventoryDocument',
+    entityId: issueDoc.id,
+    user: { uid: actorUid, displayName: actorName },
+    details: `حواله ۲۶۱ به شماره ${docNumber}: کسر ${deductQty} ${source.unit} از «${source.partName}» (${source.warehouseName}) و بارگذاری برای ${mo.moNumber} (مرحله ${targetOp.stepNumber})`,
+  });
+
+  if (cleanIdempotencyKey && fingerprint) {
+    fallbackMoMaterialLoadIdempotency.set(cleanIdempotencyKey, {
+      fingerprint,
+      documentNumber: docNumber,
+      moId: mo.id,
+    });
+  }
+
+  invalidateAllApiReadCache();
+  await persistProductionWipState();
+  await persistInventoryAppState();
+
+  return {
+    mo: {
+      ...wipResult.data,
+      issuedMaterials: getFallbackIssuedMaterialsForMo(
+        wipResult.data.moNumber,
+        wipResult.data.id,
+        (wipResult.data.operations || []).map(o => o.id),
+      ),
+    },
+    documentNumber: docNumber,
+    replayed: false,
+  };
+}
 
 /**
  * 17.2. Get All Manufacturing Orders (MOs)
@@ -17858,13 +18272,23 @@ apiRouter.get('/wip/orders', async (_req: Request, res: Response) => {
  */
 apiRouter.get('/wip/manufacturing-orders/:id', async (req: Request, res: Response) => {
   try {
-    const mo = isDatabaseUrlConfigured()
-      ? await getManufacturingOrderByIdDb(req.params.id)
-      : getManufacturingOrderById(req.params.id);
+    if (isDatabaseUrlConfigured()) {
+      const mo = await getManufacturingOrderByIdDb(req.params.id);
+      if (!mo) {
+        return res.status(404).json({ success: false, error: 'دستور تولید یافت نشد.' });
+      }
+      return res.json({ success: true, data: mo });
+    }
+    const mo = getManufacturingOrderById(req.params.id);
     if (!mo) {
       return res.status(404).json({ success: false, error: 'دستور تولید یافت نشد.' });
     }
-    res.json({ success: true, data: mo });
+    const issuedMaterials = getFallbackIssuedMaterialsForMo(
+      mo.moNumber,
+      mo.id,
+      (mo.operations || []).map(o => o.id),
+    );
+    return res.json({ success: true, data: { ...mo, issuedMaterials } });
   } catch (error) {
     res.status(500).json({
       success: false,
@@ -17929,10 +18353,48 @@ apiRouter.post('/wip/manufacturing-orders', async (req: Request, res: Response) 
       });
     }
 
-    const result = await executePersistentWipMutation(() => createManufacturingOrder(req.body));
-    if (!result.success) {
+    const requestedInitialQty =
+      req.body?.initialInputQuantity != null ? Number(req.body.initialInputQuantity) : 0;
+    const requestedSourceBalanceId =
+      typeof req.body?.sourceStockBalanceId === 'string' && req.body.sourceStockBalanceId.trim()
+        ? req.body.sourceStockBalanceId.trim()
+        : undefined;
+
+    const createPayload =
+      requestedInitialQty > 0 && requestedSourceBalanceId
+        ? { ...req.body, initialInputQuantity: 0 }
+        : req.body;
+
+    const result = await executePersistentWipMutation(() => createManufacturingOrder(createPayload));
+    if (!result.success || !result.data) {
       return res.status(400).json(result);
     }
+
+    if (requestedInitialQty > 0 && requestedSourceBalanceId) {
+      try {
+        const backed = await performFallbackBackedMaterialLoad({
+          moId: result.data.id,
+          quantity: requestedInitialQty,
+          sourceStockBalanceId: requestedSourceBalanceId,
+          sourceWeightKg: req.body?.sourceWeightKg != null ? Number(req.body.sourceWeightKg) : undefined,
+          issueMode: 'PRIMARY_INPUT',
+          operatorName: req.body?.createdBy || 'برنامه‌ریزی تولید',
+          createdByUserId: req.body?.createdByUserId,
+          notes: `بارگذاری اولیه هم‌زمان با صدور دستور ساخت ${result.data.moNumber}`,
+        });
+        return res.status(201).json({
+          success: true,
+          message: `دستور تولید ${backed.mo.moNumber} ایجاد شد و حواله مصرف انبار (${backed.documentNumber}) ثبت گردید.`,
+          data: backed.mo,
+        });
+      } catch (loadErr) {
+        const idx = manufacturingOrdersStore.findIndex(m => m.id === result.data!.id);
+        if (idx >= 0) manufacturingOrdersStore.splice(idx, 1);
+        await persistProductionWipState();
+        throw loadErr;
+      }
+    }
+
     return res.status(201).json(result);
   } catch (error) {
     if (error instanceof WipServiceError) {
@@ -18404,23 +18866,26 @@ apiRouter.post('/wip/manufacturing-orders/:id/load-material', async (req: Reques
       });
     }
 
-    const result = await executePersistentWipMutation(() =>
-      loadMaterialIntoManufacturingOrder({
-        moId: req.params.id,
-        operationId: req.body?.operationId,
-        quantity: Number(req.body?.quantity),
-        operatorName: req.body?.operatorName || 'انباردار / سرپرست خط',
-        notes: req.body?.notes,
-      }),
-    );
-    if (!result.success) {
-      return res.status(400).json(result);
-    }
-    await persistInventoryAppState();
+    const backed = await performFallbackBackedMaterialLoad({
+      moId: req.params.id,
+      operationId: req.body?.operationId,
+      quantity: Number(req.body?.quantity),
+      sourceStockBalanceId: req.body?.sourceStockBalanceId,
+      sourceWeightKg: req.body?.sourceWeightKg != null ? Number(req.body.sourceWeightKg) : undefined,
+      sourceDeductQty: req.body?.sourceDeductQty != null ? Number(req.body.sourceDeductQty) : undefined,
+      issueMode: req.body?.issueMode === 'BOM_COMPONENT_ISSUE' ? 'BOM_COMPONENT_ISSUE' : 'PRIMARY_INPUT',
+      bomComponentId: req.body?.bomComponentId ? String(req.body.bomComponentId) : undefined,
+      operatorName: req.body?.operatorName || 'انباردار / سرپرست خط',
+      createdByUserId: req.body?.createdByUserId,
+      notes: req.body?.notes,
+      idempotencyKey: String(req.header('idempotency-key') || req.body?.idempotencyKey || '').trim() || undefined,
+    });
     return res.json({
       success: true,
-      message: 'مواد اولیه / بلنک با موفقیت در دستور کار بارگذاری شد.',
-      data: result.data,
+      message: `مواد اولیه / اقلام BOM با حواله انبار (${backed.documentNumber} - MvT 261) از موجودی انبار کسر و به دستور ساخت تخصیص داده شد.`,
+      data: backed.mo,
+      documentNumber: backed.documentNumber,
+      replayed: backed.replayed,
     });
   } catch (error) {
     if (error instanceof WipServiceError) {

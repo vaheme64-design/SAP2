@@ -217,18 +217,34 @@ function getEmbeddedSapPpStore(): EmbeddedSapPpStore {
     try {
       if (fs.existsSync(SAP_PP_RELATIONAL_DISK_PATH)) {
         const raw = JSON.parse(fs.readFileSync(SAP_PP_RELATIONAL_DISK_PATH, 'utf-8'));
-        if (raw && Array.isArray(raw.workOrders) && Array.isArray(raw.items)) {
-          raw.workOrders = raw.workOrders.map((wo: any) => ({
-            ...wo,
-            startDate: new Date(wo.startDate),
-            endDate: new Date(wo.endDate),
-            actualStartDate: wo.actualStartDate ? new Date(wo.actualStartDate) : null,
-          }));
-          raw.productionLogs = (raw.productionLogs || []).map((pl: any) => ({
-            ...pl,
-            approvedAt: pl.approvedAt ? new Date(pl.approvedAt) : null,
-          }));
-          global.__kpimsEmbeddedSapPpStore = raw;
+        if (raw && typeof raw === 'object' && Array.isArray(raw.workOrders) && Array.isArray(raw.items)) {
+          const hadMissingTables =
+            !Array.isArray(raw.workCenters) ||
+            !Array.isArray(raw.bomComponents) ||
+            !Array.isArray(raw.routingOperations) ||
+            !Array.isArray(raw.productionLogs);
+          const normalized: EmbeddedSapPpStore = {
+            workCenters: Array.isArray(raw.workCenters) ? raw.workCenters : [],
+            items: Array.isArray(raw.items) ? raw.items : [],
+            bomComponents: Array.isArray(raw.bomComponents) ? raw.bomComponents : [],
+            routingOperations: Array.isArray(raw.routingOperations) ? raw.routingOperations : [],
+            workOrders: raw.workOrders.map((wo: any) => ({
+              ...wo,
+              startDate: new Date(wo.startDate),
+              endDate: new Date(wo.endDate),
+              actualStartDate: wo.actualStartDate ? new Date(wo.actualStartDate) : null,
+            })),
+            productionLogs: Array.isArray(raw.productionLogs)
+              ? raw.productionLogs.map((pl: any) => ({
+                  ...pl,
+                  approvedAt: pl.approvedAt ? new Date(pl.approvedAt) : null,
+                }))
+              : [],
+          };
+          global.__kpimsEmbeddedSapPpStore = normalized;
+          if (hadMissingTables) {
+            saveEmbeddedSapPpStore();
+          }
           return global.__kpimsEmbeddedSapPpStore!;
         }
       }
@@ -251,12 +267,12 @@ function saveEmbeddedSapPpStore(): void {
     }
     // Only persist non-QA temporary records so test runs stay clean
     const cleanStore: EmbeddedSapPpStore = {
-      workCenters: store.workCenters.filter(r => !String(r.code || '').includes('-QA-')),
-      items: store.items.filter(r => !String(r.code || '').includes('-QA-')),
-      bomComponents: store.bomComponents.filter(r => !String(r.id || '').includes('-QA-')),
-      routingOperations: store.routingOperations.filter(r => !String(r.id || '').includes('-QA-')),
-      workOrders: store.workOrders.filter(r => !String(r.orderNumber || '').includes('-QA-')),
-      productionLogs: store.productionLogs.filter(r => !String(r.operatorId || '').includes('QA-TEST')),
+      workCenters: (Array.isArray(store.workCenters) ? store.workCenters : []).filter(r => !String(r.code || '').includes('-QA-')),
+      items: (Array.isArray(store.items) ? store.items : []).filter(r => !String(r.code || '').includes('-QA-')),
+      bomComponents: (Array.isArray(store.bomComponents) ? store.bomComponents : []).filter(r => !String(r.id || '').includes('-QA-')),
+      routingOperations: (Array.isArray(store.routingOperations) ? store.routingOperations : []).filter(r => !String(r.id || '').includes('-QA-')),
+      workOrders: (Array.isArray(store.workOrders) ? store.workOrders : []).filter(r => !String(r.orderNumber || '').includes('-QA-')),
+      productionLogs: (Array.isArray(store.productionLogs) ? store.productionLogs : []).filter(r => !String(r.operatorId || '').includes('QA-TEST')),
     };
     fs.writeFileSync(SAP_PP_RELATIONAL_DISK_PATH, JSON.stringify(cleanStore, null, 2), 'utf-8');
   } catch {
@@ -448,7 +464,7 @@ function hydrateRelations(
   if (!include || typeof include !== 'object') return copy;
 
   if (tableKey === 'workOrders' && include.item) {
-    const item = s.items.find(i => i.id === copy.itemId) || null;
+    const item = (Array.isArray(s.items) ? s.items : []).find(i => i.id === copy.itemId) || null;
     copy.item = item
       ? hydrateRelations(
           'items',
@@ -461,7 +477,7 @@ function hydrateRelations(
 
   if (tableKey === 'items' && include.routingOperations) {
     const roInclude = typeof include.routingOperations === 'object' ? include.routingOperations : {};
-    let ops = s.routingOperations.filter(
+    let ops = (Array.isArray(s.routingOperations) ? s.routingOperations : []).filter(
       op => op.itemId === copy.id && matchesWhere(op, roInclude.where)
     );
     ops = ops.sort((a, b) => Number(a.opNumber) - Number(b.opNumber));
@@ -471,21 +487,28 @@ function hydrateRelations(
   }
 
   if (tableKey === 'routingOperations' && include.workCenter) {
-    copy.workCenter = s.workCenters.find(wc => wc.id === copy.workCenterId) || null;
+    copy.workCenter = (Array.isArray(s.workCenters) ? s.workCenters : []).find(wc => wc.id === copy.workCenterId) || null;
   }
 
   if (tableKey === 'bomComponents' && include.childItem) {
-    copy.childItem = s.items.find(i => i.id === copy.childItemId) || null;
+    copy.childItem = (Array.isArray(s.items) ? s.items : []).find(i => i.id === copy.childItemId) || null;
   }
 
   return copy;
 }
 
 function createEmbeddedTableDelegate(tableKey: keyof EmbeddedSapPpStore) {
+  const ensureTableArray = (store: EmbeddedSapPpStore): any[] => {
+    if (!Array.isArray(store[tableKey])) {
+      store[tableKey] = [];
+    }
+    return store[tableKey];
+  };
+
   return {
     async findMany(args?: any) {
       const store = getEmbeddedSapPpStore();
-      let rows = store[tableKey].filter(r => matchesWhere(r, args?.where));
+      let rows = ensureTableArray(store).filter(r => matchesWhere(r, args?.where));
       if (args?.orderBy) {
         const [field, dir] = Object.entries(args.orderBy)[0] || [];
         if (field && typeof dir === 'string') {
@@ -509,10 +532,11 @@ function createEmbeddedTableDelegate(tableKey: keyof EmbeddedSapPpStore) {
     },
     async count(args?: any) {
       const store = getEmbeddedSapPpStore();
-      return store[tableKey].filter(r => matchesWhere(r, args?.where)).length;
+      return ensureTableArray(store).filter(r => matchesWhere(r, args?.where)).length;
     },
     async create(args: any) {
       const store = getEmbeddedSapPpStore();
+      const table = ensureTableArray(store);
       const data = args?.data || {};
       const record = {
         id: data.id || `${tableKey.slice(0, 3)}-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
@@ -521,22 +545,24 @@ function createEmbeddedTableDelegate(tableKey: keyof EmbeddedSapPpStore) {
         ...(data.startDate ? { startDate: new Date(data.startDate) } : {}),
         ...(data.endDate ? { endDate: new Date(data.endDate) } : {}),
       };
-      store[tableKey].push(record);
+      table.push(record);
       saveEmbeddedSapPpStore();
       return hydrateRelations(tableKey, record, args?.include, store);
     },
     async update(args: any) {
       const store = getEmbeddedSapPpStore();
-      const idx = store[tableKey].findIndex(r => matchesWhere(r, args?.where));
+      const table = ensureTableArray(store);
+      const idx = table.findIndex(r => matchesWhere(r, args?.where));
       if (idx === -1) throw new Error(`Record not found in ${tableKey}`);
-      store[tableKey][idx] = { ...store[tableKey][idx], ...(args?.data || {}) };
+      table[idx] = { ...table[idx], ...(args?.data || {}) };
       saveEmbeddedSapPpStore();
-      return hydrateRelations(tableKey, store[tableKey][idx], args?.include, store);
+      return hydrateRelations(tableKey, table[idx], args?.include, store);
     },
     async updateMany(args: any) {
       const store = getEmbeddedSapPpStore();
+      const table = ensureTableArray(store);
       let count = 0;
-      store[tableKey] = store[tableKey].map(r => {
+      store[tableKey] = table.map(r => {
         if (matchesWhere(r, args?.where)) {
           count += 1;
           return { ...r, ...(args?.data || {}) };
@@ -548,26 +574,29 @@ function createEmbeddedTableDelegate(tableKey: keyof EmbeddedSapPpStore) {
     },
     async upsert(args: any) {
       const store = getEmbeddedSapPpStore();
-      const idx = store[tableKey].findIndex(r => matchesWhere(r, args?.where));
+      const table = ensureTableArray(store);
+      const idx = table.findIndex(r => matchesWhere(r, args?.where));
       if (idx >= 0) {
-        store[tableKey][idx] = { ...store[tableKey][idx], ...(args?.update || {}) };
+        table[idx] = { ...table[idx], ...(args?.update || {}) };
         saveEmbeddedSapPpStore();
-        return hydrateRelations(tableKey, store[tableKey][idx], args?.include, store);
+        return hydrateRelations(tableKey, table[idx], args?.include, store);
       }
       return this.create({ data: args?.create || {}, include: args?.include });
     },
     async deleteMany(args?: any) {
       const store = getEmbeddedSapPpStore();
-      const before = store[tableKey].length;
-      store[tableKey] = store[tableKey].filter(r => !matchesWhere(r, args?.where));
+      const table = ensureTableArray(store);
+      const before = table.length;
+      store[tableKey] = table.filter(r => !matchesWhere(r, args?.where));
       saveEmbeddedSapPpStore();
       return { count: before - store[tableKey].length };
     },
     async delete(args: any) {
       const store = getEmbeddedSapPpStore();
-      const idx = store[tableKey].findIndex(r => matchesWhere(r, args?.where));
+      const table = ensureTableArray(store);
+      const idx = table.findIndex(r => matchesWhere(r, args?.where));
       if (idx === -1) throw new Error(`Record not found in ${tableKey}`);
-      const [removed] = store[tableKey].splice(idx, 1);
+      const [removed] = table.splice(idx, 1);
       saveEmbeddedSapPpStore();
       return removed;
     },
