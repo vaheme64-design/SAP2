@@ -3,11 +3,13 @@ import {
   __getProductionWipPrisma,
   WipServiceError,
   assertMachineEligibleForOpInTx,
+  executeStepAutoReceiptInTx,
   isOperationPausedInTx,
   postWipProductionDb,
   resolvePostingUser,
   syncWipReadCacheFromPostgres,
 } from './services/productionWipService';
+import { parseStepMetaFromRouteNotes } from './services/engineeringMasterDataService';
 import { releaseMoReservationsInTx } from './services/inventoryLedgerService';
 import {
   isDbDieCompatExcluded,
@@ -1644,6 +1646,7 @@ export async function completeShopFloorOperation(params: {
             operation: true,
             manufacturingOrder: {
               include: {
+                part: { include: { unit: true } },
                 operations: true,
               },
             },
@@ -1741,6 +1744,31 @@ export async function completeShopFloorOperation(params: {
               reason: 'MO_COMPLETED',
               now,
               prismaUserId: actorUser.id,
+            });
+          }
+        }
+
+        if (num(op.outputGoodQty) > 0 && typeof tx.partRoute?.findUnique === 'function') {
+          const routeLookupId = mo.routeId || null;
+          const partRouteRecord = routeLookupId
+            ? await tx.partRoute.findUnique({ where: { id: routeLookupId }, select: { notes: true } }).catch(() => null)
+            : await tx.partRoute
+                .findFirst({ where: { partId: mo.partId, isDefault: true }, select: { notes: true } })
+                .catch(() => null);
+          const { stepMetaByNumber } = parseStepMetaFromRouteNotes(partRouteRecord?.notes);
+          const stepMeta = stepMetaByNumber[Number(op.stepNumber)];
+          if (stepMeta?.autoReceiptEnabled && stepMeta.autoReceiptTrigger === 'ON_STEP_COMPLETE') {
+            await executeStepAutoReceiptInTx(tx, {
+              mo,
+              op,
+              stepMeta,
+              goodQty: num(op.outputGoodQty),
+              postingUserId: actorUser.id,
+              operatorName: operatorDisplayName,
+              machineId: op.plannedMachineId || null,
+              productionReportId: null,
+              trigger: 'ON_STEP_COMPLETE',
+              reportDate: now,
             });
           }
         }

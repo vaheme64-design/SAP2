@@ -1560,6 +1560,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
           partCode={loadMaterialOrder.partCode}
           partName={loadMaterialOrder.partName}
           plannedQty={loadMaterialOrder.targetQuantity}
+          moVersion={loadMaterialOrder.version}
           initialInputQty={loadMaterialOrder.initialInputQuantity}
           operations={(loadMaterialOrder.operations || []).map(op => ({
             id: op.id,

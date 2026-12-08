@@ -85,6 +85,7 @@ export interface UnifiedMaterialLoadModalProps {
   partCode: string;
   partName: string;
   plannedQty: number;
+  moVersion?: number;
   initialInputQty?: number;
   targetOperation?: UnifiedLoadOperationOption | null;
   operations?: UnifiedLoadOperationOption[];
@@ -181,6 +182,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
   partCode,
   partName,
   plannedQty,
+  moVersion: propMoVersion,
   initialInputQty = 0,
   targetOperation = null,
   operations: propOperations,
@@ -199,6 +201,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
   const [catalogParts, setCatalogParts] = useState<Part[]>([]);
   const [matchedBom, setMatchedBom] = useState<AdvancedBomDefinition | null>(null);
   const [moOperations, setMoOperations] = useState<UnifiedLoadOperationOption[]>([]);
+  const [moVersion, setMoVersion] = useState<number | undefined>(propMoVersion);
   const [issuedMaterials, setIssuedMaterials] = useState<IssuedMaterialRecord[]>([]);
 
   const [selectedOperationId, setSelectedOperationId] = useState<string>('');
@@ -525,6 +528,9 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
         let opsList: UnifiedLoadOperationOption[] = propOperations || [];
         const fetchedIssued: IssuedMaterialRecord[] = [];
         if (moDetailRes?.success && moDetailRes?.data) {
+          if (moDetailRes.data.version != null && Number.isFinite(Number(moDetailRes.data.version))) {
+            setMoVersion(Number(moDetailRes.data.version));
+          }
           if (Array.isArray(moDetailRes.data.operations) && moDetailRes.data.operations.length > 0) {
             opsList = moDetailRes.data.operations.map((o: any) => ({
               id: o.id,
@@ -633,6 +639,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     setInlineSuccess('');
     setNotes('');
     setShowAdvancedRouting(false);
+    setMoVersion(propMoVersion);
     setOperatorId(defaultOperatorId || propOperators?.[0]?.id || '');
     fetchModalData(false);
   }, [isOpen, moId, partId, partCode]);
@@ -863,12 +870,31 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                   activeOperation?.stepCode || 'خط تولید'
                 }`
               : undefined),
-          expectedVersion: activeOperation?.version,
+          expectedVersion: moVersion,
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
+        if (res.status === 409 || json.conflict) {
+          await fetchModalData(true);
+        }
         throw new Error(json.error || 'خطا در ثبت حواله و بارگذاری مواد');
+      }
+
+      if (json.data?.version != null && Number.isFinite(Number(json.data.version))) {
+        setMoVersion(Number(json.data.version));
+      }
+      if (Array.isArray(json.data?.operations) && json.data.operations.length > 0) {
+        setMoOperations(
+          json.data.operations.map((o: any) => ({
+            id: o.id,
+            stepNumber: Number(o.stepNumber || 10),
+            stepCode: o.stepCode || `OP-${o.stepNumber || 10}`,
+            stepName: o.stepName || o.operationName || `مرحله ${o.stepNumber}`,
+            availableStationQty: Number(o.waitingInputQty || 0) + Number(o.inProgressQty || 0),
+            version: Number(o.version ?? 1),
+          })),
+        );
       }
 
       requestKeyRef.current = '';

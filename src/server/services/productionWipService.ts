@@ -19,7 +19,11 @@ import {
   productionLogsStore,
 } from '../productionWipEngine';
 import { consumeMoReservationsInTx, releaseMoReservationsInTx } from './inventoryLedgerService';
-import { resolveProcessType, parseStepMetaFromRouteNotes } from './engineeringMasterDataService';
+import {
+  resolveProcessType,
+  parseStepMetaFromRouteNotes,
+  type RouteStepExtendedMeta,
+} from './engineeringMasterDataService';
 import { validateRouteMachineCompatibilityInTx } from './machineCapabilityValidationService';
 import { getOrComputeCached } from './apiReadCache';
 import { isDbDieCompatExcluded } from '../../utils/factoryLineStandards';
@@ -1337,6 +1341,247 @@ export async function resolveOutputDestination(tx: any, mo: any, part: any) {
     `انبار و موقعیت مقصد نهایی برای قطعه «${part?.partNumber || ''}» (${desiredWarehouseType}) تعریف نشده است.`,
     400,
   );
+}
+
+export async function executeStepAutoReceiptInTx(
+  tx: any,
+  args: {
+    mo: any;
+    op: any;
+    stepMeta: RouteStepExtendedMeta;
+    goodQty: number;
+    postingUserId: string;
+    operatorName?: string;
+    machineId?: string | null;
+    productionReportId?: string | null;
+    trigger: 'ON_PRODUCTION_REPORT' | 'ON_STEP_COMPLETE';
+    reportDate: Date;
+    alreadyCreditedWarehouseId?: string | null;
+    alreadyCreditedPartId?: string | null;
+  },
+): Promise<{ documentNumber: string; partCode: string; quantity: number; creditedStock: boolean } | null> {
+  const {
+    mo,
+    op,
+    stepMeta,
+    goodQty,
+    postingUserId,
+    operatorName,
+    machineId,
+    productionReportId,
+    trigger,
+    reportDate,
+    alreadyCreditedWarehouseId,
+    alreadyCreditedPartId,
+  } = args;
+
+  if (!stepMeta?.autoReceiptEnabled || !Number.isFinite(goodQty) || goodQty <= 0) {
+    return null;
+  }
+
+  const ratio =
+    Number.isFinite(Number(stepMeta.autoReceiptYieldRatio)) && Number(stepMeta.autoReceiptYieldRatio) > 0
+      ? Number(stepMeta.autoReceiptYieldRatio)
+      : 1;
+  const receiptQty = round6(goodQty * ratio);
+  if (receiptQty <= 0) return null;
+
+  const isCustomPart =
+    stepMeta.autoReceiptTargetType === 'CUSTOM_PART' &&
+    Boolean(stepMeta.autoReceiptPartId || stepMeta.autoReceiptPartCode);
+
+  const receiptPart = isCustomPart
+    ? await tx.part.findFirst({
+        where: {
+          OR: [
+            ...(stepMeta.autoReceiptPartId ? [{ id: stepMeta.autoReceiptPartId }] : []),
+            ...(stepMeta.autoReceiptPartCode ? [{ partNumber: stepMeta.autoReceiptPartCode }] : []),
+          ],
+        },
+        include: { unit: true },
+      })
+    : mo.part?.unitId
+      ? mo.part
+      : await tx.part.findUnique({ where: { id: mo.partId }, include: { unit: true } });
+
+  if (!receiptPart) return null;
+
+  let destLoc: any = null;
+  if (stepMeta.autoReceiptCategory === 'FINISHED_GOOD' || stepMeta.autoReceiptCategory === 'WIP_PART') {
+    const desiredWhType = stepMeta.autoReceiptCategory === 'FINISHED_GOOD' ? 'FINISHED_GOODS' : 'WIP';
+    const warehouses = await tx.warehouse.findMany({
+      where: { type: desiredWhType, active: true },
+      include: {
+        locations: {
+          where: { active: true },
+          orderBy: { code: 'asc' },
+        },
+      },
+      orderBy: { code: 'asc' },
+    });
+    for (const wh of warehouses || []) {
+      if (wh.locations?.length) {
+        destLoc = { ...wh.locations[0], warehouse: wh };
+        break;
+      }
+    }
+  }
+  if (!destLoc) {
+    destLoc = await resolveOutputDestination(tx, null, receiptPart);
+  }
+  if (!destLoc) return null;
+
+  const idempotencyKey = `AUTO-RCPT-${mo.id}-${op.id}-${trigger}-${productionReportId || 'STEP_DONE'}`;
+  const existingByKey = await tx.inventoryDocument.findUnique({
+    where: { idempotencyKey },
+  });
+  if (existingByKey) {
+    return {
+      documentNumber: existingByKey.documentNumber,
+      partCode: receiptPart.partNumber,
+      quantity: receiptQty,
+      creditedStock: false,
+    };
+  }
+
+  let skipStockIncrement = Boolean(
+    alreadyCreditedPartId &&
+      alreadyCreditedWarehouseId &&
+      receiptPart.id === alreadyCreditedPartId &&
+      destLoc.warehouseId === alreadyCreditedWarehouseId,
+  );
+  if (!skipStockIncrement && trigger === 'ON_STEP_COMPLETE') {
+    const existingInbound = await tx.inventoryTransaction.findFirst({
+      where: {
+        manufacturingOrderId: mo.id,
+        productionOperationId: op.id,
+        partId: receiptPart.id,
+        warehouseId: destLoc.warehouseId,
+        transactionType: 'INBOUND',
+        postingStatus: 'POSTED',
+      },
+      select: { id: true },
+    });
+    if (existingInbound) {
+      skipStockIncrement = true;
+    }
+  }
+
+  const unitWeightKg =
+    num(receiptPart.weightNetKg) > 0 ? num(receiptPart.weightNetKg) : num(receiptPart.weightGrossKg);
+  const receiptWeightKg = round6(receiptQty * unitWeightKg);
+
+  let balanceAfter: { quantityAfter: number; weightAfter: number } | null = null;
+  if (!skipStockIncrement) {
+    balanceAfter = await adjustStockBalance(tx, {
+      partId: receiptPart.id,
+      warehouseId: destLoc.warehouseId,
+      locationId: destLoc.id,
+      materialLotId: null,
+      physicalCoilId: null,
+      ownership: 'COMPANY_OWNED',
+      contractId: null,
+      contractNumber: null,
+      qualityStatus: 'AVAILABLE',
+      quantity: receiptQty,
+      weightKg: receiptWeightKg,
+      direction: 1,
+      now: reportDate,
+    });
+  }
+
+  const docNumber = `RCV-AUTO-${Date.now()}-${randomUUID().slice(0, 5).toUpperCase()}`;
+  const customNote = stepMeta.autoReceiptNotes ? `${stepMeta.autoReceiptNotes} — ` : '';
+  const triggerFa = trigger === 'ON_STEP_COMPLETE' ? 'تأیید نهایی مرحله' : 'ثبت تولید سالم مرحله';
+
+  const doc = await tx.inventoryDocument.create({
+    data: {
+      documentNumber: docNumber,
+      documentType: 'RECEIPT',
+      documentDate: reportDate,
+      documentStatus: 'CONFIRMED',
+      postingStatus: 'POSTED',
+      warehouseId: destLoc.warehouseId,
+      referenceType: 'MANUFACTURING_ORDER',
+      referenceNumber: mo.moNumber,
+      idempotencyKey,
+      createdByUserId: postingUserId,
+      postedByUserId: postingUserId,
+      postedAt: reportDate,
+      notes: `${customNote}رسید خودکار انبار (GOODS_RECEIPT) هنگام ${triggerFa} ${op.stepNumber} (${op.stepCode || ''}) دستور ساخت ${mo.moNumber}`,
+    },
+  });
+
+  const docLine = await tx.inventoryDocumentLine.create({
+    data: {
+      documentId: doc.id,
+      lineNumber: 1,
+      partId: receiptPart.id,
+      productionOperationId: op.id,
+      locationId: destLoc.id,
+      targetLocationId: destLoc.id,
+      quantity: receiptQty,
+      unitId: receiptPart.unitId,
+      weightKg: receiptWeightKg,
+      ownership: 'COMPANY_OWNED',
+      qualityStatus: 'AVAILABLE',
+      notes: `قانون رسید خودکار مرحله ${op.stepNumber} (ضریب ${ratio}) دستور ${mo.moNumber}`,
+    },
+  });
+
+  if (!skipStockIncrement && balanceAfter) {
+    await tx.inventoryTransaction.create({
+      data: {
+        transactionNumber: `${docNumber}-IN`,
+        documentId: doc.id,
+        documentLineId: docLine.id,
+        productionOperationId: op.id,
+        transactionType: 'INBOUND',
+        partId: receiptPart.id,
+        warehouseId: destLoc.warehouseId,
+        locationId: destLoc.id,
+        quantity: receiptQty,
+        quantitySigned: receiptQty,
+        unitId: receiptPart.unitId,
+        weightKg: receiptWeightKg,
+        weightKgSigned: receiptWeightKg,
+        ownership: 'COMPANY_OWNED',
+        qualityStatus: 'AVAILABLE',
+        balanceAfter: balanceAfter.quantityAfter,
+        balanceKgAfter: balanceAfter.weightAfter,
+        postingStatus: 'POSTED',
+        createdByUserId: postingUserId,
+        productionReportId: productionReportId || null,
+        manufacturingOrderId: mo.id,
+        transactionDate: reportDate,
+      },
+    });
+  }
+
+  await tx.productionActivityLog.create({
+    data: {
+      manufacturingOrderId: mo.id,
+      moNumber: mo.moNumber,
+      partId: receiptPart.id,
+      productionOperationId: op.id,
+      stepNumber: op.stepNumber,
+      stepName: op.stepName || op.operation?.name || `مرحله ${op.stepNumber}`,
+      activityType: 'AUTO_TRANSFER',
+      quantity: receiptQty,
+      operatorName: operatorName || 'اپراتور تولید',
+      machineId: machineId || null,
+      productionReportId: productionReportId || null,
+      timestamp: reportDate,
+      notes: `اجرای قانون رسید خودکار (GOODS_RECEIPT): ${receiptQty} عدد از «${receiptPart.name}» (${receiptPart.partNumber}) در انبار (${destLoc.code}) — سند ${docNumber}`,
+    },
+  });
+
+  return {
+    documentNumber: docNumber,
+    partCode: receiptPart.partNumber,
+    quantity: receiptQty,
+    creditedStock: !skipStockIncrement,
+  };
 }
 
 const MO_INCLUDE = {
@@ -4461,9 +4706,10 @@ export async function postWipProductionDb(input: {
             },
           });
 
-          // Automatic Co-Product Goods Receipt (MvT 101) when this routing step is a Shared / 2-Cavity Die operation
-          const partRouteRecord = mo.partRouteId
-            ? await tx.partRoute.findUnique({ where: { id: mo.partRouteId }, select: { notes: true } }).catch(() => null)
+          // Automatic Co-Product & Auto-Receipt Rule execution from Routing Step Metadata
+          const routeLookupId = mo.routeId || mo.route?.id || null;
+          const partRouteRecord = routeLookupId
+            ? await tx.partRoute.findUnique({ where: { id: routeLookupId }, select: { notes: true } }).catch(() => null)
             : await tx.partRoute
                 .findFirst({ where: { partId: part.id, isDefault: true }, select: { notes: true } })
                 .catch(() => null);
@@ -4486,7 +4732,7 @@ export async function postWipProductionDb(input: {
                   : 1;
               const coQty = round6(goodQty * coRatio);
               if (coQty > 0) {
-                const coDestLoc = await resolveOutputDestination(tx, mo, coPart);
+                const coDestLoc = await resolveOutputDestination(tx, null, coPart);
                 if (coDestLoc) {
                   const coUnitWeightKg = num(coPart.weightNetKg) > 0 ? num(coPart.weightNetKg) : num(coPart.weightGrossKg);
                   const coWeightKg = round6(coQty * coUnitWeightKg);
@@ -4543,19 +4789,24 @@ export async function postWipProductionDb(input: {
                       transactionNumber: `${coDocNumber}-IN`,
                       documentId: coDoc.id,
                       documentLineId: coDocLine.id,
-                      transactionType: 'PRODUCTION_RECEIPT',
-                      direction: 'IN',
+                      productionOperationId: op.id,
+                      transactionType: 'INBOUND',
                       partId: coPart.id,
                       warehouseId: coDestLoc.warehouseId,
                       locationId: coDestLoc.id,
                       quantity: coQty,
+                      quantitySigned: coQty,
                       unitId: coPart.unitId,
                       weightKg: coWeightKg,
+                      weightKgSigned: coWeightKg,
                       ownership: 'COMPANY_OWNED',
                       qualityStatus: 'AVAILABLE',
-                      balanceAfterQty: coBalanceAfter.quantityAfter,
-                      balanceAfterWeightKg: coBalanceAfter.weightAfter,
+                      balanceAfter: coBalanceAfter.quantityAfter,
+                      balanceKgAfter: coBalanceAfter.weightAfter,
+                      postingStatus: 'POSTED',
                       createdByUserId: postingUser.id,
+                      productionReportId: report.id,
+                      manufacturingOrderId: mo.id,
                       transactionDate: reportDate,
                     },
                   });
@@ -4579,6 +4830,23 @@ export async function postWipProductionDb(input: {
                 }
               }
             }
+          }
+
+          if (stepSharedMeta?.autoReceiptEnabled && stepSharedMeta.autoReceiptTrigger !== 'ON_STEP_COMPLETE') {
+            await executeStepAutoReceiptInTx(tx, {
+              mo,
+              op,
+              stepMeta: stepSharedMeta,
+              goodQty,
+              postingUserId: postingUser.id,
+              operatorName: input.operatorName || postingUser.fullName || 'اپراتور تولید',
+              machineId: effectiveMachineId,
+              productionReportId: report.id,
+              trigger: 'ON_PRODUCTION_REPORT',
+              reportDate,
+              alreadyCreditedWarehouseId: !nextOp ? targetLocation.warehouseId : null,
+              alreadyCreditedPartId: !nextOp ? part.id : null,
+            });
           }
         }
 

@@ -2033,6 +2033,45 @@ export async function postFallbackWipOperationProduction(
         }
       }
     }
+
+    if (matchedRouteStep?.autoReceiptEnabled && matchedRouteStep.autoReceiptTrigger !== 'ON_STEP_COMPLETE') {
+      const targetPart =
+        matchedRouteStep.autoReceiptTargetType === 'CUSTOM_PART' &&
+        (matchedRouteStep.autoReceiptPartId || matchedRouteStep.autoReceiptPartCode)
+          ? parts.find(
+              p =>
+                (matchedRouteStep.autoReceiptPartId &&
+                  (p.id === matchedRouteStep.autoReceiptPartId || p.code === matchedRouteStep.autoReceiptPartId)) ||
+                (matchedRouteStep.autoReceiptPartCode &&
+                  p.code.toLowerCase() === matchedRouteStep.autoReceiptPartCode.toLowerCase()),
+            )
+          : parts.find(p => p.id === mo.partId || p.code === mo.partCode);
+
+      if (targetPart) {
+        const autoPosted = executeFallbackStepAutoReceipt({
+          mo,
+          op,
+          stepMeta: matchedRouteStep,
+          goodQty,
+          targetPart,
+          heatNumber,
+          operatorUserId: body.createdByUserId || 'USR-PROD',
+          operatorName: body.operatorName || 'اپراتور تولید',
+          trigger: 'ON_PRODUCTION_REPORT',
+          isFinalDefaultAlreadyPosted: Boolean(
+            isFinalOp &&
+              targetPart.id === (parts.find(p => p.id === mo.partId || p.code === mo.partCode)?.id || mo.partId) &&
+              (!matchedRouteStep.autoReceiptCategory || matchedRouteStep.autoReceiptCategory === 'AUTO'),
+          ),
+          parts,
+          inventoryDocs,
+          transactions,
+          reservations,
+          onPostedDocument,
+        });
+        if (autoPosted) postedTxCount += 1;
+      }
+    }
   }
 
   await persistProductionWipState();
@@ -3913,7 +3952,159 @@ export function resumeFallbackOperation(params: any, machines: Machine[] = []) {
   return { duplicate: false, ...response };
 }
 
-export function completeFallbackOperation(params: any) {
+function executeFallbackStepAutoReceipt(args: {
+  mo: any;
+  op: any;
+  stepMeta: any;
+  goodQty: number;
+  targetPart: Part;
+  heatNumber?: string;
+  operatorUserId: string;
+  operatorName: string;
+  trigger: 'ON_PRODUCTION_REPORT' | 'ON_STEP_COMPLETE';
+  isFinalDefaultAlreadyPosted?: boolean;
+  parts: Part[];
+  inventoryDocs: InventoryDocument[];
+  transactions: InventoryTransaction[];
+  reservations: InventoryReservation[];
+  onPostedDocument?: (doc: InventoryDocument) => void;
+}): boolean {
+  const {
+    mo,
+    op,
+    stepMeta,
+    goodQty,
+    targetPart,
+    heatNumber = 'HT-AUTO',
+    operatorUserId,
+    operatorName,
+    trigger,
+    isFinalDefaultAlreadyPosted = false,
+    parts,
+    inventoryDocs,
+    transactions,
+    reservations,
+    onPostedDocument,
+  } = args;
+
+  if (!stepMeta?.autoReceiptEnabled || goodQty <= 0 || isFinalDefaultAlreadyPosted) {
+    return false;
+  }
+
+  const ratio =
+    Number.isFinite(Number(stepMeta.autoReceiptYieldRatio)) && Number(stepMeta.autoReceiptYieldRatio) > 0
+      ? Number(stepMeta.autoReceiptYieldRatio)
+      : 1;
+  const qty = Math.round(goodQty * ratio * 1000) / 1000;
+  if (qty <= 0) return false;
+
+  const isFinished =
+    stepMeta.autoReceiptCategory === 'FINISHED_GOOD'
+      ? true
+      : stepMeta.autoReceiptCategory === 'WIP_PART'
+        ? false
+        : targetPart.category === 'FINISHED_GOOD';
+
+  const whId = isFinished ? 'WH-FINISHED' : 'WH-WIP-WELD';
+  const whName = isFinished
+    ? 'انبار محصولات نهایی آماده تحویل'
+    : 'انبار پای کار جوش و مونتاژ (WIP)';
+  const locCode = isFinished ? 'LOC-FIN-P1' : 'LOC-WIP-WELD-01';
+  const unitWeight = getGrossWeightKgForPart(targetPart.code, parts, targetPart.weightPerUnitKg || 0);
+  const weightKg = Number((qty * unitWeight).toFixed(3));
+  const nowIso = new Date().toISOString();
+  const suffix = `${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+  const docNumber = `RCV-AUTO-${suffix}`;
+  const triggerFa = trigger === 'ON_STEP_COMPLETE' ? 'تأیید نهایی مرحله' : 'ثبت تولید سالم مرحله';
+  const customNote = stepMeta.autoReceiptNotes ? `${stepMeta.autoReceiptNotes} — ` : '';
+
+  const autoDoc: InventoryDocument = {
+    id: `DOC-AUTO-RCV-${suffix}`,
+    documentNumber: docNumber,
+    documentType: 'RECEIPT_FINISHED_GOODS',
+    movementType: '101',
+    movementLabel: '۱۰۱ - رسید خودکار قانون مسیر تولید (GOODS_RECEIPT)',
+    documentDate: nowIso,
+    documentStatus: 'DRAFT',
+    postingStatus: 'UNPOSTED',
+    warehouseId: whId,
+    warehouseName: whName,
+    ownership: 'COMPANY_OWNED',
+    referenceType: 'MANUFACTURING_ORDER',
+    referenceNumber: mo.moNumber,
+    auditNote: `${customNote}قانون رسید خودکار (GOODS_RECEIPT) هنگام ${triggerFa} ${op.stepNumber} (${op.stepCode}) دستور ${mo.moNumber}`,
+    lines: [
+      {
+        id: `LN-AUTO-RCV-${suffix}`,
+        documentId: `DOC-AUTO-RCV-${suffix}`,
+        lineNumber: 1,
+        partId: targetPart.id,
+        partCode: targetPart.code,
+        partName: targetPart.name,
+        lotNumber: `LOT-AUTO-${suffix}`,
+        heatNumber,
+        ownership: 'COMPANY_OWNED',
+        locationCode: locCode,
+        quantity: qty,
+        unit: targetPart.unit || 'PCS',
+        quantityKg: weightKg,
+        qualityStatus: 'AVAILABLE',
+        movementType: '101',
+        manufacturingOrderId: mo.id,
+        productionOperationId: op.id,
+        notes: `رسید خودکار مرحله ${op.stepNumber} (${op.stepCode}) دستور ${mo.moNumber}`,
+      },
+    ],
+    totalQuantity: qty,
+    totalWeightKg: weightKg,
+    createdByUid: operatorUserId,
+    createdByName: operatorName,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const res = atomicPostDocument(autoDoc, inventoryDocs, reservations, parts, {
+    uid: operatorUserId,
+    displayName: operatorName,
+  });
+  if (!res.success) return false;
+
+  inventoryDocs.unshift(autoDoc);
+  onPostedDocument?.(autoDoc);
+  transactions.unshift({
+    id: `TX-AUTO-RCV-${suffix}`,
+    voucherNumber: docNumber,
+    voucherType: 'PRODUCTION_OUTPUT',
+    partId: targetPart.id,
+    partCode: targetPart.code,
+    partName: targetPart.name,
+    stageId: isFinished ? 'STAGE_FINISHED_STORE' : 'STAGE_SPOT_WELD',
+    stageName: whName,
+    quantity: qty,
+    unit: targetPart.unit || 'PCS',
+    quantityKg: weightKg,
+    referenceDoc: `${mo.moNumber} / ${op.stepCode || `OP-${op.stepNumber}`}`,
+    operatorName,
+    shift: 'MORNING',
+    status: 'CONFIRMED',
+    notes: `${customNote}رسید خودکار انبار هنگام ${triggerFa}`,
+    createdAt: nowIso,
+  });
+
+  return true;
+}
+
+export function completeFallbackOperation(
+  params: any,
+  context?: {
+    parts?: Part[];
+    inventoryDocs?: InventoryDocument[];
+    transactions?: InventoryTransaction[];
+    reservations?: InventoryReservation[];
+    routings?: Routing[];
+    onPostedDocument?: (doc: InventoryDocument) => void;
+  },
+) {
   const key = String(params.idempotencyKey || '').trim();
   if (key.length < 8) throw Object.assign(new Error('کلید یکتا الزامی است.'), { statusCode: 400 });
   const prior = fallbackShopFloorLifecycleIdempotency.get(`COMPLETE:${key}`);
@@ -3954,6 +4145,61 @@ export function completeFallbackOperation(params: any) {
     mo.closedAt = nowIso;
   }
   mo.updatedAt = nowIso;
+
+  let autoReceiptPosted = false;
+  if (
+    context?.routings?.length &&
+    context?.parts?.length &&
+    context?.inventoryDocs &&
+    context?.transactions &&
+    (op.goodOutputQty || 0) > 0
+  ) {
+    const matchedRouting =
+      (mo.routingId ? context.routings.find(r => r.id === mo.routingId) : undefined) ||
+      context.routings.find(r => r.partId === mo.partId || r.partCode === mo.partCode);
+    const matchedStep = matchedRouting?.operations?.find(
+      s => Number(s.stepNumber) === Number(op.stepNumber) || (s.stepCode && s.stepCode === op.stepCode),
+    );
+    if (matchedStep?.autoReceiptEnabled && matchedStep.autoReceiptTrigger === 'ON_STEP_COMPLETE') {
+      const sortedOps = [...(mo.operations || [])].sort((a, b) => a.stepNumber - b.stepNumber);
+      const isFinalOp = sortedOps[sortedOps.length - 1]?.id === op.id;
+      const targetPart =
+        matchedStep.autoReceiptTargetType === 'CUSTOM_PART' &&
+        (matchedStep.autoReceiptPartId || matchedStep.autoReceiptPartCode)
+          ? context.parts.find(
+              p =>
+                (matchedStep.autoReceiptPartId &&
+                  (p.id === matchedStep.autoReceiptPartId || p.code === matchedStep.autoReceiptPartId)) ||
+                (matchedStep.autoReceiptPartCode &&
+                  p.code.toLowerCase() === matchedStep.autoReceiptPartCode.toLowerCase()),
+            )
+          : context.parts.find(p => p.id === mo.partId || p.code === mo.partCode);
+
+      if (targetPart) {
+        autoReceiptPosted = executeFallbackStepAutoReceipt({
+          mo,
+          op,
+          stepMeta: matchedStep,
+          goodQty: Number(op.goodOutputQty || 0),
+          targetPart,
+          operatorUserId: params.operatorUserId || 'USR-PROD',
+          operatorName: params.operatorName || 'اپراتور خط',
+          trigger: 'ON_STEP_COMPLETE',
+          isFinalDefaultAlreadyPosted: Boolean(
+            isFinalOp &&
+              targetPart.id === (context.parts.find(p => p.id === mo.partId || p.code === mo.partCode)?.id || mo.partId) &&
+              (!matchedStep.autoReceiptCategory || matchedStep.autoReceiptCategory === 'AUTO'),
+          ),
+          parts: context.parts,
+          inventoryDocs: context.inventoryDocs,
+          transactions: context.transactions,
+          reservations: context.reservations || [],
+          onPostedDocument: context.onPostedDocument,
+        });
+      }
+    }
+  }
+
   productionLogsStore.unshift({
     id: `LOG-COMPLETE-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     moId: mo.id,
@@ -3971,7 +4217,7 @@ export function completeFallbackOperation(params: any) {
     timestamp: nowIso,
     notes: params.notes || 'تکمیل و پایان عملیات ایستگاه',
   });
-  const response = { operation: op, executionState: 'COMPLETED' };
+  const response = { operation: op, executionState: 'COMPLETED', autoReceiptPosted };
   fallbackShopFloorLifecycleIdempotency.set(`COMPLETE:${key}`, { fingerprint: params.operationId, response });
   return { duplicate: false, ...response };
 }

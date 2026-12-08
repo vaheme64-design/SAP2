@@ -2580,6 +2580,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
           partCode={loadMatModalMo.partCode}
           partName={loadMatModalMo.partName}
           plannedQty={loadMatModalMo.targetQuantity}
+          moVersion={loadMatModalMo.version}
           initialInputQty={loadMatModalMo.initialInputQuantity}
           operations={(loadMatModalMo.operations || []).map(op => ({
             id: op.id,

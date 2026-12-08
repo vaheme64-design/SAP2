@@ -229,9 +229,20 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     sharedPartName: '',
     sharedYieldRatio: 1,
     sharedOperationNotes: '',
+    autoReceiptEnabled: false,
+    autoReceiptTrigger: 'ON_PRODUCTION_REPORT',
+    autoReceiptTargetType: 'SAME_PART',
+    autoReceiptPartId: '',
+    autoReceiptPartCode: '',
+    autoReceiptPartName: '',
+    autoReceiptCategory: 'AUTO',
+    autoReceiptYieldRatio: 1,
+    autoReceiptNotes: '',
   });
   const [sharedPartSearch, setSharedPartSearch] = useState('');
   const [sharedPartDropdownOpen, setSharedPartDropdownOpen] = useState(false);
+  const [autoReceiptPartSearch, setAutoReceiptPartSearch] = useState('');
+  const [autoReceiptPartDropdownOpen, setAutoReceiptPartDropdownOpen] = useState(false);
 
   const [formError, setFormError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -278,6 +289,21 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
       )
       .slice(0, 60);
   }, [parts, sharedPartSearch, activeRouting]);
+
+  const filteredAutoReceiptParts = useMemo(() => {
+    const q = autoReceiptPartSearch.trim().toLowerCase();
+    const candidates = parts.filter(p => p.category === 'FINISHED_GOOD' || p.category === 'WIP_PART');
+    const pool = candidates.length > 0 ? candidates : parts;
+    if (!q) return pool.slice(0, 40);
+    return pool
+      .filter(
+        p =>
+          p.code.toLowerCase().includes(q) ||
+          p.name.toLowerCase().includes(q) ||
+          (p.carModel && p.carModel.toLowerCase().includes(q)),
+      )
+      .slice(0, 60);
+  }, [parts, autoReceiptPartSearch]);
 
   // ERP/MES Concept: Part-Die Correlation (همبستگی قطعه با قالب)
   // Only dies specifically tagged or correlated with this routing's part (by partId, partCode or name match)
@@ -428,7 +454,20 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
       sharedPartName: '',
       sharedYieldRatio: 1,
       sharedOperationNotes: '',
+      autoReceiptEnabled: false,
+      autoReceiptTrigger: 'ON_PRODUCTION_REPORT',
+      autoReceiptTargetType: 'SAME_PART',
+      autoReceiptPartId: '',
+      autoReceiptPartCode: '',
+      autoReceiptPartName: '',
+      autoReceiptCategory: 'AUTO',
+      autoReceiptYieldRatio: 1,
+      autoReceiptNotes: '',
     });
+    setSharedPartSearch('');
+    setSharedPartDropdownOpen(false);
+    setAutoReceiptPartSearch('');
+    setAutoReceiptPartDropdownOpen(false);
     setFormError(null);
     setIsStepModalOpen(true);
   };
@@ -443,6 +482,14 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
               (step.sharedPartCode && p.code.toLowerCase() === step.sharedPartCode.toLowerCase()),
           )
         : undefined;
+    const resolvedAutoReceiptPart =
+      step.autoReceiptTargetType === 'CUSTOM_PART' || step.autoReceiptPartId || step.autoReceiptPartCode
+        ? parts.find(
+            p =>
+              (step.autoReceiptPartId && (p.id === step.autoReceiptPartId || p.code === step.autoReceiptPartId)) ||
+              (step.autoReceiptPartCode && p.code.toLowerCase() === step.autoReceiptPartCode.toLowerCase()),
+          )
+        : undefined;
     setStepData({
       ...step,
       isSharedOperation: Boolean(step.isSharedOperation || resolvedSharedPart || step.sharedPartCode),
@@ -451,9 +498,26 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
       sharedPartName: resolvedSharedPart?.name || step.sharedPartName || '',
       sharedYieldRatio: Number(step.sharedYieldRatio) > 0 ? Number(step.sharedYieldRatio) : 1,
       sharedOperationNotes: step.sharedOperationNotes || '',
+      autoReceiptEnabled: Boolean(step.autoReceiptEnabled),
+      autoReceiptTrigger: step.autoReceiptTrigger === 'ON_STEP_COMPLETE' ? 'ON_STEP_COMPLETE' : 'ON_PRODUCTION_REPORT',
+      autoReceiptTargetType:
+        step.autoReceiptTargetType === 'CUSTOM_PART' || Boolean(resolvedAutoReceiptPart || step.autoReceiptPartCode)
+          ? 'CUSTOM_PART'
+          : 'SAME_PART',
+      autoReceiptPartId: resolvedAutoReceiptPart?.id || step.autoReceiptPartId || '',
+      autoReceiptPartCode: resolvedAutoReceiptPart?.code || step.autoReceiptPartCode || '',
+      autoReceiptPartName: resolvedAutoReceiptPart?.name || step.autoReceiptPartName || '',
+      autoReceiptCategory:
+        step.autoReceiptCategory === 'FINISHED_GOOD' || step.autoReceiptCategory === 'WIP_PART'
+          ? step.autoReceiptCategory
+          : 'AUTO',
+      autoReceiptYieldRatio: Number(step.autoReceiptYieldRatio) > 0 ? Number(step.autoReceiptYieldRatio) : 1,
+      autoReceiptNotes: step.autoReceiptNotes || '',
     });
     setSharedPartSearch('');
     setSharedPartDropdownOpen(false);
+    setAutoReceiptPartSearch('');
+    setAutoReceiptPartDropdownOpen(false);
     const matched = operationsLibrary.find(o => o.code === step.stepCode || o.name === step.stepName);
     setSelectedMasterOpId(matched?.id || '');
     setFormError(null);
@@ -535,6 +599,21 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
         return;
       }
 
+      const isAutoReceiptCustom = Boolean(stepData.autoReceiptEnabled && stepData.autoReceiptTargetType === 'CUSTOM_PART');
+      const resolvedAutoReceiptPart = isAutoReceiptCustom
+        ? parts.find(
+            p =>
+              (stepData.autoReceiptPartId && (p.id === stepData.autoReceiptPartId || p.code === stepData.autoReceiptPartId)) ||
+              (stepData.autoReceiptPartCode && p.code.toLowerCase() === stepData.autoReceiptPartCode.trim().toLowerCase()),
+          )
+        : undefined;
+
+      if (isAutoReceiptCustom && !resolvedAutoReceiptPart && !stepData.autoReceiptPartCode?.trim()) {
+        setFormError('در قانون رسید خودکار با کالای سفارشی، انتخاب قطعه محصول نهایی یا نیمه‌ساخته مقصد الزامی است.');
+        setLoading(false);
+        return;
+      }
+
       const normalizedStep: OperationStep = {
         stepNumber: Number(stepData.stepNumber) || 10,
         stepCode: stepData.stepCode || `OP${stepData.stepNumber}`,
@@ -559,6 +638,27 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
           : '',
         sharedYieldRatio: stepData.isSharedOperation ? Math.max(0.01, Number(stepData.sharedYieldRatio) || 1) : 1,
         sharedOperationNotes: stepData.isSharedOperation ? (stepData.sharedOperationNotes || '') : '',
+        autoReceiptEnabled: Boolean(stepData.autoReceiptEnabled),
+        autoReceiptTrigger: stepData.autoReceiptEnabled
+          ? (stepData.autoReceiptTrigger === 'ON_STEP_COMPLETE' ? 'ON_STEP_COMPLETE' : 'ON_PRODUCTION_REPORT')
+          : 'ON_PRODUCTION_REPORT',
+        autoReceiptTargetType: isAutoReceiptCustom ? 'CUSTOM_PART' : 'SAME_PART',
+        autoReceiptPartId: isAutoReceiptCustom ? (resolvedAutoReceiptPart?.id || stepData.autoReceiptPartId || '') : '',
+        autoReceiptPartCode: isAutoReceiptCustom
+          ? (resolvedAutoReceiptPart?.code || stepData.autoReceiptPartCode?.trim() || '')
+          : '',
+        autoReceiptPartName: isAutoReceiptCustom
+          ? (resolvedAutoReceiptPart?.name || stepData.autoReceiptPartName || '')
+          : '',
+        autoReceiptCategory: stepData.autoReceiptEnabled
+          ? (stepData.autoReceiptCategory === 'FINISHED_GOOD' || stepData.autoReceiptCategory === 'WIP_PART'
+              ? stepData.autoReceiptCategory
+              : 'AUTO')
+          : 'AUTO',
+        autoReceiptYieldRatio: stepData.autoReceiptEnabled
+          ? Math.max(0.01, Number(stepData.autoReceiptYieldRatio) || 1)
+          : 1,
+        autoReceiptNotes: stepData.autoReceiptEnabled ? (stepData.autoReceiptNotes || '') : '',
       };
 
       let newOps = [...activeRouting.operations];
@@ -1145,6 +1245,13 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                           className="mt-1"
                         />
                       )}
+                      {op.autoReceiptEnabled && (
+                        <FioriObjectStatus
+                          tone="positive"
+                          label={`رسید خودکار (${op.autoReceiptTargetType === 'CUSTOM_PART' && op.autoReceiptPartCode ? op.autoReceiptPartCode : 'GOODS_RECEIPT'})`}
+                          className="mt-1"
+                        />
+                      )}
                       <div className="text-[11px] text-[var(--fiori-text-secondary)] line-clamp-1">{op.machineName || 'پرس دستی'}</div>
                     </div>
                     {idx < activeRouting.operations.length - 1 && (
@@ -1215,6 +1322,18 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                                   </button>
                                 ) : null}{' '}
                                 ({toPersianDigits(step.sharedYieldRatio || 1)} عدد در هر ضرب)
+                              </span>
+                            )}
+                            {step.autoReceiptEnabled && (
+                              <span className="mt-1 inline-flex items-center gap-1 flex-wrap text-[10px] font-bold text-[#107e3e] bg-[#eef8f2] border border-[#b5e0c6] px-2 py-0.5 rounded-[var(--fiori-radius-sm)] w-fit tabular-nums">
+                                قانون رسید خودکار (GOODS_RECEIPT):{' '}
+                                {step.autoReceiptTargetType === 'CUSTOM_PART' && step.autoReceiptPartCode
+                                  ? `[${step.autoReceiptPartCode}]`
+                                  : 'کالای دستور تولید'}{' '}
+                                ·{' '}
+                                {step.autoReceiptTrigger === 'ON_STEP_COMPLETE'
+                                  ? 'هنگام تأیید نهایی مرحله'
+                                  : 'با ثبت تولید سالم'}
                               </span>
                             )}
                             {step.description && (
@@ -1904,6 +2023,229 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
 
                 <p className="text-[11px] text-[var(--fiori-text-secondary)] leading-relaxed bg-[var(--fiori-bg-surface)]/80 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)]">
                   با ثبت تولید (تعداد سالم) در این مرحله، قطعه دوم انتخاب‌شده به‌صورت خودکار به نسبت خروجی تولید شده و بر اساس دسته‌بندی خود در انبار محصول نهایی یا انبار نیمه‌ساخته (WIP) با حواله رسید تولید (MvT 101) رسید می‌شود.
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* Auto-Receipt Rule Configuration (قانون رسید خودکار GOODS_RECEIPT) */}
+          <div className="p-3 bg-[#f2f9f5] border border-[#b5e0c6] rounded-[var(--fiori-radius-sm)] space-y-2.5">
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                id="autoReceiptEnabledCheck"
+                checked={stepData.autoReceiptEnabled || false}
+                onChange={e => setStepData({ ...stepData, autoReceiptEnabled: e.target.checked })}
+                className="w-4 h-4 accent-[#107e3e] rounded-sm cursor-pointer"
+              />
+              <label htmlFor="autoReceiptEnabledCheck" className="font-bold text-xs text-[var(--fiori-text-primary)] cursor-pointer">
+                قانون رسید خودکار انبار (GOODS_RECEIPT) پس از تأیید عملیات در این مرحله
+              </label>
+            </div>
+
+            {stepData.autoReceiptEnabled && (
+              <div className="space-y-3 pt-1 text-xs">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                      زمان اجرای خودکار سند رسید *
+                    </label>
+                    <select
+                      value={stepData.autoReceiptTrigger || 'ON_PRODUCTION_REPORT'}
+                      onChange={e =>
+                        setStepData({
+                          ...stepData,
+                          autoReceiptTrigger:
+                            e.target.value === 'ON_STEP_COMPLETE' ? 'ON_STEP_COMPLETE' : 'ON_PRODUCTION_REPORT',
+                        })
+                      }
+                      className="fiori-input w-full px-3 py-1.5"
+                    >
+                      <option value="ON_PRODUCTION_REPORT">
+                        بلافاصله با ثبت تایید تولید سالم در این مرحله
+                      </option>
+                      <option value="ON_STEP_COMPLETE">
+                        هنگام تأیید نهایی و بستن مرحله عملیات (Complete)
+                      </option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                      انبار مقصد سند رسید (GOODS_RECEIPT)
+                    </label>
+                    <select
+                      value={stepData.autoReceiptCategory || 'AUTO'}
+                      onChange={e =>
+                        setStepData({
+                          ...stepData,
+                          autoReceiptCategory:
+                            e.target.value === 'FINISHED_GOOD' || e.target.value === 'WIP_PART'
+                              ? e.target.value
+                              : 'AUTO',
+                        })
+                      }
+                      className="fiori-input w-full px-3 py-1.5"
+                    >
+                      <option value="AUTO">خودکار بر اساس دسته‌بندی کالا (محصول نهایی / نیمه‌ساخته)</option>
+                      <option value="FINISHED_GOOD">انبار محصولات نهایی آماده تحویل (WH-FINISHED)</option>
+                      <option value="WIP_PART">انبار نیمه‌ساخته و پای کار (WH-WIP-WELD)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="md:col-span-2">
+                    <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                      کالای مقصد رسید خودکار
+                    </label>
+                    <select
+                      value={stepData.autoReceiptTargetType || 'SAME_PART'}
+                      onChange={e =>
+                        setStepData({
+                          ...stepData,
+                          autoReceiptTargetType: e.target.value === 'CUSTOM_PART' ? 'CUSTOM_PART' : 'SAME_PART',
+                        })
+                      }
+                      className="fiori-input w-full px-3 py-1.5"
+                    >
+                      <option value="SAME_PART">
+                        خودِ محصول یا نیمه‌ساخته دستور تولید ({activeRouting?.partCode || 'قطعه جاری'})
+                      </option>
+                      <option value="CUSTOM_PART">
+                        انتخاب یک کالای مشخص دیگر (محصول نهایی یا نیمه‌ساخته خروجی این مرحله)
+                      </option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                      ضریب مقدار رسید
+                    </label>
+                    <input
+                      type="number"
+                      min={0.01}
+                      step="any"
+                      value={stepData.autoReceiptYieldRatio || 1}
+                      onChange={e =>
+                        setStepData({ ...stepData, autoReceiptYieldRatio: parseFloat(e.target.value) || 1 })
+                      }
+                      className="fiori-input w-full px-3 py-1.5 font-mono font-bold tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                {stepData.autoReceiptTargetType === 'CUSTOM_PART' && (
+                  <div className="relative">
+                    <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                      جستجو و انتخاب کالای مقصد رسید (محصول نهایی / نیمه‌ساخته) *
+                    </label>
+
+                    {stepData.autoReceiptPartCode && (
+                      <div className="mb-1.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[#107e3e]">
+                        <div className="min-w-0 truncate">
+                          <span className="font-mono font-bold text-[#107e3e] ml-1.5">
+                            [{stepData.autoReceiptPartCode}]
+                          </span>
+                          <span className="font-semibold text-[var(--fiori-text-primary)]">
+                            {stepData.autoReceiptPartName || 'کالای انتخاب‌شده'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStepData({
+                              ...stepData,
+                              autoReceiptPartId: '',
+                              autoReceiptPartCode: '',
+                              autoReceiptPartName: '',
+                            });
+                            setAutoReceiptPartSearch('');
+                            setAutoReceiptPartDropdownOpen(true);
+                          }}
+                          className="text-[11px] font-semibold text-[var(--fiori-negative)] hover:underline shrink-0 cursor-pointer"
+                        >
+                          تغییر / حذف
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={autoReceiptPartSearch}
+                        onFocus={() => setAutoReceiptPartDropdownOpen(true)}
+                        onChange={e => {
+                          setAutoReceiptPartSearch(e.target.value);
+                          setAutoReceiptPartDropdownOpen(true);
+                        }}
+                        placeholder="جستجو با کد کالا، نام محصول نهایی یا نیمه‌ساخته..."
+                        className="fiori-input w-full pr-8 pl-3 py-1.5 font-medium"
+                      />
+                    </div>
+
+                    {autoReceiptPartDropdownOpen && (
+                      <div className="mt-1 max-h-48 overflow-y-auto rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-surface)] shadow-md divide-y divide-[var(--fiori-border-subtle)]">
+                        {filteredAutoReceiptParts.length === 0 ? (
+                          <div className="px-3 py-2 text-[11px] text-[var(--fiori-text-secondary)]">
+                            کالای محصول نهایی یا نیمه‌ساخته با این عبارت یافت نشد.
+                          </div>
+                        ) : (
+                          filteredAutoReceiptParts.map(p => {
+                            const isSel =
+                              p.id === stepData.autoReceiptPartId || p.code === stepData.autoReceiptPartCode;
+                            return (
+                              <button
+                                key={p.id}
+                                type="button"
+                                onClick={() => {
+                                  setStepData({
+                                    ...stepData,
+                                    autoReceiptPartId: p.id,
+                                    autoReceiptPartCode: p.code,
+                                    autoReceiptPartName: p.name,
+                                  });
+                                  setAutoReceiptPartSearch('');
+                                  setAutoReceiptPartDropdownOpen(false);
+                                }}
+                                className={`w-full text-right px-3 py-1.5 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                                  isSel
+                                    ? 'bg-[#eef8f2] text-[#107e3e]'
+                                    : 'hover:bg-[var(--fiori-bg-hover)] text-[var(--fiori-text-primary)]'
+                                }`}
+                              >
+                                <div className="min-w-0 truncate">
+                                  <span className="font-mono font-bold text-[11px] ml-1.5">[{p.code}]</span>
+                                  <span className="text-[11px] font-medium">{p.name}</span>
+                                </div>
+                                <span className="text-[10px] px-1.5 py-0.5 rounded-sm bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-secondary)] border border-[var(--fiori-border-subtle)] shrink-0">
+                                  {p.category === 'FINISHED_GOOD' ? 'محصول نهایی' : 'نیمه‌ساخته'}
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                    شرح پیش‌فرض سند رسید خودکار (اختیاری)
+                  </label>
+                  <input
+                    type="text"
+                    value={stepData.autoReceiptNotes || ''}
+                    onChange={e => setStepData({ ...stepData, autoReceiptNotes: e.target.value })}
+                    placeholder="مثلاً: رسید خودکار نیمه‌ساخته پس از اتمام مرحله OP-40"
+                    className="fiori-input w-full px-3 py-1.5"
+                  />
+                </div>
+
+                <p className="text-[11px] text-[var(--fiori-text-secondary)] leading-relaxed bg-[var(--fiori-bg-surface)]/90 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[#b5e0c6]">
+                  پس از تایید عملیات در این مرحله، سیستم به‌صورت خودکار در پس‌زمینه یک سند رسید انبار قطعی (<span className="font-mono">GOODS_RECEIPT / MvT 101</span>) ثبت کرده و موجودی انبار مقصد را افزایش می‌دهد (بدون نیاز به ثبت دستی سند انبار).
                 </p>
               </div>
             )}

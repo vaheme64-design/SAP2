@@ -185,6 +185,18 @@ export interface OperationStep {
   sharedPartName?: string;              // نام قطعه دوم (مثلاً پشت صندلی راست)
   sharedYieldRatio?: number;            // نسبت خروجی قطعه دوم به ازای هر ضرب (پیش‌فرض ۱)
   sharedOperationNotes?: string;        // توضیحات فرآیند قالب مشترک و خروجی دوگانه
+  // Auto-Receipt Rule (قانون رسید خودکار انبار GOODS_RECEIPT پس از تایید عملیات)
+  autoReceiptEnabled?: boolean;
+  autoReceiptTrigger?: 'ON_PRODUCTION_REPORT' | 'ON_STEP_COMPLETE';
+  autoReceiptTargetType?: 'SAME_PART' | 'CUSTOM_PART';
+  autoReceiptPartId?: string;
+  autoReceiptPartCode?: string;
+  autoReceiptPartName?: string;
+  autoReceiptCategory?: 'AUTO' | 'FINISHED_GOOD' | 'WIP_PART';
+  autoReceiptWarehouseId?: string;
+  autoReceiptWarehouseCode?: string;
+  autoReceiptYieldRatio?: number;
+  autoReceiptNotes?: string;
 }
 
 export interface Routing {

@@ -43,6 +43,11 @@ function getActivePrisma(): PrismaClient {
   return getPrismaClient();
 }
 
+const ENGINEERING_TX_OPTIONS = {
+  maxWait: 20000,
+  timeout: 60000,
+};
+
 const VALID_PROCESS_TYPES = new Set<string>([
   'SHEARING',
   'BLANKING',
@@ -277,7 +282,7 @@ export async function upsertMasterOperationInDb(
       },
     });
     return mapDbOperationToDefinition(created);
-  });
+  }, ENGINEERING_TX_OPTIONS);
 }
 
 export async function deleteMasterOperationInDb(
@@ -328,7 +333,7 @@ export async function deleteMasterOperationInDb(
     });
 
     return { deletedId: existing.id, code: existing.code };
-  });
+  }, ENGINEERING_TX_OPTIONS);
 }
 
 // ============================================================================
@@ -440,6 +445,17 @@ export interface RouteStepExtendedMeta {
   sharedPartName?: string;
   sharedYieldRatio?: number;
   sharedOperationNotes?: string;
+  autoReceiptEnabled?: boolean;
+  autoReceiptTrigger?: 'ON_PRODUCTION_REPORT' | 'ON_STEP_COMPLETE';
+  autoReceiptTargetType?: 'SAME_PART' | 'CUSTOM_PART';
+  autoReceiptPartId?: string;
+  autoReceiptPartCode?: string;
+  autoReceiptPartName?: string;
+  autoReceiptCategory?: 'AUTO' | 'FINISHED_GOOD' | 'WIP_PART';
+  autoReceiptWarehouseId?: string;
+  autoReceiptWarehouseCode?: string;
+  autoReceiptYieldRatio?: number;
+  autoReceiptNotes?: string;
 }
 
 const STEP_META_PREFIX = '\n<!--KPIMS_STEP_META:';
@@ -488,9 +504,11 @@ export function encodeStepMetaIntoRouteNotes(
     const stepNum = Math.round(Number(step.stepNumber));
     if (!Number.isFinite(stepNum) || stepNum <= 0) continue;
     const isShared = Boolean(step.isSharedOperation);
+    const isAutoReceipt = Boolean(step.autoReceiptEnabled);
     const desc = typeof step.description === 'string' ? step.description.trim() : '';
     const sharedNotes = typeof step.sharedOperationNotes === 'string' ? step.sharedOperationNotes.trim() : '';
-    if (isShared || desc || sharedNotes) {
+    const autoReceiptNotes = typeof step.autoReceiptNotes === 'string' ? step.autoReceiptNotes.trim() : '';
+    if (isShared || isAutoReceipt || desc || sharedNotes || autoReceiptNotes) {
       stepMeta[stepNum] = {
         ...(desc ? { description: desc } : {}),
         ...(isShared
@@ -504,6 +522,36 @@ export function encodeStepMetaIntoRouteNotes(
                   ? Number(step.sharedYieldRatio)
                   : 1,
               ...(sharedNotes ? { sharedOperationNotes: sharedNotes } : {}),
+            }
+          : {}),
+        ...(isAutoReceipt
+          ? {
+              autoReceiptEnabled: true,
+              autoReceiptTrigger:
+                step.autoReceiptTrigger === 'ON_STEP_COMPLETE' ? 'ON_STEP_COMPLETE' : 'ON_PRODUCTION_REPORT',
+              autoReceiptTargetType: step.autoReceiptTargetType === 'CUSTOM_PART' ? 'CUSTOM_PART' : 'SAME_PART',
+              ...(step.autoReceiptTargetType === 'CUSTOM_PART'
+                ? {
+                    autoReceiptPartId: step.autoReceiptPartId ? String(step.autoReceiptPartId).trim() : undefined,
+                    autoReceiptPartCode: step.autoReceiptPartCode ? String(step.autoReceiptPartCode).trim() : undefined,
+                    autoReceiptPartName: step.autoReceiptPartName ? String(step.autoReceiptPartName).trim() : undefined,
+                  }
+                : {}),
+              autoReceiptCategory:
+                step.autoReceiptCategory === 'FINISHED_GOOD' || step.autoReceiptCategory === 'WIP_PART'
+                  ? step.autoReceiptCategory
+                  : 'AUTO',
+              ...(step.autoReceiptWarehouseId
+                ? { autoReceiptWarehouseId: String(step.autoReceiptWarehouseId).trim() }
+                : {}),
+              ...(step.autoReceiptWarehouseCode
+                ? { autoReceiptWarehouseCode: String(step.autoReceiptWarehouseCode).trim() }
+                : {}),
+              autoReceiptYieldRatio:
+                Number.isFinite(Number(step.autoReceiptYieldRatio)) && Number(step.autoReceiptYieldRatio) > 0
+                  ? Number(step.autoReceiptYieldRatio)
+                  : 1,
+              ...(autoReceiptNotes ? { autoReceiptNotes } : {}),
             }
           : {}),
       };
@@ -566,6 +614,21 @@ export function mapDbPartRouteToRouting(route: any): PersistedRouting {
       sharedPartName: meta.sharedPartName || '',
       sharedYieldRatio: meta.sharedYieldRatio ?? 1,
       sharedOperationNotes: meta.sharedOperationNotes || '',
+      autoReceiptEnabled: Boolean(meta.autoReceiptEnabled),
+      autoReceiptTrigger:
+        meta.autoReceiptTrigger === 'ON_STEP_COMPLETE' ? 'ON_STEP_COMPLETE' : 'ON_PRODUCTION_REPORT',
+      autoReceiptTargetType: meta.autoReceiptTargetType === 'CUSTOM_PART' ? 'CUSTOM_PART' : 'SAME_PART',
+      autoReceiptPartId: meta.autoReceiptPartId || '',
+      autoReceiptPartCode: meta.autoReceiptPartCode || '',
+      autoReceiptPartName: meta.autoReceiptPartName || '',
+      autoReceiptCategory:
+        meta.autoReceiptCategory === 'FINISHED_GOOD' || meta.autoReceiptCategory === 'WIP_PART'
+          ? meta.autoReceiptCategory
+          : 'AUTO',
+      autoReceiptWarehouseId: meta.autoReceiptWarehouseId || '',
+      autoReceiptWarehouseCode: meta.autoReceiptWarehouseCode || '',
+      autoReceiptYieldRatio: meta.autoReceiptYieldRatio ?? 1,
+      autoReceiptNotes: meta.autoReceiptNotes || '',
     };
   });
 
@@ -795,9 +858,24 @@ export async function upsertRoutingInDb(
           },
         });
 
-    // Resolve foreign keys and persist RouteOperations atomically
+    // Preload master catalogs & current route operations once per transaction to avoid N+1 remote roundtrips
     const sortedSteps = [...rawSteps].sort((a, b) => Number(a.stepNumber) - Number(b.stepNumber));
     const keptStepNumbers: number[] = [];
+
+    const [allOpsInDb, allMachinesInDb, allDiesInDb, currentRouteStepsInDb] = await Promise.all([
+      tx.operation.findMany(),
+      tx.machine.findMany(),
+      tx.die.findMany(),
+      tx.routeOperation.findMany({ where: { routeId: routeRecord.id } }),
+    ]);
+
+    const opsList: any[] = Array.isArray(allOpsInDb) ? [...allOpsInDb] : [];
+    const machineList: any[] = Array.isArray(allMachinesInDb) ? [...allMachinesInDb] : [];
+    const dieList: any[] = Array.isArray(allDiesInDb) ? [...allDiesInDb] : [];
+    const routeStepByNum = new Map<number, any>(
+      (Array.isArray(currentRouteStepsInDb) ? currentRouteStepsInDb : []).map((rs: any) => [Number(rs.stepNumber), rs]),
+    );
+    const ensuredCapKeys = new Set<string>();
 
     for (const step of sortedSteps) {
       const stepNumber = Math.round(Number(step.stepNumber));
@@ -813,45 +891,25 @@ export async function upsertRoutingInDb(
         stationType: step.workstation,
       });
 
-      // Find or create Operation in `operations` table without hijacking a master operation of a DIFFERENT processType/name
-      // (e.g. when stepNumber=20 has stepCode="OP-20" and stepName="برش سایز کوچکتر با گیوتین", do NOT link to master OP-20 "خالی‌بری و بلنکینگ"!).
-      const candidateOps = await tx.operation.findMany({
-        where: {
-          OR: [
-            ...(rawOpId ? [{ id: rawOpId }, { code: rawOpId }] : []),
-            ...(rawStepName ? [{ name: rawStepName }] : []),
-            ...(rawStepCode ? [{ code: rawStepCode }] : []),
-          ],
-        },
-      });
-
       let dbOp =
-        // 1. Exact name + processType match
-        candidateOps.find(o => o.name.trim() === rawStepName && o.processType === processType) ||
-        // 2. Exact name match
-        candidateOps.find(o => o.name.trim() === rawStepName) ||
-        // 3. Explicit operationId match with matching processType
-        (rawOpId ? candidateOps.find(o => o.id === rawOpId && o.processType === processType) : undefined) ||
-        // 4. Code match ONLY if processType matches AND the existing operation is not a different named master op
-        candidateOps.find(
+        opsList.find(o => String(o.name || '').trim() === rawStepName && o.processType === processType) ||
+        opsList.find(o => String(o.name || '').trim() === rawStepName) ||
+        (rawOpId ? opsList.find(o => o.id === rawOpId && o.processType === processType) : undefined) ||
+        opsList.find(
           o =>
             (o.code === rawStepCode || o.code === rawOpId) &&
             o.processType === processType &&
-            (!rawStepName || o.name.trim() === rawStepName),
+            (!rawStepName || String(o.name || '').trim() === rawStepName),
         ) ||
-        // 5. Any master operation with the same processType if code matched a wrong processType
-        ( await tx.operation.findFirst({
-          where: { processType, name: rawStepName },
-        })) ||
         null;
 
       if (!dbOp) {
-        const codeTakenByOther = candidateOps.some(o => o.code === rawStepCode);
+        const codeTakenByOther = opsList.some(o => o.code === rawStepCode);
         const opCodeToCreate = !codeTakenByOther && rawStepCode
           ? rawStepCode
           : `OP-${part.partNumber}-${stepNumber}`;
         const opIdToCreate =
-          rawOpId && !rawOpId.includes(' ') && !candidateOps.some(o => o.id === rawOpId)
+          rawOpId && !rawOpId.includes(' ') && !opsList.some(o => o.id === rawOpId)
             ? rawOpId
             : `OP-MST-${part.partNumber}-${stepNumber}`;
         dbOp = await tx.operation.upsert({
@@ -877,33 +935,32 @@ export async function upsertRoutingInDb(
             active: true,
           },
         });
+        opsList.push(dbOp);
       }
 
-      // Optional machine FK resolution (with automatic sync from master catalog if not yet in PostgreSQL)
+      // Optional machine FK resolution (from preloaded catalog, syncing missing machine if needed)
       let resolvedMachineId: string | null = null;
       const rawMachineKey = String(step.machineId || '').trim();
       if (rawMachineKey) {
-        let m = await tx.machine.findFirst({
-          where: {
-            OR: [
-              { id: rawMachineKey },
-              { code: rawMachineKey },
-              { code: rawMachineKey.toUpperCase() },
-            ],
-          },
-        });
+        const rawMachineUpper = rawMachineKey.toUpperCase();
+        let m = machineList.find(
+          item =>
+            item.id === rawMachineKey ||
+            item.code === rawMachineKey ||
+            String(item.code || '').toUpperCase() === rawMachineUpper,
+        );
         if (!m && fallbackCatalogs?.machines?.length) {
           const fallbackMachine = fallbackCatalogs.machines.find(
             fm =>
               fm.id === rawMachineKey ||
               fm.code === rawMachineKey ||
-              String(fm.code || '').toUpperCase() === rawMachineKey.toUpperCase()
+              String(fm.code || '').toUpperCase() === rawMachineUpper,
           );
           if (fallbackMachine) {
             const codeUpper = String(fallbackMachine.code || fallbackMachine.id).trim().toUpperCase();
-            m = await tx.machine.findFirst({
-              where: { OR: [{ id: fallbackMachine.id }, { code: codeUpper }] },
-            });
+            m = machineList.find(
+              item => item.id === fallbackMachine.id || String(item.code || '').toUpperCase() === codeUpper,
+            );
             if (!m) {
               const ptUpper = String(fallbackMachine.processType || '').toUpperCase();
               const tonnageVal = Number(fallbackMachine.tonnage || 0);
@@ -944,13 +1001,15 @@ export async function upsertRoutingInDb(
                   active: rawStatus !== 'INACTIVE',
                 },
               });
+              machineList.push(m);
             }
           }
         }
         if (m) {
           resolvedMachineId = m.id;
-          // Ensure machine_capabilities includes this operation so starting the op on its planned machine never fails
-          if (typeof (tx as any).machineCapability?.upsert === 'function') {
+          const capKey = `${m.id}::${dbOp.id}`;
+          if (!ensuredCapKeys.has(capKey) && typeof (tx as any).machineCapability?.upsert === 'function') {
+            ensuredCapKeys.add(capKey);
             await (tx as any).machineCapability.upsert({
               where: {
                 machineId_operationId: {
@@ -970,31 +1029,29 @@ export async function upsertRoutingInDb(
         }
       }
 
-      // Optional die FK resolution (with automatic sync from master catalog if not yet in PostgreSQL)
+      // Optional die FK resolution (from preloaded catalog, syncing missing die if needed)
       let resolvedDieId: string | null = null;
       const rawDieKey = String(step.dieMoldId || step.dieId || '').trim();
       if (rawDieKey) {
-        let d = await tx.die.findFirst({
-          where: {
-            OR: [
-              { id: rawDieKey },
-              { code: rawDieKey },
-              { code: rawDieKey.toUpperCase() },
-            ],
-          },
-        });
+        const rawDieUpper = rawDieKey.toUpperCase();
+        let d = dieList.find(
+          item =>
+            item.id === rawDieKey ||
+            item.code === rawDieKey ||
+            String(item.code || '').toUpperCase() === rawDieUpper,
+        );
         if (!d && fallbackCatalogs?.dies?.length) {
           const fallbackDie = fallbackCatalogs.dies.find(
             fd =>
               fd.id === rawDieKey ||
               fd.code === rawDieKey ||
-              String(fd.code || '').toUpperCase() === rawDieKey.toUpperCase()
+              String(fd.code || '').toUpperCase() === rawDieUpper,
           );
           if (fallbackDie) {
             const dieCodeUpper = String(fallbackDie.code || fallbackDie.id).trim().toUpperCase();
-            d = await tx.die.findFirst({
-              where: { OR: [{ id: fallbackDie.id }, { code: dieCodeUpper }] },
-            });
+            d = dieList.find(
+              item => item.id === fallbackDie.id || String(item.code || '').toUpperCase() === dieCodeUpper,
+            );
             if (!d) {
               let diePartId = part.id;
               if (fallbackDie.partId || fallbackDie.partCode) {
@@ -1045,18 +1102,14 @@ export async function upsertRoutingInDb(
                   active: true,
                 },
               });
+              dieList.push(d);
             }
           }
         }
         if (d) resolvedDieId = d.id;
       }
 
-      const existingStep = await tx.routeOperation.findFirst({
-        where: {
-          routeId: routeRecord.id,
-          stepNumber,
-        },
-      });
+      const existingStep = routeStepByNum.get(stepNumber);
 
       const setupTimeMin = Math.round(Number(step.setupTimeMin ?? 30));
       const standardCycleTimeSec = Math.round(Number(step.standardCycleTimeSec ?? step.cycleTimeSec ?? 45));
@@ -1099,11 +1152,7 @@ export async function upsertRoutingInDb(
     }
 
     // Remove obsolete steps that are no longer in the routing (avoiding orphaned route_operations)
-    const allCurrentRouteSteps = await tx.routeOperation.findMany({
-      where: { routeId: routeRecord.id },
-    });
-
-    for (const oldStep of allCurrentRouteSteps) {
+    for (const oldStep of (Array.isArray(currentRouteStepsInDb) ? currentRouteStepsInDb : [])) {
       if (!keptStepNumbers.includes(Number(oldStep.stepNumber))) {
         const prodRef = await tx.productionOperation.count({
           where: { routeOperationId: oldStep.id },
@@ -1137,7 +1186,7 @@ export async function upsertRoutingInDb(
     });
 
     return mapDbPartRouteToRouting(hydrated);
-  });
+  }, ENGINEERING_TX_OPTIONS);
 }
 
 export async function deleteRoutingInDb(
@@ -1198,7 +1247,7 @@ export async function deleteRoutingInDb(
       partId: existing.partId,
       version: existing.version,
     };
-  });
+  }, ENGINEERING_TX_OPTIONS);
 }
 
 // ============================================================================
@@ -1662,7 +1711,7 @@ export async function upsertBomInDb(
     });
 
     return mapDbBomToAdvancedBom(hydrated);
-  });
+  }, ENGINEERING_TX_OPTIONS);
 }
 
 export async function deleteBomInDb(
@@ -1695,7 +1744,7 @@ export async function deleteBomInDb(
       assemblyPartId: existing.assemblyPartId,
       version: existing.version,
     };
-  });
+  }, ENGINEERING_TX_OPTIONS);
 }
 
 // ============================================================================

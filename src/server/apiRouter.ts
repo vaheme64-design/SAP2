@@ -20172,6 +20172,9 @@ apiRouter.post('/shop-floor/operations/:operationId/complete', async (req: Reque
         notes: typeof body.notes === 'string' ? body.notes : undefined,
         expectedVersion: body.expectedVersion != null ? Number(body.expectedVersion) : undefined,
       });
+      if (!result.duplicate) {
+        invalidateAllApiReadCache();
+      }
       return res.json({
         success: true,
         source: 'postgresql',
@@ -20182,8 +20185,24 @@ apiRouter.post('/shop-floor/operations/:operationId/complete', async (req: Reque
       });
     }
 
-    const result = completeFallbackOperation({ ...body, operationId });
-    if (!result.duplicate) await persistProductionWipState();
+    const result = completeFallbackOperation(
+      { ...body, operationId },
+      {
+        parts: partsStore,
+        inventoryDocs: inventoryDocsStore,
+        transactions: transactionsStore,
+        reservations: reservationsStore,
+        routings: routingsStore,
+        onPostedDocument: applyPostedDocumentSideEffects,
+      },
+    );
+    if (!result.duplicate) {
+      invalidateAllApiReadCache();
+      await persistProductionWipState();
+      if ((result as any).autoReceiptPosted) {
+        await persistInventoryAppState();
+      }
+    }
     return res.json({
       success: true,
       source: 'memory-fallback',
@@ -20228,8 +20247,10 @@ apiRouter.post('/shop-floor/operations/:operationId/report', async (req: Request
         transactionsStore,
         reservationsStore,
         applyPostedDocumentSideEffects,
+        routingsStore,
       );
       if (!resp.duplicate) {
+        invalidateAllApiReadCache();
         await persistProductionWipState();
         await persistInventoryAppState();
       }
