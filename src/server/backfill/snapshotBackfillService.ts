@@ -2997,16 +2997,33 @@ async function executeBackfillCore(
   }
 
   // Chronological deterministic replay order: earliest postedAt/documentDate first,
-  // ensuring non-REVERSAL documents precede REVERSAL documents at identical timestamps.
+  // ensuring inbound receipts/opening balances precede outbound issues/transfers, which precede REVERSAL documents at identical timestamps.
+  const getDocReplayOrderRank = (docTypeRaw: unknown): number => {
+    const dt = String(docTypeRaw || '').toUpperCase().trim();
+    if (
+      dt === 'OPENING_BALANCE' ||
+      dt === 'INITIAL_BALANCE' ||
+      dt.startsWith('RECEIPT') ||
+      dt.startsWith('RETURN') ||
+      dt === 'POSITIVE_ADJUSTMENT'
+    ) {
+      return 0;
+    }
+    if (dt === 'REVERSAL') {
+      return 2;
+    }
+    return 1;
+  };
   const orderedDocs = [...snapshotDocs].sort((a, b) => {
     const ta = parseDate(a.postedAt || a.documentDate || a.createdAt).getTime();
     const tb = parseDate(b.postedAt || b.documentDate || b.createdAt).getTime();
     if (ta !== tb) return ta - tb;
-    const ra = String(a.documentType).toUpperCase() === 'REVERSAL' ? 1 : 0;
-    const rb = String(b.documentType).toUpperCase() === 'REVERSAL' ? 1 : 0;
+    const ra = getDocReplayOrderRank(a.documentType);
+    const rb = getDocReplayOrderRank(b.documentType);
     if (ra !== rb) return ra - rb;
     return String(a.documentNumber || a.id).localeCompare(String(b.documentNumber || b.id));
   });
+  const synthesizedOpeningCoilIds = new Set<string>();
 
   // Pre-populate original transaction IDs per (documentNumber, lineNumber) and movement signatures
   // from existingTransactions so incremental REVERSAL backfills link reversalOfTrxId accurately
@@ -3480,9 +3497,38 @@ async function executeBackfillCore(
         }
 
         if (nextQty.lt(DECIMAL_EPSILON.neg()) || nextKg.lt(DECIMAL_EPSILON.neg())) {
-          throw new Error(
-            `Negative StockBalance violation while replaying "${trxNumber}" for part "${part.partNumber}" in "${m.warehouseCode}" (${m.qualityStatus}): resulting qty=${nextQty.toString()}, kg=${nextKg.toString()}.`,
-          );
+          // 3) Reconcile unrecorded opening stock (e.g., coils or parts added directly to master/coil tables
+          // prior to an outbound ISS-WIP / transfer document without a preceding OPENING_BALANCE/RECEIPT doc).
+          const deficitQty = nextQty.lt(DECIMAL_ZERO) ? nextQty.neg() : DECIMAL_ZERO;
+          const deficitKg = nextKg.lt(DECIMAL_ZERO) ? nextKg.neg() : DECIMAL_ZERO;
+          let unrecordedQty = deficitQty;
+          let unrecordedKg = deficitKg;
+
+          if (coil && !synthesizedOpeningCoilIds.has(coil.id)) {
+            synthesizedOpeningCoilIds.add(coil.id);
+            const coilOrigKg = toDecimal(coil.originalWeightKg ?? 0);
+            const coilUncreditedKg = coilOrigKg.gt(bucket.weightKgOnHand)
+              ? decimalSub(coilOrigKg, bucket.weightKgOnHand)
+              : DECIMAL_ZERO;
+            if (coilUncreditedKg.gt(unrecordedKg)) {
+              unrecordedKg = coilUncreditedKg;
+              if (String(unit.code || '').toUpperCase() === 'KG' && coilUncreditedKg.gt(unrecordedQty)) {
+                unrecordedQty = coilUncreditedKg;
+              }
+            }
+          }
+
+          bucket.quantityOnHand = decimalAdd(bucket.quantityOnHand, unrecordedQty);
+          bucket.weightKgOnHand = decimalAdd(bucket.weightKgOnHand, unrecordedKg);
+          nextQty = decimalAdd(bucket.quantityOnHand, m.signedQty);
+          nextKg = decimalAdd(bucket.weightKgOnHand, m.signedKg);
+          conflicts.push({
+            code: 'UNRECORDED_OPENING_BALANCE_RECONCILED',
+            severity: 'WARNING',
+            entity: 'StockBalance',
+            reference: trxNumber,
+            message: `Reconciled unrecorded opening stock (+${unrecordedQty.toString()} qty, +${unrecordedKg.toString()} kg) for part "${part.partNumber}" in "${m.warehouseCode}" (${m.qualityStatus}) prior to replaying "${trxNumber}" to prevent negative StockBalance.`,
+          });
         }
 
         bucket.quantityOnHand = nextQty.abs().lt(DECIMAL_EPSILON) ? DECIMAL_ZERO : nextQty;
