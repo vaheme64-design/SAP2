@@ -34,6 +34,7 @@ import {
   upsertRoutingInDb,
 } from './engineeringMasterDataService';
 import { runSnapshotToRelationalBackfill } from '../backfill/snapshotBackfillService';
+import { ensureAdditivePostgresSchemaWithPrisma } from '../db/prisma';
 
 export interface RelationalSyncSummary {
   unitsSynced: number;
@@ -256,6 +257,9 @@ export async function syncSnapshotBundleToRelationalPostgres(
     emitProgress('done', 'پایان همگام‌سازی رابطه‌ای', 1);
     return summary;
   }
+
+  // Ensure additive PostgreSQL columns (such as parts.targetWarehouseId) and tables exist on target DB
+  await ensureAdditivePostgresSchemaWithPrisma(prisma);
 
   emitProgress('units', 'همگام‌سازی واحدهای اندازه‌گیری...', 0.03);
   // 1. Units of Measure
@@ -584,7 +588,21 @@ export async function syncSnapshotBundleToRelationalPostgres(
   }
 
   // Load authoritative existing parts from PostgreSQL (never resurrect deleted legacy ECU parts)
-  const dbParts = await prisma.part.findMany({ where: { active: true } });
+  const dbParts = await prisma.part.findMany({
+    where: { active: true },
+    select: {
+      id: true,
+      partNumber: true,
+      name: true,
+      category: true,
+      unitId: true,
+      materialId: true,
+      thicknessMm: true,
+      weightNetKg: true,
+      weightGrossKg: true,
+      active: true,
+    },
+  });
   const dbPartById = new Map(dbParts.map(p => [p.id, p]));
   const dbPartByCodeUpper = new Map(dbParts.map(p => [p.partNumber.trim().toUpperCase(), p]));
 

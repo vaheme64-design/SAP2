@@ -2414,6 +2414,7 @@ export async function loadInventoryAppState(): Promise<void> {
   }
 
   try {
+    await ensurePostgresSchemaReady();
     const prisma = getPrismaClient();
     const snapshot = await prisma.inventoryAppStateSnapshot.findUnique({
       where: { id: INVENTORY_APP_SNAPSHOT_ID },
@@ -8920,6 +8921,7 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
   tracker?.setStage('sync_active_pg', 45, 'همگام‌سازی جداول رابطه‌ای پایگاه داده فعال...');
   if (!activeIsCloud && isDatabaseUrlConfigured()) {
     try {
+      await ensurePostgresSchemaReady(true);
       await syncPartsToPostgres(partsStore, undefined, { deactivateMissing: true });
       activeRelationalSync = await syncSnapshotBundleToRelationalPostgres(
         getPrismaClient(),
@@ -8949,12 +8951,13 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
   tracker?.setStage('sync_local_pg', 72, 'بروزرسانی PostgreSQL محلی (در صورت تنظیم)...');
   if (isValidPostgresUrlSyntax(cfg.localDbUrl)) {
     try {
+      const shouldSyncLocalPartsAgain = Boolean(activeIsCloud || !activeRelationalSync);
       const localWriteRes = await writeFullSnapshotBundleToPgUrl(
         cfg.localDbUrl,
         postPullInfo.inventoryPayload,
         postPullInfo.wipPayload,
         resolvedManifest,
-        true,
+        shouldSyncLocalPartsAgain,
       );
       localPgUpdated = true;
       localRelationalSynced = localWriteRes.relationalPartsSynced;

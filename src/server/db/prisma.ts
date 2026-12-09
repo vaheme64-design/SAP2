@@ -1912,6 +1912,665 @@ async function runPrismaDbPush(dbUrl: string): Promise<{ ok: boolean; error?: st
   });
 }
 
+const ADDITIVE_POSTGRES_SCHEMA_PROBE_SQL = `
+SELECT
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'parts' AND column_name = 'targetWarehouseId'
+  ) AS has_part_target_wh,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'parts' AND column_name = 'targetLocationId'
+  ) AS has_part_target_loc,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'operations' AND column_name = 'stationType'
+  ) AS has_op_station_type,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'manufacturing_orders' AND column_name = 'totalReworkQty'
+  ) AS has_mo_rework,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'production_operations' AND column_name = 'readyForTransferQty'
+  ) AS has_prod_op_ready,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'production_transfers' AND column_name = 'fromLocationCode'
+  ) AS has_trf_from_loc,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'inventory_documents' AND column_name = 'idempotencyKey'
+  ) AS has_doc_idempotency,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'material_contracts' AND column_name = 'thicknessMm'
+  ) AS has_contract_thickness,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'stock_balances' AND column_name = 'version'
+  ) AS has_sb_version,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'physical_coils' AND column_name = 'version'
+  ) AS has_coil_version,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'inventory_reservations' AND column_name = 'physicalCoilId'
+  ) AS has_res_coil,
+  to_regclass('public.boms')::text AS boms_tbl,
+  to_regclass('public.bom_items')::text AS bom_items_tbl,
+  to_regclass('public.production_activity_logs')::text AS activity_logs_tbl,
+  to_regclass('public.purchase_requisitions')::text AS pr_tbl,
+  to_regclass('public.quality_inspections')::text AS qi_tbl
+`;
+
+const ADDITIVE_POSTGRES_SCHEMA_STATEMENTS: string[] = [
+  // 1. Enums & enum values
+  `ALTER TYPE "TransferStatus" ADD VALUE IF NOT EXISTS 'AUTO_TRANSFERRED'`,
+  `ALTER TYPE "DocReferenceType" ADD VALUE IF NOT EXISTS 'PURCHASE_REQUISITION'`,
+  `DO $$ BEGIN CREATE TYPE "QualityInspectionType" AS ENUM ('INCOMING_MATERIAL', 'IN_PROCESS', 'FINAL_PRODUCT'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "QualityInspectionStatus" AS ENUM ('PENDING', 'IN_PROGRESS', 'COMPLETED'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "QualityDecision" AS ENUM ('PENDING', 'ACCEPTED', 'ACCEPTED_WITH_CONCESSION', 'QUARANTINED', 'REJECTED'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "NonconformanceSeverity" AS ENUM ('MINOR', 'MAJOR', 'CRITICAL'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "NonconformanceCategory" AS ENUM ('DIMENSIONAL', 'SURFACE_DEFECT', 'MATERIAL_PROPERTY', 'WELDING', 'COATING_PAINT', 'BURR_CRACK', 'PACKAGING_LABEL', 'OTHER'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "NcrSourceType" AS ENUM ('INCOMING_MATERIAL', 'IN_PROCESS', 'FINAL_PRODUCT', 'WAREHOUSE_AUDIT', 'CUSTOMER_COMPLAINT'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "NcrStatus" AS ENUM ('OPEN', 'CONTAINED', 'DISPOSITIONED', 'IN_REWORK', 'CLOSED'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "NcrDispositionAction" AS ENUM ('PENDING', 'USE_AS_IS', 'REWORK', 'SCRAP', 'RETURN_TO_SUPPLIER', 'SORT_REINSPECT'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "ReworkOrderStatus" AS ENUM ('OPEN', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "PurchaseRequisitionStatus" AS ENUM ('OPEN', 'APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED', 'CLOSED', 'CANCELLED'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "PurchaseRequisitionLineStatus" AS ENUM ('OPEN', 'APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED', 'CLOSED', 'CANCELLED'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN CREATE TYPE "PrSupplySource" AS ENUM ('MARKET_PURCHASE', 'SAPCO_CONTRACT'); EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+
+  // 2. Additive columns on existing core tables
+  `ALTER TABLE IF EXISTS "parts"
+    ADD COLUMN IF NOT EXISTS "targetWarehouseId" TEXT,
+    ADD COLUMN IF NOT EXISTS "targetLocationId" TEXT,
+    ADD COLUMN IF NOT EXISTS "scrapNormPercent" DECIMAL(65,30),
+    ADD COLUMN IF NOT EXISTS "customerPartNumber" TEXT,
+    ADD COLUMN IF NOT EXISTS "supplierPartNumber" TEXT,
+    ADD COLUMN IF NOT EXISTS "carModel" TEXT,
+    ADD COLUMN IF NOT EXISTS "minSafetyStock" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "maxStock" DECIMAL(65,30),
+    ADD COLUMN IF NOT EXISTS "leadTimeDays" INTEGER NOT NULL DEFAULT 1`,
+
+  `ALTER TABLE IF EXISTS "operations"
+    ADD COLUMN IF NOT EXISTS "stationType" TEXT,
+    ADD COLUMN IF NOT EXISTS "defaultCycleTimeSec" INTEGER DEFAULT 30,
+    ADD COLUMN IF NOT EXISTS "defaultSetupTimeMin" INTEGER DEFAULT 30,
+    ADD COLUMN IF NOT EXISTS "category" TEXT,
+    ADD COLUMN IF NOT EXISTS "description" TEXT,
+    ADD COLUMN IF NOT EXISTS "standardLaborCostPerHour" DECIMAL(65,30),
+    ADD COLUMN IF NOT EXISTS "standardMachineCostPerHour" DECIMAL(65,30)`,
+
+  `ALTER TABLE IF EXISTS "manufacturing_orders"
+    ADD COLUMN IF NOT EXISTS "bomId" TEXT,
+    ADD COLUMN IF NOT EXISTS "closedAt" TIMESTAMP(3),
+    ADD COLUMN IF NOT EXISTS "createdByName" TEXT,
+    ADD COLUMN IF NOT EXISTS "initialInputQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "outputLocationId" TEXT,
+    ADD COLUMN IF NOT EXISTS "outputWarehouseId" TEXT,
+    ADD COLUMN IF NOT EXISTS "parentMoId" TEXT,
+    ADD COLUMN IF NOT EXISTS "totalRejectedQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "totalReworkQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "version" INTEGER NOT NULL DEFAULT 1`,
+
+  `ALTER TABLE IF EXISTS "production_operations"
+    ADD COLUMN IF NOT EXISTS "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    ADD COLUMN IF NOT EXISTS "inProgressQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "lastActivityAt" TIMESTAMP(3),
+    ADD COLUMN IF NOT EXISTS "locationId" TEXT,
+    ADD COLUMN IF NOT EXISTS "readyForTransferQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "scrapNormPercent" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "sequence" INTEGER NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS "standardCycleTimeSec" INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "stepCode" TEXT,
+    ADD COLUMN IF NOT EXISTS "stepName" TEXT,
+    ADD COLUMN IF NOT EXISTS "transferredQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    ADD COLUMN IF NOT EXISTS "version" INTEGER NOT NULL DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS "waitingInputQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "warehouseId" TEXT,
+    ADD COLUMN IF NOT EXISTS "warehouseLocationCode" TEXT,
+    ADD COLUMN IF NOT EXISTS "outputReworkQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "outputRejectedQty" DECIMAL(65,30) NOT NULL DEFAULT 0`,
+
+  `ALTER TABLE IF EXISTS "production_reports"
+    ADD COLUMN IF NOT EXISTS "reworkQuantity" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "rejectedQuantity" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "scrapReasonText" TEXT,
+    ADD COLUMN IF NOT EXISTS "wipIdempotencyKey" TEXT`,
+
+  `ALTER TABLE IF EXISTS "production_transfers"
+    ADD COLUMN IF NOT EXISTS "dispatchedByName" TEXT,
+    ADD COLUMN IF NOT EXISTS "fromLocationCode" TEXT,
+    ADD COLUMN IF NOT EXISTS "fromLocationId" TEXT,
+    ADD COLUMN IF NOT EXISTS "fromStepName" TEXT,
+    ADD COLUMN IF NOT EXISTS "fromStepNumber" INTEGER,
+    ADD COLUMN IF NOT EXISTS "receivedByName" TEXT,
+    ADD COLUMN IF NOT EXISTS "rejectedAt" TIMESTAMP(3),
+    ADD COLUMN IF NOT EXISTS "rejectedByName" TEXT,
+    ADD COLUMN IF NOT EXISTS "rejectedByUserId" TEXT,
+    ADD COLUMN IF NOT EXISTS "rejectionReason" TEXT,
+    ADD COLUMN IF NOT EXISTS "toLocationCode" TEXT,
+    ADD COLUMN IF NOT EXISTS "toLocationId" TEXT,
+    ADD COLUMN IF NOT EXISTS "toStepName" TEXT,
+    ADD COLUMN IF NOT EXISTS "toStepNumber" INTEGER,
+    ADD COLUMN IF NOT EXISTS "version" INTEGER NOT NULL DEFAULT 1`,
+
+  `ALTER TABLE IF EXISTS "inventory_documents"
+    ADD COLUMN IF NOT EXISTS "idempotencyKey" TEXT,
+    ADD COLUMN IF NOT EXISTS "requestFingerprint" TEXT,
+    ADD COLUMN IF NOT EXISTS "issueRequestKey" TEXT,
+    ADD COLUMN IF NOT EXISTS "issueRequestFingerprint" TEXT`,
+
+  `ALTER TABLE IF EXISTS "inventory_document_lines"
+    ADD COLUMN IF NOT EXISTS "physicalCoilId" TEXT,
+    ADD COLUMN IF NOT EXISTS "productionOperationId" TEXT,
+    ADD COLUMN IF NOT EXISTS "ownership" TEXT NOT NULL DEFAULT 'COMPANY_OWNED',
+    ADD COLUMN IF NOT EXISTS "contractId" TEXT,
+    ADD COLUMN IF NOT EXISTS "contractNumber" TEXT,
+    ADD COLUMN IF NOT EXISTS "qualityStatus" TEXT NOT NULL DEFAULT 'AVAILABLE'`,
+
+  `ALTER TABLE IF EXISTS "inventory_transactions"
+    ADD COLUMN IF NOT EXISTS "physicalCoilId" TEXT,
+    ADD COLUMN IF NOT EXISTS "productionOperationId" TEXT,
+    ADD COLUMN IF NOT EXISTS "ownership" TEXT NOT NULL DEFAULT 'COMPANY_OWNED',
+    ADD COLUMN IF NOT EXISTS "contractId" TEXT,
+    ADD COLUMN IF NOT EXISTS "contractNumber" TEXT,
+    ADD COLUMN IF NOT EXISTS "qualityStatus" TEXT NOT NULL DEFAULT 'AVAILABLE'`,
+
+  `ALTER TABLE IF EXISTS "stock_balances"
+    ADD COLUMN IF NOT EXISTS "physicalCoilId" TEXT,
+    ADD COLUMN IF NOT EXISTS "ownership" TEXT NOT NULL DEFAULT 'COMPANY_OWNED',
+    ADD COLUMN IF NOT EXISTS "contractId" TEXT,
+    ADD COLUMN IF NOT EXISTS "contractNumber" TEXT,
+    ADD COLUMN IF NOT EXISTS "qualityStatus" TEXT NOT NULL DEFAULT 'AVAILABLE',
+    ADD COLUMN IF NOT EXISTS "version" INTEGER NOT NULL DEFAULT 1`,
+
+  `ALTER TABLE IF EXISTS "physical_coils"
+    ADD COLUMN IF NOT EXISTS "version" INTEGER NOT NULL DEFAULT 1`,
+
+  `ALTER TABLE IF EXISTS "material_contracts"
+    ADD COLUMN IF NOT EXISTS "thicknessMm" DECIMAL(65,30)`,
+
+  `ALTER TABLE IF EXISTS "inventory_reservations"
+    ADD COLUMN IF NOT EXISTS "locationId" TEXT,
+    ADD COLUMN IF NOT EXISTS "physicalCoilId" TEXT,
+    ADD COLUMN IF NOT EXISTS "ownership" TEXT,
+    ADD COLUMN IF NOT EXISTS "contractId" TEXT`,
+
+  `ALTER TABLE IF EXISTS "coil_issue_return_records"
+    ADD COLUMN IF NOT EXISTS "inventoryDocumentId" TEXT,
+    ADD COLUMN IF NOT EXISTS "contractId" TEXT,
+    ADD COLUMN IF NOT EXISTS "partId" TEXT,
+    ADD COLUMN IF NOT EXISTS "productionOperationId" TEXT,
+    ADD COLUMN IF NOT EXISTS "manufacturingOrderId" TEXT,
+    ADD COLUMN IF NOT EXISTS "consumedWeightKg" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "returnedWeightKg" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS "varianceWeightKg" DECIMAL(65,30) NOT NULL DEFAULT 0`,
+
+  `ALTER TABLE IF EXISTS "material_lots" ALTER COLUMN "materialId" DROP NOT NULL`,
+
+  // 3. Additive tables
+  `CREATE TABLE IF NOT EXISTS "production_activity_logs" (
+    "id" TEXT NOT NULL,
+    "manufacturingOrderId" TEXT NOT NULL,
+    "moNumber" TEXT NOT NULL,
+    "partId" TEXT,
+    "productionOperationId" TEXT,
+    "stepNumber" INTEGER NOT NULL,
+    "stepName" TEXT NOT NULL,
+    "activityType" TEXT NOT NULL,
+    "quantity" DECIMAL(65,30) NOT NULL,
+    "goodQty" DECIMAL(65,30),
+    "scrapQty" DECIMAL(65,30),
+    "reworkQty" DECIMAL(65,30),
+    "rejectedQty" DECIMAL(65,30),
+    "operatorName" TEXT NOT NULL,
+    "machineId" TEXT,
+    "scrapReason" TEXT,
+    "transferId" TEXT,
+    "productionReportId" TEXT,
+    "notes" TEXT,
+    "timestamp" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "production_activity_logs_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "boms" (
+    "id" TEXT NOT NULL,
+    "assemblyPartId" TEXT NOT NULL,
+    "version" TEXT NOT NULL DEFAULT 'V1.0',
+    "isActive" BOOLEAN NOT NULL DEFAULT true,
+    "carModel" TEXT,
+    "effectiveDate" TEXT,
+    "totalNetWeightKg" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "totalGrossWeightKg" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "yieldEfficiencyPercent" DECIMAL(65,30) NOT NULL DEFAULT 100,
+    "notes" TEXT,
+    "approvedBy" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "boms_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "bom_items" (
+    "id" TEXT NOT NULL,
+    "bomId" TEXT NOT NULL,
+    "parentBomItemId" TEXT,
+    "componentPartId" TEXT NOT NULL,
+    "componentType" TEXT NOT NULL DEFAULT 'SUB_COMPONENT',
+    "quantityPerAssembly" DECIMAL(65,30) NOT NULL,
+    "unit" TEXT NOT NULL DEFAULT 'PCS',
+    "grossWeightKg" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "netWeightKg" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "scrapAllowancePercent" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "joiningProcess" TEXT DEFAULT 'NONE',
+    "subMoRequired" BOOLEAN NOT NULL DEFAULT false,
+    "subRoutingId" TEXT,
+    "stageJoinedStepNumber" INTEGER,
+    "supplierSource" TEXT,
+    "level" INTEGER NOT NULL DEFAULT 1,
+    "isSubAssembly" BOOLEAN NOT NULL DEFAULT false,
+    "notes" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "bom_items_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "wip_manufacturing_order_links" (
+    "id" TEXT NOT NULL,
+    "wipManufacturingOrderId" TEXT NOT NULL,
+    "manufacturingOrderId" TEXT NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "createdBy" TEXT,
+    "notes" TEXT,
+    CONSTRAINT "wip_manufacturing_order_links_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "wip_operation_links" (
+    "id" TEXT NOT NULL,
+    "wipOperationId" TEXT NOT NULL,
+    "manufacturingOrderLinkId" TEXT NOT NULL,
+    "productionOperationId" TEXT NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "wip_operation_links_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "quality_inspections" (
+    "id" TEXT NOT NULL,
+    "inspectionNumber" TEXT NOT NULL,
+    "inspectionType" "QualityInspectionType" NOT NULL,
+    "status" "QualityInspectionStatus" NOT NULL DEFAULT 'PENDING',
+    "decision" "QualityDecision" NOT NULL DEFAULT 'PENDING',
+    "resultingQualityStatus" TEXT,
+    "partId" TEXT,
+    "partRefId" TEXT NOT NULL,
+    "partCode" TEXT NOT NULL,
+    "partName" TEXT NOT NULL,
+    "warehouseId" TEXT,
+    "warehouseRefId" TEXT,
+    "warehouseName" TEXT,
+    "locationCode" TEXT,
+    "balanceId" TEXT,
+    "materialLotId" TEXT,
+    "lotNumber" TEXT,
+    "heatNumber" TEXT,
+    "physicalCoilId" TEXT,
+    "coilRefId" TEXT,
+    "coilId" TEXT,
+    "coilPackNumber" TEXT,
+    "manufacturingOrderId" TEXT,
+    "moRefId" TEXT,
+    "moNumber" TEXT,
+    "productionOperationId" TEXT,
+    "operationRefId" TEXT,
+    "operationCode" TEXT,
+    "operationName" TEXT,
+    "materialContractId" TEXT,
+    "contractRefId" TEXT,
+    "contractNumber" TEXT,
+    "supplierName" TEXT,
+    "ownership" TEXT,
+    "sourceDocumentNumber" TEXT,
+    "inspectedQty" DECIMAL(65,30) NOT NULL,
+    "acceptedQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "rejectedQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "reworkQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "unit" TEXT NOT NULL,
+    "weightKg" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "checklist" JSONB NOT NULL,
+    "defectCodes" JSONB NOT NULL,
+    "defectCategory" "NonconformanceCategory",
+    "defectSummary" TEXT,
+    "notes" TEXT,
+    "linkedQmDocumentId" TEXT,
+    "linkedQmDocumentNumber" TEXT,
+    "linkedNcrId" TEXT,
+    "linkedNcrNumber" TEXT,
+    "inspectorUid" TEXT NOT NULL,
+    "inspectorName" TEXT NOT NULL,
+    "inspectedAt" TIMESTAMP(3) NOT NULL,
+    "decidedAt" TIMESTAMP(3),
+    "idempotencyKey" TEXT,
+    "version" INTEGER NOT NULL DEFAULT 1,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "quality_inspections_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "quality_nonconformances" (
+    "id" TEXT NOT NULL,
+    "ncrNumber" TEXT NOT NULL,
+    "title" TEXT NOT NULL,
+    "sourceType" "NcrSourceType" NOT NULL,
+    "severity" "NonconformanceSeverity" NOT NULL,
+    "category" "NonconformanceCategory" NOT NULL,
+    "defectCode" TEXT NOT NULL,
+    "defectLabelFa" TEXT NOT NULL,
+    "status" "NcrStatus" NOT NULL DEFAULT 'OPEN',
+    "disposition" "NcrDispositionAction" NOT NULL DEFAULT 'PENDING',
+    "resultingQualityStatus" TEXT,
+    "inspectionId" TEXT,
+    "inspectionNumber" TEXT,
+    "partId" TEXT,
+    "partRefId" TEXT NOT NULL,
+    "partCode" TEXT NOT NULL,
+    "partName" TEXT NOT NULL,
+    "warehouseId" TEXT,
+    "warehouseRefId" TEXT,
+    "warehouseName" TEXT,
+    "locationCode" TEXT,
+    "balanceId" TEXT,
+    "materialLotId" TEXT,
+    "lotNumber" TEXT,
+    "heatNumber" TEXT,
+    "physicalCoilId" TEXT,
+    "coilRefId" TEXT,
+    "coilId" TEXT,
+    "coilPackNumber" TEXT,
+    "manufacturingOrderId" TEXT,
+    "moRefId" TEXT,
+    "moNumber" TEXT,
+    "productionOperationId" TEXT,
+    "operationRefId" TEXT,
+    "operationCode" TEXT,
+    "operationName" TEXT,
+    "materialContractId" TEXT,
+    "contractRefId" TEXT,
+    "contractNumber" TEXT,
+    "supplierName" TEXT,
+    "ownership" TEXT,
+    "affectedQty" DECIMAL(65,30) NOT NULL,
+    "containedQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "reworkedGoodQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "scrappedQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "returnedToProductionQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "returnedToSupplierQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "unit" TEXT NOT NULL,
+    "weightKg" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "description" TEXT NOT NULL,
+    "containmentAction" TEXT,
+    "containedAt" TIMESTAMP(3),
+    "containedByName" TEXT,
+    "containmentQmDocId" TEXT,
+    "containmentQmDocNumber" TEXT,
+    "rootCause" TEXT,
+    "correctiveAction" TEXT,
+    "dispositionNotes" TEXT,
+    "dispositionedAt" TIMESTAMP(3),
+    "dispositionedByName" TEXT,
+    "dispositionDocId" TEXT,
+    "dispositionDocNumber" TEXT,
+    "linkedReworkOrderId" TEXT,
+    "linkedReworkNumber" TEXT,
+    "closedAt" TIMESTAMP(3),
+    "closedByName" TEXT,
+    "createdByUid" TEXT NOT NULL,
+    "createdByName" TEXT NOT NULL,
+    "idempotencyKey" TEXT,
+    "version" INTEGER NOT NULL DEFAULT 1,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "quality_nonconformances_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "quality_rework_orders" (
+    "id" TEXT NOT NULL,
+    "reworkNumber" TEXT NOT NULL,
+    "ncrId" TEXT NOT NULL,
+    "ncrNumber" TEXT NOT NULL,
+    "inspectionId" TEXT,
+    "partId" TEXT,
+    "partRefId" TEXT NOT NULL,
+    "partCode" TEXT NOT NULL,
+    "partName" TEXT NOT NULL,
+    "warehouseId" TEXT,
+    "warehouseRefId" TEXT,
+    "locationCode" TEXT,
+    "balanceId" TEXT,
+    "materialLotId" TEXT,
+    "lotNumber" TEXT,
+    "physicalCoilId" TEXT,
+    "coilRefId" TEXT,
+    "coilId" TEXT,
+    "manufacturingOrderId" TEXT,
+    "moRefId" TEXT,
+    "moNumber" TEXT,
+    "productionOperationId" TEXT,
+    "sourceOperationCode" TEXT,
+    "targetOperationCode" TEXT,
+    "materialContractId" TEXT,
+    "contractRefId" TEXT,
+    "contractNumber" TEXT,
+    "ownership" TEXT,
+    "plannedReworkQty" DECIMAL(65,30) NOT NULL,
+    "completedGoodQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "scrappedQty" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "remainingQty" DECIMAL(65,30) NOT NULL,
+    "unit" TEXT NOT NULL,
+    "weightKg" DECIMAL(65,30) NOT NULL DEFAULT 0,
+    "status" "ReworkOrderStatus" NOT NULL DEFAULT 'OPEN',
+    "instructions" TEXT NOT NULL,
+    "returnToProduction" BOOLEAN NOT NULL DEFAULT true,
+    "returnDocumentId" TEXT,
+    "returnDocumentNumber" TEXT,
+    "scrapDocumentId" TEXT,
+    "scrapDocumentNumber" TEXT,
+    "assignedToName" TEXT,
+    "completionNotes" TEXT,
+    "createdByUid" TEXT NOT NULL,
+    "createdByName" TEXT NOT NULL,
+    "version" INTEGER NOT NULL DEFAULT 1,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "completedAt" TIMESTAMP(3),
+    CONSTRAINT "quality_rework_orders_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "quality_idempotency_records" (
+    "id" TEXT NOT NULL,
+    "scope" TEXT NOT NULL,
+    "idempotencyKey" TEXT NOT NULL,
+    "requestHash" TEXT NOT NULL,
+    "statusCode" INTEGER NOT NULL,
+    "responsePayload" JSONB NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "quality_idempotency_records_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "purchase_requisitions" (
+    "id" TEXT NOT NULL,
+    "prNumber" TEXT NOT NULL,
+    "status" "PurchaseRequisitionStatus" NOT NULL DEFAULT 'OPEN',
+    "mrpRunRef" TEXT,
+    "mrpHorizonDays" INTEGER,
+    "mrpReferenceDate" TIMESTAMP(3),
+    "mrpInputSnapshot" JSONB,
+    "requestedByUserId" TEXT,
+    "requestedByName" TEXT,
+    "approvedByUserId" TEXT,
+    "approvedByName" TEXT,
+    "approvedAt" TIMESTAMP(3),
+    "orderedByUserId" TEXT,
+    "orderedByName" TEXT,
+    "orderedAt" TIMESTAMP(3),
+    "externalOrderRef" TEXT,
+    "cancelledByUserId" TEXT,
+    "cancelledByName" TEXT,
+    "cancelledAt" TIMESTAMP(3),
+    "cancellationReason" TEXT,
+    "notes" TEXT,
+    "idempotencyKey" TEXT,
+    "requestFingerprint" TEXT,
+    "version" INTEGER NOT NULL DEFAULT 1,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "purchase_requisitions_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "purchase_requisition_lines" (
+    "id" TEXT NOT NULL,
+    "requisitionId" TEXT NOT NULL,
+    "lineNumber" INTEGER NOT NULL,
+    "partId" TEXT NOT NULL,
+    "unitId" TEXT NOT NULL,
+    "requestedQty" DECIMAL(18,6) NOT NULL,
+    "requestedWeightKg" DECIMAL(18,6),
+    "receivedQty" DECIMAL(18,6) NOT NULL DEFAULT 0,
+    "receivedWeightKg" DECIMAL(18,6),
+    "mrpShortageAtCreation" DECIMAL(18,6),
+    "requiredDate" TIMESTAMP(3) NOT NULL,
+    "supplySource" "PrSupplySource" NOT NULL DEFAULT 'MARKET_PURCHASE',
+    "materialContractId" TEXT,
+    "status" "PurchaseRequisitionLineStatus" NOT NULL DEFAULT 'OPEN',
+    "demandTraceSnapshot" JSONB,
+    "notes" TEXT,
+    "version" INTEGER NOT NULL DEFAULT 1,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "purchase_requisition_lines_pkey" PRIMARY KEY ("id")
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS "purchase_requisition_receipt_links" (
+    "id" TEXT NOT NULL,
+    "requisitionLineId" TEXT NOT NULL,
+    "inventoryDocumentId" TEXT NOT NULL,
+    "inventoryDocumentLineId" TEXT NOT NULL,
+    "creditedQty" DECIMAL(18,6) NOT NULL,
+    "creditedWeightKg" DECIMAL(18,6),
+    "isReversed" BOOLEAN NOT NULL DEFAULT false,
+    "reversedAt" TIMESTAMP(3),
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "purchase_requisition_receipt_links_pkey" PRIMARY KEY ("id")
+  )`,
+
+  // 4. Essential unique & secondary indexes
+  `CREATE UNIQUE INDEX IF NOT EXISTS "boms_assemblyPartId_version_key" ON "boms"("assemblyPartId", "version")`,
+  `CREATE INDEX IF NOT EXISTS "boms_assemblyPartId_isActive_idx" ON "boms"("assemblyPartId", "isActive")`,
+  `CREATE INDEX IF NOT EXISTS "bom_items_bomId_idx" ON "bom_items"("bomId")`,
+  `CREATE INDEX IF NOT EXISTS "bom_items_componentPartId_idx" ON "bom_items"("componentPartId")`,
+  `CREATE INDEX IF NOT EXISTS "production_activity_logs_manufacturingOrderId_timestamp_idx" ON "production_activity_logs"("manufacturingOrderId", "timestamp")`,
+  `CREATE INDEX IF NOT EXISTS "production_activity_logs_productionOperationId_timestamp_idx" ON "production_activity_logs"("productionOperationId", "timestamp")`,
+  `CREATE INDEX IF NOT EXISTS "manufacturing_orders_parentMoId_idx" ON "manufacturing_orders"("parentMoId")`,
+  `CREATE INDEX IF NOT EXISTS "production_operations_manufacturingOrderId_sequence_idx" ON "production_operations"("manufacturingOrderId", "sequence")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "inventory_documents_idempotencyKey_key" ON "inventory_documents"("idempotencyKey")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "quality_inspections_inspectionNumber_key" ON "quality_inspections"("inspectionNumber")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "quality_inspections_idempotencyKey_key" ON "quality_inspections"("idempotencyKey")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "quality_nonconformances_ncrNumber_key" ON "quality_nonconformances"("ncrNumber")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "quality_nonconformances_idempotencyKey_key" ON "quality_nonconformances"("idempotencyKey")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "quality_rework_orders_reworkNumber_key" ON "quality_rework_orders"("reworkNumber")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "quality_idempotency_records_scope_idempotencyKey_key" ON "quality_idempotency_records"("scope", "idempotencyKey")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "purchase_requisitions_prNumber_key" ON "purchase_requisitions"("prNumber")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "purchase_requisitions_idempotencyKey_key" ON "purchase_requisitions"("idempotencyKey")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "purchase_requisition_lines_requisitionId_lineNumber_key" ON "purchase_requisition_lines"("requisitionId", "lineNumber")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "purchase_requisition_receipt_links_inventoryDocumentLineId_key" ON "purchase_requisition_receipt_links"("inventoryDocumentLineId")`,
+
+  // 5. Foreign keys (idempotent via duplicate_object exception handler)
+  `DO $$ BEGIN ALTER TABLE "parts" ADD CONSTRAINT "parts_targetWarehouseId_fkey" FOREIGN KEY ("targetWarehouseId") REFERENCES "warehouses"("id") ON DELETE SET NULL ON UPDATE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN ALTER TABLE "parts" ADD CONSTRAINT "parts_targetLocationId_fkey" FOREIGN KEY ("targetLocationId") REFERENCES "warehouse_locations"("id") ON DELETE SET NULL ON UPDATE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN ALTER TABLE "boms" ADD CONSTRAINT "boms_assemblyPartId_fkey" FOREIGN KEY ("assemblyPartId") REFERENCES "parts"("id") ON DELETE RESTRICT ON UPDATE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN ALTER TABLE "bom_items" ADD CONSTRAINT "bom_items_bomId_fkey" FOREIGN KEY ("bomId") REFERENCES "boms"("id") ON DELETE CASCADE ON UPDATE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN ALTER TABLE "bom_items" ADD CONSTRAINT "bom_items_parentBomItemId_fkey" FOREIGN KEY ("parentBomItemId") REFERENCES "bom_items"("id") ON DELETE SET NULL ON UPDATE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+  `DO $$ BEGIN ALTER TABLE "bom_items" ADD CONSTRAINT "bom_items_componentPartId_fkey" FOREIGN KEY ("componentPartId") REFERENCES "parts"("id") ON DELETE RESTRICT ON UPDATE CASCADE; EXCEPTION WHEN duplicate_object THEN NULL; END $$`,
+];
+
+function isAdditiveProbeComplete(row: Record<string, any> | undefined): boolean {
+  if (!row) return false;
+  return Boolean(
+    row.has_part_target_wh &&
+      row.has_part_target_loc &&
+      row.has_op_station_type &&
+      row.has_mo_rework &&
+      row.has_prod_op_ready &&
+      row.has_trf_from_loc &&
+      row.has_doc_idempotency &&
+      row.has_contract_thickness &&
+      row.has_sb_version &&
+      row.has_coil_version &&
+      row.has_res_coil &&
+      row.boms_tbl &&
+      row.bom_items_tbl &&
+      row.activity_logs_tbl &&
+      row.pr_tbl &&
+      row.qi_tbl,
+  );
+}
+
+export async function ensureAdditivePostgresSchemaWithPrisma(
+  prismaClient: PrismaClient,
+): Promise<{ patched: boolean; statementsApplied: number }> {
+  if (!prismaClient || typeof (prismaClient as any).$queryRawUnsafe !== 'function') {
+    return { patched: false, statementsApplied: 0 };
+  }
+  try {
+    const probeRows = (await (prismaClient as any).$queryRawUnsafe(
+      ADDITIVE_POSTGRES_SCHEMA_PROBE_SQL,
+    )) as Array<Record<string, any>>;
+    if (isAdditiveProbeComplete(probeRows?.[0])) {
+      return { patched: false, statementsApplied: 0 };
+    }
+    let applied = 0;
+    for (const stmt of ADDITIVE_POSTGRES_SCHEMA_STATEMENTS) {
+      try {
+        await (prismaClient as any).$executeRawUnsafe(stmt);
+        applied += 1;
+      } catch {
+        // Ignore individual DDL errors (e.g. duplicate constraint or enum value)
+      }
+    }
+    return { patched: true, statementsApplied: applied };
+  } catch {
+    return { patched: false, statementsApplied: 0 };
+  }
+}
+
+export async function ensureAdditivePostgresSchemaWithPgClient(
+  client: PgClient,
+  onStep?: (label: string) => void,
+): Promise<{ patched: boolean; statementsApplied: number }> {
+  try {
+    const probeRes = await client.query(ADDITIVE_POSTGRES_SCHEMA_PROBE_SQL);
+    if (isAdditiveProbeComplete(probeRes.rows?.[0])) {
+      return { patched: false, statementsApplied: 0 };
+    }
+    onStep?.('ارتقای خودکار ستون‌ها و جداول جدید پایگاه داده (بدون حذف داده‌ها)...');
+    let applied = 0;
+    for (const stmt of ADDITIVE_POSTGRES_SCHEMA_STATEMENTS) {
+      try {
+        await client.query(stmt);
+        applied += 1;
+      } catch {
+        // Ignore individual DDL errors
+      }
+    }
+    return { patched: true, statementsApplied: applied };
+  } catch {
+    return { patched: false, statementsApplied: 0 };
+  }
+}
+
 export async function ensurePostgresSchemaReady(
   force = false,
 ): Promise<{ ready: boolean; autoPushed: boolean; snapshotOnly: boolean; error?: string }> {
@@ -1940,8 +2599,14 @@ export async function ensurePostgresSchemaReady(
 
       const initial = await checkTables();
       if (initial.uom && initial.parts && initial.materials && initial.snap) {
+        const additiveRes = await ensureAdditivePostgresSchemaWithPrisma(client);
+        if (additiveRes.patched) {
+          console.info(
+            `[KPIMS DB] Applied ${additiveRes.statementsApplied} additive PostgreSQL schema patches (including parts.targetWarehouseId).`,
+          );
+        }
         global.__kpimsSchemaReadyUrl = activeUrl;
-        return { ready: true, autoPushed: false, snapshotOnly: false };
+        return { ready: true, autoPushed: additiveRes.patched, snapshotOnly: false };
       }
 
       console.warn('[KPIMS DB] Missing relational schema detected in PostgreSQL; running automatic prisma db push...');
@@ -1949,6 +2614,7 @@ export async function ensurePostgresSchemaReady(
       if (pushRes.ok) {
         const after = await checkTables();
         if (after.uom && after.parts && after.materials) {
+          await ensureAdditivePostgresSchemaWithPrisma(client);
           global.__kpimsSchemaReadyUrl = activeUrl;
           console.info('[KPIMS DB] Automatic prisma db push completed successfully.');
           return { ready: true, autoPushed: true, snapshotOnly: false };
@@ -2138,11 +2804,13 @@ export async function ensureTargetFullSchemaBestEffort(
     );
     const row = res.rows?.[0] as { uom: string | null; parts: string | null } | undefined;
     if (row?.uom && row?.parts) {
+      await ensureAdditivePostgresSchemaWithPgClient(client, onStep);
       return { ready: true };
     }
     onStep?.('ساخت خودکار جداول رابطه‌ای در دیتابیس آنلاین (prisma db push — لطفاً منتظر بمانید)...');
     const pushed = await runPrismaDbPush(targetUrl);
     if (pushed.ok) {
+      await ensureAdditivePostgresSchemaWithPgClient(client, onStep);
       return { ready: true };
     }
     console.warn('[KPIMS Cloud Sync] prisma db push failed; falling back to snapshot tables only:', pushed.error);
