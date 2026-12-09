@@ -121,6 +121,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | ManufacturingOrderStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState(() => router.route.docQuery || '');
+  const [sortOrder, setSortOrder] = useState<'NEWEST' | 'OLDEST'>('NEWEST');
   const [showGuide, , toggleGuide] = usePersistedOpen('mo_mgmt_guide_open', false);
   const {
     map: expandedMoCardsMap,
@@ -212,20 +213,29 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   }, [orders]);
 
   const filteredOrders = useMemo(() => {
-    return orders.filter(order => {
-      if (statusFilter !== 'ALL' && order.status !== statusFilter) return false;
-      if (searchQuery.trim()) {
-        const q = searchQuery.trim().toLowerCase();
-        const matchMo =
-          order.moNumber.toLowerCase().includes(q) || order.id.toLowerCase().includes(q);
-        const matchPart =
-          order.partCode.toLowerCase().includes(q) || order.partName.toLowerCase().includes(q);
-        const matchParent = (order.parentMoNumber || '').toLowerCase().includes(q);
-        if (!matchMo && !matchPart && !matchParent) return false;
-      }
-      return true;
-    });
-  }, [orders, statusFilter, searchQuery]);
+    const dir = sortOrder === 'NEWEST' ? -1 : 1;
+    return orders
+      .filter(order => {
+        if (statusFilter !== 'ALL' && order.status !== statusFilter) return false;
+        if (searchQuery.trim()) {
+          const q = searchQuery.trim().toLowerCase();
+          const matchMo =
+            order.moNumber.toLowerCase().includes(q) || order.id.toLowerCase().includes(q);
+          const matchPart =
+            order.partCode.toLowerCase().includes(q) || order.partName.toLowerCase().includes(q);
+          const matchParent = (order.parentMoNumber || '').toLowerCase().includes(q);
+          if (!matchMo && !matchPart && !matchParent) return false;
+        }
+        return true;
+      })
+      .slice()
+      .sort((a, b) => {
+        const tA = new Date(a.createdAt || a.startDate || 0).getTime();
+        const tB = new Date(b.createdAt || b.startDate || 0).getTime();
+        if (tA !== tB) return (tA - tB) * dir;
+        return a.moNumber.localeCompare(b.moNumber, 'en', { numeric: true }) * dir;
+      });
+  }, [orders, statusFilter, searchQuery, sortOrder]);
 
   const kpis = useMemo(() => {
     const totalOrders = orders.length;
@@ -1332,8 +1342,6 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         loadingRows={6}
         error={fetchError}
         onRetry={fetchOrders}
-        defaultSortKey="moNumber"
-        defaultSortDirection="desc"
         toolbar={
           <FioriToolbar
             variant="table"
@@ -1350,7 +1358,16 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
             }
             endContent={
               filteredOrders.length > 0 ? (
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <select
+                    value={sortOrder}
+                    onChange={e => setSortOrder(e.target.value as 'NEWEST' | 'OLDEST')}
+                    aria-label="مرتب‌سازی دستورات ساخت"
+                    className="fiori-input h-7 px-2 text-[11px] rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] cursor-pointer"
+                  >
+                    <option value="NEWEST">جدید به قدیم</option>
+                    <option value="OLDEST">قدیم به جدید</option>
+                  </select>
                   <button
                     type="button"
                     onClick={() => expandAllMoCards(filteredOrders.map(o => o.id))}

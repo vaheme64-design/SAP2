@@ -55,6 +55,7 @@ export const ManufacturingOrdersView: React.FC<ManufacturingOrdersViewProps> = (
   const { traceDocument } = useErpRouter();
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [sortOrder, setSortOrder] = useState<'NEWEST' | 'OLDEST'>('NEWEST');
   const {
     isExpanded: isMoExpanded,
     toggle: toggleMoExpanded,
@@ -67,20 +68,29 @@ export const ManufacturingOrdersView: React.FC<ManufacturingOrdersViewProps> = (
     return <TableSkeleton rows={6} columns={6} theme="light" />;
   }
 
-  const filteredOrders = orders.filter(mo => {
-    if (statusFilter !== 'ALL' && mo.status !== statusFilter) return false;
-    if (searchTerm.trim()) {
-      const q = searchTerm.toLowerCase();
-      const matchesMo = mo.moNumber.toLowerCase().includes(q);
-      const matchesPartName = mo.partName.toLowerCase().includes(q);
-      const matchesPartCode = mo.partCode.toLowerCase().includes(q);
-      const matchesNotes = mo.notes ? mo.notes.toLowerCase().includes(q) : false;
-      if (!matchesMo && !matchesPartName && !matchesPartCode && !matchesNotes) {
-        return false;
+  const sortDir = sortOrder === 'NEWEST' ? -1 : 1;
+  const filteredOrders = orders
+    .filter(mo => {
+      if (statusFilter !== 'ALL' && mo.status !== statusFilter) return false;
+      if (searchTerm.trim()) {
+        const q = searchTerm.toLowerCase();
+        const matchesMo = mo.moNumber.toLowerCase().includes(q);
+        const matchesPartName = mo.partName.toLowerCase().includes(q);
+        const matchesPartCode = mo.partCode.toLowerCase().includes(q);
+        const matchesNotes = mo.notes ? mo.notes.toLowerCase().includes(q) : false;
+        if (!matchesMo && !matchesPartName && !matchesPartCode && !matchesNotes) {
+          return false;
+        }
       }
-    }
-    return true;
-  });
+      return true;
+    })
+    .slice()
+    .sort((a, b) => {
+      const tA = new Date(a.createdAt || a.startDate || 0).getTime();
+      const tB = new Date(b.createdAt || b.startDate || 0).getTime();
+      if (tA !== tB) return (tA - tB) * sortDir;
+      return a.moNumber.localeCompare(b.moNumber, 'en', { numeric: true }) * sortDir;
+    });
 
   const statusMeta: Record<string, { label: string; tone: 'positive' | 'critical' | 'negative' | 'info' | 'brand' | 'neutral' }> = {
     PLANNED: { label: 'برنامه‌ریزی‌شده', tone: 'neutral' },
@@ -101,7 +111,16 @@ export const ManufacturingOrdersView: React.FC<ManufacturingOrdersViewProps> = (
             countLabel="دستور کار"
             subtitle={`باز: ${toPersianDigits(expandedMosCount(filteredOrders.map(o => o.id)))}`}
             endContent={
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <select
+                  value={sortOrder}
+                  onChange={e => setSortOrder(e.target.value as 'NEWEST' | 'OLDEST')}
+                  aria-label="مرتب‌سازی دستورات کار"
+                  className="fiori-input h-7 px-2 text-[11px] rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] cursor-pointer"
+                >
+                  <option value="NEWEST">جدید به قدیم</option>
+                  <option value="OLDEST">قدیم به جدید</option>
+                </select>
                 <button
                   type="button"
                   onClick={() => expandAllMos(filteredOrders.map(o => o.id))}

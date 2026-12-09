@@ -1811,6 +1811,156 @@ export async function syncSnapshotBundleToRelationalPostgres(
     );
   }
 
+  // 13.5 Ensure MO-scoped staging StockBalance & InventoryTransaction rows exist for active synced WIP operations
+  // so recording production in PostgreSQL immediately after Pull from snapshot/AI Studio never fails with zero staging kardex.
+  try {
+    if (
+      prisma.manufacturingOrder?.findMany &&
+      prisma.stockBalance?.findFirst &&
+      prisma.inventoryTransaction?.findMany &&
+      prisma.user?.findFirst
+    ) {
+      const systemUser = await prisma.user.findFirst({ select: { id: true } });
+      if (systemUser) {
+        const activeMos = await prisma.manufacturingOrder.findMany({
+          where: { status: { in: ['PLANNED', 'RELEASED', 'IN_PROGRESS', 'SUSPENDED'] } },
+          include: {
+            part: { select: { id: true, unitId: true, weightNetKg: true, weightGrossKg: true } },
+            operations: {
+              include: {
+                operation: { select: { processType: true } },
+              },
+            },
+          },
+        });
+        const allLocs = await prisma.warehouseLocation.findMany({
+          select: { id: true, code: true, warehouseId: true },
+        });
+        const locByIdMap = new Map(allLocs.map(l => [l.id, l]));
+        const locByCodeMap = new Map(allLocs.map(l => [l.code.trim().toUpperCase(), l]));
+        const now = new Date();
+
+        for (const mo of activeMos) {
+          if (!mo.part) continue;
+          const unitWt = Number(mo.part.weightNetKg || mo.part.weightGrossKg || 0);
+          for (const op of mo.operations || []) {
+            const stageQty =
+              Number(op.waitingInputQty || 0) +
+              Number(op.inProgressQty || 0) +
+              Number(op.readyForTransferQty || 0);
+            if (stageQty <= 1e-6) continue;
+
+            const loc =
+              (op.locationId ? locByIdMap.get(op.locationId) : undefined) ||
+              (op.warehouseLocationCode
+                ? locByCodeMap.get(op.warehouseLocationCode.trim().toUpperCase())
+                : undefined);
+            if (!loc) continue;
+
+            const existingMoTx = await prisma.inventoryTransaction.findMany({
+              where: {
+                manufacturingOrderId: mo.id,
+                partId: mo.partId,
+                warehouseId: loc.warehouseId,
+                locationId: loc.id,
+                qualityStatus: 'AVAILABLE',
+                postingStatus: 'POSTED',
+              },
+              select: { quantitySigned: true },
+            });
+            if (existingMoTx.length > 0) continue;
+
+            const deltaWeight = Math.round(stageQty * unitWt * 1_000_000) / 1_000_000;
+            const existingBal = await prisma.stockBalance.findFirst({
+              where: {
+                partId: mo.partId,
+                warehouseId: loc.warehouseId,
+                locationId: loc.id,
+                materialLotId: null,
+                physicalCoilId: null,
+                ownership: 'COMPANY_OWNED',
+                contractId: null,
+                qualityStatus: 'AVAILABLE',
+              },
+            });
+
+            let qtyAfter = stageQty;
+            let kgAfter = deltaWeight;
+            if (existingBal) {
+              qtyAfter = Math.round((Number(existingBal.quantityOnHand || 0) + stageQty) * 1_000_000) / 1_000_000;
+              const availAfter =
+                Math.round((Number(existingBal.quantityAvailable || 0) + stageQty) * 1_000_000) / 1_000_000;
+              kgAfter = Math.round((Number(existingBal.weightKgOnHand || 0) + deltaWeight) * 1_000_000) / 1_000_000;
+              const kgAvailAfter =
+                Math.round((Number(existingBal.weightKgAvailable || 0) + deltaWeight) * 1_000_000) / 1_000_000;
+              await prisma.stockBalance.update({
+                where: { id: existingBal.id },
+                data: {
+                  quantityOnHand: toDec(qtyAfter),
+                  quantityAvailable: toDec(availAfter),
+                  weightKgOnHand: toDec(kgAfter),
+                  weightKgAvailable: toDec(kgAvailAfter),
+                  lastTransactionAt: now,
+                },
+              });
+            } else {
+              await prisma.stockBalance.create({
+                data: {
+                  partId: mo.partId,
+                  warehouseId: loc.warehouseId,
+                  locationId: loc.id,
+                  materialLotId: null,
+                  physicalCoilId: null,
+                  ownership: 'COMPANY_OWNED',
+                  contractId: null,
+                  contractNumber: null,
+                  qualityStatus: 'AVAILABLE',
+                  quantityOnHand: toDec(stageQty),
+                  quantityReserved: toDec(0),
+                  quantityAvailable: toDec(stageQty),
+                  weightKgOnHand: toDec(deltaWeight),
+                  weightKgReserved: toDec(0),
+                  weightKgAvailable: toDec(deltaWeight),
+                  lastTransactionAt: now,
+                },
+              });
+            }
+
+            await prisma.inventoryTransaction.create({
+              data: {
+                transactionNumber: `TRX-SYNC-STG-${mo.moNumber}-OP${op.stepNumber}-${Date.now().toString(36).toUpperCase()}`,
+                partId: mo.partId,
+                productionOperationId: op.id,
+                warehouseId: loc.warehouseId,
+                locationId: loc.id,
+                transactionType: 'INBOUND',
+                quantity: toDec(stageQty),
+                quantitySigned: toDec(stageQty),
+                unitId: mo.part.unitId,
+                weightKg: toDec(deltaWeight),
+                weightKgSigned: toDec(deltaWeight),
+                ownership: 'COMPANY_OWNED',
+                contractId: null,
+                contractNumber: null,
+                qualityStatus: 'AVAILABLE',
+                balanceAfter: toDec(qtyAfter),
+                balanceKgAfter: toDec(kgAfter),
+                transactionDate: now,
+                postingStatus: 'POSTED',
+                createdByUserId: systemUser.id,
+                manufacturingOrderId: mo.id,
+              },
+            });
+          }
+        }
+      }
+    }
+  } catch (err) {
+    summary.warnings.push(
+      `WIP staging balance sync warning: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
   emitProgress('done', 'همگام‌سازی جداول رابطه‌ای تکمیل شد.', 1);
   return summary;
 }

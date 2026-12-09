@@ -221,6 +221,22 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
               route.productionModuleTab === 'LIVE_WIP_OP_TRACKER',
           },
           {
+            id: 'prod-log-report',
+            label: 'گزارش تولید و کارکرد کارگاه',
+            keywords: 'گزارش تولید کارکرد روزانه دستگاه پرس اپراتور شیفت ضایعات تاریخچه',
+            icon: FileSpreadsheet,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'PRODUCTION_LOG_REPORT',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'PRODUCTION_LOG_REPORT',
+          },
+          {
             id: 'prod-oee',
             label: 'گزارش‌های OEE و بهره‌وری',
             keywords: 'گزارش oee راندمان تولید خط پرسکاری',
@@ -850,6 +866,14 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
           docQuery: null,
         },
         subItems: [
+          {
+            id: 'rep-production-logs',
+            label: 'گزارش تولید و کارکرد کارگاه (روز و دستگاه)',
+            keywords: 'گزارش تولید کارکرد روزانه دستگاه پرس اپراتور شیفت فیلتر تاریخچه',
+            icon: FileSpreadsheet,
+            routeParams: { tab: 'reports', reportSubTab: 'production_log_report' },
+            isActive: route => route.tab === 'reports' && route.reportSubTab === 'production_log_report',
+          },
           {
             id: 'rep-plan-actual',
             label: 'مقایسه برنامه و عملکرد تولید',

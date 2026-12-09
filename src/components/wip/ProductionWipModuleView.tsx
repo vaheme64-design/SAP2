@@ -183,6 +183,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
   // Unified Search & Filters
   const [searchQuery, setSearchQuery] = useState(initialTraceQuery || '');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [sortOrder, setSortOrder] = useState<'NEWEST' | 'OLDEST'>('NEWEST');
   const [onlyActiveQueue, setOnlyActiveQueue] = useState(false);
   const [onlyValidBomAndCycle, setOnlyValidBomAndCycle] = useState(true);
   const {
@@ -835,27 +836,46 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
     [enrichedOrders, onlyValidBomAndCycle]
   );
 
-  const filteredOrders = visibleBaseOrders.filter(mo => {
-    if (statusFilter !== 'ALL' && mo.status !== statusFilter) return false;
-    if (onlyActiveQueue) {
-      const hasActive = mo.operations.some(
-        o =>
-          o.waitingInputQty > 0 ||
-          o.inProgressQty > 0 ||
-          o.readyForTransferQty > 0
-      );
-      if (!hasActive) return false;
-    }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      return (
-        mo.moNumber.toLowerCase().includes(q) ||
-        mo.partName.toLowerCase().includes(q) ||
-        mo.partCode.toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
+  const sortDir = sortOrder === 'NEWEST' ? -1 : 1;
+  const filteredOrders = visibleBaseOrders
+    .filter(mo => {
+      if (statusFilter !== 'ALL' && mo.status !== statusFilter) return false;
+      if (onlyActiveQueue) {
+        const hasActive = mo.operations.some(
+          o =>
+            o.waitingInputQty > 0 ||
+            o.inProgressQty > 0 ||
+            o.readyForTransferQty > 0
+        );
+        if (!hasActive) return false;
+      }
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        return (
+          mo.moNumber.toLowerCase().includes(q) ||
+          mo.partName.toLowerCase().includes(q) ||
+          mo.partCode.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    })
+    .slice()
+    .sort((a, b) => {
+      const tA = new Date(a.createdAt || a.startDate || 0).getTime();
+      const tB = new Date(b.createdAt || b.startDate || 0).getTime();
+      if (tA !== tB) return (tA - tB) * sortDir;
+      return a.moNumber.localeCompare(b.moNumber, 'en', { numeric: true }) * sortDir;
+    });
+
+  const sortedTransfers = React.useMemo(() => {
+    const dir = sortOrder === 'NEWEST' ? -1 : 1;
+    return transfers.slice().sort((a, b) => {
+      const tA = new Date(a.dispatchedAt || (a as any).receivedAt || 0).getTime();
+      const tB = new Date(b.dispatchedAt || (b as any).receivedAt || 0).getTime();
+      if (tA !== tB) return (tA - tB) * dir;
+      return a.transferNumber.localeCompare(b.transferNumber, 'en', { numeric: true }) * dir;
+    });
+  }, [transfers, sortOrder]);
 
   const toggleMoRow = (moId: string, moNumber?: string) => {
     const nextOpen = !expandedMoIds[moId];
@@ -1743,6 +1763,15 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
             countLabel="دستور کار"
             endContent={
               <div className="flex items-center gap-1.5 flex-wrap">
+                <select
+                  value={sortOrder}
+                  onChange={e => setSortOrder(e.target.value as 'NEWEST' | 'OLDEST')}
+                  aria-label="مرتب‌سازی جریان قطعات در ساخت"
+                  className="fiori-input h-7 px-2 text-[11px] rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] cursor-pointer"
+                >
+                  <option value="NEWEST">جدید به قدیم</option>
+                  <option value="OLDEST">قدیم به جدید</option>
+                </select>
                 <button
                   type="button"
                   onClick={() => {
@@ -2345,7 +2374,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
                     </div>
                   ) : (
                     <>
-                      {transfers.slice(0, 6).map(tr => (
+                      {sortedTransfers.slice(0, 6).map(tr => (
                         <div
                           key={tr.id}
                           className="pr-8 pl-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-[var(--fiori-bg-hover)] transition-colors"

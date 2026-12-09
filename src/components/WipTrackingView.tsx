@@ -34,26 +34,36 @@ export const WipTrackingView: React.FC<WipTrackingViewProps> = ({
   const { traceDocument } = useErpRouter();
   const [selectedStage, setSelectedStage] = useState<string>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
+  const [sortOrder, setSortOrder] = useState<'NEWEST' | 'OLDEST'>('NEWEST');
 
   // WIP stages are 1 to 8 (excluding STAGE_RAW_STORE and STAGE_FINISHED_STORE and STAGE_SCRAP_YARD)
   const wipStageConfigs = FACTORY_STAGES.filter(
     s => s.type === 'WIP'
   );
 
-  const wipBalances = balances.filter(b => {
-    const isWipStage = wipStageConfigs.some(s => s.id === b.stageId);
-    if (!isWipStage) return false;
-    if (selectedStage !== 'ALL' && b.stageId !== selectedStage) return false;
-    if (searchTerm) {
-      const q = searchTerm.toLowerCase();
-      return (
-        b.partName.toLowerCase().includes(q) ||
-        b.partCode.toLowerCase().includes(q) ||
-        b.stageName.toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
+  const sortDir = sortOrder === 'NEWEST' ? -1 : 1;
+  const wipBalances = balances
+    .filter(b => {
+      const isWipStage = wipStageConfigs.some(s => s.id === b.stageId);
+      if (!isWipStage) return false;
+      if (selectedStage !== 'ALL' && b.stageId !== selectedStage) return false;
+      if (searchTerm) {
+        const q = searchTerm.toLowerCase();
+        return (
+          b.partName.toLowerCase().includes(q) ||
+          b.partCode.toLowerCase().includes(q) ||
+          b.stageName.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    })
+    .slice()
+    .sort((a, b) => {
+      const tA = new Date((a as any).lastUpdated || (a as any).updatedAt || 0).getTime();
+      const tB = new Date((b as any).lastUpdated || (b as any).updatedAt || 0).getTime();
+      if (tA !== tB) return (tA - tB) * sortDir;
+      return a.partCode.localeCompare(b.partCode, 'en', { numeric: true }) * sortDir;
+    });
 
   const totalWipQty = wipBalances.reduce((acc, b) => acc + b.totalQty, 0);
   const totalWipKg = wipBalances.reduce((acc, b) => acc + b.totalKg, 0);
@@ -163,18 +173,29 @@ export const WipTrackingView: React.FC<WipTrackingViewProps> = ({
           />
         </div>
 
-        {selectedStage !== 'ALL' && (
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-[#007cc0] font-semibold">فیلتر فعال روی ایستگاه انتخابی</span>
-            <button
-              type="button"
-              onClick={() => setSelectedStage('ALL')}
-              className="sap-btn-standard px-2.5 py-1 text-xs"
-            >
-              نمایش همه ایستگاه‌ها
-            </button>
-          </div>
-        )}
+        <div className="flex items-center gap-2 flex-wrap">
+          <select
+            value={sortOrder}
+            onChange={e => setSortOrder(e.target.value as 'NEWEST' | 'OLDEST')}
+            aria-label="مرتب‌سازی موجودی کار در جریان"
+            className="bg-[#ffffff] border border-[#bfbfbf] rounded-sm px-2.5 py-1.5 text-xs text-[#333333] focus:outline-none focus:border-[#007cc0] cursor-pointer"
+          >
+            <option value="NEWEST">جدید به قدیم</option>
+            <option value="OLDEST">قدیم به جدید</option>
+          </select>
+          {selectedStage !== 'ALL' && (
+            <>
+              <span className="text-xs text-[#007cc0] font-semibold">فیلتر فعال روی ایستگاه انتخابی</span>
+              <button
+                type="button"
+                onClick={() => setSelectedStage('ALL')}
+                className="sap-btn-standard px-2.5 py-1 text-xs"
+              >
+                نمایش همه ایستگاه‌ها
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {/* WIP Balances Table */}

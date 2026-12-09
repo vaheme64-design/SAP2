@@ -36,26 +36,36 @@ export const InterOperationTransfersView: React.FC<InterOperationTransfersViewPr
   const { requestConfirm } = useEnterpriseUx();
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [sortOrder, setSortOrder] = useState<'NEWEST' | 'OLDEST'>('NEWEST');
   const [rejectingTransferId, setRejectingTransferId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [actionLoading, setActionLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const filteredTransfers = transfers.filter(trf => {
-    if (statusFilter !== 'ALL' && trf.status !== statusFilter) return false;
-    if (searchTerm.trim()) {
-      const q = searchTerm.toLowerCase();
-      const matchesNum = trf.transferNumber.toLowerCase().includes(q);
-      const matchesMo = trf.moNumber.toLowerCase().includes(q);
-      const matchesPart = trf.partName.toLowerCase().includes(q) || trf.partCode.toLowerCase().includes(q);
-      const matchesFrom = trf.fromStepName.toLowerCase().includes(q);
-      const matchesTo = trf.toStepName.toLowerCase().includes(q);
-      if (!matchesNum && !matchesMo && !matchesPart && !matchesFrom && !matchesTo) {
-        return false;
+  const sortDir = sortOrder === 'NEWEST' ? -1 : 1;
+  const filteredTransfers = transfers
+    .filter(trf => {
+      if (statusFilter !== 'ALL' && trf.status !== statusFilter) return false;
+      if (searchTerm.trim()) {
+        const q = searchTerm.toLowerCase();
+        const matchesNum = trf.transferNumber.toLowerCase().includes(q);
+        const matchesMo = trf.moNumber.toLowerCase().includes(q);
+        const matchesPart = trf.partName.toLowerCase().includes(q) || trf.partCode.toLowerCase().includes(q);
+        const matchesFrom = trf.fromStepName.toLowerCase().includes(q);
+        const matchesTo = trf.toStepName.toLowerCase().includes(q);
+        if (!matchesNum && !matchesMo && !matchesPart && !matchesFrom && !matchesTo) {
+          return false;
+        }
       }
-    }
-    return true;
-  });
+      return true;
+    })
+    .slice()
+    .sort((a, b) => {
+      const tA = new Date(a.dispatchedAt || (a as any).receivedAt || 0).getTime();
+      const tB = new Date(b.dispatchedAt || (b as any).receivedAt || 0).getTime();
+      if (tA !== tB) return (tA - tB) * sortDir;
+      return a.transferNumber.localeCompare(b.transferNumber, 'en', { numeric: true }) * sortDir;
+    });
 
   const handleApprove = (trf: WipTransfer) => {
     requestConfirm({
@@ -314,15 +324,26 @@ export const InterOperationTransfersView: React.FC<InterOperationTransfersViewPr
             count={filteredTransfers.length}
             countLabel="حواله"
             endContent={
-              pendingCount > 0 ? (
-                <FioriObjectStatus
-                  tone="critical"
-                  label={`${toPersianDigits(pendingCount)} حواله در انتظار تأیید`}
-                  size="sm"
-                />
-              ) : (
-                <FioriObjectStatus tone="positive" label="بدون حواله معلق" size="sm" />
-              )
+              <div className="flex items-center gap-2 flex-wrap">
+                <select
+                  value={sortOrder}
+                  onChange={e => setSortOrder(e.target.value as 'NEWEST' | 'OLDEST')}
+                  aria-label="مرتب‌سازی حواله‌های انتقال"
+                  className="fiori-input h-7 px-2 text-[11px] rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] cursor-pointer"
+                >
+                  <option value="NEWEST">جدید به قدیم</option>
+                  <option value="OLDEST">قدیم به جدید</option>
+                </select>
+                {pendingCount > 0 ? (
+                  <FioriObjectStatus
+                    tone="critical"
+                    label={`${toPersianDigits(pendingCount)} حواله در انتظار تأیید`}
+                    size="sm"
+                  />
+                ) : (
+                  <FioriObjectStatus tone="positive" label="بدون حواله معلق" size="sm" />
+                )}
+              </div>
             }
           />
         }

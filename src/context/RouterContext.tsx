@@ -128,6 +128,8 @@ const PROD_SLUG_TO_SUBTAB: Record<string, ProductionWorkbenchSubTab> = {
   tracker: 'LIVE_WIP_OP_TRACKER',
   oee: 'KPI_OEE_REPORTS',
   reports: 'KPI_OEE_REPORTS',
+  production_logs: 'PRODUCTION_LOG_REPORT',
+  logs: 'PRODUCTION_LOG_REPORT',
   projections: 'MATERIAL_REQUIREMENT_PROJECTION',
   mrp: 'MATERIAL_REQUIREMENT_PROJECTION',
   timeline: 'TREE_TIMELINE_REPORT',
@@ -140,6 +142,7 @@ const PROD_SUBTAB_TO_SLUG: Record<ProductionWorkbenchSubTab, string> = {
   MULTI_PART_SCHEDULER: 'matrix',
   DAILY_DISPATCH_SHEET: 'dispatch',
   LIVE_WIP_OP_TRACKER: 'wip',
+  PRODUCTION_LOG_REPORT: 'production_logs',
   KPI_OEE_REPORTS: 'oee',
   MATERIAL_REQUIREMENT_PROJECTION: 'projections',
   TREE_TIMELINE_REPORT: 'timeline',
@@ -497,6 +500,7 @@ const PROD_SUB_LABELS: Record<string, string> = {
   MULTI_PART_SCHEDULER: 'برنامه‌ریزی و زمان‌بندی چندقطعه',
   DAILY_DISPATCH_SHEET: 'برگه اعزام روزانه خط تولید',
   LIVE_WIP_OP_TRACKER: 'ردیابی زنده عملیات WIP',
+  PRODUCTION_LOG_REPORT: 'گزارش تولید و کارکرد کارگاه',
   KPI_OEE_REPORTS: 'گزارش‌های OEE و بهره‌وری',
   MATERIAL_REQUIREMENT_PROJECTION: 'پیش‌بینی مصرف مواد اولیه',
   TREE_TIMELINE_REPORT: 'تایم‌لاین درختی ساخت',
@@ -528,6 +532,7 @@ const MACHINE_SUB_LABELS: Record<string, string> = {
 };
 
 const REPORT_SUB_LABELS: Record<string, string> = {
+  production_log_report: 'گزارش تولید و کارکرد کارگاه (روز و دستگاه)',
   plan_vs_actual: 'مقایسه برنامه و عملکرد تولید',
   inventory_turnover: 'گردش موجودی و انبار',
   scrap_analysis: 'تحلیل ضایعات و علل کیفی',

@@ -22183,6 +22183,337 @@ apiRouter.get('/reports/scrap-by-part-operation', async (req: Request, res: Resp
   }
 });
 
+// 19.9b Complete Historical Production Log Report (from day 1 to present, PostgreSQL + Snapshot parity)
+apiRouter.get('/reports/production-logs', async (_req: Request, res: Response) => {
+  try {
+    const toTimeStr = (dt: Date): string => {
+      const h = String(dt.getHours()).padStart(2, '0');
+      const m = String(dt.getMinutes()).padStart(2, '0');
+      return `${h}:${m}`;
+    };
+    const toIsoDay = (dt: Date): string => {
+      const y = dt.getFullYear();
+      const m = String(dt.getMonth() + 1).padStart(2, '0');
+      const d = String(dt.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    };
+
+    const partByIdOrCode = new Map<string, any>();
+    for (const p of partsStore) {
+      partByIdOrCode.set(p.id, p);
+      const code = p.code || (p as any).partCode;
+      if (code) partByIdOrCode.set(String(code).trim().toUpperCase(), p);
+    }
+    const machineByIdOrCode = new Map<string, any>();
+    for (const m of machinesStore) {
+      machineByIdOrCode.set(m.id, m);
+      if (m.code) machineByIdOrCode.set(String(m.code).trim().toUpperCase(), m);
+    }
+
+    const buildSnapshotRows = () => {
+      const snap = exportProductionWipSnapshotPayload();
+      const moMap = new Map<string, any>();
+      const opMap = new Map<string, any>();
+      for (const mo of snap.manufacturingOrders || []) {
+        moMap.set(mo.id, mo);
+        if (mo.moNumber) moMap.set(String(mo.moNumber).trim().toUpperCase(), mo);
+        for (const op of mo.operations || []) {
+          opMap.set(op.id, { op, mo });
+        }
+      }
+      const logs = Array.isArray(snap.productionLogs) ? snap.productionLogs : [];
+      const prodLogs = logs.filter((l: any) =>
+        ['PRODUCTION_REPORT', 'PRODUCTION_RUN', 'OPERATION_PRODUCTION'].includes(String(l.activityType || '').toUpperCase())
+      );
+
+      const rows = prodLogs.map((log: any, idx: number) => {
+        const dt = new Date(log.timestamp || Date.now());
+        const safeDt = Number.isNaN(dt.getTime()) ? new Date() : dt;
+        const mo = moMap.get(log.moId) || (log.moNumber ? moMap.get(String(log.moNumber).trim().toUpperCase()) : undefined);
+        const opEntry = log.operationId ? opMap.get(log.operationId) : undefined;
+        const op = opEntry?.op || mo?.operations?.find((o: any) => Number(o.stepNumber) === Number(log.stepNumber));
+        const part =
+          partByIdOrCode.get(log.partId || mo?.partId) ||
+          partByIdOrCode.get(String(log.partCode || mo?.partCode || '').trim().toUpperCase());
+        const machine =
+          machineByIdOrCode.get(log.machineId || op?.machineId) ||
+          machineByIdOrCode.get(String(log.machineCode || op?.machineCode || '').trim().toUpperCase());
+
+        const goodQty = Number(log.goodQty ?? log.quantity ?? 0);
+        const scrapQty = Number(log.scrapQty ?? 0);
+        const reworkQty = Number(log.reworkQty ?? 0);
+        const rejectedQty = Number(log.rejectedQty ?? 0);
+        const totalQty = goodQty + scrapQty;
+        const unitWt = Number(part?.unitWeightKg ?? part?.weightNetKg ?? part?.weightGrossKg ?? 0);
+        const netWeightKg = Math.round(goodQty * unitWt * 1000) / 1000;
+        const scrapWeightKg = Math.round(scrapQty * unitWt * 1000) / 1000;
+
+        return {
+          id: String(log.id || `SNAP-LOG-${idx}`),
+          reportNumber: String(log.reportNumber || log.id || `LOG-${idx + 1}`),
+          timestamp: safeDt.toISOString(),
+          gregorianDate: toIsoDay(safeDt),
+          jalaliDate: formatToJalali(safeDt.toISOString()),
+          timeStr: toTimeStr(safeDt),
+          moId: String(log.moId || mo?.id || ''),
+          moNumber: String(log.moNumber || mo?.moNumber || '—'),
+          moStatus: String(mo?.status || '—'),
+          partId: String(log.partId || mo?.partId || ''),
+          partCode: String(log.partCode || mo?.partCode || part?.partCode || '—'),
+          partName: String(mo?.partName || part?.name || '—'),
+          carModel: String(part?.carModel || '—'),
+          operationId: log.operationId ? String(log.operationId) : op?.id || null,
+          stepNumber: Number(log.stepNumber ?? op?.stepNumber ?? 10),
+          stepCode: String(op?.stepCode || `OP-${log.stepNumber ?? 10}`),
+          stepName: String(log.stepName || op?.stepName || `مرحله ${log.stepNumber ?? 10}`),
+          processType: String(op?.processType || 'STAMPING'),
+          machineId: machine?.id || log.machineId || null,
+          machineCode: String(machine?.code || op?.machineCode || '—'),
+          machineName: String(machine?.name || op?.machineName || '—'),
+          hall: String(machine?.location || machine?.hall || '—'),
+          dieCode: String(op?.dieMoldCode || '—'),
+          dieName: String(op?.dieMoldName || '—'),
+          shiftName: String(log.shiftName || 'شیفت ثبت‌شده'),
+          operatorName: String(log.operatorName || 'اپراتور تولید'),
+          goodQty,
+          scrapQty,
+          reworkQty,
+          rejectedQty,
+          totalQty,
+          scrapRatePercent: totalQty > 0 ? Math.round((scrapQty / totalQty) * 10000) / 100 : 0,
+          netWeightKg,
+          scrapWeightKg,
+          runTimeMinutes: Number(log.runTimeMinutes || 0),
+          downtimeMinutes: Number(log.downtimeMinutes || 0),
+          downtimeReason: String(log.downtimeReason || ''),
+          scrapReason: String(log.scrapReason || ''),
+          notes: String(log.notes || ''),
+          sourceType: 'ACTIVITY_LOG' as const,
+        };
+      });
+
+      rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+      return rows;
+    };
+
+    if (!isDatabaseUrlConfigured()) {
+      const data = buildSnapshotRows();
+      return res.json({ success: true, source: 'IN_MEMORY_SNAPSHOT', count: data.length, data });
+    }
+
+    const prisma = getPrismaClient();
+    const [pgReports, orphanLogs] = await Promise.all([
+      prisma.productionReport.findMany({
+        include: {
+          manufacturingOrder: {
+            select: {
+              id: true,
+              moNumber: true,
+              status: true,
+              part: {
+                select: {
+                  id: true,
+                  partNumber: true,
+                  name: true,
+                  weightNetKg: true,
+                  weightGrossKg: true,
+                  carModel: true,
+                },
+              },
+            },
+          },
+          productionOperation: {
+            select: {
+              id: true,
+              stepNumber: true,
+              stepCode: true,
+              stepName: true,
+              operation: { select: { code: true, name: true, processType: true } },
+            },
+          },
+          machine: { select: { id: true, code: true, name: true, hallLocation: true } },
+          die: { select: { id: true, code: true, name: true } },
+          shift: { select: { id: true, code: true, name: true } },
+          operatorUser: { select: { id: true, fullName: true } },
+          scraps: { select: { quantity: true, weightKg: true, scrapReason: true } },
+        },
+        orderBy: [{ reportDate: 'desc' }, { createdAt: 'desc' }],
+        take: 25000,
+      }),
+      prisma.productionActivityLog
+        .findMany({
+          where: {
+            activityType: { in: ['PRODUCTION_REPORT', 'PRODUCTION_RUN', 'OPERATION_PRODUCTION'] },
+            productionReportId: null,
+          },
+          include: {
+            manufacturingOrder: {
+              select: {
+                id: true,
+                moNumber: true,
+                status: true,
+                part: {
+                  select: {
+                    id: true,
+                    partNumber: true,
+                    name: true,
+                    weightNetKg: true,
+                    weightGrossKg: true,
+                    carModel: true,
+                  },
+                },
+              },
+            },
+            productionOperation: {
+              select: {
+                id: true,
+                stepNumber: true,
+                stepCode: true,
+                stepName: true,
+                operation: { select: { code: true, name: true, processType: true } },
+                plannedMachine: { select: { id: true, code: true, name: true, hallLocation: true } },
+                plannedDie: { select: { id: true, code: true, name: true } },
+              },
+            },
+          },
+          orderBy: [{ timestamp: 'desc' }],
+          take: 25000,
+        })
+        .catch(() => []),
+    ]);
+
+    const rows: any[] = [];
+    for (const r of pgReports) {
+      const dt = new Date(r.reportDate || r.createdAt || Date.now());
+      const part = r.manufacturingOrder?.part;
+      const op = r.productionOperation;
+      const goodQty = Number(r.goodQuantity || 0);
+      const scrapQty = Number(r.scrapQuantity || 0);
+      const reworkQty = Number(r.reworkQuantity || 0);
+      const rejectedQty = Number(r.rejectedQuantity || 0);
+      const totalQty = goodQty + scrapQty;
+      const unitWt = Number(part?.weightNetKg || part?.weightGrossKg || 0);
+      const netWeightKg = Math.round(goodQty * unitWt * 1000) / 1000;
+      const detailedScrapKg = (r.scraps || []).reduce((s: number, sc: any) => s + Number(sc.weightKg || 0), 0);
+      const scrapWeightKg = detailedScrapKg > 0 ? Math.round(detailedScrapKg * 1000) / 1000 : Math.round(scrapQty * unitWt * 1000) / 1000;
+
+      rows.push({
+        id: r.id,
+        reportNumber: r.reportNumber,
+        timestamp: dt.toISOString(),
+        gregorianDate: toIsoDay(dt),
+        jalaliDate: formatToJalali(dt.toISOString()),
+        timeStr: toTimeStr(dt),
+        moId: r.manufacturingOrderId,
+        moNumber: r.manufacturingOrder?.moNumber || '—',
+        moStatus: r.manufacturingOrder?.status || '—',
+        partId: part?.id || '',
+        partCode: part?.partNumber || '—',
+        partName: part?.name || '—',
+        carModel: part?.carModel || '—',
+        operationId: op?.id || null,
+        stepNumber: op?.stepNumber ?? 10,
+        stepCode: op?.stepCode || op?.operation?.code || `OP-${op?.stepNumber ?? 10}`,
+        stepName: op?.stepName || op?.operation?.name || '',
+        processType: op?.operation?.processType || 'STAMPING',
+        machineId: r.machine?.id || null,
+        machineCode: r.machine?.code || '—',
+        machineName: r.machine?.name || '—',
+        hall: r.machine?.hallLocation || '—',
+        dieCode: r.die?.code || '—',
+        dieName: r.die?.name || '—',
+        shiftName: r.shift?.name || '—',
+        operatorName: r.operatorUser?.fullName || 'اپراتور تولید',
+        goodQty,
+        scrapQty,
+        reworkQty,
+        rejectedQty,
+        totalQty,
+        scrapRatePercent: totalQty > 0 ? Math.round((scrapQty / totalQty) * 10000) / 100 : 0,
+        netWeightKg,
+        scrapWeightKg,
+        runTimeMinutes: Number(r.runTimeMinutes || 0),
+        downtimeMinutes: Number(r.downtimeMinutes || 0),
+        downtimeReason: r.downtimeReason || '',
+        scrapReason: r.scrapReasonText || (r.scraps?.[0]?.scrapReason ? String(r.scraps[0].scrapReason) : ''),
+        notes: r.notes || '',
+        sourceType: 'PRODUCTION_REPORT' as const,
+      });
+    }
+
+    for (const log of orphanLogs as any[]) {
+      const dt = new Date(log.timestamp || Date.now());
+      const part = log.manufacturingOrder?.part;
+      const op = log.productionOperation;
+      const machine = (log.machineId ? machineByIdOrCode.get(log.machineId) : undefined) || op?.plannedMachine;
+      const goodQty = Number(log.goodQty ?? log.quantity ?? 0);
+      const scrapQty = Number(log.scrapQty ?? 0);
+      const reworkQty = Number(log.reworkQty ?? 0);
+      const rejectedQty = Number(log.rejectedQty ?? 0);
+      const totalQty = goodQty + scrapQty;
+      const unitWt = Number(part?.weightNetKg || part?.weightGrossKg || 0);
+
+      rows.push({
+        id: log.id,
+        reportNumber: `LOG-${String(log.id).slice(-6).toUpperCase()}`,
+        timestamp: dt.toISOString(),
+        gregorianDate: toIsoDay(dt),
+        jalaliDate: formatToJalali(dt.toISOString()),
+        timeStr: toTimeStr(dt),
+        moId: log.manufacturingOrderId,
+        moNumber: log.moNumber || log.manufacturingOrder?.moNumber || '—',
+        moStatus: log.manufacturingOrder?.status || '—',
+        partId: part?.id || log.partId || '',
+        partCode: part?.partNumber || '—',
+        partName: part?.name || '—',
+        carModel: part?.carModel || '—',
+        operationId: op?.id || log.productionOperationId || null,
+        stepNumber: Number(log.stepNumber ?? op?.stepNumber ?? 10),
+        stepCode: op?.stepCode || op?.operation?.code || `OP-${log.stepNumber ?? 10}`,
+        stepName: log.stepName || op?.stepName || op?.operation?.name || '',
+        processType: op?.operation?.processType || 'STAMPING',
+        machineId: machine?.id || log.machineId || null,
+        machineCode: machine?.code || '—',
+        machineName: machine?.name || '—',
+        hall: machine?.hallLocation || machine?.location || '—',
+        dieCode: op?.plannedDie?.code || '—',
+        dieName: op?.plannedDie?.name || '—',
+        shiftName: '—',
+        operatorName: log.operatorName || 'اپراتور تولید',
+        goodQty,
+        scrapQty,
+        reworkQty,
+        rejectedQty,
+        totalQty,
+        scrapRatePercent: totalQty > 0 ? Math.round((scrapQty / totalQty) * 10000) / 100 : 0,
+        netWeightKg: Math.round(goodQty * unitWt * 1000) / 1000,
+        scrapWeightKg: Math.round(scrapQty * unitWt * 1000) / 1000,
+        runTimeMinutes: 0,
+        downtimeMinutes: 0,
+        downtimeReason: '',
+        scrapReason: log.scrapReason || '',
+        notes: log.notes || '',
+        sourceType: 'ACTIVITY_LOG' as const,
+      });
+    }
+
+    if (rows.length === 0) {
+      const snapFallback = buildSnapshotRows();
+      if (snapFallback.length > 0) {
+        return res.json({ success: true, source: 'IN_MEMORY_SNAPSHOT', count: snapFallback.length, data: snapFallback });
+      }
+    }
+
+    rows.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return res.json({ success: true, source: 'POSTGRESQL', count: rows.length, data: rows });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در دریافت گزارش جامع تولید',
+    });
+  }
+});
+
 // 19.10 Machine Workload & Available Capacity
 apiRouter.get('/reports/machine-workload-capacity', async (req: Request, res: Response) => {
   try {

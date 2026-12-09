@@ -4196,14 +4196,94 @@ export async function postWipProductionDb(input: {
         const unitId = part.unitId;
         const unitWeightKg = num(part.weightNetKg);
 
-        const scopedSources = await resolveMoScopedBalancesInTx(tx, {
+        let scopedSources = await resolveMoScopedBalancesInTx(tx, {
           moId: mo.id,
           partId: part.id,
           warehouseId: sourceLocation.warehouseId,
           locationId: sourceLocation.id,
           qualityStatus: 'AVAILABLE',
         });
-        const availableStockQty = scopedSources.reduce((sum: number, item) => sum + item.allowedQty, 0);
+        let availableStockQty = scopedSources.reduce((sum: number, item) => sum + item.allowedQty, 0);
+        if (availableStockQty + 1e-6 < totalReported && availableStationQty + 1e-6 >= totalReported) {
+          // Only auto-reconcile if this MO has ZERO POSTED ledger history at this staging location
+          // (e.g. MO was created/staged in snapshot sync mode and pulled to PostgreSQL without staging ledger rows).
+          // If the MO already has ledger rows here, strictly block to preserve cross-MO stock isolation.
+          const existingMoLedgerAtLoc = await tx.inventoryTransaction.findMany({
+            where: {
+              manufacturingOrderId: mo.id,
+              partId: part.id,
+              warehouseId: sourceLocation.warehouseId,
+              locationId: sourceLocation.id,
+              qualityStatus: 'AVAILABLE',
+              postingStatus: 'POSTED',
+            },
+            select: { id: true },
+            take: 1,
+          });
+          if (!Array.isArray(existingMoLedgerAtLoc) || existingMoLedgerAtLoc.length === 0) {
+            const reconcileQty = round6(availableStationQty);
+            const effectiveUnitWt = unitWeightKg > 0 ? unitWeightKg : num(part.weightGrossKg);
+            const reconcileWeightKg = round6(reconcileQty * (effectiveUnitWt > 0 ? effectiveUnitWt : 0));
+            const openIssueRef =
+              typeof tx.coilIssueReturnRecord?.findFirst === 'function'
+                ? await tx.coilIssueReturnRecord
+                    .findFirst({
+                      where: { manufacturingOrderId: mo.id },
+                      orderBy: [{ issuedAt: 'asc' }],
+                    })
+                    .catch(() => null)
+                : null;
+            const stageOwnership = openIssueRef?.contractId ? 'SAPCO_SUPPLIER_OWNED' : 'COMPANY_OWNED';
+            const stageAfter = await adjustStockBalance(tx, {
+              partId: part.id,
+              warehouseId: sourceLocation.warehouseId,
+              locationId: sourceLocation.id,
+              materialLotId: null,
+              physicalCoilId: null,
+              ownership: stageOwnership,
+              contractId: openIssueRef?.contractId || null,
+              contractNumber: null,
+              qualityStatus: 'AVAILABLE',
+              quantity: reconcileQty,
+              weightKg: reconcileWeightKg,
+              direction: 1,
+              now: reportDate,
+            });
+            await tx.inventoryTransaction.create({
+              data: {
+                transactionNumber: `TRX-WIP-STG-SYNC-${mo.moNumber}-OP${op.stepNumber}-${randomUUID().slice(0, 6).toUpperCase()}`,
+                partId: part.id,
+                productionOperationId: op.id,
+                warehouseId: sourceLocation.warehouseId,
+                locationId: sourceLocation.id,
+                transactionType: 'INBOUND',
+                quantity: reconcileQty,
+                quantitySigned: reconcileQty,
+                unitId,
+                weightKg: reconcileWeightKg,
+                weightKgSigned: reconcileWeightKg,
+                ownership: stageOwnership,
+                contractId: openIssueRef?.contractId || null,
+                contractNumber: null,
+                qualityStatus: 'AVAILABLE',
+                balanceAfter: stageAfter.quantityAfter,
+                balanceKgAfter: stageAfter.weightAfter,
+                transactionDate: reportDate,
+                postingStatus: 'POSTED',
+                createdByUserId: postingUser.id,
+                manufacturingOrderId: mo.id,
+              },
+            });
+            scopedSources = await resolveMoScopedBalancesInTx(tx, {
+              moId: mo.id,
+              partId: part.id,
+              warehouseId: sourceLocation.warehouseId,
+              locationId: sourceLocation.id,
+              qualityStatus: 'AVAILABLE',
+            });
+            availableStockQty = scopedSources.reduce((sum: number, item) => sum + item.allowedQty, 0);
+          }
+        }
         if (availableStockQty + 1e-6 < totalReported) {
           throw new WipServiceError(
             `موجودی کاردکس متعلق به دستور ساخت ${mo.moNumber} در موقعیت ${sourceLocation.code} (${availableStockQty}) از مقدار اعلام‌شده (${totalReported}) کمتر است؛ هیچ تراکنشی ثبت نشد.`,

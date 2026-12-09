@@ -40,6 +40,7 @@ import { MachineUtilizationView } from './MachineUtilizationView';
 import { ConsumablesForecastView } from '../planning/ConsumablesForecastView';
 import { MrpModuleView } from '../planning/MrpModuleView';
 import { ComprehensiveProductionReportView } from './ComprehensiveProductionReportView';
+import { ProductionLogReportView } from './ProductionLogReportView';
 import { ProductionWorkflowDocumentationView } from '../planning/ProductionWorkflowDocumentationView';
 import { PlantMaintenanceModuleView } from '../maintenance/PlantMaintenanceModuleView';
 import { CustomReportsView } from '../inventory/CustomReportsView';
@@ -74,6 +75,7 @@ import {
 } from './managementReportColumns';
 
 export type ReportTypeKey =
+  | 'production_log_report'
   | 'plan_vs_actual'
   | 'fulfillment'
   | 'backlog'
@@ -172,6 +174,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
   const [drillDownItem, setDrillDownItem] = useState<DrillDownData | null>(null);
 
   const reportDefinitions: { id: ReportTypeKey; title: string; category: string; description: string }[] = [
+    { id: 'production_log_report', title: '★ گزارش تولید و کارکرد کارگاه (از ابتدا تا امروز — به تفکیک روز، دستگاه، قطعه و اپراتور)', category: 'تولید', description: 'جستجو و فیلتر کامل تمامی کارکردهای ثبت‌شده تولید به تفکیک روز، دستگاه، دستور ساخت (MO)، شیفت و اپراتور با خروجی اکسل' },
     { id: 'custom_builder', title: '★ گزارش‌ساز پویا و سفارشی (موجودی ۳ سطحی پس از مصرف، انحراف BOM و زنجیره رهگیری اسناد)', category: 'انبار', description: 'ساخت گزارش سفارشی با انتخاب ستون‌ها، ذخیره قالب، خروجی اکسل و رهگیری از شماره ذوب تا محصول نهایی' },
     { id: 'plan_vs_actual', title: '۱. تطبیق برنامه در برابر تولید واقعی (Plan vs Actual)', category: 'تولید', description: 'مقایسه برنامه جامع تولید (MPS ماهانه/هفتگی/روزانه) و دستورات کار مستقل (MO) با آمار تولید واقعی کارگاه و مانده انتقالی' },
     { id: 'fulfillment', title: '۲. وضعیت تحقق سفارشات مشتریان (ساپکو/سایپا)', category: 'فروش', description: 'تعهدات تحویل قطعات بدنه به خطوط خودروساز و پایش کسری‌های خطوط مشتری' },
@@ -199,6 +202,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
   ];
 
   const isStandaloneModule =
+    activeReport === 'production_log_report' ||
     activeReport === 'custom_builder' ||
     activeReport === 'oee_module' ||
     activeReport === 'machine_utilization' ||
@@ -955,6 +959,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
       </div>
 
       {/* Standalone Analytical & Forecasting Modules (embedded mode eliminates stacked duplicate headers) */}
+      {activeReport === 'production_log_report' && <ProductionLogReportView embedded />}
       {activeReport === 'custom_builder' && <CustomReportsView embedded />}
       {activeReport === 'comprehensive_production' && <ComprehensiveProductionReportView embedded />}
       {activeReport === 'production_workflow' && <ProductionWorkflowDocumentationView embedded />}

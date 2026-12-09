@@ -452,7 +452,7 @@ export function createFallbackProposal(
   }
 
   if (!lines.length) {
-    throw new Error('تقاضای تولیدِ برنامه‌ریزی‌نشده‌ای برای ساخت پیشنهاد جدید وجود ندارد.');
+    throw new Error('تقاضای تولیدِ برنامه‌ریزی‌نشده‌ای برای ساخت پیشنهاد جدید وجود ندارد؛ موجودی، WIP و برنامه‌های باز تقاضای فعلی را پوشش می‌دهند یا سفارش مشتری تاییدشده/مسیر تولید کامل ثبت نشده است.');
   }
 
   for (const existing of fallbackPlanProposalsStore) {

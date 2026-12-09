@@ -250,7 +250,7 @@ export async function createRelationalPlanProposal(notes?: string) {
   }
 
   if (!proposalLines.length) {
-    throw new Error('تقاضای تولیدِ برنامه‌ریزی‌نشده‌ای برای ساخت پیشنهاد جدید وجود ندارد؛ موجودی، WIP و برنامه‌های باز تقاضای فعلی را پوشش می‌دهند یا مسیر تولید ناقص است.');
+    throw new Error('تقاضای تولیدِ برنامه‌ریزی‌نشده‌ای برای ساخت پیشنهاد جدید وجود ندارد؛ موجودی، WIP و برنامه‌های باز تقاضای فعلی را پوشش می‌دهند یا سفارش مشتری تاییدشده/مسیر تولید کامل ثبت نشده است.');
   }
 
   proposalLines.sort((a, b) => a.priority - b.priority || a.plannedEndDate.getTime() - b.plannedEndDate.getTime());

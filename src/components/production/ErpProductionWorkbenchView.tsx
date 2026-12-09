@@ -55,6 +55,7 @@ import { AdvancedBomDefinition } from '../../types/bomAndParallelFlow';
 import { formatNumber, toPersianDigits, exportToCsv } from '../../utils/formatters';
 import { SearchableSelect } from '../common/SearchableSelect';
 import { ComprehensiveProductionReportView } from '../reports/ComprehensiveProductionReportView';
+import { ProductionLogReportView } from '../reports/ProductionLogReportView';
 import { ProductionWorkflowDocumentationView } from '../planning/ProductionWorkflowDocumentationView';
 import { ManufacturingOrderTimelineModal } from './ManufacturingOrderTimelineModal';
 import { MaterialRequirementProjectionView } from './MaterialRequirementProjectionView';
@@ -156,6 +157,7 @@ export type ProductionWorkbenchSubTab =
   | 'MULTI_PART_SCHEDULER'
   | 'DAILY_DISPATCH_SHEET'
   | 'LIVE_WIP_OP_TRACKER'
+  | 'PRODUCTION_LOG_REPORT'
   | 'KPI_OEE_REPORTS'
   | 'MATERIAL_REQUIREMENT_PROJECTION'
   | 'TREE_TIMELINE_REPORT'
@@ -3030,6 +3032,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               { id: 'MULTI_PART_SCHEDULER' as const, title: '۱. برنامه مراحل تولید (OP)', icon: Calendar },
               { id: 'DAILY_DISPATCH_SHEET' as const, title: '۲. برگه کار روزانه شیفت', icon: Printer },
               { id: 'LIVE_WIP_OP_TRACKER' as const, title: '۳. موجودی پای خط (WIP)', icon: ArrowRightLeft },
+              { id: 'PRODUCTION_LOG_REPORT' as const, title: 'گزارش تولید و کارکرد', icon: FileText },
               { id: 'KPI_OEE_REPORTS' as const, title: '۴. شاخص‌های OEE و راندمان', icon: Gauge },
               { id: 'MATERIAL_REQUIREMENT_PROJECTION' as const, title: '۵. کسری ورق و مواد (MRP)', icon: Boxes },
               { id: 'TREE_TIMELINE_REPORT' as const, title: '۶. نمودار درختی و توقفات', icon: Activity },
@@ -4356,6 +4359,13 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           </div>
           </div>
         </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* DEDICATED PRODUCTION LOG REPORT (DAY / MACHINE / PART / OPERATOR)    */}
+      {/* ==================================================================== */}
+      {activeModuleTab === 'PRODUCTION_LOG_REPORT' && (
+        <ProductionLogReportView embedded />
       )}
 
       {/* ==================================================================== */}
