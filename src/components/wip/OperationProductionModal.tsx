@@ -273,16 +273,24 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
     }
   };
 
+  const isContinuingWork =
+    alreadyProducedGood > 0 || inProgressTotal > 0 || operation.status === 'IN_PROGRESS';
+
   return (
     <FioriDialog
       isOpen={isOpen}
       onClose={onClose}
       title={
         <span className="flex items-center gap-1.5 flex-wrap">
-          <span>ثبت خروجی تولید و کنترل کیفیت</span>
+          <span>{isContinuingWork ? 'ادامه کار و ثبت گزارش تولید' : 'شروع کار و ثبت گزارش تولید'}</span>
           <span className="fiori-ltr-code font-mono text-[var(--fiori-positive)]">
             ({operation.stepCode})
           </span>
+          {alreadyProducedGood > 0 && (
+            <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] border border-[var(--fiori-positive-border)] tabular-nums">
+              تولید قبلی: {formatNumber(alreadyProducedGood)} · مانده: {formatNumber(remainingToPlan)}
+            </span>
+          )}
         </span>
       }
       subtitle={
@@ -330,7 +338,13 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
             className="fiori-btn-positive inline-flex items-center gap-1.5 px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
           >
             <CheckCircle2 className={`w-3.5 h-3.5 ${isSubmitting ? 'animate-spin' : ''}`} />
-            <span>{isSubmitting ? 'در حال ثبت...' : 'ثبت قطعی تولید و کاردکس'}</span>
+            <span>
+              {isSubmitting
+                ? 'در حال ثبت...'
+                : isContinuingWork
+                ? 'ثبت قطعی ادامه تولید و کاردکس'
+                : 'ثبت قطعی تولید و کاردکس'}
+            </span>
           </button>
         </>
       }

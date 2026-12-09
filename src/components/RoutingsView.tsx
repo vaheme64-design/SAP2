@@ -1594,18 +1594,19 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                 </button>
               )}
             </div>
-            <select
+            <SearchableSelect
               value={selectedMasterOpId}
-              onChange={e => handleSelectMasterOperation(e.target.value)}
-              className="fiori-input w-full px-2.5 py-1.5 text-xs font-medium"
-            >
-              <option value="">-- انتخاب از کاتالوگ عملیات تعریف‌شده در اطلاعات پایه (تکمیل خودکار) --</option>
-              {operationsLibrary.map(op => (
-                <option key={op.id} value={op.id}>
-                  [{op.code}] {op.name} — {op.stationType || op.category} (سیکل: {toPersianDigits(op.cycleTimeSec)}s، ستاپ: {toPersianDigits(op.setupTimeMin)}min)
-                </option>
-              ))}
-            </select>
+              onChange={val => handleSelectMasterOperation(val)}
+              placeholder="-- انتخاب از کاتالوگ عملیات تعریف‌شده در اطلاعات پایه (تکمیل خودکار) --"
+              searchPlaceholder="جستجو بر اساس کد، عنوان عملیات، نوع ایستگاه یا دسته‌بندی..."
+              allowClear
+              options={operationsLibrary.map(op => ({
+                value: op.id,
+                label: `[${op.code}] ${op.name}`,
+                sublabel: `${op.stationType || op.category} · سیکل: ${toPersianDigits(op.cycleTimeSec)}s · ستاپ: ${toPersianDigits(op.setupTimeMin)}min`,
+                badge: op.code,
+              }))}
+            />
             {selectedMasterOpId ? (
               <p className="text-[10px] text-[var(--fiori-positive)] flex items-center gap-1 tabular-nums">
                 <CheckCircle2 className="w-3 h-3 shrink-0" />

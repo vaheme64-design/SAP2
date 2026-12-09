@@ -21,6 +21,7 @@ import { formatNumber, formatWeightKg } from '../../utils/formatters';
 import { ContextualHelp } from '../common/ContextualHelp';
 import { SearchableSelect } from '../common/SearchableSelect';
 import { FioriDialog, FioriMessageStrip, FioriObjectStatus } from '../fiori/ui';
+import { ContractCreateModal } from './ContractCreateModal';
 
 export interface IssueDraftPayload {
   partId?: string;
@@ -1292,82 +1293,19 @@ export const IssueFormModal: React.FC<IssueFormModalProps> = ({
         </form>
       </FioriDialog>
 
-      {/* QUICK CONTRACT CREATION SUB-MODAL */}
-      <FioriDialog
+      {/* FULL CONTRACT CREATION SUB-MODAL */}
+      <ContractCreateModal
         isOpen={isQuickContractOpen}
         onClose={() => setIsQuickContractOpen(false)}
-        title="تعریف سریع قرارداد جدید (درجا)"
-        icon={<FileText className="w-4 h-4" />}
-        tone="positive"
-        size="sm"
-        disableClose={submittingQuick}
-        footer={
-          <div className="w-full flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setIsQuickContractOpen(false)}
-              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
-            >
-              انصراف
-            </button>
-            <button
-              type="submit"
-              form="quick-issue-contract-form"
-              disabled={submittingQuick}
-              className="fiori-btn-positive px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
-            >
-              {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب قرارداد'}
-            </button>
-          </div>
-        }
-      >
-        <form id="quick-issue-contract-form" onSubmit={handleQuickCreateContract} className="space-y-3 text-xs">
-          <div>
-            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">شماره قرارداد *</label>
-            <input
-              type="text"
-              required
-              placeholder="مثلاً CNT-SAPCO-1404-02 یا CNT-SAIPA-101"
-              value={qCntNumber}
-              onChange={e => setQCntNumber(e.target.value)}
-              className="fiori-input w-full fiori-ltr-code font-mono"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">نام مشتری / طرف قرارداد *</label>
-            <input
-              type="text"
-              required
-              placeholder="شرکت ساپکو / سازه‌گستر سایپا"
-              value={qCntCustomer}
-              onChange={e => setQCntCustomer(e.target.value)}
-              className="fiori-input w-full"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">عنوان قرارداد</label>
-            <input
-              type="text"
-              placeholder="تحویل قطعات پرسی و مجموعه‌ها"
-              value={qCntTitle}
-              onChange={e => setQCntTitle(e.target.value)}
-              className="fiori-input w-full"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">سهمیه وزنی (کیلوگرم)</label>
-            <input
-              type="number"
-              value={qCntWeight}
-              onChange={e => setQCntWeight(e.target.value)}
-              className="fiori-input w-full font-mono"
-            />
-          </div>
-        </form>
-      </FioriDialog>
+        parts={localParts}
+        defaultPart={selectedPart || null}
+        onSuccess={newContract => {
+          setLocalContracts(prev => [newContract, ...prev]);
+          setSelectedContractId(newContract.id);
+          setIsQuickContractOpen(false);
+          if (onItemCreated) onItemCreated();
+        }}
+      />
     </>
   );
 };

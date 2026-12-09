@@ -16,6 +16,8 @@ import {
   ChevronDown,
   ChevronUp,
   ArrowUpDown,
+  Gauge,
+  ExternalLink,
 } from 'lucide-react';
 import { exportToCsv } from '../../utils/csvExport';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
@@ -23,6 +25,7 @@ import { formatToJalali } from '../../utils/jalali';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { EmptyState } from '../common/EmptyState';
 import { useErpRouter } from '../../context/RouterContext';
+import type { OeeAnalyticsResponse } from '../../types/oeeAndConsumables';
 import {
   FioriToolbar,
   FioriMessageStrip,
@@ -74,6 +77,7 @@ export interface ProductionLogReportRow {
 type GroupViewMode =
   | 'DETAILED'
   | 'BY_DAY'
+  | 'DAILY_OEE'
   | 'BY_MACHINE'
   | 'BY_DAY_MACHINE'
   | 'BY_PART_MO'
@@ -110,11 +114,13 @@ function toIsoDate(d: Date): string {
 export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = ({
   embedded = false,
 }) => {
-  const { traceDocument } = useErpRouter();
+  const { traceDocument, navigate } = useErpRouter();
   const [rows, setRows] = useState<ProductionLogReportRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [dataSourceLabel, setDataSourceLabel] = useState<string>('');
+  const [oeeData, setOeeData] = useState<OeeAnalyticsResponse | null>(null);
+  const [oeeLoading, setOeeLoading] = useState<boolean>(false);
 
   // View & Grouping
   const [viewMode, setViewMode] = useState<GroupViewMode>('DETAILED');
@@ -153,14 +159,42 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
     }
   }, []);
 
+  const fetchOee = useCallback(async () => {
+    setOeeLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (startDate) qs.set('startDate', startDate);
+      if (endDate) qs.set('endDate', endDate);
+      if (hallFilter !== 'ALL') qs.set('hall', hallFilter);
+      const res = await fetch(`/api/oee/analytics${qs.toString() ? `?${qs.toString()}` : ''}`);
+      const json = await res.json();
+      if (res.ok && json?.success && json.data) {
+        setOeeData(json.data as OeeAnalyticsResponse);
+      }
+    } catch {
+      // Keep previous OEE data silently if offline
+    } finally {
+      setOeeLoading(false);
+    }
+  }, [startDate, endDate, hallFilter]);
+
   useEffect(() => {
     fetchLogs();
     const onUpdated = () => {
       fetchLogs();
+      fetchOee();
     };
     window.addEventListener('kpims-master-data-updated', onUpdated);
-    return () => window.removeEventListener('kpims-master-data-updated', onUpdated);
-  }, [fetchLogs]);
+    window.addEventListener('kpims-wip-updated', onUpdated);
+    return () => {
+      window.removeEventListener('kpims-master-data-updated', onUpdated);
+      window.removeEventListener('kpims-wip-updated', onUpdated);
+    };
+  }, [fetchLogs, fetchOee]);
+
+  useEffect(() => {
+    fetchOee();
+  }, [fetchOee]);
 
   const applyDatePreset = (preset: DatePreset) => {
     setDatePreset(preset);
@@ -680,6 +714,43 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
       );
       return;
     }
+    if (viewMode === 'DAILY_OEE') {
+      const dailyRows = [...(oeeData?.byDate || [])].sort((a, b) =>
+        sortBy === 'OLDEST' ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date),
+      );
+      exportToCsv(
+        `production-daily-oee-${todayStr}`,
+        [
+          'تاریخ شمسی',
+          'تاریخ میلادی',
+          'تعداد گزارش',
+          'دستگاه‌های فعال',
+          'تولید سالم',
+          'ضایعات',
+          'کارکرد واقعی (دقیقه)',
+          'توقفات (دقیقه)',
+          'دسترس‌پذیری A (%)',
+          'کارایی / عملکرد P (%)',
+          'کیفیت Q (%)',
+          'اثربخشی کلی OEE (%)',
+        ],
+        dailyRows.map(d => [
+          formatToJalali(d.date),
+          d.date,
+          d.reportsCount,
+          d.activeMachinesCount,
+          d.goodQty,
+          d.scrapQty,
+          Math.round(d.time?.operatingTimeMinutes || 0),
+          Math.round(d.time?.availabilityLossMinutes || 0),
+          d.availabilityPercent !== null ? d.availabilityPercent.toFixed(1) : '—',
+          d.performancePercent !== null ? d.performancePercent.toFixed(1) : '—',
+          d.qualityPercent !== null ? d.qualityPercent.toFixed(1) : '—',
+          d.oeePercent !== null ? d.oeePercent.toFixed(1) : '—',
+        ]),
+      );
+      return;
+    }
     if (viewMode === 'BY_MACHINE') {
       exportToCsv(
         `production-report-by-machine-${todayStr}`,
@@ -790,11 +861,40 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
             <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
-                onClick={fetchLogs}
-                disabled={loading}
+                onClick={() => {
+                  setViewMode('DAILY_OEE');
+                  setExpandedGroupKey(null);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs whitespace-nowrap cursor-pointer rounded-[var(--fiori-radius-sm)] border transition ${
+                  viewMode === 'DAILY_OEE'
+                    ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)] font-semibold'
+                    : 'sap-btn-standard text-[var(--fiori-brand)] border-[var(--fiori-brand-border)]'
+                }`}
+                title="مشاهده جدول کارایی و اثربخشی روزانه (OEE)"
+              >
+                <Gauge className="w-3.5 h-3.5" />
+                <span>کارایی و اثربخشی روزانه</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate({ tab: 'reports', reportSubTab: 'oee_module' })}
+                className="sap-btn-standard inline-flex items-center gap-1.5 px-3 py-1.5 text-xs whitespace-nowrap cursor-pointer text-[var(--fiori-brand)] border-[var(--fiori-brand-border)]"
+                title="مشاهده ماژول کامل OEE و تحلیل ۶ ضایعه بزرگ"
+              >
+                <Gauge className="w-3.5 h-3.5" />
+                <span>داشبورد جامع OEE</span>
+                <ExternalLink className="w-3 h-3 opacity-75" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  fetchLogs();
+                  fetchOee();
+                }}
+                disabled={loading || oeeLoading}
                 className="sap-btn-standard inline-flex items-center gap-1.5 px-3 py-1.5 text-xs whitespace-nowrap cursor-pointer"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${loading || oeeLoading ? 'animate-spin' : ''}`} />
                 <span>بروزرسانی</span>
               </button>
               <button
@@ -808,7 +908,7 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
               <button
                 type="button"
                 onClick={handleExportCsv}
-                disabled={filteredRows.length === 0}
+                disabled={viewMode === 'DAILY_OEE' ? (oeeData?.byDate?.length || 0) === 0 : filteredRows.length === 0}
                 className="sap-btn-emphasized inline-flex items-center gap-1.5 px-3 py-1.5 text-xs whitespace-nowrap cursor-pointer disabled:opacity-50"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -899,7 +999,7 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
               </label>
               <JalaliDatePicker
                 value={startDate}
-                onChange={val => setStartDate(val)}
+                onChange={(_jalali, iso) => setStartDate(iso)}
                 placeholder="انتخاب تاریخ شروع"
               />
             </div>
@@ -909,7 +1009,7 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
               </label>
               <JalaliDatePicker
                 value={endDate}
-                onChange={val => setEndDate(val)}
+                onChange={(_jalali, iso) => setEndDate(iso)}
                 placeholder="انتخاب تاریخ پایان"
               />
             </div>
@@ -1107,6 +1207,7 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
           [
             { id: 'DETAILED', label: 'ریز کارکردها (جدول کامل)', icon: Table2 },
             { id: 'BY_DAY', label: 'تفکیک به روز', icon: CalendarDays },
+            { id: 'DAILY_OEE', label: 'کارایی و اثربخشی روزانه (OEE)', icon: Gauge },
             { id: 'BY_MACHINE', label: 'تفکیک به دستگاه', icon: Cpu },
             { id: 'BY_DAY_MACHINE', label: 'تفکیک روز × دستگاه', icon: Grid2x2 },
             { id: 'BY_PART_MO', label: 'تفکیک قطعه و MO', icon: Layers },
@@ -1138,7 +1239,200 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
 
       {/* Content Area */}
       <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden">
-        {loading ? (
+        {viewMode === 'DAILY_OEE' ? (
+          <div className="space-y-3 p-3.5">
+            {/* Summary Strip + Direct Jump to Full OEE Dashboard */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--fiori-border-subtle)]">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 flex-1 min-w-[260px]">
+                {[
+                  {
+                    label: 'اثربخشی کلی (OEE)',
+                    val: oeeData?.summary?.oeePercent ?? null,
+                    sub: 'A × P × Q',
+                  },
+                  {
+                    label: 'دسترس‌پذیری (Availability)',
+                    val: oeeData?.summary?.availabilityPercent ?? null,
+                    sub: 'نسبت زمان کارکرد به برنامه‌ریزی',
+                  },
+                  {
+                    label: 'کارایی / عملکرد (Performance)',
+                    val: oeeData?.summary?.performancePercent ?? null,
+                    sub: 'نسبت سرعت واقعی به سیکل استاندارد',
+                  },
+                  {
+                    label: 'کیفیت (Quality)',
+                    val: oeeData?.summary?.qualityPercent ?? null,
+                    sub: 'نسبت تولید سالم به کل تولید',
+                  },
+                ].map(card => {
+                  const pct = card.val;
+                  const toneColor =
+                    pct === null
+                      ? 'text-[var(--fiori-text-muted)]'
+                      : pct >= 85
+                      ? 'text-[var(--fiori-positive)]'
+                      : pct >= 65
+                      ? 'text-[var(--fiori-critical)]'
+                      : 'text-[var(--fiori-negative)]';
+                  const barColor =
+                    pct === null
+                      ? 'bg-[var(--fiori-border-default)]'
+                      : pct >= 85
+                      ? 'bg-[var(--fiori-positive)]'
+                      : pct >= 65
+                      ? 'bg-[var(--fiori-critical)]'
+                      : 'bg-[var(--fiori-negative)]';
+                  return (
+                    <div
+                      key={card.label}
+                      className="p-2.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-subtle)]"
+                    >
+                      <div className="text-[11px] text-[var(--fiori-text-secondary)]">{card.label}</div>
+                      <div className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${toneColor}`}>
+                        {pct !== null ? `${toPersianDigits(pct.toFixed(1))}٪` : '—'}
+                      </div>
+                      <div className="w-full h-1.5 bg-[var(--fiori-bg-surface)] rounded-full overflow-hidden mt-1.5">
+                        <div
+                          className={`h-full ${barColor}`}
+                          style={{ width: `${pct !== null ? Math.min(100, Math.max(0, pct)) : 0}%` }}
+                        />
+                      </div>
+                      <div className="text-[10px] text-[var(--fiori-text-muted)] mt-1">{card.sub}</div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => navigate({ tab: 'reports', reportSubTab: 'oee_module' })}
+                className="sap-btn-emphasized inline-flex items-center gap-1.5 px-3 py-2 text-xs whitespace-nowrap cursor-pointer self-start"
+              >
+                <Gauge className="w-4 h-4" />
+                <span>تحلیل تفصیلی دستگاه‌ها و ۶ ضایعه بزرگ (ماژول OEE)</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {oeeLoading && !oeeData ? (
+              <div className="p-8 text-center text-xs text-[var(--fiori-text-secondary)]">
+                در حال محاسبه شاخص‌های کارایی و اثربخشی روزانه...
+              </div>
+            ) : !oeeData || oeeData.byDate.length === 0 ? (
+              <div className="p-6">
+                <EmptyState
+                  variant="NO_DATA"
+                  title="داده‌ای برای محاسبه کارایی و اثربخشی روزانه یافت نشد"
+                  description="با ثبت کارکرد و زمان کارکرد در ایستگاه‌ها، شاخص‌های A، P، Q و OEE به تفکیک هر روز اینجا محاسبه می‌شوند."
+                />
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)]">
+                <table className="w-full text-xs text-right border-collapse">
+                  <thead className="bg-[var(--fiori-bg-subtle)] text-[var(--fiori-text-secondary)] border-b border-[var(--fiori-border-default)]">
+                    <tr>
+                      <th className="py-2.5 px-3 font-semibold">تاریخ شمسی</th>
+                      <th className="py-2.5 px-3 font-semibold text-left">تعداد ثبت / دستگاه</th>
+                      <th className="py-2.5 px-3 font-semibold text-left">تولید سالم / ضایعات</th>
+                      <th className="py-2.5 px-3 font-semibold text-left">کارکرد / توقف (دقیقه)</th>
+                      <th className="py-2.5 px-3 font-semibold text-left">دسترس‌پذیری (A)</th>
+                      <th className="py-2.5 px-3 font-semibold text-left">کارایی (P)</th>
+                      <th className="py-2.5 px-3 font-semibold text-left">کیفیت (Q)</th>
+                      <th className="py-2.5 px-3 font-semibold text-left">اثربخشی کلی (OEE)</th>
+                      <th className="py-2.5 px-3 font-semibold text-center">جزئیات روز</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--fiori-border-subtle)]">
+                    {[...oeeData.byDate]
+                      .sort((a, b) =>
+                        sortBy === 'OLDEST' ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date),
+                      )
+                      .map(d => {
+                        const fmtPct = (v: number | null) =>
+                          v !== null ? `${toPersianDigits(v.toFixed(1))}٪` : '—';
+                        const colorOf = (v: number | null) =>
+                          v === null
+                            ? 'text-[var(--fiori-text-muted)]'
+                            : v >= 85
+                            ? 'text-[var(--fiori-positive)]'
+                            : v >= 65
+                            ? 'text-[var(--fiori-critical)]'
+                            : 'text-[var(--fiori-negative)]';
+                        const barOf = (v: number | null) =>
+                          v === null
+                            ? 'bg-[var(--fiori-border-default)]'
+                            : v >= 85
+                            ? 'bg-[var(--fiori-positive)]'
+                            : v >= 65
+                            ? 'bg-[var(--fiori-critical)]'
+                            : 'bg-[var(--fiori-negative)]';
+                        return (
+                          <tr key={d.date} className="hover:bg-[var(--fiori-bg-hover)] transition-colors">
+                            <td className="py-2.5 px-3 font-mono font-bold text-[var(--fiori-text-primary)] whitespace-nowrap">
+                              {toPersianDigits(formatToJalali(d.date))}
+                              <div className="text-[10px] font-normal text-[var(--fiori-text-muted)]">{d.date}</div>
+                            </td>
+                            <td className="py-2.5 px-3 text-left font-mono tabular-nums">
+                              {toPersianDigits(d.reportsCount)} گزارش · {toPersianDigits(d.activeMachinesCount)} دستگاه
+                            </td>
+                            <td className="py-2.5 px-3 text-left font-mono tabular-nums whitespace-nowrap">
+                              <span className="font-bold text-[var(--fiori-positive)]">{formatNumber(d.goodQty)}</span>
+                              <span className="text-[var(--fiori-text-muted)]"> / </span>
+                              <span className={d.scrapQty > 0 ? 'font-semibold text-[var(--fiori-negative)]' : 'text-[var(--fiori-text-muted)]'}>
+                                {formatNumber(d.scrapQty)}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-left font-mono tabular-nums whitespace-nowrap">
+                              <span className="text-[var(--fiori-brand)] font-semibold">
+                                {formatNumber(Math.round(d.time?.operatingTimeMinutes || 0))}
+                              </span>
+                              <span className="text-[var(--fiori-text-muted)]"> / </span>
+                              <span className={(d.time?.availabilityLossMinutes || 0) > 0 ? 'text-[var(--fiori-critical)] font-semibold' : 'text-[var(--fiori-text-muted)]'}>
+                                {formatNumber(Math.round(d.time?.availabilityLossMinutes || 0))}
+                              </span>
+                            </td>
+                            <td className={`py-2.5 px-3 text-left font-mono tabular-nums font-semibold ${colorOf(d.availabilityPercent)}`}>
+                              {fmtPct(d.availabilityPercent)}
+                            </td>
+                            <td className={`py-2.5 px-3 text-left font-mono tabular-nums font-semibold ${colorOf(d.performancePercent)}`}>
+                              {fmtPct(d.performancePercent)}
+                            </td>
+                            <td className={`py-2.5 px-3 text-left font-mono tabular-nums font-semibold ${colorOf(d.qualityPercent)}`}>
+                              {fmtPct(d.qualityPercent)}
+                            </td>
+                            <td className="py-2.5 px-3 text-left font-mono tabular-nums min-w-[130px]">
+                              <div className={`font-bold ${colorOf(d.oeePercent)}`}>{fmtPct(d.oeePercent)}</div>
+                              <div className="w-full h-1.5 bg-[var(--fiori-bg-subtle)] rounded-full overflow-hidden mt-1">
+                                <div
+                                  className={`h-full ${barOf(d.oeePercent)}`}
+                                  style={{ width: `${d.oeePercent !== null ? Math.min(100, Math.max(0, d.oeePercent)) : 0}%` }}
+                                />
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-center">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDatePreset('CUSTOM');
+                                  setStartDate(d.date);
+                                  setEndDate(d.date);
+                                  setViewMode('DETAILED');
+                                }}
+                                className="sap-btn-standard px-2 py-1 text-[11px] whitespace-nowrap cursor-pointer"
+                              >
+                                ریز کارکرد روز
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : loading ? (
           <div className="p-8 text-center text-xs text-[var(--fiori-text-secondary)]">
             در حال بارگذاری سوابق تولید از پایگاه داده...
           </div>

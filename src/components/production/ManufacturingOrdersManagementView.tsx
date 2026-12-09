@@ -122,6 +122,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   const [statusFilter, setStatusFilter] = useState<'ALL' | ManufacturingOrderStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState(() => router.route.docQuery || '');
   const [sortOrder, setSortOrder] = useState<'NEWEST' | 'OLDEST'>('NEWEST');
+  const [hideCompleted, setHideCompleted] = useState<boolean>(false);
   const [showGuide, , toggleGuide] = usePersistedOpen('mo_mgmt_guide_open', false);
   const {
     map: expandedMoCardsMap,
@@ -213,9 +214,20 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   }, [orders]);
 
   const filteredOrders = useMemo(() => {
+    const getStatusRank = (status: string) => {
+      if (status === 'IN_PROGRESS') return 0;
+      if (status === 'RELEASED') return 1;
+      if (status === 'PLANNED') return 2;
+      if (status === 'COMPLETED') return 4;
+      if (status === 'CANCELLED') return 5;
+      return 3;
+    };
     const dir = sortOrder === 'NEWEST' ? -1 : 1;
     return orders
       .filter(order => {
+        if (hideCompleted && statusFilter === 'ALL' && (order.status === 'COMPLETED' || order.status === 'CANCELLED')) {
+          return false;
+        }
         if (statusFilter !== 'ALL' && order.status !== statusFilter) return false;
         if (searchQuery.trim()) {
           const q = searchQuery.trim().toLowerCase();
@@ -230,12 +242,16 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
       })
       .slice()
       .sort((a, b) => {
+        if (statusFilter === 'ALL') {
+          const rankDiff = getStatusRank(a.status) - getStatusRank(b.status);
+          if (rankDiff !== 0) return rankDiff;
+        }
         const tA = new Date(a.createdAt || a.startDate || 0).getTime();
         const tB = new Date(b.createdAt || b.startDate || 0).getTime();
         if (tA !== tB) return (tA - tB) * dir;
         return a.moNumber.localeCompare(b.moNumber, 'en', { numeric: true }) * dir;
       });
-  }, [orders, statusFilter, searchQuery, sortOrder]);
+  }, [orders, statusFilter, searchQuery, sortOrder, hideCompleted]);
 
   const kpis = useMemo(() => {
     const totalOrders = orders.length;
@@ -1357,8 +1373,19 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
                 : undefined
             }
             endContent={
-              filteredOrders.length > 0 ? (
+              orders.length > 0 ? (
                 <div className="flex items-center gap-1.5 flex-wrap">
+                  {(statusCounts.COMPLETED || 0) > 0 && statusFilter === 'ALL' && (
+                    <label className="inline-flex items-center gap-1.5 px-2 h-7 text-[11px] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] cursor-pointer select-none whitespace-nowrap">
+                      <input
+                        type="checkbox"
+                        checked={hideCompleted}
+                        onChange={e => setHideCompleted(e.target.checked)}
+                        className="rounded border-[var(--fiori-border-input)]"
+                      />
+                      <span>مخفی‌سازی تکمیل‌شده‌ها ({toPersianDigits(statusCounts.COMPLETED || 0)})</span>
+                    </label>
+                  )}
                   <select
                     value={sortOrder}
                     onChange={e => setSortOrder(e.target.value as 'NEWEST' | 'OLDEST')}
@@ -1368,20 +1395,24 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
                     <option value="NEWEST">جدید به قدیم</option>
                     <option value="OLDEST">قدیم به جدید</option>
                   </select>
-                  <button
-                    type="button"
-                    onClick={() => expandAllMoCards(filteredOrders.map(o => o.id))}
-                    className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
-                  >
-                    باز کردن همه
-                  </button>
-                  <button
-                    type="button"
-                    onClick={collapseAllMoCards}
-                    className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
-                  >
-                    بستن همه
-                  </button>
+                  {filteredOrders.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => expandAllMoCards(filteredOrders.map(o => o.id))}
+                        className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
+                      >
+                        باز کردن همه
+                      </button>
+                      <button
+                        type="button"
+                        onClick={collapseAllMoCards}
+                        className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
+                      >
+                        بستن همه
+                      </button>
+                    </>
+                  )}
                 </div>
               ) : undefined
             }

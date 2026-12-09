@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { Calendar, ChevronRight, ChevronLeft, Clock, Check, X } from 'lucide-react';
 import {
   getCurrentJalaliDate,
@@ -34,8 +35,10 @@ export const JalaliDatePicker: React.FC<JalaliDatePickerProps> = ({
   className = '',
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
   const [isOpen, setIsOpen] = useState(false);
   const [resolvedDirection, setResolvedDirection] = useState<'up' | 'down'>('down');
+  const [popupStyle, setPopupStyle] = useState<React.CSSProperties>({});
 
   // Parse initial or fallback to current Jalali date
   const today = useMemo(() => getCurrentJalaliDate(), []);
@@ -93,18 +96,76 @@ export const JalaliDatePicker: React.FC<JalaliDatePickerProps> = ({
     }
   }, [parsedValue, value]);
 
-  // Click outside listener
+  const updatePopupPosition = useCallback(() => {
+    if (!containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const viewportH = window.innerHeight;
+    const viewportW = window.innerWidth;
+    const panelWidth = Math.min(288, viewportW - 16);
+    const estimatedHeight = 350;
+    const spaceBelow = viewportH - rect.bottom;
+    const spaceAbove = rect.top;
+
+    const dir: 'up' | 'down' =
+      popupDirection === 'up' || popupDirection === 'down'
+        ? popupDirection
+        : spaceBelow < estimatedHeight && spaceAbove > spaceBelow
+        ? 'up'
+        : 'down';
+    setResolvedDirection(dir);
+
+    let left = rect.right - panelWidth;
+    if (left < 8) left = Math.max(8, rect.left);
+    if (left + panelWidth > viewportW - 8) {
+      left = Math.max(8, viewportW - panelWidth - 8);
+    }
+
+    setPopupStyle({
+      position: 'fixed',
+      left,
+      width: panelWidth,
+      zIndex: 9999,
+      ...(dir === 'up'
+        ? { bottom: Math.max(8, viewportH - rect.top + 6) }
+        : { top: Math.min(viewportH - 80, rect.bottom + 6) }),
+    });
+  }, [popupDirection]);
+
+  // Reposition portal on scroll/resize while open
+  useEffect(() => {
+    if (!isOpen) return;
+    updatePopupPosition();
+    const handleReposition = () => updatePopupPosition();
+    window.addEventListener('scroll', handleReposition, true);
+    window.addEventListener('resize', handleReposition);
+    return () => {
+      window.removeEventListener('scroll', handleReposition, true);
+      window.removeEventListener('resize', handleReposition);
+    };
+  }, [isOpen, updatePopupPosition]);
+
+  // Click outside listener (handles both trigger container and portaled popup)
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      const inContainer = containerRef.current?.contains(target);
+      const inPopup = popupRef.current?.contains(target);
+      if (!inContainer && !inPopup) {
+        setIsOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
         setIsOpen(false);
       }
     };
     if (isOpen) {
       document.addEventListener('mousedown', handleClickOutside);
+      document.addEventListener('keydown', handleKeyDown);
     }
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpen]);
 
@@ -201,14 +262,7 @@ export const JalaliDatePicker: React.FC<JalaliDatePickerProps> = ({
   const handleToggleOpen = () => {
     if (disabled) return;
     if (!isOpen) {
-      if (popupDirection === 'up' || popupDirection === 'down') {
-        setResolvedDirection(popupDirection);
-      } else if (containerRef.current) {
-        const rect = containerRef.current.getBoundingClientRect();
-        const spaceBelow = window.innerHeight - rect.bottom;
-        const spaceAbove = rect.top;
-        setResolvedDirection(spaceBelow < 320 && spaceAbove > spaceBelow ? 'up' : 'down');
-      }
+      updatePopupPosition();
     }
     setIsOpen(prev => !prev);
   };
@@ -267,13 +321,18 @@ export const JalaliDatePicker: React.FC<JalaliDatePickerProps> = ({
         </button>
       </div>
 
-      {/* Popup Calendar */}
-      {isOpen && !disabled && (
-        <div
-          className={`absolute z-50 ${
-            resolvedDirection === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-          } right-0 w-72 max-w-[calc(100vw-2rem)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-dialog)] p-3 space-y-2.5`}
-        >
+      {/* Popup Calendar rendered via Portal so it is never clipped or hidden behind parent containers */}
+      {isOpen &&
+        !disabled &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popupRef}
+            dir="rtl"
+            style={popupStyle}
+            data-direction={resolvedDirection}
+            className="max-w-[calc(100vw-1rem)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-dialog)] p-3 space-y-2.5"
+          >
           {/* Header Month / Year Selectors */}
           <div className="flex items-center justify-between pb-2 border-b border-[var(--fiori-border-subtle)]">
             <button
@@ -415,7 +474,8 @@ export const JalaliDatePicker: React.FC<JalaliDatePickerProps> = ({
               dir="ltr"
             />
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

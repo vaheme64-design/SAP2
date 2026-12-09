@@ -3,6 +3,7 @@ import {
   readPersistedProductionWorkbenchState,
   savePersistedProductionWorkbenchState,
 } from '../../utils/workbenchSessionStorage';
+import { isoDateMatchesRange } from '../../utils/productionOrderSort';
 import { WipStageBalanceRecoveryStrip } from '../wip/WipStageBalanceRecoveryStrip';
 import {
   Factory,
@@ -596,6 +597,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     }>
   >([]);
   const [isVisualMoGuideOpen, setIsVisualMoGuideOpen] = useState(false);
+  const [hideCompletedOrders, setHideCompletedOrders] = useState(false);
   const {
     isExpanded: isSchedExpanded,
     toggle: toggleSchedExpanded,
@@ -827,6 +829,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedCarFilter, setSelectedCarFilter] = useState<string>('ALL');
   const [selectedHallFilter, setSelectedHallFilter] = useState<string>('ALL');
+  const [selectedStatusScope, setSelectedStatusScope] = useState<'ALL' | 'ACTIVE' | 'IN_PROGRESS' | 'PLANNED' | 'COMPLETED'>('ALL');
+  const [filterOpBySelectedDate, setFilterOpBySelectedDate] = useState<boolean>(false);
   const persistedWb = useMemo(() => readPersistedProductionWorkbenchState(), []);
   const [selectedCalendarDate, setSelectedCalendarDate] = useState<string>(
     () => persistedWb?.selectedCalendarDate || new Date().toISOString().slice(0, 10),
@@ -1572,8 +1576,30 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     }
   };
 
-  // Filtered Parts List for Tab 1 & Tab 3
-  const filteredParts = useMemo(() => {
+  const isScheduleItemCompleted = React.useCallback((item: MultiPartScheduleItem) => {
+    if (item.status === 'CANCELLED') return true;
+    if (item.ops.length > 0 && item.ops.every(op => op.status === 'COMPLETED')) return true;
+    if (item.weeklyTargetQty > 0 && item.warehouseReceivedQty >= item.weeklyTargetQty) return true;
+    return false;
+  }, []);
+
+  const getScheduleItemPriority = React.useCallback(
+    (item: MultiPartScheduleItem) => {
+      if (item.status === 'CANCELLED') return 3;
+      if (isScheduleItemCompleted(item)) return 2;
+      const hasActiveWork = item.ops.some(
+        op =>
+          op.status === 'IN_PROGRESS' ||
+          op.status === 'ON_HOLD' ||
+          op.status === 'ROLLED_FORWARD' ||
+          op.completedGoodQty > 0,
+      );
+      return hasActiveWork ? 0 : 1;
+    },
+    [isScheduleItemCompleted],
+  );
+
+  const baseFilteredParts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return scheduleItems.filter(item => {
       if (selectedCarFilter !== 'ALL' && item.carModel !== selectedCarFilter) return false;
@@ -1592,13 +1618,59 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         const matchOp = item.ops.some(
           op =>
             op.opTitle.toLowerCase().includes(q) ||
-            op.machineCode.toLowerCase().includes(q)
+            op.machineCode.toLowerCase().includes(q),
         );
         if (!matchPart && !matchOp) return false;
       }
       return true;
     });
   }, [scheduleItems, searchQuery, selectedCarFilter, selectedHallFilter]);
+
+  const completedScheduleCount = useMemo(
+    () => baseFilteredParts.filter(item => isScheduleItemCompleted(item)).length,
+    [baseFilteredParts, isScheduleItemCompleted],
+  );
+
+  // Filtered & status-prioritized Parts List for Tab 1 & Tab 3 (Active -> Planned -> Completed, newest first within each group)
+  const filteredParts = useMemo(() => {
+    return baseFilteredParts
+      .filter(item => {
+        const isDone = isScheduleItemCompleted(item);
+        const priority = getScheduleItemPriority(item);
+        if (hideCompletedOrders && isDone && selectedStatusScope !== 'COMPLETED') return false;
+        if (selectedStatusScope === 'ACTIVE' && (isDone || item.status === 'CANCELLED')) return false;
+        if (selectedStatusScope === 'IN_PROGRESS' && priority !== 0) return false;
+        if (selectedStatusScope === 'PLANNED' && priority !== 1) return false;
+        if (selectedStatusScope === 'COMPLETED' && !isDone) return false;
+        if (filterOpBySelectedDate && selectedCalendarDate) {
+          const anyOpOnDate = item.ops.some(op =>
+            isoDateMatchesRange(selectedCalendarDate, op.scheduledDate || item.startDate, op.scheduledEndDate || op.scheduledDate || item.dueDate),
+          );
+          const moRangeMatch = isoDateMatchesRange(selectedCalendarDate, item.startDate, item.dueDate);
+          if (!anyOpOnDate && !moRangeMatch) return false;
+        }
+        return true;
+      })
+      .slice()
+      .sort((a, b) => {
+        const pa = getScheduleItemPriority(a);
+        const pb = getScheduleItemPriority(b);
+        if (pa !== pb) return pa - pb;
+        const dateCmp = String(b.startDate || '').localeCompare(String(a.startDate || ''));
+        if (dateCmp !== 0) return dateCmp;
+        return String(b.orderCode || '').localeCompare(String(a.orderCode || ''), undefined, {
+          numeric: true,
+        });
+      });
+  }, [
+    baseFilteredParts,
+    hideCompletedOrders,
+    selectedStatusScope,
+    filterOpBySelectedDate,
+    selectedCalendarDate,
+    isScheduleItemCompleted,
+    getScheduleItemPriority,
+  ]);
 
   const totalPages = Math.max(1, Math.ceil(filteredParts.length / pageSize));
   const paginatedParts = filteredParts.slice(
@@ -1625,6 +1697,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         const isScheduledForDate = opDate === selectedCalendarDate || (opDate <= selectedCalendarDate && opEndDate >= selectedCalendarDate);
         const isCarryoverOnDate = !isCompleted && opDate < selectedCalendarDate;
 
+        if (hideCompletedOrders && isCompleted) return;
         if (!isScheduledForDate && !(includeCarryoverInDaily && isCarryoverOnDate)) return;
         if (selectedHallFilter !== 'ALL' && op.stationHall !== selectedHallFilter) return;
         if (selectedShiftFilter !== 'ALL' && op.shiftName !== selectedShiftFilter) return;
@@ -1648,7 +1721,32 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       });
     });
 
-    return list;
+    const opPriority: Record<ScheduledOpStep['status'], number> = {
+      IN_PROGRESS: 0,
+      ON_HOLD: 1,
+      ROLLED_FORWARD: 2,
+      PLANNED: 3,
+      COMPLETED: 4,
+    };
+
+    return list.sort((a, b) => {
+      const aDone =
+        a.op.status === 'COMPLETED' ||
+        Math.max(0, a.op.effectiveTargetQty - a.op.completedGoodQty) === 0;
+      const bDone =
+        b.op.status === 'COMPLETED' ||
+        Math.max(0, b.op.effectiveTargetQty - b.op.completedGoodQty) === 0;
+      const pa = aDone ? 4 : opPriority[a.op.status] ?? 3;
+      const pb = bDone ? 4 : opPriority[b.op.status] ?? 3;
+      if (pa !== pb) return pa - pb;
+      const orderCmp = String(b.partItem.orderCode || '').localeCompare(
+        String(a.partItem.orderCode || ''),
+        undefined,
+        { numeric: true },
+      );
+      if (orderCmp !== 0) return orderCmp;
+      return (a.op.opNo || 0) - (b.op.opNo || 0);
+    });
   }, [
     scheduleItems,
     selectedCalendarDate,
@@ -1657,6 +1755,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     selectedHallFilter,
     selectedShiftFilter,
     searchQuery,
+    hideCompletedOrders,
   ]);
 
   // Persist real calendar execution date directly into PostgreSQL + sync all production views
@@ -3023,8 +3122,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       {/* SAP FIORI WORKSPACE ICON TAB BAR & FILTER BAR                        */}
       {/* Always visible across ALL PP sub-tabs for seamless UI continuity     */}
       {/* ==================================================================== */}
-      <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 px-3 border-b border-[var(--fiori-border-subtle)]">
+      <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)]">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 px-3 border-b border-[var(--fiori-border-subtle)] rounded-t-[var(--fiori-radius-md)]">
           <div className="sap-icon-tab-bar border-b-0 flex-1">
             {[
               { id: 'SHOP_FLOOR_EXECUTION' as const, title: '۰. اجرای کارگاه و کنترل تولید (Shop Floor)', icon: Hammer },
@@ -3118,8 +3217,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
         {/* Compact Single-Row Search & Filter Bar (only for schedule-based PP sub-tabs) */}
         {activeModuleTab !== 'SHOP_FLOOR_EXECUTION' && activeModuleTab !== 'MANUFACTURING_ORDERS_LIST' && (
-        <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 text-xs items-center bg-[var(--fiori-bg-subtle)]">
-          <div className="lg:col-span-5 relative">
+        <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 text-xs items-center bg-[var(--fiori-bg-subtle)] rounded-b-[var(--fiori-radius-md)]">
+          <div className="lg:col-span-3 relative">
             <Search className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)] absolute right-3 top-2" />
             <input
               type="text"
@@ -3128,9 +3227,27 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                 setSearchQuery(e.target.value);
                 setCurrentPage(1);
               }}
-              placeholder="جستجوی نام قطعه، کد کالا، شماره دستور ساخت، مرحله OP یا کد دستگاه..."
+              placeholder="جستجوی قطعه، کد، MO، مرحله OP یا دستگاه..."
               className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] pr-8 pl-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
             />
+          </div>
+
+          <div className="lg:col-span-2">
+            <select
+              value={selectedStatusScope}
+              onChange={e => {
+                setSelectedStatusScope(e.target.value as any);
+                setCurrentPage(1);
+              }}
+              className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-[var(--fiori-text-primary)] font-medium focus:outline-none focus:border-[var(--fiori-border-focus)] cursor-pointer"
+              title="فیلتر وضعیت تولید (تکمیل‌شده‌ها همیشه در پایین نمایش داده می‌شوند)"
+            >
+              <option value="ALL">همه وضعیت‌ها (تکمیل‌شده در پایین)</option>
+              <option value="ACTIVE">فقط فعال (حین تولید و برنامه‌ریزی)</option>
+              <option value="IN_PROGRESS">فقط حین تولید</option>
+              <option value="PLANNED">فقط برنامه‌ریزی‌شده</option>
+              <option value="COMPLETED">فقط تکمیل‌شده ({toPersianDigits(completedScheduleCount)})</option>
+            </select>
           </div>
 
           <div className="lg:col-span-2">
@@ -3151,7 +3268,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             </select>
           </div>
 
-          <div className="lg:col-span-3">
+          <div className="lg:col-span-2">
             <select
               value={selectedHallFilter}
               onChange={e => {
@@ -3160,7 +3277,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               }}
               className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-[var(--fiori-text-primary)] font-medium focus:outline-none focus:border-[var(--fiori-border-focus)] cursor-pointer"
             >
-              <option value="ALL">همه سالن‌ها و خطوط تولید</option>
+              <option value="ALL">همه سالن‌ها</option>
               {uniqueHalls.map(h => (
                 <option key={h} value={h}>
                   {h}
@@ -3169,13 +3286,30 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             </select>
           </div>
 
-          <div className="lg:col-span-2 flex items-center gap-1.5">
+          <div className="lg:col-span-3 flex items-center gap-1.5">
             <JalaliDatePicker
               value={selectedCalendarDate}
               onChange={(_jalali, iso) => handleSelectCalendarDate(iso)}
               placeholder="تاریخ اجرا..."
-              className="w-full"
+              className="flex-1 min-w-0"
             />
+            {activeModuleTab === 'MULTI_PART_SCHEDULER' && (
+              <label
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-white text-[11px] font-medium text-[var(--fiori-text-primary)] cursor-pointer select-none whitespace-nowrap shrink-0"
+                title="نمایش صرفاً برنامه‌های دارای مرحله در تاریخ انتخاب‌شده"
+              >
+                <input
+                  type="checkbox"
+                  checked={filterOpBySelectedDate}
+                  onChange={e => {
+                    setFilterOpBySelectedDate(e.target.checked);
+                    setCurrentPage(1);
+                  }}
+                  className="accent-[var(--fiori-brand)] w-3.5 h-3.5 cursor-pointer"
+                />
+                <span>فقط این تاریخ</span>
+              </label>
+            )}
           </div>
         </div>
         )}
@@ -3228,27 +3362,32 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           {paginatedParts.length === 0 ? (
             <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-8 text-center">
               <EmptyState
-                variant={searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL' ? 'FILTER_NO_MATCH' : 'NO_DATA'}
+                variant={searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL' || selectedStatusScope !== 'ALL' || filterOpBySelectedDate ? 'FILTER_NO_MATCH' : 'NO_DATA'}
                 title={
                   searchQuery
                     ? `قطعه‌ای با عبارت «${searchQuery}» یافت نشد`
+                    : selectedStatusScope !== 'ALL' || filterOpBySelectedDate
+                    ? 'برنامه‌ای مطابق فیلتر وضعیت یا تاریخ انتخاب‌شده یافت نشد'
                     : 'هیچ دستور ساخت فعال (MO) یا برنامه‌ای در ماتریس زمان‌بندی ثبت نشده است'
                 }
                 description={
-                  searchQuery
+                  searchQuery || selectedStatusScope !== 'ALL' || filterOpBySelectedDate
                     ? undefined
                     : 'این بخش به‌صورت مستقیم از «مدیریت دستورات ساخت (MO)» تغذیه می‌شود. برای شروع تولید واقعی، ابتدا یک دستور ساخت رسمی صادر کنید.'
                 }
                 actionLabel={
-                  searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL'
+                  searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL' || selectedStatusScope !== 'ALL' || filterOpBySelectedDate
                     ? 'پاک‌کردن فیلترها'
                     : 'رفتن به مدیریت دستورات ساخت (MO)'
                 }
                 onAction={() => {
-                  if (searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL') {
+                  if (searchQuery || selectedCarFilter !== 'ALL' || selectedHallFilter !== 'ALL' || selectedStatusScope !== 'ALL' || filterOpBySelectedDate) {
                     setSearchQuery('');
                     setSelectedCarFilter('ALL');
                     setSelectedHallFilter('ALL');
+                    setSelectedStatusScope('ALL');
+                    setFilterOpBySelectedDate(false);
+                    setHideCompletedOrders(false);
                   } else {
                     handleSelectModuleTab('MANUFACTURING_ORDERS_LIST');
                   }
@@ -3266,7 +3405,21 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   )}`}
                   startContent={<Calendar className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />}
                   endContent={
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--fiori-text-secondary)] cursor-pointer select-none px-2 py-1 rounded border border-[var(--fiori-border-subtle)] bg-white hover:bg-[var(--fiori-bg-hover)] whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={hideCompletedOrders}
+                          onChange={e => {
+                            setHideCompletedOrders(e.target.checked);
+                            setCurrentPage(1);
+                          }}
+                          className="accent-[var(--fiori-brand)] w-3.5 h-3.5 cursor-pointer"
+                        />
+                        <span>
+                          مخفی‌سازی تکمیل‌شده‌ها ({toPersianDigits(completedScheduleCount)})
+                        </span>
+                      </label>
                       <button
                         type="button"
                         onClick={() => expandAllSched(paginatedParts.map(p => p.id))}
@@ -3289,6 +3442,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
               {paginatedParts.map(item => {
                 const finalOpReceiptDoc = item.ops[item.ops.length - 1]?.warehouseReceiptDocNumber;
                 const isCardOpen = isSchedExpanded(item.id);
+                const isItemDone = isScheduleItemCompleted(item);
                 const activeOp =
                   item.ops.find(o => o.status === 'IN_PROGRESS') ||
                   item.ops.find(o => o.status === 'ON_HOLD') ||
@@ -3301,7 +3455,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                 return (
                   <div
                     key={item.id}
-                    className="sap-card overflow-hidden"
+                    className={`sap-card overflow-hidden ${isItemDone ? 'opacity-75' : ''}`}
                   >
                     {/* SAP Object Header Bar */}
                     <div
@@ -3742,6 +3896,16 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4b5563] cursor-pointer select-none px-2.5 py-1.5 rounded border border-[#bfbfbf] bg-white hover:bg-[#f5f6f7] whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={hideCompletedOrders}
+                  onChange={e => setHideCompletedOrders(e.target.checked)}
+                  className="accent-[#007cc0] w-3.5 h-3.5 cursor-pointer"
+                />
+                <span>مخفی‌سازی تکمیل‌شده‌ها</span>
+              </label>
+
               <select
                 value={selectedShiftFilter}
                 onChange={e => setSelectedShiftFilter(e.target.value)}
@@ -4137,7 +4301,18 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                   متصل به دستورات ساخت واقعی (MO) در اجرای کارگاه، برنامه مراحل (OP) و برگه کار روزانه شیفت — با قابلیت ثبت کارکرد یا حذف مستقیم هر دستور کار.
                 </p>
               </div>
-              <div className="flex items-center gap-1.5 text-xs">
+              <div className="flex items-center gap-1.5 text-xs flex-wrap">
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#4b5563] cursor-pointer select-none px-2 py-1 rounded border border-[#d1d5db] bg-white hover:bg-[#f5f6f7] whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={hideCompletedOrders}
+                    onChange={e => setHideCompletedOrders(e.target.checked)}
+                    className="accent-[#007cc0] w-3.5 h-3.5 cursor-pointer"
+                  />
+                  <span>
+                    مخفی‌سازی تکمیل‌شده‌ها ({toPersianDigits(completedScheduleCount)})
+                  </span>
+                </label>
                 <span className="text-[#666666] font-mono tabular-nums ml-1">
                   ({toPersianDigits(wipExpandedCount(filteredParts.map(p => p.id)))}/{toPersianDigits(filteredParts.length)})
                 </span>
@@ -4166,12 +4341,15 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
             ) : (
               filteredParts.map(item => {
                 const isWipOpen = isWipCardExpanded(item.id);
+                const isWipDone = isScheduleItemCompleted(item);
                 const totalLineWip = item.ops.reduce((s, o) => s + (o.wipBufferAfterOp || 0), 0);
                 const activeWipOp = item.ops.find(o => o.wipBufferAfterOp > 0) || item.ops.find(o => o.status !== 'COMPLETED');
                 return (
                 <div
                   key={item.id}
-                  className="p-3.5 rounded border border-[#d9d9d9] bg-[#f7f7f7] space-y-2.5"
+                  className={`p-3.5 rounded border border-[#d9d9d9] bg-[#f7f7f7] space-y-2.5 ${
+                    isWipDone ? 'opacity-75' : ''
+                  }`}
                 >
                   <div
                     onClick={() => toggleWipCardExpanded(item.id)}

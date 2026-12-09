@@ -24,6 +24,7 @@ import {
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { QuickEntryModals, QuickCreateEntityType } from '../common/QuickEntryModals';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { SearchableSelect } from '../common/SearchableSelect';
 import {
   FioriDialog,
   FioriIconTabBar,
@@ -36,8 +37,11 @@ interface ContractCreateModalProps {
   onClose: () => void;
   onSuccess: (newContract: SapcoContract) => void;
   parts: Part[];
-  coils: PhysicalCoil[];
-  currentUser: { uid: string; displayName: string };
+  coils?: PhysicalCoil[];
+  currentUser?: { uid: string; displayName: string };
+  defaultPart?: Part | null;
+  defaultOwnership?: StockOwnership;
+  defaultMaterialGrade?: string;
 }
 
 export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
@@ -45,10 +49,14 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
   onClose,
   onSuccess,
   parts: initialParts,
-  coils,
-  currentUser,
+  coils: initialCoils = [],
+  currentUser = { uid: 'system', displayName: 'کاربر سیستم' },
+  defaultPart = null,
+  defaultOwnership,
+  defaultMaterialGrade,
 }) => {
   const [localParts, setLocalParts] = useState<Part[]>(initialParts);
+  const [localCoils, setLocalCoils] = useState<PhysicalCoil[]>(initialCoils);
   const [localCustomers, setLocalCustomers] = useState<CustomerDefinition[]>([]);
   const [activeQuickModal, setActiveQuickModal] = useState<QuickCreateEntityType | null>(null);
   const [quickPartDefaultCat, setQuickPartDefaultCat] = useState<'RAW_MATERIAL' | 'FINISHED_GOOD'>('RAW_MATERIAL');
@@ -56,6 +64,10 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
   useEffect(() => {
     setLocalParts(initialParts);
   }, [initialParts]);
+
+  useEffect(() => {
+    setLocalCoils(initialCoils);
+  }, [initialCoils]);
 
   useEffect(() => {
     if (isOpen) {
@@ -67,11 +79,21 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
           }
         })
         .catch(() => {});
+      if (initialCoils.length === 0) {
+        fetch('/api/inventory/coils')
+          .then(r => r.json())
+          .then(res => {
+            const list = Array.isArray(res?.coils) ? res.coils : Array.isArray(res?.data) ? res.data : [];
+            if (list.length > 0) setLocalCoils(list);
+          })
+          .catch(() => {});
+      }
     }
-  }, [isOpen]);
+  }, [isOpen, initialCoils.length]);
 
   const [contractNumber, setContractNumber] = useState('');
   const [title, setTitle] = useState('');
+  const [primaryPartId, setPrimaryPartId] = useState<string>(defaultPart?.id || '');
   const [customerName, setCustomerName] = useState('شرکت ساپکو');
   const [contractType, setContractType] = useState<'HYBRID' | 'SAPCO_CONSIGNMENT' | 'CUSTOMER_SUPPLIED' | 'PRODUCT_DELIVERY'>('HYBRID');
   const [ownership, setOwnership] = useState<StockOwnership>('SAPCO_SUPPLIER_OWNED');
@@ -115,6 +137,84 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
   const [activeTab, setActiveTab] = useState<'BASE' | 'MATERIALS' | 'PRODUCTS' | 'COILS'>('BASE');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const coils = localCoils;
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setError(null);
+    if (defaultOwnership) setOwnership(defaultOwnership);
+    if (defaultMaterialGrade) {
+      setMaterialGrade(defaultMaterialGrade);
+    } else if (defaultPart?.materialGrade) {
+      setMaterialGrade(defaultPart.materialGrade);
+    }
+    if (defaultPart) {
+      setPrimaryPartId(defaultPart.id);
+      setTitle(prev => prev.trim() ? prev : `قرارداد تأمین / تحویل ${defaultPart.name} (${defaultPart.code})`);
+      setCommercialLines(prev => {
+        if (prev.length > 0) return prev;
+        const isRaw = defaultPart.category === 'RAW_MATERIAL';
+        return [
+          {
+            id: `CML-INIT-${Date.now()}`,
+            lineType: isRaw ? 'CUSTOMER_SUPPLIED_MATERIAL' : 'FINISHED_PRODUCT_DELIVERY',
+            partId: defaultPart.id,
+            partCode: defaultPart.code,
+            partName: defaultPart.name,
+            contractQty: defaultPart.unit === 'KG' ? 25000 : 5000,
+            contractWeightKg:
+              defaultPart.unit === 'KG'
+                ? 25000
+                : Number(((defaultPart.weightPerUnitKg || 1) * 5000).toFixed(2)),
+            unit: defaultPart.unit || 'PCS',
+            notes: isRaw ? 'قلم تأمینی انتخاب‌شده از فرم رسید' : 'تعهد قطعه انتخاب‌شده از فرم رسید',
+          },
+        ];
+      });
+    } else {
+      setPrimaryPartId('');
+    }
+  }, [isOpen, defaultPart, defaultOwnership, defaultMaterialGrade]);
+
+  const handleSelectPrimaryPart = (partId: string) => {
+    setPrimaryPartId(partId);
+    const chosen = localParts.find(p => p.id === partId);
+    if (!chosen) return;
+    if (chosen.materialGrade) {
+      setMaterialGrade(chosen.materialGrade);
+    }
+    setTitle(prev =>
+      !prev.trim() || prev.startsWith('قرارداد تأمین / تحویل ')
+        ? `قرارداد تأمین / تحویل ${chosen.name} (${chosen.code})`
+        : prev
+    );
+    const isRaw = chosen.category === 'RAW_MATERIAL';
+    const nextLineType = isRaw ? 'CUSTOMER_SUPPLIED_MATERIAL' : 'FINISHED_PRODUCT_DELIVERY';
+    setCommercialLines(prev => {
+      const existingIdx = prev.findIndex(l => l.id.startsWith('CML-INIT-'));
+      const newLine = {
+        id: existingIdx >= 0 ? prev[existingIdx].id : `CML-INIT-${Date.now()}`,
+        lineType: nextLineType as 'CUSTOMER_SUPPLIED_MATERIAL' | 'FINISHED_PRODUCT_DELIVERY',
+        partId: chosen.id,
+        partCode: chosen.code,
+        partName: chosen.name,
+        contractQty: chosen.unit === 'KG' ? 25000 : 5000,
+        contractWeightKg:
+          chosen.unit === 'KG'
+            ? 25000
+            : Number(((chosen.weightPerUnitKg || 1) * 5000).toFixed(2)),
+        unit: chosen.unit || 'PCS',
+        notes: isRaw ? 'قلم اصلی قرارداد (ماده/ورق)' : 'قطعه اصلی قرارداد',
+      };
+      if (existingIdx >= 0) {
+        return prev.map((l, idx) => (idx === existingIdx ? newLine : l));
+      }
+      if (prev.some(l => l.partId === chosen.id)) {
+        return prev;
+      }
+      return [newLine, ...prev];
+    });
+  };
 
   if (!isOpen) return null;
 
@@ -242,7 +342,12 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
         endDate: new Date(endDate).toISOString(),
         notes,
         associatedPartCodes: Array.from(
-          new Set(commercialLines.map(l => l.partCode).filter(Boolean))
+          new Set(
+            [
+              localParts.find(p => p.id === primaryPartId)?.code,
+              ...commercialLines.map(l => l.partCode),
+            ].filter(Boolean)
+          )
         ),
         commercialLines: commercialLines.map(l => ({
           id: l.id,
@@ -416,6 +521,41 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                   onChange={e => setTitle(e.target.value)}
                   className="fiori-input w-full px-3 py-1.5 text-xs"
                 />
+              </div>
+
+              <div className="md:col-span-2 p-2.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)]">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-semibold text-[var(--fiori-text-primary)]">
+                    نام قطعه / کالای اصلی قرارداد
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickPartDefaultCat('FINISHED_GOOD');
+                      setActiveQuickModal('PART');
+                    }}
+                    className="text-[11px] font-semibold text-[var(--fiori-brand)] hover:underline flex items-center gap-0.5 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>+ تعریف قطعه جدید</span>
+                  </button>
+                </div>
+                <SearchableSelect
+                  value={primaryPartId}
+                  onChange={handleSelectPrimaryPart}
+                  placeholder="جستجو و انتخاب نام قطعه یا ماده اولیه مرتبط با این قرارداد..."
+                  searchPlaceholder="جستجو بر اساس نام قطعه، کد کالا یا گرید..."
+                  allowClear
+                  options={localParts.map(p => ({
+                    value: p.id,
+                    label: `${p.name} [${p.code}]`,
+                    sublabel: `${p.category === 'RAW_MATERIAL' ? 'ماده اولیه / ورق' : p.category === 'WIP_PART' ? 'نیم‌ساخته' : 'محصول نهایی'} · واحد: ${p.unit === 'KG' ? 'کیلوگرم' : 'عدد'}${p.materialGrade ? ` · گرید: ${p.materialGrade}` : ''}`,
+                    badge: p.code,
+                  }))}
+                />
+                <span className="text-[10px] text-[var(--fiori-text-secondary)] mt-1 block">
+                  قطعه انتخاب‌شده به‌صورت خودکار به ردیف‌های قرارداد (تب ۲ یا ۳) و کدهای مرتبط متصل می‌شود؛ برای قطعات بیشتر می‌توانید از تب‌های ۲ و ۳ استفاده کنید.
+                </span>
               </div>
 
               <div>
@@ -610,17 +750,18 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                       </div>
                       <div className="md:col-span-4">
                         <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">انتخاب کالا / قطعه</label>
-                        <select
-                          value={line.partId}
-                          onChange={e => handleUpdateLine(line.id, { partId: e.target.value })}
-                          className="fiori-input w-full px-2.5 py-1.5 text-xs"
-                        >
-                          {localParts.map(p => (
-                            <option key={p.id} value={p.id}>
-                              [{p.code}] {p.name} ({p.unit === 'KG' ? 'کیلوگرم' : 'عدد'})
-                            </option>
-                          ))}
-                        </select>
+                        <SearchableSelect
+                          value={line.partId || ''}
+                          onChange={val => handleUpdateLine(line.id, { partId: val })}
+                          placeholder="جستجو و انتخاب ماده یا قطعه..."
+                          searchPlaceholder="جستجو بر اساس کد یا نام کالا..."
+                          options={localParts.map(p => ({
+                            value: p.id,
+                            label: `[${p.code}] ${p.name}`,
+                            sublabel: p.unit === 'KG' ? 'واحد: کیلوگرم' : 'واحد: عدد',
+                            badge: p.code,
+                          }))}
+                        />
                       </div>
                       <div className="md:col-span-2">
                         <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">واحد سنجش</label>
@@ -721,19 +862,20 @@ export const ContractCreateModal: React.FC<ContractCreateModalProps> = ({
                       </div>
                       <div className="md:col-span-5">
                         <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">قطعه محصول نهایی</label>
-                        <select
-                          value={line.partId}
-                          onChange={e => handleUpdateLine(line.id, { partId: e.target.value })}
-                          className="fiori-input w-full px-2.5 py-1.5 text-xs"
-                        >
-                          {localParts
+                        <SearchableSelect
+                          value={line.partId || ''}
+                          onChange={val => handleUpdateLine(line.id, { partId: val })}
+                          placeholder="جستجو و انتخاب قطعه محصول..."
+                          searchPlaceholder="جستجو بر اساس کد یا نام قطعه..."
+                          options={localParts
                             .filter(p => p.category === 'FINISHED_GOOD' || p.category === 'WIP_PART')
-                            .map(p => (
-                              <option key={p.id} value={p.id}>
-                                [{p.code}] {p.name}
-                              </option>
-                            ))}
-                        </select>
+                            .map(p => ({
+                              value: p.id,
+                              label: `[${p.code}] ${p.name}`,
+                              sublabel: p.category === 'WIP_PART' ? 'نیم‌ساخته (WIP)' : 'محصول نهایی',
+                              badge: p.code,
+                            }))}
+                        />
                       </div>
                       <div className="md:col-span-3">
                         <label className="block text-[10px] text-[var(--fiori-text-secondary)] mb-1">تیراژ تعهد شده (عدد)</label>

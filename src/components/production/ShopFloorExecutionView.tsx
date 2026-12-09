@@ -36,6 +36,13 @@ import { EmptyState } from '../common/EmptyState';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
 import { WipStageBalanceRecoveryStrip } from '../wip/WipStageBalanceRecoveryStrip';
+import { useErpRouter } from '../../context/RouterContext';
+import {
+  getProductionStatusRank,
+  isCompletedProductionStatus,
+  isCancelledProductionStatus,
+  isoDateMatchesRange,
+} from '../../utils/productionOrderSort';
 
 interface ShopFloorOperationDto {
   id: string;
@@ -382,6 +389,7 @@ const DOWNTIME_PRESETS = [
 export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
   onGlobalRefresh,
 }) => {
+  const router = useErpRouter();
   const [board, setBoard] = useState<ShopFloorBoardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -392,7 +400,15 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
   const [filterMachineId, setFilterMachineId] = useState<string>('ALL');
   const [filterShiftId, setFilterShiftId] = useState<string>('ALL');
   const [filterExecState, setFilterExecState] = useState<string>('ALL');
-  const [searchTerm, setSearchTerm] = useState<string>('');
+  const [filterDate, setFilterDate] = useState<string>('');
+  const [hideCompleted, setHideCompleted] = useState<boolean>(false);
+  const [searchTerm, setSearchTerm] = useState<string>(() => router.route.docQuery || '');
+
+  useEffect(() => {
+    if (router.route.docQuery) {
+      setSearchTerm(router.route.docQuery);
+    }
+  }, [router.route.docQuery]);
 
   // Feedback banner
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -475,7 +491,9 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       if (filterMoId !== 'ALL') params.set('moId', filterMoId);
       if (filterMachineId !== 'ALL') params.set('machineId', filterMachineId);
       if (filterShiftId !== 'ALL') params.set('shiftId', filterShiftId);
-      if (filterExecState !== 'ALL') params.set('executionState', filterExecState);
+      if (filterExecState !== 'ALL' && filterExecState !== 'ACTIVE') {
+        params.set('executionState', filterExecState);
+      }
       if (searchTerm.trim()) params.set('search', searchTerm.trim());
 
       const res = await fetch(`/api/shop-floor/execution-board?${params.toString()}`);
@@ -897,8 +915,101 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     }
   };
 
-  const operationsQueue = board?.operationsQueue || [];
-  const workOrders = board?.workOrders || [];
+  const rawOperationsQueue = board?.operationsQueue || [];
+  const rawWorkOrders = board?.workOrders || [];
+
+  const completedWorkOrdersCount = useMemo(
+    () => rawWorkOrders.filter(wo => wo.status === 'COMPLETED' || wo.status === 'CANCELLED').length,
+    [rawWorkOrders],
+  );
+
+  const completedOpsCount = useMemo(
+    () =>
+      rawOperationsQueue.filter(
+        op => op.executionState === 'COMPLETED' || op.executionState === 'SKIPPED',
+      ).length,
+    [rawOperationsQueue],
+  );
+
+  const workOrders = useMemo(() => {
+    return rawWorkOrders
+      .filter(wo => {
+        if ((hideCompleted && filterExecState === 'ALL') || filterExecState === 'ACTIVE') {
+          if (isCompletedProductionStatus(wo.status) || isCancelledProductionStatus(wo.status)) {
+            return false;
+          }
+        }
+        if (filterExecState === 'COMPLETED' && !isCompletedProductionStatus(wo.status)) {
+          return false;
+        }
+        if (filterDate) {
+          const matchesWoRange = isoDateMatchesRange(
+            filterDate,
+            wo.scheduledStartDate || wo.actualStartDate,
+            wo.scheduledEndDate || wo.actualEndDate || wo.scheduledStartDate,
+          );
+          const matchesAnyOp = (wo.operations || []).some(op =>
+            isoDateMatchesRange(
+              filterDate,
+              op.scheduledDate || op.assignedDate || op.startDate || op.actualStartedAt,
+              op.scheduledEndDate || op.endDate || op.scheduledDate,
+            ),
+          );
+          if (!matchesWoRange && !matchesAnyOp) return false;
+        }
+        return true;
+      })
+      .slice()
+      .sort((a, b) => {
+        const pa = getProductionStatusRank(a.status);
+        const pb = getProductionStatusRank(b.status);
+        if (pa !== pb) return pa - pb;
+        const dateCmp = String(b.scheduledStartDate || '').localeCompare(
+          String(a.scheduledStartDate || ''),
+        );
+        if (dateCmp !== 0) return dateCmp;
+        return String(b.moNumber || '').localeCompare(String(a.moNumber || ''), undefined, {
+          numeric: true,
+        });
+      });
+  }, [rawWorkOrders, hideCompleted, filterExecState, filterDate]);
+
+  const operationsQueue = useMemo(() => {
+    return rawOperationsQueue
+      .filter(op => {
+        if ((hideCompleted && filterExecState === 'ALL') || filterExecState === 'ACTIVE') {
+          if (
+            isCompletedProductionStatus(op.executionState || op.status) ||
+            isCancelledProductionStatus(op.executionState || op.status)
+          ) {
+            return false;
+          }
+        }
+        if (filterDate) {
+          const opMatch = isoDateMatchesRange(
+            filterDate,
+            op.scheduledDate || op.assignedDate || op.startDate || op.actualStartedAt,
+            op.scheduledEndDate || op.endDate || op.scheduledDate,
+          );
+          if (!opMatch) return false;
+        }
+        return true;
+      })
+      .slice()
+      .sort((a, b) => {
+        const pa = getProductionStatusRank(a.executionState || a.status);
+        const pb = getProductionStatusRank(b.executionState || b.status);
+        if (pa !== pb) return pa - pb;
+        const dateCmp = String(b.scheduledDate || '').localeCompare(String(a.scheduledDate || ''));
+        if (dateCmp !== 0) return dateCmp;
+        const moCmp = String(b.moNumber || '').localeCompare(String(a.moNumber || ''), undefined, {
+          numeric: true,
+        });
+        if (moCmp !== 0) return moCmp;
+        return (a.sequence || 0) - (b.sequence || 0);
+      });
+  }, [rawOperationsQueue, hideCompleted, filterExecState, filterDate]);
+
   const kpis = board?.kpis;
 
   const eligibleMachinesForTarget = useMemo(() => {
@@ -915,15 +1026,19 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     if (filterMachineId !== 'ALL') count += 1;
     if (filterShiftId !== 'ALL') count += 1;
     if (filterExecState !== 'ALL') count += 1;
+    if (filterDate) count += 1;
+    if (hideCompleted) count += 1;
     if (searchTerm.trim()) count += 1;
     return count;
-  }, [filterMoId, filterMachineId, filterShiftId, filterExecState, searchTerm]);
+  }, [filterMoId, filterMachineId, filterShiftId, filterExecState, filterDate, hideCompleted, searchTerm]);
 
   const handleResetFilters = () => {
     setFilterMoId('ALL');
     setFilterMachineId('ALL');
     setFilterShiftId('ALL');
     setFilterExecState('ALL');
+    setFilterDate('');
+    setHideCompleted(false);
     setSearchTerm('');
   };
 
@@ -1723,13 +1838,13 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       }
       filterBar={
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 text-xs items-center">
-          <div className="lg:col-span-4 relative">
+          <div className="lg:col-span-3 relative">
             <Search className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)] absolute right-2.5 top-2" />
             <input
               type="text"
               value={searchTerm}
               onChange={e => setSearchTerm(e.target.value)}
-              placeholder="جستجوی شماره دستور ساخت، کد قطعه، OP یا ماشین..."
+              placeholder="جستجوی دستور ساخت، قطعه، OP یا ماشین..."
               className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] pr-8 pl-2.5 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
             />
           </div>
@@ -1740,7 +1855,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
               onChange={e => setFilterMoId(e.target.value)}
               className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
             >
-              <option value="ALL">همه دستورات کار ({toPersianDigits(workOrders.length)})</option>
+              <option value="ALL">همه دستورات ({toPersianDigits(workOrders.length)})</option>
               {workOrders.map(w => (
                 <option key={w.id} value={w.id}>
                   {w.moNumber} — {w.partCode}
@@ -1764,7 +1879,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
             </select>
           </div>
 
-          <div className="lg:col-span-2">
+          <div className="lg:col-span-1">
             <select
               value={filterShiftId}
               onChange={e => setFilterShiftId(e.target.value)}
@@ -1785,13 +1900,23 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
               onChange={e => setFilterExecState(e.target.value)}
               className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
             >
-              <option value="ALL">همه وضعیت‌ها</option>
-              <option value="READY">آماده شروع</option>
+              <option value="ALL">همه (تکمیل‌شده در پایین)</option>
+              <option value="ACTIVE">فعال (حین تولید و برنامه‌ریزی)</option>
               <option value="IN_PROGRESS">در حال اجرا</option>
               <option value="PAUSED">متوقف موقت</option>
+              <option value="READY">آماده شروع</option>
               <option value="PENDING">در صف انتظار</option>
-              <option value="COMPLETED">تکمیل شده</option>
+              <option value="COMPLETED">تکمیل شده ({toPersianDigits(completedWorkOrdersCount)})</option>
             </select>
+          </div>
+
+          <div className="lg:col-span-2">
+            <JalaliDatePicker
+              value={filterDate}
+              onChange={(_jalali, iso) => setFilterDate(iso)}
+              placeholder="فیلتر تاریخ (اختیاری)..."
+              className="w-full"
+            />
           </div>
         </div>
       }
@@ -1941,7 +2066,11 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
             data={workOrders}
             rowKey={wo => wo.id}
             onRowClick={wo => setFilterMoId(filterMoId === wo.id ? 'ALL' : wo.id)}
-            rowClassName={wo => (filterMoId === wo.id ? 'bg-[var(--fiori-bg-selected)]/70' : '')}
+            rowClassName={wo =>
+              `${filterMoId === wo.id ? 'bg-[var(--fiori-bg-selected)]/70' : ''} ${
+                wo.status === 'COMPLETED' ? 'opacity-70' : ''
+              }`.trim()
+            }
             loading={refreshing}
             toolbar={
               <FioriToolbar
@@ -1950,15 +2079,30 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                 count={workOrders.length}
                 startContent={<Layers className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />}
                 endContent={
-                  filterMoId !== 'ALL' ? (
-                    <button
-                      type="button"
-                      onClick={() => setFilterMoId('ALL')}
-                      className="text-[11px] text-[var(--fiori-brand)] hover:underline cursor-pointer"
-                    >
-                      نمایش همه دستورات
-                    </button>
-                  ) : null
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    {filterExecState === 'ALL' && (
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--fiori-text-secondary)] cursor-pointer select-none px-2 py-0.5 rounded border border-[var(--fiori-border-subtle)] bg-white hover:bg-[var(--fiori-bg-hover)]">
+                        <input
+                          type="checkbox"
+                          checked={hideCompleted}
+                          onChange={e => setHideCompleted(e.target.checked)}
+                          className="accent-[var(--fiori-brand)] w-3.5 h-3.5 cursor-pointer"
+                        />
+                        <span>
+                          مخفی‌سازی تکمیل‌شده‌ها ({toPersianDigits(completedWorkOrdersCount)})
+                        </span>
+                      </label>
+                    )}
+                    {filterMoId !== 'ALL' && (
+                      <button
+                        type="button"
+                        onClick={() => setFilterMoId('ALL')}
+                        className="text-[11px] text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                      >
+                        نمایش همه دستورات
+                      </button>
+                    )}
+                  </div>
                 }
               />
             }
@@ -1976,6 +2120,7 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
             columns={queueColumns}
             data={operationsQueue}
             rowKey={op => op.id}
+            rowClassName={op => (op.executionState === 'COMPLETED' ? 'opacity-70' : '')}
             loading={refreshing}
             toolbar={
               <FioriToolbar
@@ -1984,9 +2129,22 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                 count={operationsQueue.length}
                 startContent={<Filter className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />}
                 endContent={
-                  <span className="text-[11px] text-[var(--fiori-text-secondary)]">
-                    قفل توالی بین مراحل و سقف مصرف کلاف به‌صورت خودکار کنترل می‌شود
-                  </span>
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    {filterExecState === 'ALL' && (
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--fiori-text-secondary)] cursor-pointer select-none px-2 py-0.5 rounded border border-[var(--fiori-border-subtle)] bg-white hover:bg-[var(--fiori-bg-hover)]">
+                        <input
+                          type="checkbox"
+                          checked={hideCompleted}
+                          onChange={e => setHideCompleted(e.target.checked)}
+                          className="accent-[var(--fiori-brand)] w-3.5 h-3.5 cursor-pointer"
+                        />
+                        <span>مخفی‌سازی تکمیل‌شده‌ها ({toPersianDigits(completedOpsCount)})</span>
+                      </label>
+                    )}
+                    <span className="text-[11px] text-[var(--fiori-text-secondary)]">
+                      قفل توالی بین مراحل و سقف مصرف کلاف به‌صورت خودکار کنترل می‌شود
+                    </span>
+                  </div>
                 }
               />
             }
@@ -2013,7 +2171,8 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
-                  { key: 'ALL', label: 'همه ایستگاه‌ها', dot: 'bg-[var(--fiori-text-secondary)]' },
+                  { key: 'ALL', label: 'همه (تکمیل‌شده در پایین)', dot: 'bg-[var(--fiori-text-secondary)]' },
+                  { key: 'ACTIVE', label: 'فقط فعال', dot: 'bg-[#0a6ed1]' },
                   { key: 'IN_PROGRESS', label: 'در حال اجرا', dot: 'bg-[#256f3a]' },
                   { key: 'PAUSED', label: 'متوقف موقت', dot: 'bg-[#d97706]' },
                   { key: 'READY', label: 'آماده شروع', dot: 'bg-[#475569]' },
@@ -2024,8 +2183,14 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                 const isSelected = filterExecState === item.key;
                 const count =
                   item.key === 'ALL'
-                    ? board.operationsQueue.length
-                    : board.operationsQueue.filter(o => o.executionState === item.key).length;
+                    ? rawOperationsQueue.length
+                    : item.key === 'ACTIVE'
+                    ? rawOperationsQueue.filter(
+                        o =>
+                          !isCompletedProductionStatus(o.executionState || o.status) &&
+                          !isCancelledProductionStatus(o.executionState || o.status),
+                      ).length
+                    : rawOperationsQueue.filter(o => o.executionState === item.key).length;
                 return (
                   <button
                     key={item.key}
@@ -2046,8 +2211,21 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                 );
               })}
             </div>
-            <div className="text-[11px] text-[var(--fiori-text-secondary)] tabular-nums">
-              نمایش {toPersianDigits(operationsQueue.length)} ایستگاه عملیاتی
+            <div className="flex items-center gap-2.5 flex-wrap">
+              {filterExecState === 'ALL' && (
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--fiori-text-secondary)] cursor-pointer select-none px-2 py-0.5 rounded border border-[var(--fiori-border-subtle)] bg-white hover:bg-[var(--fiori-bg-hover)]">
+                  <input
+                    type="checkbox"
+                    checked={hideCompleted}
+                    onChange={e => setHideCompleted(e.target.checked)}
+                    className="accent-[var(--fiori-brand)] w-3.5 h-3.5 cursor-pointer"
+                  />
+                  <span>مخفی‌سازی تکمیل‌شده‌ها ({toPersianDigits(completedOpsCount)})</span>
+                </label>
+              )}
+              <div className="text-[11px] text-[var(--fiori-text-secondary)] tabular-nums">
+                نمایش {toPersianDigits(operationsQueue.length)} ایستگاه عملیاتی
+              </div>
             </div>
           </div>
 
@@ -2111,7 +2289,9 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                 return (
                   <div
                     key={op.id}
-                    className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden flex flex-col justify-between transition-colors hover:border-[var(--fiori-brand)]/60"
+                    className={`bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden flex flex-col justify-between transition-colors hover:border-[var(--fiori-brand)]/60 ${
+                      op.executionState === 'COMPLETED' ? 'opacity-75' : ''
+                    }`}
                   >
                     {/* Prodsmart Solid Color-Coded Station Header */}
                     <div

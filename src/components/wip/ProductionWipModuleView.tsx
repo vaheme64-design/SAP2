@@ -27,6 +27,7 @@ import {
   Scale,
   FileText,
   PackagePlus,
+  Hammer,
 } from 'lucide-react';
 import {
   Part,
@@ -184,6 +185,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
   const [searchQuery, setSearchQuery] = useState(initialTraceQuery || '');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [sortOrder, setSortOrder] = useState<'NEWEST' | 'OLDEST'>('NEWEST');
+  const [hideCompleted, setHideCompleted] = useState<boolean>(false);
   const [onlyActiveQueue, setOnlyActiveQueue] = useState(false);
   const [onlyValidBomAndCycle, setOnlyValidBomAndCycle] = useState(true);
   const {
@@ -679,6 +681,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
         message: data.message || 'گزارش تولید و ضایعات ایستگاه با موفقیت ثبت شد.',
       });
       await loadWipData();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       if (onGlobalRefresh) await onGlobalRefresh();
       return { success: true };
     } catch (err: any) {
@@ -705,6 +708,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
         message: data.message || 'حواله انتقال بین مراحل صادر شد.',
       });
       await loadWipData();
+      window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
       if (onGlobalRefresh) await onGlobalRefresh();
       return { success: true };
     } catch (err: any) {
@@ -836,9 +840,24 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
     [enrichedOrders, onlyValidBomAndCycle]
   );
 
+  const completedOrdersTotalCount = visibleBaseOrders.filter(
+    mo => mo.status === 'COMPLETED' || mo.status === 'CANCELLED'
+  ).length;
+  const getWipMoStatusRank = (status: string) => {
+    if (status === 'IN_PROGRESS') return 0;
+    if (status === 'RELEASED') return 1;
+    if (status === 'PLANNED') return 2;
+    if (status === 'COMPLETED') return 4;
+    if (status === 'CANCELLED') return 5;
+    return 3;
+  };
+
   const sortDir = sortOrder === 'NEWEST' ? -1 : 1;
   const filteredOrders = visibleBaseOrders
     .filter(mo => {
+      if (hideCompleted && statusFilter === 'ALL' && (mo.status === 'COMPLETED' || mo.status === 'CANCELLED')) {
+        return false;
+      }
       if (statusFilter !== 'ALL' && mo.status !== statusFilter) return false;
       if (onlyActiveQueue) {
         const hasActive = mo.operations.some(
@@ -854,13 +873,18 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
         return (
           mo.moNumber.toLowerCase().includes(q) ||
           mo.partName.toLowerCase().includes(q) ||
-          mo.partCode.toLowerCase().includes(q)
+          mo.partCode.toLowerCase().includes(q) ||
+          String((mo as any).planNumber || '').toLowerCase().includes(q) ||
+          String(mo.parentMoNumber || '').toLowerCase().includes(q) ||
+          String(mo.notes || '').toLowerCase().includes(q)
         );
       }
       return true;
     })
     .slice()
     .sort((a, b) => {
+      const rankDiff = getWipMoStatusRank(a.status) - getWipMoStatusRank(b.status);
+      if (rankDiff !== 0) return rankDiff;
       const tA = new Date(a.createdAt || a.startDate || 0).getTime();
       const tB = new Date(b.createdAt || b.startDate || 0).getTime();
       if (tA !== tB) return (tA - tB) * sortDir;
@@ -1763,6 +1787,17 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
             countLabel="دستور کار"
             endContent={
               <div className="flex items-center gap-1.5 flex-wrap">
+                {completedOrdersTotalCount > 0 && statusFilter === 'ALL' && (
+                  <label className="inline-flex items-center gap-1.5 px-2 h-7 text-[11px] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-sm)] cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={hideCompleted}
+                      onChange={e => setHideCompleted(e.target.checked)}
+                      className="rounded border-[var(--fiori-border-input)]"
+                    />
+                    <span>مخفی‌سازی تکمیل‌شده‌ها ({toPersianDigits(completedOrdersTotalCount)})</span>
+                  </label>
+                )}
                 <select
                   value={sortOrder}
                   onChange={e => setSortOrder(e.target.value as 'NEWEST' | 'OLDEST')}
@@ -1879,7 +1914,11 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
                               title={`ثبت تولید و ضایعات در ایستگاه ${activeOp.stepCode} (${activeOp.stepName})`}
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>ثبت تولید ({shortOpCode})</span>
+                              <span>
+                                {(activeOp.goodOutputQty || 0) > 0 || activeOp.inProgressQty > 0
+                                  ? `ادامه تولید (${shortOpCode})`
+                                  : `ثبت تولید (${shortOpCode})`}
+                              </span>
                             </button>
                           ) : activeOp.readyForTransferQty > 0 ? (
                             <button
@@ -1897,12 +1936,16 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
                           ) : activeOp.waitingInputQty > 0 ? (
                             <button
                               type="button"
-                              onClick={() => setInputModalOp(activeOp)}
-                              className="sap-btn-emphasized inline-flex items-center gap-1 px-2.5 py-1 text-[11px] whitespace-nowrap"
-                              title={`شروع کار در ایستگاه ${activeOp.stepCode} (${activeOp.stepName})`}
+                              onClick={() => setProdModalOp(activeOp)}
+                              className="fiori-btn-positive inline-flex items-center gap-1 px-2.5 py-1 text-[11px] whitespace-nowrap"
+                              title={`ثبت تولید و کارکرد در ایستگاه ${activeOp.stepCode} (${activeOp.stepName})`}
                             >
-                              <Play className="w-3.5 h-3.5" />
-                              <span>شروع کار ({shortOpCode})</span>
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>
+                                {(activeOp.goodOutputQty || 0) > 0
+                                  ? `ادامه تولید (${shortOpCode})`
+                                  : `ثبت تولید (${shortOpCode})`}
+                              </span>
                             </button>
                           ) : (
                             <button
@@ -2162,6 +2205,22 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
 
                               <button
                                 type="button"
+                                onClick={() =>
+                                  router.navigate({
+                                    tab: 'production',
+                                    productionModuleTab: 'SHOP_FLOOR_EXECUTION',
+                                    docQuery: mo.moNumber,
+                                  })
+                                }
+                                className="sap-btn-standard inline-flex items-center gap-1 text-[11px] py-1 px-2 whitespace-nowrap cursor-pointer"
+                                title="باز کردن این دستور کار در کنسول اجرای کارگاه (PP)"
+                              >
+                                <Hammer className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                                <span>کنسول PP</span>
+                              </button>
+
+                              <button
+                                type="button"
                                 onClick={() => router.traceDocument(mo.moNumber, 'INVENTORY_LEDGER')}
                                 className="sap-btn-standard inline-flex items-center gap-1 text-[11px] py-1 px-2 whitespace-nowrap"
                                 title="مشاهده اسناد کاردکس این دستور کار"
@@ -2202,8 +2261,8 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
                                       <th>کد / مرحله عملیات</th>
                                       <th>محل استقرار و دستگاه</th>
                                       <th>وضعیت</th>
-                                      <th className="text-left">صف ورودی</th>
-                                      <th className="text-left">پای دستگاه</th>
+                                      <th className="text-left">تولید سالم / هدف</th>
+                                      <th className="text-left">صف / پای دستگاه</th>
                                       <th className="text-left">آماده انتقال</th>
                                       <th className="text-left">ضایعات</th>
                                       <th className="text-center">اقدامات عملیاتی ایستگاه</th>
@@ -2214,10 +2273,12 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
                                       const hasWaiting = op.waitingInputQty > 0;
                                       const hasInProg = op.inProgressQty > 0;
                                       const hasReady = op.readyForTransferQty > 0;
+                                      const canProduce = hasWaiting || hasInProg;
+                                      const isContinuing = (op.goodOutputQty || 0) > 0 || hasInProg;
                                       const opTone =
                                         op.status === 'COMPLETED'
                                           ? 'positive'
-                                          : hasInProg
+                                          : hasInProg || (op.goodOutputQty || 0) > 0
                                           ? 'brand'
                                           : hasReady
                                           ? 'positive'
@@ -2227,12 +2288,12 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
                                       const opStatusLabel =
                                         op.status === 'COMPLETED'
                                           ? 'تکمیل‌شده'
-                                          : hasInProg
+                                          : hasInProg || (op.goodOutputQty || 0) > 0
                                           ? 'در حال تولید'
                                           : hasReady
                                           ? 'آماده انتقال'
                                           : hasWaiting
-                                          ? 'در صف انتظار'
+                                          ? 'آماده شروع'
                                           : 'منتظر ورود';
 
                                       return (
@@ -2264,14 +2325,25 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
                                           <td>
                                             <FioriObjectStatus tone={opTone} label={opStatusLabel} size="sm" />
                                           </td>
-                                          <td className="text-left font-mono font-bold">
-                                            <span className={hasWaiting ? 'text-[var(--fiori-critical)]' : 'text-[var(--fiori-text-muted)]'}>
-                                              {formatNumber(op.waitingInputQty)}
-                                            </span>
+                                          <td className="text-left font-mono font-bold whitespace-nowrap">
+                                            <div>
+                                              <span className={(op.goodOutputQty || 0) > 0 ? 'text-[var(--fiori-positive)]' : 'text-[var(--fiori-text-muted)]'}>
+                                                {formatNumber(op.goodOutputQty || 0)}
+                                              </span>
+                                              <span className="text-[var(--fiori-text-muted)] font-normal">
+                                                {' / '}
+                                                {formatNumber(op.plannedQty || mo.targetQuantity)}
+                                              </span>
+                                            </div>
+                                            {Math.max(0, (op.plannedQty || mo.targetQuantity) - (op.goodOutputQty || 0)) > 0 && (
+                                              <div className="text-[10px] font-normal text-[var(--fiori-critical)]">
+                                                مانده: {formatNumber(Math.max(0, (op.plannedQty || mo.targetQuantity) - (op.goodOutputQty || 0)))}
+                                              </div>
+                                            )}
                                           </td>
                                           <td className="text-left font-mono font-bold">
-                                            <span className={hasInProg ? 'text-[var(--fiori-brand)]' : 'text-[var(--fiori-text-muted)]'}>
-                                              {formatNumber(op.inProgressQty)}
+                                            <span className={canProduce ? 'text-[var(--fiori-brand)]' : 'text-[var(--fiori-text-muted)]'}>
+                                              {formatNumber(op.waitingInputQty + op.inProgressQty)}
                                             </span>
                                           </td>
                                           <td className="text-left font-mono font-bold">
@@ -2286,36 +2358,32 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
                                           </td>
                                           <td>
                                             <div className="flex items-center justify-center gap-1.5 flex-wrap">
-                                              <button
-                                                type="button"
-                                                onClick={() => setInputModalOp(op)}
-                                                className={`${
-                                                  hasWaiting && !hasInProg ? 'sap-btn-emphasized' : 'sap-btn-standard'
-                                                } text-[11px] py-0.5 px-2 whitespace-nowrap`}
-                                              >
-                                                شروع کار / ورودی
-                                              </button>
-                                              <button
-                                                type="button"
-                                                onClick={() => setProdModalOp(op)}
-                                                className={`${
-                                                  hasInProg ? 'fiori-btn-positive' : 'sap-btn-standard'
-                                                } text-[11px] py-0.5 px-2 whitespace-nowrap`}
-                                              >
-                                                ثبت تولید / ضایعات
-                                              </button>
-                                              <button
-                                                type="button"
-                                                onClick={() => {
-                                                  setTransferModalContext({ mo, op });
-                                                  setIsTransferModalOpen(true);
-                                                }}
-                                                className={`${
-                                                  hasReady ? 'sap-btn-emphasized' : 'sap-btn-standard'
-                                                } text-[11px] py-0.5 px-2 whitespace-nowrap`}
-                                              >
-                                                انتقال به بعد
-                                              </button>
+                                              {canProduce && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setProdModalOp(op)}
+                                                  className="fiori-btn-positive text-[11px] py-0.5 px-2.5 whitespace-nowrap"
+                                                >
+                                                  {isContinuing ? 'ادامه تولید / ثبت خروجی' : 'ثبت تولید / ضایعات'}
+                                                </button>
+                                              )}
+                                              {hasReady && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setTransferModalContext({ mo, op });
+                                                    setIsTransferModalOpen(true);
+                                                  }}
+                                                  className="sap-btn-emphasized text-[11px] py-0.5 px-2 whitespace-nowrap"
+                                                >
+                                                  انتقال به بعد
+                                                </button>
+                                              )}
+                                              {!canProduce && !hasReady && (
+                                                <span className="text-[11px] text-[var(--fiori-text-muted)]">
+                                                  {op.status === 'COMPLETED' ? 'تکمیل‌شده' : 'منتظر مرحله قبل'}
+                                                </span>
+                                              )}
                                             </div>
                                           </td>
                                         </tr>
@@ -2511,10 +2579,18 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
           orders={filteredOrders}
           loading={loading}
           embeddedInParent
+          initialSearchQuery={searchQuery}
           onRefresh={loadWipData}
           onOpenCreateMo={() => setIsCreateMoOpen(true)}
           onOpenInput={op => setInputModalOp(op)}
           onOpenProduction={op => setProdModalOp(op)}
+          onOpenLoadMaterial={mo => {
+            setLoadMatModalMo(mo);
+            setLoadMatQty(
+              Math.max(1, mo.targetQuantity - mo.initialInputQuantity) || mo.targetQuantity
+            );
+            setLoadMatNotes('');
+          }}
           onOpenTransfer={(mo, op) => {
             setTransferModalContext({ mo, op });
             setIsTransferModalOpen(true);

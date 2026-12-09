@@ -39,6 +39,7 @@ import { QuickEntryModals, QuickCreateEntityType } from './common/QuickEntryModa
 import { MasterDataSkeleton } from './ui/Skeleton';
 import { DynamicSelect } from './common/DynamicSelect';
 import { InlinePageGuideButton } from './common/PageGuideSystem';
+import { ContractCreateModal } from './inventory/ContractCreateModal';
 
 interface TransactionsVouchersViewProps {
   parts: Part[];
@@ -950,7 +951,7 @@ export const TransactionsVouchersView: React.FC<TransactionsVouchersViewProps> =
       </form>
 
       <QuickEntryModals
-        activeModal={activeQuickModal}
+        activeModal={activeQuickModal === 'CONTRACT' ? null : activeQuickModal}
         onClose={() => setActiveQuickModal(null)}
         defaultPartCategory={voucherType === 'CUSTOMER_DELIVERY' ? 'FINISHED_GOOD' : categoryFilter === 'ALL' ? 'RAW_MATERIAL' : categoryFilter}
         defaultCustomerName={customerName}
@@ -961,11 +962,20 @@ export const TransactionsVouchersView: React.FC<TransactionsVouchersViewProps> =
           } else if (type === 'CUSTOMER') {
             setLocalCustomers(prev => [item, ...prev]);
             setCustomerName(item.name);
-          } else if (type === 'CONTRACT') {
-            setLocalContracts(prev => [item, ...prev]);
-            setContractNumber(item.contractNumber);
-            if (item.customerName) setCustomerName(item.customerName);
           }
+        }}
+      />
+
+      <ContractCreateModal
+        isOpen={activeQuickModal === 'CONTRACT'}
+        onClose={() => setActiveQuickModal(null)}
+        parts={localParts}
+        defaultPart={localParts.find(p => p.id === selectedPartId) || null}
+        onSuccess={newContract => {
+          setLocalContracts(prev => [newContract, ...prev]);
+          setContractNumber(newContract.contractNumber);
+          if (newContract.customerName) setCustomerName(newContract.customerName);
+          setActiveQuickModal(null);
         }}
       />
     </div>

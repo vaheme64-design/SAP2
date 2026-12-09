@@ -26,6 +26,7 @@ import { classifyMaterialFamily, isSteelSheetMaterial, MATERIAL_FAMILY_LABELS_FA
 import { SearchableOption, SearchableSelect } from '../common/SearchableSelect';
 import { ContextualHelp } from '../common/ContextualHelp';
 import { FioriDialog, FioriMessageStrip, FioriObjectStatus } from '../fiori/ui';
+import { ContractCreateModal } from './ContractCreateModal';
 
 export type GuidedReceiptSubType =
   | 'SAPCO_MATERIAL'
@@ -1595,9 +1596,19 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-                      قرارداد مرتبط (اختیاری)
-                    </label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[var(--fiori-text-secondary)] font-semibold">
+                        قرارداد مرتبط (اختیاری)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setIsQuickContractOpen(true)}
+                        className="text-[11px] font-semibold text-[var(--fiori-brand)] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>تعریف قرارداد جدید</span>
+                      </button>
+                    </div>
                     <SearchableSelect
                       options={contractSelectOptions}
                       value={contractAllocations[0]?.contractId || ''}
@@ -1606,6 +1617,8 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
                           val ? [{ contractId: val, allocatedWeightKg: String(calculatedWeightKg || enteredQty) }] : []
                         )
                       }
+                      onAddNew={() => setIsQuickContractOpen(true)}
+                      addNewText="+ ثبت قرارداد جدید (فرم کامل)"
                       placeholder="بدون قرارداد (موجودی آزاد ملکی)"
                       searchPlaceholder="جستجوی شماره یا عنوان قرارداد..."
                       allowClear
@@ -1702,86 +1715,28 @@ export const ReceiptFormModal: React.FC<ReceiptFormModalProps> = ({
         </div>
       </FioriDialog>
 
-      {/* QUICK CONTRACT CREATION MODAL */}
-      <FioriDialog
+      {/* FULL CONTRACT CREATION MODAL (same complete form as Contracts Management with part selection) */}
+      <ContractCreateModal
         isOpen={isQuickContractOpen}
         onClose={() => setIsQuickContractOpen(false)}
-        title="تعریف سریع قرارداد و سهمیه جدید (درجا)"
-        icon={<Tag className="w-4 h-4" />}
-        tone="positive"
-        size="sm"
-        disableClose={submittingQuick}
-        footer={
-          <div className="w-full flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setIsQuickContractOpen(false)}
-              className="sap-btn-standard px-3 py-1.5 text-xs cursor-pointer"
-            >
-              انصراف
-            </button>
-            <button
-              type="submit"
-              form="quick-receipt-contract-form"
-              disabled={submittingQuick}
-              className="fiori-btn-positive px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50"
-            >
-              {submittingQuick ? 'در حال ثبت...' : 'ثبت و انتخاب قرارداد'}
-            </button>
-          </div>
-        }
-      >
-        <form id="quick-receipt-contract-form" onSubmit={handleQuickCreateContract} className="space-y-3 text-xs">
-          <div>
-            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-              شماره قرارداد <span className="text-[var(--fiori-negative)]">*</span>
-            </label>
-            <input
-              type="text"
-              required
-              placeholder="مثلاً CNT-1403-SAPCO-12"
-              value={qContractNumber}
-              onChange={e => setQContractNumber(e.target.value)}
-              className="fiori-input w-full fiori-ltr-code font-mono"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">
-              طرف حساب / مشتری
-            </label>
-            <input
-              type="text"
-              placeholder="ساپکو / شرکت سازه‌گستر..."
-              value={qContractCustomer}
-              onChange={e => setQContractCustomer(e.target.value)}
-              className="fiori-input w-full"
-            />
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">سهمیه وزنی (kg)</label>
-              <input
-                type="number"
-                value={qContractWeight}
-                onChange={e => setQContractWeight(e.target.value)}
-                className="fiori-input w-full font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-[var(--fiori-text-secondary)] font-semibold mb-1">گرید متریال</label>
-              <input
-                type="text"
-                value={qContractGrade}
-                onChange={e => setQContractGrade(e.target.value)}
-                placeholder="DC04"
-                className="fiori-input w-full fiori-ltr-code font-mono"
-              />
-            </div>
-          </div>
-        </form>
-      </FioriDialog>
+        parts={localParts}
+        defaultPart={selectedPart || null}
+        defaultOwnership={ownership}
+        defaultMaterialGrade={sheetMaterialGrade || selectedPart?.materialGrade || undefined}
+        onSuccess={newContract => {
+          setLocalContracts(prev => [newContract, ...prev]);
+          setContractAllocations([
+            {
+              contractId: newContract.id,
+              allocatedWeightKg: String(
+                (isSheetMetal ? (coilEntryMode === 'MULTI' ? totalBatchWeightKg : quantity) : calculatedWeightKg || enteredQty) || ''
+              ),
+            },
+          ]);
+          setIsQuickContractOpen(false);
+          if (onItemCreated) onItemCreated();
+        }}
+      />
 
       {/* QUICK PART CREATION MODAL */}
       <FioriDialog
