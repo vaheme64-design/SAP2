@@ -21,6 +21,7 @@ import { Part, SapcoCoilReceipt } from '../types/inventory';
 import { TabKey } from './Sidebar';
 import { formatNumber, toPersianDigits } from '../utils/formatters';
 import { loadQcHoldMap, loadVipPartsMap, isPartVip } from '../utils/qcHoldStore';
+import { ActivityTrackEntry, formatActivityHeadline } from '../utils/activityTrackBridge';
 
 interface AiAssistantModalProps {
   isOpen: boolean;
@@ -29,12 +30,13 @@ interface AiAssistantModalProps {
   currentPageTab?: TabKey;
   coils?: SapcoCoilReceipt[];
   summary?: any;
+  activeActivity?: ActivityTrackEntry | null;
   onExecuteAction: (action: AiActionPayload) => void;
 }
 
 const DEFAULT_SETTINGS: AiSettings = {
   provider: 'LOCAL_NLP',
-  geminiModel: 'gemini-2.5-flash',
+  geminiModel: 'gemini-4-hydrogen',
 };
 
 export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
@@ -43,12 +45,17 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   parts,
   currentPageTab = 'dashboard',
   coils = [],
+  activeActivity = null,
   onExecuteAction,
 }) => {
   const [prompt, setPrompt] = useState('');
   const [loading, setLoading] = useState(false);
   const [lastResult, setLastResult] = useState<AiActionPayload | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copilotLoading, setCopilotLoading] = useState(false);
+  const [copilotAnalysis, setCopilotAnalysis] = useState<string | null>(null);
+  const [copilotLiveFacts, setCopilotLiveFacts] = useState<string[]>([]);
+  const [copilotError, setCopilotError] = useState<string | null>(null);
   const [mrpSnapshot, setMrpSnapshot] = useState<any>(null);
   const [qcHoldMap, setQcHoldMap] = useState<Record<string, any>>(() => loadQcHoldMap());
   const [vipMap, setVipMap] = useState<Record<string, boolean>>(() => loadVipPartsMap());
@@ -57,13 +64,47 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     if (!isOpen) return;
     setQcHoldMap(loadQcHoldMap());
     setVipMap(loadVipPartsMap());
+    setCopilotAnalysis(null);
+    setCopilotError(null);
+    setCopilotLiveFacts([]);
     fetch('/api/mrp/run')
       .then(r => r.json())
       .then(json => {
         if (json.success) setMrpSnapshot(json.data);
       })
       .catch(() => {});
-  }, [isOpen]);
+  }, [isOpen, activeActivity?.id]);
+
+  const handleAnalyzeActiveBottleneck = async (customQuestion?: string) => {
+    if (!activeActivity) return;
+    setCopilotLoading(true);
+    setCopilotError(null);
+    setCopilotAnalysis(null);
+    try {
+      const res = await fetch('/api/ai/copilot-analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          activity: activeActivity,
+          question: customQuestion || prompt.trim() || activeActivity.copilotHint?.suggestedPrompt,
+        }),
+      });
+      const json = await res.json();
+      if (Array.isArray(json.liveFacts)) {
+        setCopilotLiveFacts(json.liveFacts);
+      } else if (Array.isArray(json.data?.liveFacts)) {
+        setCopilotLiveFacts(json.data.liveFacts);
+      }
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'خطا در دریافت تحلیل هوشمند گلوگاه');
+      }
+      setCopilotAnalysis(json.data?.analysis || '');
+    } catch (err: any) {
+      setCopilotError(err?.message || 'خطا در ارتباط با سرویس تحلیل هوشمند');
+    } finally {
+      setCopilotLoading(false);
+    }
+  };
 
   const [settings] = useState<AiSettings>(DEFAULT_SETTINGS);
 
@@ -253,6 +294,84 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         {/* Content */}
         <div className="p-5 overflow-y-auto flex-1 space-y-4 text-xs">
           <div className="space-y-4">
+            {/* ACTIVE ACTIVITY TRACK COPILOT CONTEXT */}
+            {activeActivity && (
+              <div className="p-3.5 rounded-[var(--fiori-radius-md)] bg-[#ebf4ff]/70 border border-[#b3d4ff] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2 text-[11px] text-[#0057d2] font-semibold">
+                      <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                      <span>تمرکز Copilot بر آخرین آیتم ترک فعالیت‌ها</span>
+                      {activeActivity.severity === 'shortage' && (
+                        <span className="inline-flex items-center gap-1 text-[#cc1919]">
+                          <span className="w-2 h-2 rounded-full bg-[#cc1919]" />
+                          <span>{activeActivity.severityLabel || 'کسری'}</span>
+                        </span>
+                      )}
+                      {activeActivity.severity === 'delay' && (
+                        <span className="inline-flex items-center gap-1 text-[#b45309]">
+                          <span className="w-2 h-2 rounded-full bg-[#d97706]" />
+                          <span>{activeActivity.severityLabel || 'تأخیر / توقف'}</span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-semibold text-[#1d2d3e] leading-snug">
+                      {formatActivityHeadline(activeActivity)}
+                    </div>
+                    <div className="text-[10.5px] text-[#556b82]">
+                      <span>{activeActivity.moduleLabel}</span>
+                      {activeActivity.copilotHint?.metricSummary && (
+                        <>
+                          <span aria-hidden="true"> · </span>
+                          <span>{activeActivity.copilotHint.metricSummary}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={copilotLoading}
+                    onClick={() => handleAnalyzeActiveBottleneck()}
+                    className="px-3 py-1.5 rounded-[var(--fiori-radius-sm)] bg-[#0070f2] hover:bg-[#0057d2] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {copilotLoading ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>{copilotLoading ? 'در حال تحلیل...' : 'تحلیل هوشمند همین گلوگاه'}</span>
+                  </button>
+                </div>
+
+                {copilotLiveFacts.length > 0 && (
+                  <div className="bg-white border border-[#d9dee3] rounded-[var(--fiori-radius-sm)] p-2.5 space-y-1 text-[11px] text-[#1d2d3e]">
+                    <div className="font-semibold text-[10.5px] text-[#556b82]">
+                      داده‌های زنده مرتبط از پایگاه داده ERP:
+                    </div>
+                    <ul className="list-disc pr-4 space-y-0.5 text-[11px]">
+                      {copilotLiveFacts.map((fact, idx) => (
+                        <li key={idx}>{fact}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {copilotAnalysis && (
+                  <div className="bg-white border border-[#b3d4ff] rounded-[var(--fiori-radius-sm)] p-3 text-xs text-[#1d2d3e] whitespace-pre-line leading-relaxed">
+                    {copilotAnalysis}
+                  </div>
+                )}
+
+                {copilotError && (
+                  <div className="bg-[#ffefef] border border-[#f7baba] rounded-[var(--fiori-radius-sm)] p-2.5 text-[11px] text-[#cc1919] flex items-start gap-2">
+                    <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    <span>{copilotError}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* CONTEXT-AWARE INTELLIGENCE PANEL */}
             <div className="p-3.5 rounded bg-[#f7f7f7] text-[#333333] border border-[#d9d9d9] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">

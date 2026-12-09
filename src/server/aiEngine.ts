@@ -253,9 +253,16 @@ export async function executeAiCommand(
 Understand Persian operator instructions and return valid JSON matching AiActionPayload for parts: ${JSON.stringify(catalogSummary)}`;
 
     const { GoogleGenAI } = await import('@google/genai');
-    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    const ai = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-4-hydrogen',
       contents: `${systemPrompt}\n\nUser command: ${prompt}`,
       config: {
         responseMimeType: 'application/json',
@@ -269,8 +276,90 @@ Understand Persian operator instructions and return valid JSON matching AiAction
       }
     }
   } catch {
-    // Fallback to deterministic local NLP engine
+    // Fallback to deterministic local NLP engine for structured commands
   }
 
   return processLocalNlpCommand(prompt, partsCatalog, warehouses);
 }
+
+export interface CopilotBottleneckContext {
+  keyIdentifier: string;
+  subject?: string;
+  actionContext: string;
+  moduleLabel?: string;
+  entityType?: string;
+  severity?: 'normal' | 'shortage' | 'delay';
+  severityLabel?: string;
+  metricSummary?: string;
+  userQuestion?: string;
+  liveFacts: string[];
+}
+
+/**
+ * Context-aware Copilot Bottleneck Analyzer powered by server-side Gemini (gemini-4-hydrogen).
+ * Propagates real API errors cleanly without masking them with fake outputs.
+ */
+export async function analyzeBottleneckWithGemini(
+  ctx: CopilotBottleneckContext
+): Promise<{ analysis: string; model: string }> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'کلید GEMINI_API_KEY در تنظیمات سرور (Settings > Secrets) پیکربندی نشده است.'
+    );
+  }
+
+  const { GoogleGenAI } = await import('@google/genai');
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const systemInstruction = [
+    'شما دستیار هوشمند تولید و زنجیره تامین (Copilot) در سامانه ERP کارخانه قطعه‌سازی خودرو (پرسکاری و مونتاژ) هستید.',
+    'پاسخ را کوتاه، دقیق، عملیاتی و به زبان فارسی بنویسید (حداکثر ۶ تا ۸ خط).',
+    'ساختار پاسخ:',
+    '۱. تشخیص سریع وضعیت و گلوگاه اصلی (بر اساس داده‌های زنده ارائه‌شده).',
+    '۲. اثر احتمالی روی خط تولید یا تحویل مشتری.',
+    '۳. ۲ تا ۳ اقدام فوری و قابل اجرا در سامانه (مثلاً صدور رسید فوری، انتقال بین ایستگاه، تغییر اولویت یا ثبت نت).',
+    'هرگز عدد یا رکوردی خارج از داده‌های واقعی ارائه شده اختراع نکنید.',
+  ].join('\n');
+
+  const userPrompt = [
+    `آیتم فعال در ترک فعالیت‌ها: ${ctx.keyIdentifier}${ctx.subject ? ` (${ctx.subject})` : ''} — ${ctx.actionContext}`,
+    ctx.moduleLabel ? `بخش سامانه: ${ctx.moduleLabel}` : '',
+    ctx.severity && ctx.severity !== 'normal'
+      ? `وضعیت حساسیت: ${ctx.severity === 'shortage' ? 'کسری مواد/سهمیه' : 'تأخیر یا توقف خط'}${ctx.severityLabel ? ` (${ctx.severityLabel})` : ''}`
+      : '',
+    ctx.metricSummary ? `خلاصه لحظه‌ای: ${ctx.metricSummary}` : '',
+    ctx.liveFacts.length > 0
+      ? `داده‌های زنده مرتبط از پایگاه داده ERP:\n- ${ctx.liveFacts.join('\n- ')}`
+      : 'داده تکمیلی مرتبط دیگری برای این شناسه در پایگاه داده یافت نشد.',
+    ctx.userQuestion ? `سوال یا درخواست کاربر: ${ctx.userQuestion}` : 'این گلوگاه را تحلیل کن و اقدام فوری پیشنهاد بده.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: userPrompt,
+    config: {
+      systemInstruction,
+    },
+  });
+
+  const text = (response.text || '').trim();
+  if (!text) {
+    throw new Error('پاسخی از مدل هوشمند دریافت نشد.');
+  }
+
+  return {
+    analysis: text,
+    model: 'gemini-4-hydrogen',
+  };
+}
+

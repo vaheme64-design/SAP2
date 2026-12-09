@@ -7,7 +7,7 @@ import {
   validateAndPrepareTransaction,
   generateVoucherNumber,
 } from './stockEngine';
-import { executeAiCommand } from './aiEngine';
+import { executeAiCommand, analyzeBottleneckWithGemini } from './aiEngine';
 import {
   INITIAL_PARTS,
   INITIAL_MACHINES,
@@ -23360,6 +23360,123 @@ apiRouter.post('/ai/command', async (req: Request, res: Response) => {
 
 apiRouter.post('/ai/ping', async (_req: Request, res: Response) => {
   return res.json({ success: true, message: 'موتور پردازشگر هوشمند کارخانه آماده است.' });
+});
+
+apiRouter.post('/ai/copilot-analyze', async (req: Request, res: Response) => {
+  const { activity, question } = req.body || {};
+  if (!activity || typeof activity.keyIdentifier !== 'string') {
+    return res.status(400).json({
+      success: false,
+      error: 'اطلاعات آیتم فعال از ترک فعالیت‌ها ارسال نشده است.',
+    });
+  }
+
+  const keyId = String(activity.keyIdentifier || '').trim();
+  const subject = activity.subject ? String(activity.subject).trim() : undefined;
+  const searchNeedle = keyId
+    .replace(/^(ایستگاه|سهمیه|کلاف|قرارداد|سفارش)\s+/i, '')
+    .trim();
+
+  const liveFacts: string[] = [];
+
+  try {
+    const currentParts = partsStore.length > 0 ? partsStore : INITIAL_PARTS;
+    if (searchNeedle) {
+      const needleLower = searchNeedle.toLowerCase();
+      const matchedPart = currentParts.find(
+        p =>
+          p.code.toLowerCase().includes(needleLower) ||
+          p.name.toLowerCase().includes(needleLower) ||
+          (p.materialGrade && p.materialGrade.toLowerCase().includes(needleLower))
+      );
+      if (matchedPart) {
+        liveFacts.push(
+          `قطعه/ماده منطبق: ${matchedPart.name} (کد ${matchedPart.code}) | نقطه سفارش: ${matchedPart.minStock || 0} ${matchedPart.unit || 'عدد'}${matchedPart.materialGrade ? ` | گرید: ${matchedPart.materialGrade}` : ''}`
+        );
+      }
+    }
+
+    if (isDatabaseUrlConfigured() && searchNeedle) {
+      const prisma = getPrismaClient();
+      // Match Manufacturing Order by moNumber or id
+      const mo = await prisma.manufacturingOrder.findFirst({
+        where: {
+          OR: [
+            { moNumber: { contains: searchNeedle, mode: 'insensitive' } },
+            { id: searchNeedle },
+          ],
+        },
+        include: {
+          part: true,
+          operations: {
+            orderBy: { sequence: 'asc' },
+            take: 6,
+          },
+        },
+      });
+      if (mo) {
+        liveFacts.push(
+          `دستور ساخت ${mo.moNumber} (${mo.part?.name || ''}): وضعیت ${mo.status} | تیراژ هدف ${Number(mo.targetQty)} | تولید تکمیل‌شده ${Number(mo.completedQty)}${mo.scheduledEndDate ? ` | موعد ${mo.scheduledEndDate.toISOString().slice(0, 10)}` : ''}`
+        );
+        for (const op of mo.operations) {
+          liveFacts.push(
+            `مرحله OP${op.stepNumber} (${op.stepName || op.stepCode || ''}): وضعیت ${op.status} | سالم ${Number(op.outputGoodQty)} | ضایعات ${Number(op.outputScrapQty)} | منتظر ورودی ${Number(op.waitingInputQty)} | حین تولید ${Number(op.inProgressQty)}`
+          );
+        }
+      }
+
+      // Match Machine & recent downtimes
+      const machine = await prisma.machine.findFirst({
+        where: {
+          OR: [
+            { code: { contains: searchNeedle, mode: 'insensitive' } },
+            { name: { contains: searchNeedle, mode: 'insensitive' } },
+          ],
+        },
+      });
+      if (machine) {
+        liveFacts.push(
+          `ایستگاه/ماشین ${machine.code} (${machine.name}): وضعیت فعلی ${machine.status || 'ACTIVE'}`
+        );
+      }
+    }
+  } catch (dbErr) {
+    console.warn('[Copilot] Non-fatal live telemetry lookup warning:', dbErr);
+  }
+
+  try {
+    const result = await analyzeBottleneckWithGemini({
+      keyIdentifier: keyId,
+      subject,
+      actionContext: String(activity.actionContext || 'بررسی وضعیت'),
+      moduleLabel: activity.moduleLabel ? String(activity.moduleLabel) : undefined,
+      entityType: activity.entityType ? String(activity.entityType) : undefined,
+      severity: activity.severity,
+      severityLabel: activity.severityLabel ? String(activity.severityLabel) : undefined,
+      metricSummary: activity.copilotHint?.metricSummary
+        ? String(activity.copilotHint.metricSummary)
+        : undefined,
+      userQuestion: question ? String(question) : undefined,
+      liveFacts,
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        analysis: result.analysis,
+        model: result.model,
+        liveFacts,
+      },
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : 'خطا در تحلیل هوشمند گلوگاه توسط Gemini';
+    return res.status(502).json({
+      success: false,
+      error: message,
+      liveFacts,
+    });
+  }
 });
 
 // =========================================================================

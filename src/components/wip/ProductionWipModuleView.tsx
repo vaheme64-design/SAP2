@@ -63,6 +63,11 @@ import { UnifiedMaterialLoadModal } from '../production/UnifiedMaterialLoadModal
 import { useErpRouter } from '../../context/RouterContext';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { MoRelationalGuideModal } from '../production/MoRelationalGuideModal';
+import {
+  ACTIVITY_RESTORE_FILTERS_EVENT,
+  recordActivity,
+  updateActivityFilters,
+} from '../../utils/activityTrackBridge';
 import { WipHallMoDistributionChart } from './WipHallMoDistributionChart';
 import { usePersistedOpen, usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 import {
@@ -227,6 +232,29 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
       setSearchQuery(initialTraceQuery);
     }
   }, [initialTraceQuery]);
+
+  // Keep WIP search/status filters synced with active Activity Track entry
+  useEffect(() => {
+    if (!searchQuery.trim() && statusFilter === 'ALL') return;
+    updateActivityFilters('wip_module', {
+      searchQuery,
+      statusFilter,
+      activeView,
+    });
+  }, [searchQuery, statusFilter, activeView]);
+
+  useEffect(() => {
+    const handleRestore = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.filterScope !== 'wip_module' || !detail?.filtersSnapshot) return;
+      const f = detail.filtersSnapshot;
+      if (typeof f.searchQuery === 'string') setSearchQuery(f.searchQuery);
+      if (typeof f.statusFilter === 'string') setStatusFilter(f.statusFilter);
+      if (f.activeView) setActiveView(f.activeView);
+    };
+    window.addEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+    return () => window.removeEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+  }, []);
 
   // Action Modals State
   const [isCreateMoOpen, setIsCreateMoOpen] = useState(false);
@@ -905,11 +933,37 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
     const nextOpen = !expandedMoIds[moId];
     toggleMoExpand(moId);
     if (nextOpen && moNumber) {
+      const matchedMo = orders.find(o => o.id === moId);
+      const isDelayed =
+        matchedMo?.dueDate &&
+        matchedMo.status !== 'COMPLETED' &&
+        matchedMo.status !== 'CANCELLED' &&
+        new Date(matchedMo.dueDate).getTime() < Date.now();
       router.pushSelectionStep(
         `عملیات دستور ${moNumber}`,
         () => setMoExpanded(moId, false),
         `wip-mo-${moId}`,
       );
+      recordActivity({
+        dedupeKey: `mo:${moNumber}:wip`,
+        keyIdentifier: moNumber,
+        subject: matchedMo?.partName,
+        actionContext: 'بررسی مراحل عملیات و تولید WIP',
+        moduleLabel: 'کارت دستورات MO',
+        entityType: 'mo',
+        severity: isDelayed ? 'delay' : 'normal',
+        severityLabel: isDelayed ? 'تأخیر در موعد تحویل' : undefined,
+        filterScope: 'wip_module',
+        filtersSnapshot: { searchQuery: searchQuery || moNumber, statusFilter, activeView },
+        copilotHint: {
+          entityCode: moNumber,
+          entityName: matchedMo?.partName,
+          metricSummary: matchedMo
+            ? `هدف: ${matchedMo.targetQuantity} | تولیدشده: ${matchedMo.completedQuantity || 0} | وضعیت: ${matchedMo.status}`
+            : undefined,
+          suggestedPrompt: `مراحل عملیات، گلوگاه و مانده تولید دستور ساخت ${moNumber}${matchedMo?.partName ? ` (${matchedMo.partName})` : ''} را تحلیل کن`,
+        },
+      });
     }
   };
 
@@ -921,6 +975,17 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
         () => setSelectedBottleneckStageId(null),
         `wip-stage-${stageId}`,
       );
+      recordActivity({
+        dedupeKey: `station:${stageId}:bottleneck`,
+        keyIdentifier: `ایستگاه ${stageName || stageId}`,
+        actionContext: 'بررسی گلوگاه و صف انباشته WIP',
+        moduleLabel: 'گلوگاه‌های تولید',
+        entityType: 'station',
+        severity: 'delay',
+        severityLabel: 'گلوگاه صف تولید',
+        filterScope: 'wip_module',
+        filtersSnapshot: { searchQuery, statusFilter, activeView },
+      });
     }
   };
 

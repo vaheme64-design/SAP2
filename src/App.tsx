@@ -26,6 +26,8 @@ import { AiActionPayload } from './types/ai';
 import { ErpLayoutTemplate, ErpColorTheme } from './types/theme';
 import { EnterpriseUxProvider } from './context/EnterpriseUxContext';
 import { ErpRouterProvider, useErpRouter } from './context/RouterContext';
+import { ActivityTrackProvider, useActivityTrack } from './context/ActivityTrackContext';
+import { ActivityTrackEntry, OPEN_COPILOT_WITH_ACTIVITY_EVENT } from './utils/activityTrackBridge';
 
 import {
   Part,
@@ -99,7 +101,18 @@ function AppContent() {
     'RECEIPT' | 'ISSUE' | 'RETURN' | 'TRANSFER' | null
   >(null);
   const [isAiModalOpen, setIsAiModalOpen] = useState(false);
+  const [copilotFocusActivity, setCopilotFocusActivity] = useState<ActivityTrackEntry | null>(null);
   const [aiReceiptDraft, setAiReceiptDraft] = useState<any>(null);
+
+  useEffect(() => {
+    const handleOpenCopilot = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ entry?: ActivityTrackEntry | null }>)?.detail;
+      setCopilotFocusActivity(detail?.entry ?? null);
+      setIsAiModalOpen(true);
+    };
+    window.addEventListener(OPEN_COPILOT_WITH_ACTIVITY_EVENT, handleOpenCopilot);
+    return () => window.removeEventListener(OPEN_COPILOT_WITH_ACTIVITY_EVENT, handleOpenCopilot);
+  }, []);
   const [aiIssueDraft, setAiIssueDraft] = useState<any>(null);
   const [productionViewMode, setProductionViewMode] = useState<'ERP_WORKBENCH' | 'VOUCHERS'>(
     router.route.productionViewMode
@@ -1986,20 +1999,28 @@ function AppContent() {
   );
 
   return (
-    <>
-      <FioriAppShell
+    <ActivityTrackProvider
+      parts={parts}
+      machines={machines}
+      coils={coils}
+      plans={plans}
+      reorderAlertsCount={reorderAlertsCount}
+    >
+      <AppShellWithCopilotBridge
         currentUser={currentUser}
         parts={parts}
-        partsCount={parts.length}
-        coilsCount={coils.length}
-        plansCount={plans.length}
+        coils={coils}
+        plans={plans}
         reorderAlertsCount={reorderAlertsCount}
         loading={loading}
         onRoleChange={handleRoleChange}
         onSelectUser={handleSelectUser}
         onLegacyNavigate={handleDeepNavigate}
         onOpenTemplateModal={() => setIsTemplateModalOpen(true)}
-        onOpenAiAssistant={() => setIsAiModalOpen(true)}
+        onOpenAiAssistant={() => {
+          setCopilotFocusActivity(null);
+          setIsAiModalOpen(true);
+        }}
         onSeedDemo={handleSeedDemo}
         onCleanDemo={handleCleanDemo}
         onOpenErpModal={() => setIsErpModalOpen(true)}
@@ -2015,9 +2036,15 @@ function AppContent() {
         onCloudPush={async () => {
           await handleCloudPush();
         }}
+        isAiModalOpen={isAiModalOpen}
+        onCloseAiModal={() => setIsAiModalOpen(false)}
+        activeTab={activeTab}
+        summary={summary}
+        copilotFocusActivity={copilotFocusActivity}
+        onExecuteAiAction={handleExecuteAiAction}
       >
         {mainContentElement}
-      </FioriAppShell>
+      </AppShellWithCopilotBridge>
 
       {/* Offline Mode Indicator for Factory Floor Operations */}
       <OfflineIndicator />
@@ -2054,17 +2081,6 @@ function AppContent() {
         onCloudPull={handleCloudPull}
       />
 
-      {/* AI Assistant Modal (Context-Aware Voice & Text with Ctrl+Space) */}
-      <AiAssistantModal
-        isOpen={isAiModalOpen}
-        onClose={() => setIsAiModalOpen(false)}
-        parts={parts}
-        currentPageTab={activeTab}
-        coils={coils}
-        summary={summary}
-        onExecuteAction={handleExecuteAiAction}
-      />
-
       {/* Interactive Scenario Walkthrough & Module Directory Modal */}
       <SystemHelpWalkthroughModal
         isOpen={isHelpModalOpen}
@@ -2091,9 +2107,123 @@ function AppContent() {
         initialQty={wizardLaunchParams?.quantity}
         autoEvaluate={wizardLaunchParams?.autoEvaluate}
       />
-    </>
+    </ActivityTrackProvider>
   );
 }
+
+interface AppShellWithCopilotBridgeProps {
+  currentUser: UserRoleProfile;
+  parts: Part[];
+  coils: SapcoCoilReceipt[];
+  plans: ProductionPlan[];
+  reorderAlertsCount: number;
+  loading: boolean;
+  onRoleChange: (role: UserRoleProfile['role']) => void;
+  onSelectUser: (uid: string) => void;
+  onLegacyNavigate: (
+    tab: TabKey,
+    subTab?: string,
+    actionModal?: 'RECEIPT' | 'ISSUE' | 'RETURN' | 'TRANSFER'
+  ) => void;
+  onOpenTemplateModal: () => void;
+  onOpenAiAssistant: () => void;
+  onSeedDemo: () => Promise<void>;
+  onCleanDemo: () => Promise<void>;
+  onOpenErpModal: () => void;
+  onOpenHelpModal: () => void;
+  cloudSyncCheck: CloudSyncCheckResult | null;
+  autoCheckCloudUpdates: boolean;
+  cloudSyncBusy: 'CHECK' | 'PUSH' | 'PULL' | null;
+  onToggleAutoCloudCheck: (enabled: boolean) => Promise<void>;
+  onCheckCloudUpdates: (force?: boolean) => Promise<void>;
+  onCloudPull: () => Promise<void>;
+  onCloudPush: () => Promise<void>;
+  isAiModalOpen: boolean;
+  onCloseAiModal: () => void;
+  activeTab: TabKey;
+  summary: any;
+  copilotFocusActivity: ActivityTrackEntry | null;
+  onExecuteAiAction: (action: AiActionPayload) => void;
+  children: React.ReactNode;
+}
+
+const AppShellWithCopilotBridge: React.FC<AppShellWithCopilotBridgeProps> = ({
+  currentUser,
+  parts,
+  coils,
+  plans,
+  reorderAlertsCount,
+  loading,
+  onRoleChange,
+  onSelectUser,
+  onLegacyNavigate,
+  onOpenTemplateModal,
+  onOpenAiAssistant,
+  onSeedDemo,
+  onCleanDemo,
+  onOpenErpModal,
+  onOpenHelpModal,
+  cloudSyncCheck,
+  autoCheckCloudUpdates,
+  cloudSyncBusy,
+  onToggleAutoCloudCheck,
+  onCheckCloudUpdates,
+  onCloudPull,
+  onCloudPush,
+  isAiModalOpen,
+  onCloseAiModal,
+  activeTab,
+  summary,
+  copilotFocusActivity,
+  onExecuteAiAction,
+  children,
+}) => {
+  const { activeEntry } = useActivityTrack();
+  const effectiveCopilotActivity = copilotFocusActivity || activeEntry;
+
+  return (
+    <>
+      <FioriAppShell
+        currentUser={currentUser}
+        parts={parts}
+        partsCount={parts.length}
+        coilsCount={coils.length}
+        plansCount={plans.length}
+        reorderAlertsCount={reorderAlertsCount}
+        loading={loading}
+        onRoleChange={onRoleChange}
+        onSelectUser={onSelectUser}
+        onLegacyNavigate={onLegacyNavigate}
+        onOpenTemplateModal={onOpenTemplateModal}
+        onOpenAiAssistant={onOpenAiAssistant}
+        onSeedDemo={onSeedDemo}
+        onCleanDemo={onCleanDemo}
+        onOpenErpModal={onOpenErpModal}
+        onOpenHelpModal={onOpenHelpModal}
+        cloudSyncCheck={cloudSyncCheck}
+        autoCheckCloudUpdates={autoCheckCloudUpdates}
+        cloudSyncBusy={cloudSyncBusy}
+        onToggleAutoCloudCheck={onToggleAutoCloudCheck}
+        onCheckCloudUpdates={onCheckCloudUpdates}
+        onCloudPull={onCloudPull}
+        onCloudPush={onCloudPush}
+      >
+        {children}
+      </FioriAppShell>
+
+      <AiAssistantModal
+        isOpen={isAiModalOpen}
+        onClose={onCloseAiModal}
+        parts={parts}
+        currentPageTab={activeTab}
+        coils={coils}
+        summary={summary}
+        activeActivity={effectiveCopilotActivity}
+        onExecuteAction={onExecuteAiAction}
+      />
+    </>
+  );
+};
 
 export default function App() {
   return (

@@ -12,6 +12,7 @@ import { toPersianDigits } from '../../../utils/formatters';
 import { TabKey } from '../../Sidebar';
 import { FioriShellBar } from './FioriShellBar';
 import { FioriSideNavigation } from './FioriSideNavigation';
+import { FioriLeftActivityTrack } from './FioriLeftActivityTrack';
 import { ShellNavMetrics } from './navigationConfig';
 
 export interface FioriAppShellProps {
@@ -75,6 +76,10 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
   const globalProgress = useGlobalProgress();
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistedOpen(
     'fiori_shell_sidebar_collapsed',
+    false
+  );
+  const [activityTrackPinned, setActivityTrackPinned] = usePersistedOpen(
+    'fiori_left_activity_track_pinned',
     false
   );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -308,11 +313,21 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
           onOpenAiAssistant={onOpenAiAssistant}
         />
 
-        <main id="kpims-main-content" className="flex-1 min-w-0 overflow-x-hidden">
+        <main
+          id="kpims-main-content"
+          className={`flex-1 min-w-0 overflow-x-hidden transition-[padding] duration-200 ${
+            activityTrackPinned ? 'md:pl-[312px]' : 'md:pl-11'
+          }`}
+        >
           <div className="max-w-[1440px] mx-auto w-full px-3 py-3 sm:px-5 sm:py-4 space-y-2.5">
             {children}
           </div>
         </main>
+
+        <FioriLeftActivityTrack
+          pinned={activityTrackPinned}
+          onTogglePin={() => setActivityTrackPinned(prev => !prev)}
+        />
       </div>
     </div>
   );

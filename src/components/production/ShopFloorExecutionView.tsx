@@ -33,6 +33,11 @@ import {
   type FioriTableColumn,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import {
+  ACTIVITY_RESTORE_FILTERS_EVENT,
+  recordActivity,
+  updateActivityFilters,
+} from '../../utils/activityTrackBridge';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
 import { WipStageBalanceRecoveryStrip } from '../wip/WipStageBalanceRecoveryStrip';
@@ -410,6 +415,49 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     }
   }, [router.route.docQuery]);
 
+  // Keep active Activity Track entry synced with current Shop Floor filters
+  useEffect(() => {
+    const hasCustomFilters =
+      filterMoId !== 'ALL' ||
+      filterMachineId !== 'ALL' ||
+      filterShiftId !== 'ALL' ||
+      filterExecState !== 'ALL' ||
+      Boolean(filterDate) ||
+      hideCompleted ||
+      Boolean(searchTerm.trim()) ||
+      subView !== 'OPERATOR';
+    if (!hasCustomFilters) return;
+    updateActivityFilters('shop_floor', {
+      subView,
+      filterMoId,
+      filterMachineId,
+      filterShiftId,
+      filterExecState,
+      filterDate,
+      hideCompleted,
+      searchTerm,
+    });
+  }, [subView, filterMoId, filterMachineId, filterShiftId, filterExecState, filterDate, hideCompleted, searchTerm]);
+
+  // Restore exact Shop Floor filters when navigating via Activity Track (click / Alt+[ / Alt+])
+  useEffect(() => {
+    const handleRestore = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.filterScope !== 'shop_floor' || !detail?.filtersSnapshot) return;
+      const f = detail.filtersSnapshot;
+      if (f.subView) setSubView(f.subView);
+      if (f.filterMoId !== undefined) setFilterMoId(f.filterMoId);
+      if (f.filterMachineId !== undefined) setFilterMachineId(f.filterMachineId);
+      if (f.filterShiftId !== undefined) setFilterShiftId(f.filterShiftId);
+      if (f.filterExecState !== undefined) setFilterExecState(f.filterExecState);
+      if (f.filterDate !== undefined) setFilterDate(f.filterDate);
+      if (typeof f.hideCompleted === 'boolean') setHideCompleted(f.hideCompleted);
+      if (typeof f.searchTerm === 'string') setSearchTerm(f.searchTerm);
+    };
+    window.addEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+    return () => window.removeEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+  }, []);
+
   // Feedback banner
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
@@ -629,11 +677,42 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     setReportNotes('');
     setReportKey(makeKey('SF-RPT'));
     setBanner(null);
+
+    const hasPrev = (op.outputGoodQty || 0) > 0;
+    recordActivity({
+      dedupeKey: `sf:op:${op.moNumber}:${op.stepCode || op.stepName}`,
+      keyIdentifier: op.moNumber,
+      subject: op.partName,
+      actionContext: `${hasPrev ? 'ادامه کار و ثبت تولید' : 'ثبت تولید'} ${op.stepName}`,
+      moduleLabel: 'کنسول کارگاه',
+      entityType: 'mo',
+      severity: op.executionState === 'PAUSED' ? 'delay' : 'normal',
+      severityLabel: op.executionState === 'PAUSED' ? 'متوقف موقت' : undefined,
+      filterScope: 'shop_floor',
+      filtersSnapshot: {
+        subView,
+        filterMoId,
+        filterMachineId,
+        filterShiftId,
+        filterExecState,
+        filterDate,
+        hideCompleted,
+        searchTerm: searchTerm || op.moNumber,
+      },
+      copilotHint: {
+        entityCode: op.moNumber,
+        entityName: op.partName,
+        metricSummary: `تولید قبلی: ${op.outputGoodQty || 0} | مانده: ${op.remainingQty || 0} | ایستگاه: ${op.machineCode || op.stepName}`,
+        suggestedPrompt: `وضعیت عملیات ${op.stepName} از دستور ساخت ${op.moNumber} (${op.partName}) را بررسی کن و گلوگاه تولید یا تأخیر احتمالی را تحلیل کن`,
+      },
+    });
   };
 
   const openDowntimeModal = (op?: ShopFloorOperationDto) => {
+    const resolvedMachineId = op?.machineId || masterMachines[0]?.id || '';
+    const matchedMachine = masterMachines.find(m => m.id === resolvedMachineId);
     setDowntimeModalOpen(true);
-    setDtMachineId(op?.machineId || masterMachines[0]?.id || '');
+    setDtMachineId(resolvedMachineId);
     setDtShiftId(op?.shiftId || masterShifts[0]?.id || '');
     setDtOpId(op?.id || '');
     setDtDurationMin('30');
@@ -643,6 +722,35 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     setDtNotes('');
     setDtKey(makeKey('SF-DT'));
     setBanner(null);
+
+    const stationCode = op?.machineCode || matchedMachine?.code || 'ایستگاه خط';
+    recordActivity({
+      dedupeKey: `station:${stationCode}:downtime`,
+      keyIdentifier: `ایستگاه ${stationCode}`,
+      subject: op?.machineName || matchedMachine?.name || op?.partName,
+      actionContext: 'ثبت توقف',
+      moduleLabel: 'کنسول کارگاه',
+      entityType: 'station',
+      severity: 'delay',
+      severityLabel: 'توقف ایستگاه',
+      filterScope: 'shop_floor',
+      filtersSnapshot: {
+        subView,
+        filterMoId,
+        filterMachineId: resolvedMachineId || filterMachineId,
+        filterShiftId,
+        filterExecState,
+        filterDate,
+        hideCompleted,
+        searchTerm,
+      },
+      copilotHint: {
+        entityCode: stationCode,
+        entityName: op?.machineName || matchedMachine?.name,
+        metricSummary: op ? `درگیر در ${op.moNumber} (${op.partName})` : 'توقف برنامه‌ریزی‌نشده ایستگاه',
+        suggestedPrompt: `توقف ایستگاه ${stationCode}${matchedMachine?.name ? ` (${matchedMachine.name})` : ''} و اثر آن بر برنامه شیفت و گلوگاه تولید را تحلیل کن`,
+      },
+    });
   };
 
   // Action Submitters
@@ -850,6 +958,29 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'خطا در ثبت توقف ماشین');
       }
+      const matchedMachine = masterMachines.find(m => m.id === dtMachineId);
+      const stationCode = matchedMachine?.code || dtMachineId || 'ایستگاه خط';
+      recordActivity({
+        dedupeKey: `station:${stationCode}:downtime`,
+        keyIdentifier: `ایستگاه ${stationCode}`,
+        subject: matchedMachine?.name,
+        actionContext: `ثبت توقف (${toPersianDigits(Number(dtDurationMin) || 0)} دقیقه)`,
+        moduleLabel: 'کنسول کارگاه',
+        entityType: 'station',
+        severity: 'delay',
+        severityLabel: dtMarkBreakdown ? 'خرابی ایستگاه' : 'توقف ثبت‌شده',
+        filterScope: 'shop_floor',
+        filtersSnapshot: {
+          subView,
+          filterMoId,
+          filterMachineId,
+          filterShiftId,
+          filterExecState,
+          filterDate,
+          hideCompleted,
+          searchTerm,
+        },
+      });
       setDowntimeModalOpen(false);
       setBanner({ type: 'success', message: json.message || 'توقف ماشین ثبت شد.' });
       await fetchBoard();

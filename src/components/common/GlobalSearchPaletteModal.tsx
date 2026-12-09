@@ -22,6 +22,7 @@ import {
 import { GlobalSearchHit, GlobalSearchResultGroup, SearchItemType } from '../../types/search';
 import { TabKey } from '../Sidebar';
 import { InventorySubTab } from '../inventory/InventoryModuleView';
+import { recordActivity } from '../../utils/activityTrackBridge';
 
 interface GlobalSearchPaletteModalProps {
   isOpen: boolean;
@@ -127,6 +128,32 @@ export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> =
 
   const handleSelectItem = (item: GlobalSearchHit) => {
     onClose();
+    const entityType =
+      item.type === 'mo'
+        ? 'mo'
+        : item.type === 'machine' || item.type === 'die'
+        ? 'station'
+        : item.type === 'coil'
+        ? 'coil'
+        : item.type === 'contract'
+        ? 'contract'
+        : item.type === 'customer_order'
+        ? 'order'
+        : item.type === 'part' || item.type === 'material'
+        ? 'part'
+        : 'module';
+    recordActivity({
+      dedupeKey: `search:${item.type}:${item.id}`,
+      keyIdentifier: item.code || item.title,
+      subject: item.code && item.title !== item.code ? item.title : item.subtitle,
+      actionContext: 'پرش مستقیم از سوئیچر سریع (Ctrl+K)',
+      entityType,
+      severity: 'normal',
+      routeOverride: {
+        tab: item.targetTab,
+        docQuery: item.filterParam || item.code || null,
+      },
+    });
     onNavigate(item.targetTab, item.targetSubTab, item.filterParam);
   };
 

@@ -208,8 +208,15 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
         setShowUserMenu(false);
       }
     };
+    const handleOpenQuickSwitcher = () => {
+      setIsSearchPaletteOpen(true);
+    };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('kpims:open-quick-switcher', handleOpenQuickSwitcher);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('kpims:open-quick-switcher', handleOpenQuickSwitcher);
+    };
   }, [onOpenAiAssistant]);
 
   // Close open shell popovers on outside pointer click

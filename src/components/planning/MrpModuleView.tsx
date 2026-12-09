@@ -38,6 +38,11 @@ import {
   MrpPartRow,
   MoMaterialCheckResult,
 } from '../../types/mrp';
+import {
+  ACTIVITY_RESTORE_FILTERS_EVENT,
+  recordActivity,
+  updateActivityFilters,
+} from '../../utils/activityTrackBridge';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { ReportModuleSkeleton } from '../common/Skeleton';
 import { FormulaTooltip } from '../common/FormulaTooltip';
@@ -538,6 +543,30 @@ export const MrpModuleView: React.FC<MrpModuleViewProps> = ({
 
   // Detail Modal / Popover for parts demanded
   const [expandedMaterialCode, setExpandedMaterialCode] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!materialSearch.trim() && severityFilter === 'ALL' && gradeFilter === 'ALL' && !expandedMaterialCode) return;
+    updateActivityFilters('mrp_materials', {
+      materialSearch,
+      severityFilter,
+      gradeFilter,
+      expandedMaterialCode,
+    });
+  }, [materialSearch, severityFilter, gradeFilter, expandedMaterialCode]);
+
+  useEffect(() => {
+    const handleRestore = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.filterScope !== 'mrp_materials' || !detail?.filtersSnapshot) return;
+      const f = detail.filtersSnapshot;
+      if (typeof f.materialSearch === 'string') setMaterialSearch(f.materialSearch);
+      if (f.severityFilter) setSeverityFilter(f.severityFilter);
+      if (typeof f.gradeFilter === 'string') setGradeFilter(f.gradeFilter);
+      if (f.expandedMaterialCode !== undefined) setExpandedMaterialCode(f.expandedMaterialCode);
+    };
+    window.addEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+    return () => window.removeEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+  }, []);
 
   const loadMrp = useCallback(async (params?: { growth?: number; horizon?: number; includeWip?: boolean; includeConsignment?: boolean }) => {
     setLoading(true);
@@ -1198,7 +1227,45 @@ export const MrpModuleView: React.FC<MrpModuleViewProps> = ({
                           <td className="py-1.5 px-2.5 text-center">
                             <button
                               type="button"
-                              onClick={() => setExpandedMaterialCode(isExpanded ? null : m.materialCode)}
+                              onClick={() => {
+                                const nextCode = isExpanded ? null : m.materialCode;
+                                setExpandedMaterialCode(nextCode);
+                                if (nextCode) {
+                                  const unitFa = m.unitCode === 'KG' || !m.unitCode ? 'کیلوگرم' : m.unitCode;
+                                  const hasShortage = effectiveShortage > 0;
+                                  recordActivity({
+                                    dedupeKey: `quota:${m.materialCode}`,
+                                    keyIdentifier: `سهمیه ${m.materialGrade || m.materialCode}`,
+                                    subject: m.materialName !== m.materialCode ? m.materialName : undefined,
+                                    actionContext: hasShortage
+                                      ? `بررسی کسری ${formatNumber(Math.round(effectiveShortage))} ${unitFa}`
+                                      : 'بررسی موجودی آزاد (ATP) و قطعات مصرف‌کننده',
+                                    moduleLabel: 'نیازسنجی MRP',
+                                    entityType: 'quota',
+                                    severity: hasShortage ? 'shortage' : 'normal',
+                                    severityLabel: hasShortage
+                                      ? `کسری ${formatNumber(Math.round(effectiveShortage))} ${unitFa}`
+                                      : undefined,
+                                    filterScope: 'mrp_materials',
+                                    filtersSnapshot: {
+                                      materialSearch,
+                                      severityFilter,
+                                      gradeFilter,
+                                      expandedMaterialCode: nextCode,
+                                    },
+                                    copilotHint: {
+                                      entityCode: m.materialGrade || m.materialCode,
+                                      entityName: m.materialName,
+                                      metricSummary: hasShortage
+                                        ? `کسری: ${effectiveShortage} ${unitFa} | موجودی آزاد: ${m.netAvailable}`
+                                        : `موجودی آزاد: ${m.netAvailable} ${unitFa}`,
+                                      suggestedPrompt: hasShortage
+                                        ? `کسری ${effectiveShortage} ${unitFa} سهمیه ${m.materialGrade || m.materialCode} (${m.materialName}) را تحلیل کن و اولویت تخصیص به قطعات متقاضی و پیشنهاد رسید فوری ارائه بده`
+                                        : `وضعیت تأمین و حاشیه ایمنی ${m.materialGrade || m.materialCode} (${m.materialName}) را بررسی کن`,
+                                    },
+                                  });
+                                }
+                              }}
                               className="sap-btn-standard px-2 py-0.5 text-[11px] font-sans inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                             >
                               <span>{toPersianDigits(m.demandedByParts.length)} قطعه</span>

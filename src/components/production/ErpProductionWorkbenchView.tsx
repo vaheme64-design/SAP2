@@ -4,6 +4,10 @@ import {
   savePersistedProductionWorkbenchState,
 } from '../../utils/workbenchSessionStorage';
 import { isoDateMatchesRange } from '../../utils/productionOrderSort';
+import {
+  ACTIVITY_RESTORE_FILTERS_EVENT,
+  updateActivityFilters,
+} from '../../utils/activityTrackBridge';
 import { WipStageBalanceRecoveryStrip } from '../wip/WipStageBalanceRecoveryStrip';
 import {
   Factory,
@@ -859,6 +863,57 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       includeCarryoverInDaily,
     });
   }, [selectedCalendarDate, selectedShiftFilter, includeCarryoverInDaily]);
+
+  // Sync OP / PP workbench filters to active Activity Track entry
+  useEffect(() => {
+    const hasCustom =
+      Boolean(searchQuery.trim()) ||
+      selectedCarFilter !== 'ALL' ||
+      selectedHallFilter !== 'ALL' ||
+      selectedStatusScope !== 'ALL' ||
+      filterOpBySelectedDate ||
+      hideCompletedOrders ||
+      selectedShiftFilter !== 'ALL';
+    if (!hasCustom) return;
+    updateActivityFilters('production_workbench', {
+      searchQuery,
+      selectedCarFilter,
+      selectedHallFilter,
+      selectedStatusScope,
+      filterOpBySelectedDate,
+      selectedCalendarDate,
+      hideCompletedOrders,
+      selectedShiftFilter,
+    });
+  }, [
+    searchQuery,
+    selectedCarFilter,
+    selectedHallFilter,
+    selectedStatusScope,
+    filterOpBySelectedDate,
+    selectedCalendarDate,
+    hideCompletedOrders,
+    selectedShiftFilter,
+  ]);
+
+  // Restore exact OP / PP filters when jumping back/forward via Activity Track
+  useEffect(() => {
+    const handleRestore = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.filterScope !== 'production_workbench' || !detail?.filtersSnapshot) return;
+      const f = detail.filtersSnapshot;
+      if (typeof f.searchQuery === 'string') setSearchQuery(f.searchQuery);
+      if (f.selectedCarFilter !== undefined) setSelectedCarFilter(f.selectedCarFilter);
+      if (f.selectedHallFilter !== undefined) setSelectedHallFilter(f.selectedHallFilter);
+      if (f.selectedStatusScope !== undefined) setSelectedStatusScope(f.selectedStatusScope);
+      if (typeof f.filterOpBySelectedDate === 'boolean') setFilterOpBySelectedDate(f.filterOpBySelectedDate);
+      if (typeof f.selectedCalendarDate === 'string') setSelectedCalendarDate(f.selectedCalendarDate);
+      if (typeof f.hideCompletedOrders === 'boolean') setHideCompletedOrders(f.hideCompletedOrders);
+      if (f.selectedShiftFilter !== undefined) setSelectedShiftFilter(f.selectedShiftFilter);
+    };
+    window.addEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+    return () => window.removeEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+  }, []);
 
   const handleSelectCalendarDate = (isoDate: string) => {
     const clean = (isoDate || new Date().toISOString().slice(0, 10)).slice(0, 10);

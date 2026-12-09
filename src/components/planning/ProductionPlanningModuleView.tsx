@@ -43,6 +43,11 @@ import { formatToJalali } from '../../utils/jalali';
 import { PlanningModuleSkeleton } from '../ui/Skeleton';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter } from '../../context/RouterContext';
+import {
+  ACTIVITY_RESTORE_FILTERS_EVENT,
+  recordActivity,
+  updateActivityFilters,
+} from '../../utils/activityTrackBridge';
 import { InlinePageGuideButton } from '../common/PageGuideSystem';
 import {
   FioriIconTabBar,
@@ -115,6 +120,29 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
   // Search & Filter in Orders
   const [orderSearchTerm, setOrderSearchTerm] = useState('');
   const [orderStatusFilter, setOrderStatusFilter] = useState('ALL');
+
+  // Sync planning filters & selected order to Activity Track
+  useEffect(() => {
+    if (!orderSearchTerm.trim() && orderStatusFilter === 'ALL' && !selectedOrderId) return;
+    updateActivityFilters('planning_orders', {
+      orderSearchTerm,
+      orderStatusFilter,
+      selectedOrderId,
+    });
+  }, [orderSearchTerm, orderStatusFilter, selectedOrderId]);
+
+  useEffect(() => {
+    const handleRestore = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.filterScope !== 'planning_orders' || !detail?.filtersSnapshot) return;
+      const f = detail.filtersSnapshot;
+      if (typeof f.orderSearchTerm === 'string') setOrderSearchTerm(f.orderSearchTerm);
+      if (typeof f.orderStatusFilter === 'string') setOrderStatusFilter(f.orderStatusFilter);
+      if (f.selectedOrderId !== undefined) setSelectedOrderId(f.selectedOrderId);
+    };
+    window.addEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+    return () => window.removeEventListener(ACTIVITY_RESTORE_FILTERS_EVENT, handleRestore);
+  }, []);
 
   const loadPlanningData = async () => {
     setLoading(true);
@@ -404,13 +432,34 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
       }
 
       await loadPlanningData();
+      const targetOrder = customerOrders.find(o => o.id === orderId);
+      const priorityLabel = newPriority === 1 ? 'فوری' : newPriority === 2 ? 'عادی' : 'مازاد';
+      const primaryPartName = targetOrder?.lines?.[0]?.partName || targetOrder?.customerName;
+      recordActivity({
+        dedupeKey: `order:${targetOrder?.orderNumber || orderId}:priority`,
+        keyIdentifier: targetOrder?.orderNumber || orderId,
+        subject: primaryPartName,
+        actionContext: `تغییر اولویت (${priorityLabel})`,
+        moduleLabel: 'سفارشات و برنامه‌ریزی',
+        entityType: 'order',
+        severity: newPriority === 1 ? 'delay' : 'normal',
+        severityLabel: newPriority === 1 ? 'اولویت فوری' : undefined,
+        filterScope: 'planning_orders',
+        filtersSnapshot: { orderSearchTerm, orderStatusFilter, selectedOrderId: orderId },
+        copilotHint: {
+          entityCode: targetOrder?.orderNumber || orderId,
+          entityName: primaryPartName,
+          metricSummary: `اولویت جدید: ${priorityLabel}`,
+          suggestedPrompt: `اثر تغییر اولویت سفارش ${targetOrder?.orderNumber || orderId} (${primaryPartName || ''}) به «${priorityLabel}» بر ظرفیت ماشین‌آلات و کسری مواد را تحلیل کن`,
+        },
+      });
       recordAudit({
         moduleName: 'برنامه‌ریزی تولید',
         actionType: 'UPDATE',
         title: `تغییر اولویت سفارش ${orderId}`,
-        details: `اولویت به ${newPriority === 1 ? 'فوری' : newPriority === 2 ? 'عادی' : 'مازاد'} تغییر یافت.`,
+        details: `اولویت به ${priorityLabel} تغییر یافت.`,
       });
-      setPlanToast(data.message || `اولویت سفارش به ${newPriority === 1 ? 'فوری' : newPriority === 2 ? 'عادی' : 'مازاد'} تغییر یافت.`);
+      setPlanToast(data.message || `اولویت سفارش به ${priorityLabel} تغییر یافت.`);
     } catch (error) {
       await loadPlanningData();
       setPlanToast(error instanceof Error ? error.message : 'تغییر اولویت سفارش ناموفق بود.');
@@ -763,6 +812,38 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
                           );
                         }
                         setSelectedOrderId(order.id);
+                        const firstItem = order.lines?.[0];
+                        const netMatch = firstItem
+                          ? netRequirements.find(n => n.partId === firstItem.partId || n.partCode === firstItem.partCode)
+                          : undefined;
+                        const shortageKg = Number((netMatch as any)?.materialShortageKg || 0);
+                        const isOverdue =
+                          order.dueDate &&
+                          order.status !== 'FULFILLED' &&
+                          order.status !== 'CANCELLED' &&
+                          new Date(order.dueDate).getTime() < Date.now();
+                        recordActivity({
+                          dedupeKey: `order:${order.orderNumber}`,
+                          keyIdentifier: order.orderNumber,
+                          subject: firstItem?.partName || order.customerName,
+                          actionContext:
+                            shortageKg > 0
+                              ? `بررسی کسری ${formatNumber(Math.round(shortageKg))} کیلوگرم`
+                              : isOverdue
+                              ? 'پیگیری تأخیر تعهد تحویل'
+                              : 'بررسی اقلام و برنامه تحویل',
+                          moduleLabel: 'سفارشات مشتری',
+                          entityType: shortageKg > 0 ? 'quota' : 'order',
+                          severity: shortageKg > 0 ? 'shortage' : isOverdue ? 'delay' : 'normal',
+                          severityLabel:
+                            shortageKg > 0
+                              ? `کسری ${formatNumber(Math.round(shortageKg))} کیلوگرم`
+                              : isOverdue
+                              ? 'تأخیر تحویل'
+                              : undefined,
+                          filterScope: 'planning_orders',
+                          filtersSnapshot: { orderSearchTerm, orderStatusFilter, selectedOrderId: order.id },
+                        });
                       }}
                       className={`p-3 rounded-[var(--fiori-radius-sm)] border cursor-pointer transition-all ${
                         isSelected
