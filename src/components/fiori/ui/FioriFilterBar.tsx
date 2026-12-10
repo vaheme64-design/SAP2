@@ -1,6 +1,7 @@
-import React from 'react';
-import { FilterX, Search, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { FilterX, Loader2, Search, X } from 'lucide-react';
 import { toPersianDigits } from '../../../utils/formatters';
+import { useDebouncedValue } from '../../../hooks/useDebouncedValue';
 
 export interface FioriFilterSegment {
   id: string;
@@ -11,6 +12,8 @@ export interface FioriFilterSegment {
 export interface FioriFilterBarProps {
   searchValue?: string;
   onSearchChange?: (value: string) => void;
+  /** UX-2: Debounce delay in ms before emitting search changes (default 300ms; set 0 to disable) */
+  debounceMs?: number;
   searchPlaceholder?: string;
   searchAriaLabel?: string;
   segments?: FioriFilterSegment[];
@@ -25,6 +28,7 @@ export interface FioriFilterBarProps {
 export const FioriFilterBar: React.FC<FioriFilterBarProps> = ({
   searchValue,
   onSearchChange,
+  debounceMs = 300,
   searchPlaceholder = 'جستجو...',
   searchAriaLabel = 'جستجو در جدول',
   segments,
@@ -35,6 +39,29 @@ export const FioriFilterBar: React.FC<FioriFilterBarProps> = ({
   onReset,
   className = '',
 }) => {
+  const [localInput, setLocalInput] = useState<string>(searchValue ?? '');
+  const debouncedInput = useDebouncedValue(localInput, debounceMs);
+  const isDebouncing = debounceMs > 0 && localInput !== debouncedInput;
+
+  // Keep local input synced when parent resets or updates searchValue externally
+  useEffect(() => {
+    const incoming = searchValue ?? '';
+    setLocalInput(prev => (prev !== incoming && incoming === '' ? '' : incoming !== debouncedInput ? incoming : prev));
+  }, [searchValue]);
+
+  // Emit debounced value upstream without blocking typing
+  useEffect(() => {
+    if (!onSearchChange) return;
+    if (debouncedInput !== (searchValue ?? '')) {
+      onSearchChange(debouncedInput);
+    }
+  }, [debouncedInput]);
+
+  const handleClear = () => {
+    setLocalInput('');
+    onSearchChange?.('');
+  };
+
   return (
     <div
       dir="rtl"
@@ -46,22 +73,29 @@ export const FioriFilterBar: React.FC<FioriFilterBarProps> = ({
             <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
-              value={searchValue ?? ''}
-              onChange={e => onSearchChange(e.target.value)}
+              value={localInput}
+              onChange={e => setLocalInput(e.target.value)}
               placeholder={searchPlaceholder}
               aria-label={searchAriaLabel}
               className="fiori-input w-full pr-8 pl-7 py-1.5"
             />
-            {searchValue && (
+            {isDebouncing ? (
+              <span
+                aria-label="در حال اعمال فیلتر"
+                className="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--fiori-brand)]"
+              >
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              </span>
+            ) : localInput ? (
               <button
                 type="button"
-                onClick={() => onSearchChange('')}
+                onClick={handleClear}
                 aria-label="پاک کردن متن جستجو"
                 className="absolute left-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-[var(--fiori-text-muted)] hover:text-[var(--fiori-text-primary)] cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
-            )}
+            ) : null}
           </div>
         )}
 
@@ -110,7 +144,10 @@ export const FioriFilterBar: React.FC<FioriFilterBarProps> = ({
         {hasActiveFilters && onReset && (
           <button
             type="button"
-            onClick={onReset}
+            onClick={() => {
+              setLocalInput('');
+              onReset();
+            }}
             className="sap-btn-standard px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
           >
             <FilterX className="w-3.5 h-3.5" />

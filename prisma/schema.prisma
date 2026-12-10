@@ -1211,6 +1211,8 @@ model InventoryTransaction {
   createdAt               DateTime           @default(now())
 
   @@index([partId, warehouseId, transactionDate])
+  @@index([partId, transactionDate(sort: Desc)])
+  @@index([postingStatus, transactionDate(sort: Desc)])
   @@index([warehouseId, transactionDate])
   @@index([materialLotId])
   @@index([physicalCoilId])

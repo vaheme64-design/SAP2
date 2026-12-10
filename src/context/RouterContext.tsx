@@ -31,6 +31,10 @@ export interface RouteState {
   drawerTab: DrawerTabKey | null;
   timelineMoId: string | null;
   docQuery?: string | null;
+  /** UX-5: URL-synced table/page state for shareable deep links */
+  page?: number | null;
+  filter?: string | null;
+  sort?: string | null;
   modal: ErpModalType;
   modalOrderId?: string | null;
   modalPartId?: string | null;
@@ -52,6 +56,9 @@ export interface RouteNavigateParams {
   drawerTab?: DrawerTabKey | null;
   timelineMoId?: string | null;
   docQuery?: string | null;
+  page?: number | null;
+  filter?: string | null;
+  sort?: string | null;
   modal?: ErpModalType;
   modalOrderId?: string | null;
   modalPartId?: string | null;
@@ -111,6 +118,9 @@ const DEFAULT_ROUTE: RouteState = {
   drawerTab: null,
   timelineMoId: null,
   docQuery: null,
+  page: null,
+  filter: null,
+  sort: null,
   modal: null,
   modalOrderId: null,
   modalPartId: null,
@@ -354,6 +364,12 @@ function parseUrlToRoute(): RouteState {
           : 'rbac';
   const reportSubTab = searchParams.get('reportTab') || 'plan_vs_actual';
 
+  const rawPage = searchParams.get('page');
+  const parsedPage = rawPage ? parseInt(rawPage, 10) : NaN;
+  const page = Number.isFinite(parsedPage) && parsedPage > 0 ? parsedPage : null;
+  const filter = searchParams.get('filter') || null;
+  const sort = searchParams.get('sort') || null;
+
   return {
     tab,
     productionViewMode,
@@ -370,6 +386,9 @@ function parseUrlToRoute(): RouteState {
     drawerTab,
     timelineMoId,
     docQuery,
+    page,
+    filter,
+    sort,
     modal,
     modalOrderId,
     modalPartId,
@@ -443,6 +462,18 @@ function serializeRouteToHash(state: RouteState): string {
 
   if (state.tab === 'reports' && state.reportSubTab && state.reportSubTab !== 'plan_vs_actual') {
     params.set('reportTab', state.reportSubTab);
+  }
+
+  if (state.page && state.page > 1) {
+    params.set('page', String(state.page));
+  }
+
+  if (state.filter) {
+    params.set('filter', state.filter);
+  }
+
+  if (state.sort) {
+    params.set('sort', state.sort);
   }
 
   const queryString = params.toString();

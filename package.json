@@ -36,6 +36,7 @@
     "@google/genai": "^3.8.0",
     "@prisma/client": "^6.4.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@tanstack/react-virtual": "^3.14.34",
     "@types/d3": "^7.4.3",
     "@types/pg": "^8.23.1",
     "@vitejs/plugin-react": "^6.1.1",

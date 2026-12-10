@@ -223,6 +223,7 @@ import {
   queryDetailedStockBalancesFromDb,
   queryStageInventorySummaryFromDb,
   queryInventoryTransactionsFromDb,
+  queryInventoryTransactionsPageFromDb,
   queryInventoryDocumentsFromDb,
   querySingleInventoryDocumentFromDb,
   queryContractsAndSapcoAccountFromDb,
@@ -231,6 +232,15 @@ import {
   autoReserveMoMaterialsInDbTransaction,
   issuePhysicalCoilInDbTransaction,
 } from './services/inventoryLedgerService';
+import {
+  assertDemoEndpointAllowed,
+  isInMemoryDemoFallbackAllowed,
+} from './services/demoIsolationGuard';
+import {
+  getLatestCachedReconciliation,
+  runStockBalanceReconciliation,
+} from './services/stockBalanceReconciliationScheduler';
+import { createPlanningControlExtensionRouter } from './routes/planningControlExtensionRoutes';
 import { PrismaClient } from '@prisma/client';
 import {
   syncSnapshotBundleToRelationalPostgres,
@@ -563,7 +573,10 @@ function uniqueById<T extends { id?: string; code?: string }>(items: T[]): T[] {
 let partsStore: Part[] = uniqueParts([...INITIAL_PARTS]);
 let machinesStore: Machine[] = uniqueById([...INITIAL_MACHINES]);
 let routingsStore: Routing[] = uniqueById([...INITIAL_ROUTINGS]);
-let transactionsStore: InventoryTransaction[] = uniqueById([...INITIAL_TRANSACTIONS]);
+// ENG-3: Never pre-populate production DB runtime with demo INITIAL_TRANSACTIONS
+let transactionsStore: InventoryTransaction[] = isInMemoryDemoFallbackAllowed()
+  ? uniqueById([...INITIAL_TRANSACTIONS])
+  : [];
 let diesStore: DieMold[] = uniqueById([...INITIAL_DIES_MOLDS]);
 let operatorsStore: Operator[] = uniqueById([...INITIAL_OPERATORS]);
 let hallsStore: FactoryHall[] = uniqueById([...FACTORY_HALLS]);
@@ -571,11 +584,15 @@ let processesStore = [...PROCESS_DEFINITIONS];
 let plansStore: ProductionPlan[] = uniqueById([...INITIAL_PRODUCTION_PLANS]);
 let coilsStore: SapcoCoilReceipt[] = uniqueById([...INITIAL_SAPCO_COILS]);
 
-// Advanced Inventory Module Stores
-let inventoryDocsStore: InventoryDocument[] = [...INITIAL_INVENTORY_DOCUMENTS];
-let contractsStore: SapcoContract[] = [...INITIAL_SAPCO_CONTRACTS];
-let reservationsStore: InventoryReservation[] = [...INITIAL_INVENTORY_RESERVATIONS];
-let auditLogsStore: AuditRecord[] = [...INITIAL_AUDIT_LOGS];
+// Advanced Inventory Module Stores (only seeded with demo docs in isolated fallback mode)
+let inventoryDocsStore: InventoryDocument[] = isInMemoryDemoFallbackAllowed()
+  ? [...INITIAL_INVENTORY_DOCUMENTS]
+  : [];
+let contractsStore: SapcoContract[] = isInMemoryDemoFallbackAllowed() ? [...INITIAL_SAPCO_CONTRACTS] : [];
+let reservationsStore: InventoryReservation[] = isInMemoryDemoFallbackAllowed()
+  ? [...INITIAL_INVENTORY_RESERVATIONS]
+  : [];
+let auditLogsStore: AuditRecord[] = isInMemoryDemoFallbackAllowed() ? [...INITIAL_AUDIT_LOGS] : [];
 let productStructuresStore: any[] = [];
 
 // Enhanced Physical Coils & Multi-Contract Allocation Store (Exclusively Anti-Theft ECU Bracket Coils)
@@ -3159,27 +3176,50 @@ apiRouter.get('/inventory/summary', async (_req: Request, res: Response) => {
  */
 apiRouter.get('/inventory/transactions', async (req: Request, res: Response) => {
   try {
-    const { voucherType, stageId, partId, search, status, limit, offset } = req.query;
+    const {
+      voucherType,
+      stageId,
+      partId,
+      search,
+      status,
+      limit,
+      offset,
+      sortBy,
+      sortDir,
+      cursorDate,
+      cursorId,
+    } = req.query;
+
+    const parsedLimit = limit ? parseInt(String(limit), 10) : 100;
+    const parsedOffset = offset ? parseInt(String(offset), 10) : 0;
+    const safeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 500) : 100;
+    const safeOffset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
 
     if (isDatabaseUrlConfigured()) {
       const prisma = getPrismaClient();
-      let dbTxs = await queryInventoryTransactionsFromDb(prisma, {
+      const allowedSortBy =
+        sortBy === 'quantity' || sortBy === 'quantityKg' || sortBy === 'voucherNumber' || sortBy === 'createdAt'
+          ? sortBy
+          : 'createdAt';
+      const allowedSortDir = sortDir === 'asc' ? 'asc' : 'desc';
+      const page = await queryInventoryTransactionsPageFromDb(prisma, {
         voucherType: typeof voucherType === 'string' ? voucherType : undefined,
         stageId: typeof stageId === 'string' ? stageId : undefined,
         partId: typeof partId === 'string' ? partId : undefined,
+        status: typeof status === 'string' ? status : undefined,
         search: typeof search === 'string' ? search : undefined,
+        limit: safeLimit,
+        offset: safeOffset,
+        sortBy: allowedSortBy,
+        sortDir: allowedSortDir,
+        cursorDate: typeof cursorDate === 'string' ? cursorDate : undefined,
+        cursorId: typeof cursorId === 'string' ? cursorId : undefined,
       });
-      if (status && typeof status === 'string') {
-        dbTxs = dbTxs.filter(t => t.status === status);
-      }
-      const total = dbTxs.length;
-      const start = offset ? parseInt(offset as string, 10) : 0;
-      const count = limit ? parseInt(limit as string, 10) : 100;
-      const paged = dbTxs.slice(start, start + count);
       return res.json({
         success: true,
-        total,
-        data: paged,
+        total: page.total,
+        data: page.data,
+        nextCursor: page.nextCursor,
       });
     }
 
@@ -5939,20 +5979,15 @@ apiRouter.delete('/master-data/operations', (req: Request, res: Response) => han
  */
 apiRouter.post('/demo-data/seed', async (req: Request, res: Response) => {
   if (!assertAuthorizedRole(req, res, ['ADMIN'], 'بازنشانی داده‌های نمونه کارخانه')) return;
-  // Re-seed sample data without wiping non-demo user data
-  const realParts = partsStore.filter(p => !p.isDemo);
-  const realMachines = machinesStore.filter(m => !m.isDemo);
-  const realRoutings = routingsStore.filter(r => !r.isDemo);
-  const realTx = transactionsStore.filter(t => !t.isDemo);
-  const realDies = diesStore.filter(d => !d.isDemo);
-  const realOps = operatorsStore.filter(o => !o.isDemo);
+  if (!assertDemoEndpointAllowed(res)) return;
 
-  partsStore = uniqueParts([...realParts, ...INITIAL_PARTS]);
-  machinesStore = uniqueById([...realMachines, ...INITIAL_MACHINES]);
-  routingsStore = uniqueById([...realRoutings, ...INITIAL_ROUTINGS]);
-  transactionsStore = uniqueById([...realTx, ...INITIAL_TRANSACTIONS]);
-  diesStore = uniqueById([...realDies, ...INITIAL_DIES_MOLDS]);
-  operatorsStore = uniqueById([...realOps, ...INITIAL_OPERATORS]);
+  // ENG-3: Demo environment only — never merge INITIAL_TRANSACTIONS into real factory transactions
+  partsStore = uniqueParts([...INITIAL_PARTS]);
+  machinesStore = uniqueById([...INITIAL_MACHINES]);
+  routingsStore = uniqueById([...INITIAL_ROUTINGS]);
+  transactionsStore = uniqueById([...INITIAL_TRANSACTIONS]);
+  diesStore = uniqueById([...INITIAL_DIES_MOLDS]);
+  operatorsStore = uniqueById([...INITIAL_OPERATORS]);
   plansStore = uniqueById([...INITIAL_PRODUCTION_PLANS]);
   coilsStore = uniqueById([...INITIAL_SAPCO_COILS]);
   physicalCoilsStore.length = 0;
@@ -5971,10 +6006,12 @@ apiRouter.post('/demo-data/seed', async (req: Request, res: Response) => {
   auditLogsStore.push(...INITIAL_AUDIT_LOGS);
   await persistInventoryAppState();
 
-  const summary = calculateInventoryLedger(transactionsStore, partsStore);
+  const summary = isDatabaseUrlConfigured()
+    ? await queryStageInventorySummaryFromDb(getPrismaClient(), partsStore)
+    : calculateInventoryLedger(transactionsStore, partsStore);
   res.json({
     success: true,
-    message: 'داده‌های نمونه کارخانه (قطعات، قالب‌ها، اپراتورها، ماشین‌آلات، مسیرهای تولید، سفارشات و کار در جریان) با موفقیت بازنشانی شدند.',
+    message: 'داده‌های نمونه کارخانه در محیط آزمایشی (DEMO_SEED=1) با موفقیت بازنشانی شدند.',
     summary,
   });
 });
@@ -6015,6 +6052,7 @@ const KNOWN_SEEDED_MACHINE_IDS = new Set([
 
 apiRouter.post('/demo-data/clean', async (req: Request, res: Response) => {
   if (!assertAuthorizedRole(req, res, ['ADMIN'], 'پاکسازی کامل داده‌های نمونه')) return;
+  if (!assertDemoEndpointAllowed(res)) return;
 
   partsStore = partsStore.filter(
     p => !p.isDemo && !String(p.code || '').startsWith('ECU-') && !String(p.code || '').startsWith('WIP-ECU')
@@ -6134,13 +6172,63 @@ apiRouter.post('/demo-data/clean', async (req: Request, res: Response) => {
   await persistInventoryAppState();
   await persistProductionWipState();
 
-  const summary = calculateInventoryLedger(transactionsStore, partsStore);
+  const summary = isDatabaseUrlConfigured()
+    ? await queryStageInventorySummaryFromDb(getPrismaClient(), partsStore)
+    : calculateInventoryLedger(transactionsStore, partsStore);
   res.json({
     success: true,
     message:
       'کلیه اطلاعات نمونه و آزمایشی (قالب‌های نمونه ECU، ماشین‌آلات نمونه بدون استفاده، درخواست‌های نت و خرید آزمایشی) با موفقیت پاکسازی شدند و اطلاعات واقعی شما حفظ گردید.',
     summary,
   });
+});
+
+/**
+ * ENG-2: StockBalance vs Ledger Scheduled & On-Demand Reconciliation Endpoints
+ */
+apiRouter.get('/inventory/reconciliation/latest', async (_req: Request, res: Response) => {
+  try {
+    const cached = getLatestCachedReconciliation();
+    if (cached) {
+      return res.json({ success: true, cached: true, data: cached });
+    }
+    const report = await runStockBalanceReconciliation({
+      getDocuments: () => inventoryDocsStore,
+      getReservations: () => reservationsStore,
+      getParts: () => partsStore,
+      getQcHolds: () => serverQcHoldStore,
+      getCoils: () => physicalCoilsStore,
+      getCoilIssueRecords: () => coilIssueRecordsStore,
+      getContracts: () => contractsStore,
+    });
+    return res.json({ success: true, cached: false, data: report });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در گزارش تطابق StockBalance',
+    });
+  }
+});
+
+apiRouter.post('/inventory/reconciliation/run', async (req: Request, res: Response) => {
+  if (!assertAuthorizedRole(req, res, ['ADMIN', 'WAREHOUSE_MANAGER', 'PLANNER'], 'اجرای تطابق موجودی StockBalance')) return;
+  try {
+    const report = await runStockBalanceReconciliation({
+      getDocuments: () => inventoryDocsStore,
+      getReservations: () => reservationsStore,
+      getParts: () => partsStore,
+      getQcHolds: () => serverQcHoldStore,
+      getCoils: () => physicalCoilsStore,
+      getCoilIssueRecords: () => coilIssueRecordsStore,
+      getContracts: () => contractsStore,
+    });
+    return res.json({ success: true, data: report });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اجرای تطابق StockBalance',
+    });
+  }
 });
 
 /**
@@ -27424,6 +27512,47 @@ apiRouter.post('/planning-control/suppliers/apply-leadtime', async (req: Request
     });
   }
 });
+
+// ENG-4 / PLN-1..PLN-9 / UX-4 / UX-8: Modular Planning & Inventory Control Extension Router
+apiRouter.use(
+  '/planning-control',
+  createPlanningControlExtensionRouter({
+    getParts: () => partsStore,
+    getPhysicalCoils: () => physicalCoilsStore,
+    getReservations: () => reservationsStore,
+    getDies: () => diesStore,
+    getManufacturingOrders: () => manufacturingOrdersStore,
+    getPlans: () => plansStore,
+    updatePlanBulk: updates => {
+      let updatedCount = 0;
+      for (const u of updates) {
+        const plan = plansStore.find(p => p.id === u.id);
+        if (plan) {
+          if (u.dueDate) (plan as any).targetDate = u.dueDate;
+          if (u.priority) (plan as any).priority = u.priority;
+          if (typeof u.quantity === 'number' && Number.isFinite(u.quantity) && u.quantity > 0) {
+            (plan as any).plannedQuantity = u.quantity;
+          }
+          updatedCount += 1;
+        }
+        const mo = manufacturingOrdersStore.find(m => m.id === u.id || m.moNumber === u.id);
+        if (mo) {
+          if (u.dueDate) (mo as any).dueDate = u.dueDate;
+          if (u.priority) (mo as any).priority = u.priority;
+          if (typeof u.quantity === 'number' && Number.isFinite(u.quantity) && u.quantity > 0) {
+            (mo as any).targetQuantity = u.quantity;
+          }
+          updatedCount += 1;
+        }
+      }
+      if (updatedCount > 0) {
+        invalidateAllApiReadCache();
+      }
+      return updatedCount;
+    },
+  })
+);
+
 
 
 

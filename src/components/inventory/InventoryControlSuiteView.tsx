@@ -13,6 +13,7 @@ import {
   AlertTriangle,
   Search,
   X,
+  Wrench,
 } from 'lucide-react';
 import {
   FioriIconTabBar,
@@ -29,8 +30,9 @@ import {
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter } from '../../context/RouterContext';
+import { InventoryExtensionsPanel } from './InventoryExtensionsPanel';
 
-type ControlSubTab = 'qr_lot' | 'abc_xyz' | 'stock_status' | 'cycle_count' | 'costing_wip';
+type ControlSubTab = 'qr_lot' | 'abc_xyz' | 'stock_status' | 'cycle_count' | 'costing_wip' | 'risk_fefo_health';
 
 type ServiceLevelPct = 90 | 95 | 98 | 99;
 type LotSizingMethod = 'L4L' | 'EOQ' | 'MOQ_MULTIPLE' | 'FOQ';
@@ -921,6 +923,11 @@ export const InventoryControlSuiteView: React.FC<{
         label: 'بهای استاندارد و WIP',
         icon: <Coins className="w-4 h-4" />,
       },
+      {
+        id: 'risk_fefo_health',
+        label: 'حیاتی‌بودن، FEFO، ظرفیت، رزرو و سلامت قالب',
+        icon: <Wrench className="w-4 h-4" />,
+      },
     ],
     [policiesData, stockData]
   );
@@ -1635,6 +1642,9 @@ export const InventoryControlSuiteView: React.FC<{
                 </div>
               </div>
             )}
+
+            {/* TAB 6: PLN-2/3/4/5/6 Inventory Control Extensions */}
+            {activeTab === 'risk_fefo_health' && <InventoryExtensionsPanel />}
           </>
         )}
       </DataStateView>

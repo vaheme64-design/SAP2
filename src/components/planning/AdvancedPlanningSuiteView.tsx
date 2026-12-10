@@ -16,6 +16,7 @@ import {
   Plus,
   Wrench,
   Clock,
+  Zap,
 } from 'lucide-react';
 import {
   FioriIconTabBar,
@@ -32,8 +33,16 @@ import {
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter, RouteNavigateParams } from '../../context/RouterContext';
+import { PlanningExtensionsWorkbench } from './PlanningExtensionsWorkbench';
 
-type SuiteTab = 'forecast' | 'sop' | 'capacity' | 'smed_conwip' | 'mrp_pegging' | 'procurement_otif';
+type SuiteTab =
+  | 'forecast'
+  | 'sop'
+  | 'capacity'
+  | 'smed_conwip'
+  | 'mrp_pegging'
+  | 'procurement_otif'
+  | 'extensions';
 type ForecastMethod = 'MOVING_AVG' | 'EXP_SMOOTHING' | 'SEASONAL';
 type SopScenario = 'BASELINE' | 'OVERTIME' | 'SUBCONTRACT' | 'SHIFT_DEMAND';
 
@@ -651,6 +660,11 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
         label: 'تدارکات، تطبیق و OTIF',
         icon: <ShoppingCart className="w-4 h-4" />,
         count: procurementOtif?.purchaseOrders.length,
+      },
+      {
+        id: 'extensions',
+        label: 'MRP خالص-تغییر، سناریو، ساپکو و بورد درگ',
+        icon: <Zap className="w-4 h-4" />,
       },
     ],
     [forecastSop, capSmedConwip, mrpPegging, procurementOtif]
@@ -1633,6 +1647,11 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
               />
             </div>
           </div>
+        )}
+
+        {/* TAB 7: PLN-1/8/9 & UX-3/4/8 Extensions Workbench */}
+        {activeTab === 'extensions' && (
+          <PlanningExtensionsWorkbench crpMachines={capSmedConwip?.crpMachines} />
         )}
       </DataStateView>
 

@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowUp,
   ArrowDown,
@@ -49,6 +50,8 @@ export interface FioriTableColumn<T> {
   isMono?: boolean;
   isLtrCode?: boolean;
   nowrap?: boolean;
+  /** UX-7: Freeze this column on the right edge (RTL start) during horizontal scroll */
+  sticky?: boolean;
   hideBelow?: 'sm' | 'md' | 'lg';
   headerClassName?: string;
   cellClassName?: string | ((row: T, index: number) => string);
@@ -86,12 +89,21 @@ export interface FioriDataTableProps<T> {
   defaultSortKey?: string;
   defaultSortDirection?: 'asc' | 'desc';
   pagination?: FioriTablePagination;
+  /** UX-1: Server-driven pagination/sort mode — bypasses client-side slicing & sorting */
+  serverMode?: boolean;
   /** Automatically paginate large tables client-side when external pagination is not provided */
   autoPaginate?: boolean;
   defaultPageSize?: number;
   pageSizeOptions?: number[];
   maxHeight?: string;
   stickyHeader?: boolean;
+  /** UX-7: Keep tableFooter (summary row) pinned to bottom of scroll viewport */
+  stickyFooter?: boolean;
+  /** UX-7: Freeze first visible column (e.g. part code) during horizontal scroll in RTL */
+  freezeFirstColumn?: boolean;
+  /** ENG-6: Row virtualization via @tanstack/react-virtual ('auto' activates when visible rows > 80) */
+  virtualized?: boolean | 'auto';
+  estimatedRowHeight?: number;
   compact?: boolean;
   bordered?: boolean;
   tableFooter?: React.ReactNode;
@@ -100,6 +112,13 @@ export interface FioriDataTableProps<T> {
   viewId?: string;
   exportFileName?: string;
   enableViewControls?: boolean;
+  /** UX-4: Multi-row selection with Shift-range and Ctrl toggle support */
+  selectable?: boolean;
+  selectedRowKeys?: string[];
+  onSelectionChange?: (selectedKeys: string[], selectedRows: T[]) => void;
+  bulkActionsBar?: (selectedRows: T[], clearSelection: () => void) => React.ReactNode;
+  /** UX-7: Always show persistent total counter ("نمایش n از m") even without pagination */
+  totalRecordCount?: number;
 }
 
 const ALIGN_CLS: Record<'right' | 'center' | 'left', string> = {
@@ -115,6 +134,7 @@ const HIDE_BELOW_CLS: Record<'sm' | 'md' | 'lg', string> = {
 };
 
 const DEFAULT_PAGE_SIZE_OPTIONS = [25, 50, 100, 250];
+const VIRTUALIZATION_AUTO_THRESHOLD = 80;
 
 function extractHeaderText(col: FioriTableColumn<any>): string {
   if (col.headerLabel) return col.headerLabel;
@@ -145,11 +165,16 @@ export function FioriDataTable<T>({
   defaultSortKey,
   defaultSortDirection = 'desc',
   pagination,
+  serverMode = false,
   autoPaginate = true,
   defaultPageSize = 25,
   pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS,
   maxHeight,
   stickyHeader = false,
+  stickyFooter = true,
+  freezeFirstColumn = false,
+  virtualized = 'auto',
+  estimatedRowHeight = 36,
   compact = true,
   bordered = true,
   tableFooter,
@@ -157,9 +182,19 @@ export function FioriDataTable<T>({
   viewId,
   exportFileName,
   enableViewControls = false,
+  selectable = false,
+  selectedRowKeys: controlledSelectedKeys,
+  onSelectionChange,
+  bulkActionsBar,
+  totalRecordCount,
 }: FioriDataTableProps<T>) {
   const showControls = Boolean(viewId || enableViewControls);
   const showDelayedSkeleton = useDelayedLoading(loading, 400);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  // UX-2 / ENG-6: Defer heavy array updates so typing in filter inputs stays < 50ms
+  const deferredData = useDeferredValue(data);
+  const isDeferredStale = deferredData !== data;
 
   const [internalSortKey, setInternalSortKey] = useState<string | undefined>(defaultSortKey);
   const [internalSortDirection, setInternalSortDirection] = useState<'asc' | 'desc'>(
@@ -167,6 +202,12 @@ export function FioriDataTable<T>({
   );
   const [internalPage, setInternalPage] = useState<number>(1);
   const [internalPageSize, setInternalPageSize] = useState<number>(defaultPageSize);
+
+  // UX-4: Internal selection state (used if caller doesn't control selectedRowKeys)
+  const [internalSelectedKeys, setInternalSelectedKeys] = useState<string[]>([]);
+  const lastClickedRowIdxRef = useRef<number | null>(null);
+  const activeSelectedKeys = controlledSelectedKeys ?? internalSelectedKeys;
+  const selectedKeySet = useMemo(() => new Set(activeSelectedKeys), [activeSelectedKeys]);
 
   // UX-04: Saved Table Views, column visibility & density
   const [viewPrefs, setViewPrefs] = useState<TableViewPreferences>(() =>
@@ -232,6 +273,8 @@ export function FioriDataTable<T>({
     return filtered.length > 0 ? filtered : columns.slice(0, 1);
   }, [columns, showControls, viewPrefs.hiddenColumns]);
 
+  const totalColSpan = visibleColumns.length + (selectable ? 1 : 0);
+
   const editableColKeys = useMemo(
     () => visibleColumns.filter(c => Boolean(c.editable)).map(c => c.key),
     [visibleColumns]
@@ -255,12 +298,12 @@ export function FioriDataTable<T>({
   };
 
   const sortedData = useMemo(() => {
-    if (onSortChange || !activeSortKey) return data;
+    if (serverMode || onSortChange || !activeSortKey) return deferredData;
     const targetCol = columns.find(c => c.key === activeSortKey);
-    if (!targetCol || !targetCol.sortValue) return data;
+    if (!targetCol || !targetCol.sortValue) return deferredData;
 
     const extract = targetCol.sortValue;
-    return [...data].sort((a, b) => {
+    return [...deferredData].sort((a, b) => {
       const av = extract(a);
       const bv = extract(b);
       let cmp = 0;
@@ -271,9 +314,15 @@ export function FioriDataTable<T>({
       }
       return activeSortDirection === 'asc' ? cmp : -cmp;
     });
-  }, [data, columns, activeSortKey, activeSortDirection, onSortChange]);
+  }, [serverMode, deferredData, columns, activeSortKey, activeSortDirection, onSortChange]);
 
-  const useInternalPagination = !pagination && autoPaginate && sortedData.length > defaultPageSize;
+  const isExplicitVirtual = virtualized === true;
+  const useInternalPagination =
+    !serverMode &&
+    !pagination &&
+    !isExplicitVirtual &&
+    autoPaginate &&
+    sortedData.length > defaultPageSize;
 
   useEffect(() => {
     if (!useInternalPagination) return;
@@ -300,10 +349,31 @@ export function FioriDataTable<T>({
   }, [pagination, useInternalPagination, internalPage, internalPageSize, sortedData.length, pageSizeOptions]);
 
   const displayedData = useMemo(() => {
-    if (!useInternalPagination) return sortedData;
+    if (serverMode || !useInternalPagination) return sortedData;
     const startIdx = (internalPage - 1) * internalPageSize;
     return sortedData.slice(startIdx, startIdx + internalPageSize);
-  }, [useInternalPagination, sortedData, internalPage, internalPageSize]);
+  }, [serverMode, useInternalPagination, sortedData, internalPage, internalPageSize]);
+
+  // ENG-6: Activate @tanstack/react-virtual when explicitly enabled or displayed rows exceed 80
+  const isVirtualized =
+    virtualized === true ||
+    (virtualized === 'auto' && displayedData.length > VIRTUALIZATION_AUTO_THRESHOLD);
+
+  const rowVirtualizer = useVirtualizer({
+    count: isVirtualized ? displayedData.length : 0,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => (effectiveCompact ? estimatedRowHeight : estimatedRowHeight + 12),
+    overscan: 12,
+    enabled: isVirtualized,
+  });
+
+  const virtualItems = isVirtualized ? rowVirtualizer.getVirtualItems() : [];
+  const virtualPaddingTop =
+    isVirtualized && virtualItems.length > 0 ? virtualItems[0].start : 0;
+  const virtualPaddingBottom =
+    isVirtualized && virtualItems.length > 0
+      ? Math.max(0, rowVirtualizer.getTotalSize() - virtualItems[virtualItems.length - 1].end)
+      : 0;
 
   const totalPages = effectivePagination
     ? Math.max(1, Math.ceil(effectivePagination.totalItems / Math.max(1, effectivePagination.pageSize)))
@@ -312,16 +382,75 @@ export function FioriDataTable<T>({
   const startItem =
     effectivePagination && effectivePagination.totalItems > 0
       ? (effectivePagination.currentPage - 1) * effectivePagination.pageSize + 1
-      : 0;
+      : displayedData.length > 0
+        ? 1
+        : 0;
   const endItem = effectivePagination
     ? Math.min(effectivePagination.totalItems, effectivePagination.currentPage * effectivePagination.pageSize)
-    : 0;
+    : displayedData.length;
+  const effectiveTotalCount =
+    effectivePagination?.totalItems ?? totalRecordCount ?? sortedData.length;
+
+  // UX-4: Selection helpers
+  const emitSelection = (nextKeys: string[]) => {
+    if (!controlledSelectedKeys) {
+      setInternalSelectedKeys(nextKeys);
+    }
+    if (onSelectionChange) {
+      const keySet = new Set(nextKeys);
+      const selectedRows = sortedData.filter((row, idx) => keySet.has(rowKey(row, idx)));
+      onSelectionChange(nextKeys, selectedRows);
+    }
+  };
+
+  const handleToggleRowSelection = (
+    rowId: string,
+    rowIndex: number,
+    shiftKey: boolean
+  ) => {
+    const next = new Set(activeSelectedKeys);
+    if (shiftKey && lastClickedRowIdxRef.current !== null) {
+      const start = Math.min(lastClickedRowIdxRef.current, rowIndex);
+      const end = Math.max(lastClickedRowIdxRef.current, rowIndex);
+      for (let i = start; i <= end; i++) {
+        const r = displayedData[i];
+        if (r) next.add(rowKey(r, i));
+      }
+    } else if (next.has(rowId)) {
+      next.delete(rowId);
+    } else {
+      next.add(rowId);
+    }
+    lastClickedRowIdxRef.current = rowIndex;
+    emitSelection(Array.from(next));
+  };
+
+  const allDisplayedSelected =
+    selectable &&
+    displayedData.length > 0 &&
+    displayedData.every((row, idx) => selectedKeySet.has(rowKey(row, idx)));
+
+  const handleToggleAllDisplayed = () => {
+    if (allDisplayedSelected) {
+      const displayedSet = new Set(displayedData.map((r, i) => rowKey(r, i)));
+      emitSelection(activeSelectedKeys.filter(k => !displayedSet.has(k)));
+    } else {
+      const merged = new Set(activeSelectedKeys);
+      displayedData.forEach((r, i) => merged.add(rowKey(r, i)));
+      emitSelection(Array.from(merged));
+    }
+  };
+
+  const selectedRowsForBulk = useMemo(() => {
+    if (!selectable || activeSelectedKeys.length === 0) return [];
+    return sortedData.filter((r, i) => selectedKeySet.has(rowKey(r, i)));
+  }, [selectable, activeSelectedKeys.length, sortedData, selectedKeySet, rowKey]);
 
   // UX-04: Toggle column visibility
   const toggleColumnVisibility = (colKey: string) => {
     updatePrefs(prev => {
       const exists = prev.hiddenColumns.includes(colKey);
-      if (!exists && visibleColumns.length <= 1) return prev; // keep at least 1 column
+      if (!exists && visibleColumns.length <= 1) return prev;
       return {
         ...prev,
         activeViewId: null,
@@ -461,6 +590,179 @@ export function FioriDataTable<T>({
     }
   };
 
+  const renderDataRow = (row: T, rowIndex: number) => {
+    const key = rowKey(row, rowIndex);
+    const customRowClass = rowClassName ? rowClassName(row, rowIndex) : '';
+    const isInteractive = Boolean(onRowClick);
+    const isExpanded = Boolean(expandedRowKeys && expandedRowKeys[key] && renderExpandedRow);
+    const isRecentlySaved = Boolean(savedRowFlash[key]);
+    const isSelected = selectable && selectedKeySet.has(key);
+
+    return (
+      <React.Fragment key={key}>
+        <tr
+          tabIndex={isInteractive ? 0 : undefined}
+          onClick={isInteractive ? () => onRowClick?.(row) : undefined}
+          onKeyDown={
+            isInteractive
+              ? e => {
+                  if (e.key === 'Enter' && e.target === e.currentTarget) {
+                    e.preventDefault();
+                    onRowClick?.(row);
+                  }
+                }
+              : undefined
+          }
+          className={`${
+            isInteractive
+              ? 'cursor-pointer hover:bg-[var(--fiori-bg-selected)]/60 focus-visible:outline-2 focus-visible:outline-[var(--fiori-border-focus)]'
+              : 'hover:bg-[var(--fiori-bg-hover)]/65'
+          } ${isSelected ? 'bg-[var(--fiori-brand-bg)]/45' : ''} ${
+            isExpanded ? 'bg-[var(--fiori-brand-bg)]/35' : ''
+          } ${isRecentlySaved ? 'bg-[var(--fiori-positive-bg)]/70' : ''} transition-colors ${customRowClass}`}
+        >
+          {selectable && (
+            <td
+              className="w-9 text-center px-2"
+              onClick={e => {
+                e.stopPropagation();
+                handleToggleRowSelection(key, rowIndex, e.shiftKey);
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={isSelected}
+                onChange={() => {}}
+                aria-label={`انتخاب ردیف ${rowIndex + 1}`}
+                className="w-3.5 h-3.5 accent-[var(--fiori-brand)] cursor-pointer"
+              />
+            </td>
+          )}
+
+          {visibleColumns.map((col, colIdx) => {
+            const alignCls = ALIGN_CLS[col.align || 'right'];
+            const hideCls = col.hideBelow ? HIDE_BELOW_CLS[col.hideBelow] : '';
+            const dynamicCellCls =
+              typeof col.cellClassName === 'function'
+                ? col.cellClassName(row, rowIndex)
+                : col.cellClassName || '';
+            const isEditingThisCell =
+              editingCell?.rowId === key && editingCell?.colKey === col.key;
+            const isFrozenCol = col.sticky || (freezeFirstColumn && colIdx === 0);
+
+            return (
+              <td
+                key={col.key}
+                onClick={
+                  col.editable
+                    ? e => {
+                        e.stopPropagation();
+                        if (!isEditingThisCell) startCellEdit(row, key, col);
+                      }
+                    : undefined
+                }
+                onKeyDown={
+                  col.editable && !isEditingThisCell
+                    ? e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          startCellEdit(row, key, col);
+                        }
+                      }
+                    : undefined
+                }
+                tabIndex={col.editable && !isEditingThisCell ? 0 : undefined}
+                className={`${alignCls} ${hideCls} ${
+                  col.nowrap ? 'whitespace-nowrap' : ''
+                } ${col.isMono ? 'font-mono' : ''} ${
+                  isFrozenCol
+                    ? 'sticky right-0 z-[5] bg-[var(--fiori-bg-surface)] shadow-[-2px_0_4px_-2px_rgba(0,0,0,0.12)]'
+                    : ''
+                } ${
+                  col.editable
+                    ? 'cursor-text hover:bg-[var(--fiori-brand-bg)]/40 focus-visible:outline-2 focus-visible:outline-[var(--fiori-brand)]'
+                    : ''
+                } ${!effectiveCompact ? '!py-3' : ''} ${dynamicCellCls}`}
+              >
+                {isEditingThisCell && editingCell ? (
+                  <div className="space-y-1" onClick={e => e.stopPropagation()}>
+                    <input
+                      ref={editInputRef}
+                      type={col.editable?.type || 'text'}
+                      step={col.editable?.type === 'number' ? 'any' : undefined}
+                      value={editingCell.value}
+                      disabled={editingCell.saving}
+                      placeholder={col.editable?.placeholder}
+                      onChange={e =>
+                        setEditingCell(prev =>
+                          prev ? { ...prev, value: e.target.value, error: null } : null
+                        )
+                      }
+                      onKeyDown={e => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setEditingCell(null);
+                        } else if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void commitCellEdit(row, rowIndex, col);
+                        } else if (e.key === 'Tab') {
+                          e.preventDefault();
+                          void commitCellEdit(
+                            row,
+                            rowIndex,
+                            col,
+                            e.shiftKey ? 'prev' : 'next'
+                          );
+                        }
+                      }}
+                      onBlur={() => {
+                        if (!editingCell.saving) {
+                          void commitCellEdit(row, rowIndex, col);
+                        }
+                      }}
+                      className="fiori-input w-full min-w-[78px] px-1.5 py-0.5 text-xs font-mono"
+                    />
+                    {editingCell.error && (
+                      <div className="text-[10px] font-medium text-[var(--fiori-negative)] leading-tight">
+                        {editingCell.error}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="inline-flex items-center gap-1 max-w-full">
+                    {colIdx === 0 && isRecentlySaved && (
+                      <Check
+                        className="w-3.5 h-3.5 text-[var(--fiori-positive)] shrink-0"
+                        aria-label="ذخیره شد"
+                      />
+                    )}
+                    {col.isLtrCode ? (
+                      <span className="fiori-ltr-code font-mono">
+                        {col.render(row, rowIndex)}
+                      </span>
+                    ) : (
+                      col.render(row, rowIndex)
+                    )}
+                  </div>
+                )}
+              </td>
+            );
+          })}
+        </tr>
+        {isExpanded && renderExpandedRow && (
+          <tr className="bg-[var(--fiori-bg-subtle)]/75 hover:!bg-[var(--fiori-bg-subtle)]/75">
+            <td colSpan={totalColSpan} className="!p-0">
+              {renderExpandedRow(row, rowIndex)}
+            </td>
+          </tr>
+        )}
+      </React.Fragment>
+    );
+  };
+
+  const effectiveMaxHeight = maxHeight || (isVirtualized ? '62vh' : undefined);
+
   return (
     <div
       dir="rtl"
@@ -471,6 +773,18 @@ export function FioriDataTable<T>({
       } ${className}`}
     >
       {toolbar}
+
+      {/* UX-4: Bulk Action Contextual Bar */}
+      {selectable && selectedRowsForBulk.length > 0 && bulkActionsBar && (
+        <div className="no-print px-3 py-2 bg-[var(--fiori-brand-bg)] border-b border-[var(--fiori-brand)]/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="font-semibold text-[var(--fiori-brand)]">
+            {toPersianDigits(selectedRowsForBulk.length)} ردیف انتخاب شده (Shift+کلیک برای انتخاب بازه)
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {bulkActionsBar(selectedRowsForBulk, () => emitSelection([]))}
+          </div>
+        </div>
+      )}
 
       {/* UX-04: Saved Table Views, Column Visibility, Density & Visible-Column Export Bar */}
       {showControls && (
@@ -607,13 +921,16 @@ export function FioriDataTable<T>({
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             {editableColKeys.length > 0 && (
               <span className="hidden sm:inline-flex items-center gap-1 text-[10px] text-[var(--fiori-text-secondary)]">
                 <Edit3 className="w-3 h-3 text-[var(--fiori-brand)]" />
                 <span>ویرایش درون‌خطی با Enter / Tab</span>
               </span>
             )}
+            <span className="text-[11px] font-mono tabular-nums text-[var(--fiori-text-secondary)]">
+              {toPersianDigits(displayedData.length)} از {toPersianDigits(effectiveTotalCount)}
+            </span>
             <button
               type="button"
               onClick={handleExportVisible}
@@ -656,11 +973,12 @@ export function FioriDataTable<T>({
       )}
 
       <div
-        className={`relative overflow-x-auto ${maxHeight ? 'overflow-y-auto' : ''}`}
-        style={maxHeight ? { maxHeight } : undefined}
+        ref={scrollContainerRef}
+        className={`relative overflow-x-auto ${effectiveMaxHeight ? 'overflow-y-auto' : ''}`}
+        style={effectiveMaxHeight ? { maxHeight: effectiveMaxHeight } : undefined}
       >
-        {showDelayedSkeleton && sortedData.length > 0 && (
-          <div className="absolute inset-x-0 top-0 z-20 flex items-center justify-center bg-white/85 backdrop-blur-[1px] py-1.5 border-b border-[var(--fiori-border-subtle)]">
+        {(showDelayedSkeleton || isDeferredStale) && sortedData.length > 0 && (
+          <div className="sticky inset-x-0 top-0 z-20 flex items-center justify-center bg-white/85 backdrop-blur-[1px] py-1.5 border-b border-[var(--fiori-border-subtle)]">
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--fiori-brand)]">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
               <span>در حال بروزرسانی اطلاعات...</span>
@@ -675,24 +993,38 @@ export function FioriDataTable<T>({
         >
           <thead
             className={
-              stickyHeader || maxHeight
+              stickyHeader || effectiveMaxHeight
                 ? 'sticky top-0 z-10 bg-[var(--fiori-bg-subtle)] shadow-[0_1px_0_var(--fiori-border-default)]'
                 : ''
             }
           >
             <tr>
-              {visibleColumns.map(col => {
+              {selectable && (
+                <th className="w-9 text-center px-2">
+                  <input
+                    type="checkbox"
+                    checked={allDisplayedSelected}
+                    onChange={handleToggleAllDisplayed}
+                    aria-label="انتخاب همه ردیف‌های صفحه"
+                    className="w-3.5 h-3.5 accent-[var(--fiori-brand)] cursor-pointer"
+                  />
+                </th>
+              )}
+              {visibleColumns.map((col, colIdx) => {
                 const alignCls = ALIGN_CLS[col.align || 'right'];
                 const hideCls = col.hideBelow ? HIDE_BELOW_CLS[col.hideBelow] : '';
                 const isSorted = activeSortKey === col.key;
+                const isFrozenCol = col.sticky || (freezeFirstColumn && colIdx === 0);
 
                 return (
                   <th
                     key={col.key}
                     style={col.width ? { width: col.width } : undefined}
                     className={`whitespace-nowrap text-[var(--fiori-text-secondary)] select-none ${alignCls} ${hideCls} ${
-                      col.headerClassName || ''
-                    }`}
+                      isFrozenCol
+                        ? 'sticky right-0 z-20 bg-[var(--fiori-bg-subtle)] shadow-[-2px_0_4px_-2px_rgba(0,0,0,0.14)]'
+                        : ''
+                    } ${col.headerClassName || ''}`}
                   >
                     {col.sortable ? (
                       <button
@@ -724,6 +1056,11 @@ export function FioriDataTable<T>({
             {showDelayedSkeleton && sortedData.length === 0 ? (
               Array.from({ length: loadingRows }).map((_, skIdx) => (
                 <tr key={`sk-${skIdx}`} aria-hidden="true">
+                  {selectable && (
+                    <td className="w-9 text-center px-2">
+                      <div className="h-3.5 w-3.5 mx-auto rounded bg-[var(--fiori-bg-hover)] animate-pulse" />
+                    </td>
+                  )}
                   {visibleColumns.map(col => {
                     const hideCls = col.hideBelow ? HIDE_BELOW_CLS[col.hideBelow] : '';
                     return (
@@ -736,7 +1073,7 @@ export function FioriDataTable<T>({
               ))
             ) : displayedData.length === 0 && !loading ? (
               <tr>
-                <td colSpan={visibleColumns.length} className="!p-0">
+                <td colSpan={totalColSpan} className="!p-0">
                   {emptyState || (
                     <div className="py-10 text-center text-xs text-[var(--fiori-text-secondary)]">
                       هیچ رکوردی برای نمایش وجود ندارد.
@@ -744,168 +1081,51 @@ export function FioriDataTable<T>({
                   )}
                 </td>
               </tr>
+            ) : isVirtualized ? (
+              <>
+                {virtualPaddingTop > 0 && (
+                  <tr aria-hidden="true">
+                    <td colSpan={totalColSpan} style={{ height: `${virtualPaddingTop}px`, padding: 0, border: 0 }} />
+                  </tr>
+                )}
+                {virtualItems.map(vRow => {
+                  const row = displayedData[vRow.index];
+                  if (!row) return null;
+                  return renderDataRow(row, vRow.index);
+                })}
+                {virtualPaddingBottom > 0 && (
+                  <tr aria-hidden="true">
+                    <td colSpan={totalColSpan} style={{ height: `${virtualPaddingBottom}px`, padding: 0, border: 0 }} />
+                  </tr>
+                )}
+              </>
             ) : (
-              displayedData.map((row, rowIndex) => {
-                const key = rowKey(row, rowIndex);
-                const customRowClass = rowClassName ? rowClassName(row, rowIndex) : '';
-                const isInteractive = Boolean(onRowClick);
-                const isExpanded = Boolean(expandedRowKeys && expandedRowKeys[key] && renderExpandedRow);
-                const isRecentlySaved = Boolean(savedRowFlash[key]);
-
-                return (
-                  <React.Fragment key={key}>
-                    <tr
-                      tabIndex={isInteractive ? 0 : undefined}
-                      onClick={isInteractive ? () => onRowClick?.(row) : undefined}
-                      onKeyDown={
-                        isInteractive
-                          ? e => {
-                              if (e.key === 'Enter' && e.target === e.currentTarget) {
-                                e.preventDefault();
-                                onRowClick?.(row);
-                              }
-                            }
-                          : undefined
-                      }
-                      className={`${
-                        isInteractive
-                          ? 'cursor-pointer hover:bg-[var(--fiori-bg-selected)]/60 focus-visible:outline-2 focus-visible:outline-[var(--fiori-border-focus)]'
-                          : 'hover:bg-[var(--fiori-bg-hover)]/65'
-                      } ${isExpanded ? 'bg-[var(--fiori-brand-bg)]/35' : ''} ${
-                        isRecentlySaved ? 'bg-[var(--fiori-positive-bg)]/70' : ''
-                      } transition-colors ${customRowClass}`}
-                    >
-                      {visibleColumns.map((col, colIdx) => {
-                        const alignCls = ALIGN_CLS[col.align || 'right'];
-                        const hideCls = col.hideBelow ? HIDE_BELOW_CLS[col.hideBelow] : '';
-                        const dynamicCellCls =
-                          typeof col.cellClassName === 'function'
-                            ? col.cellClassName(row, rowIndex)
-                            : col.cellClassName || '';
-                        const isEditingThisCell =
-                          editingCell?.rowId === key && editingCell?.colKey === col.key;
-
-                        return (
-                          <td
-                            key={col.key}
-                            onClick={
-                              col.editable
-                                ? e => {
-                                    e.stopPropagation();
-                                    if (!isEditingThisCell) startCellEdit(row, key, col);
-                                  }
-                                : undefined
-                            }
-                            onKeyDown={
-                              col.editable && !isEditingThisCell
-                                ? e => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      startCellEdit(row, key, col);
-                                    }
-                                  }
-                                : undefined
-                            }
-                            tabIndex={col.editable && !isEditingThisCell ? 0 : undefined}
-                            className={`${alignCls} ${hideCls} ${
-                              col.nowrap ? 'whitespace-nowrap' : ''
-                            } ${col.isMono ? 'font-mono' : ''} ${
-                              col.editable
-                                ? 'cursor-text hover:bg-[var(--fiori-brand-bg)]/40 focus-visible:outline-2 focus-visible:outline-[var(--fiori-brand)]'
-                                : ''
-                            } ${!effectiveCompact ? '!py-3' : ''} ${dynamicCellCls}`}
-                          >
-                            {isEditingThisCell && editingCell ? (
-                              <div className="space-y-1" onClick={e => e.stopPropagation()}>
-                                <input
-                                  ref={editInputRef}
-                                  type={col.editable?.type || 'text'}
-                                  step={col.editable?.type === 'number' ? 'any' : undefined}
-                                  value={editingCell.value}
-                                  disabled={editingCell.saving}
-                                  placeholder={col.editable?.placeholder}
-                                  onChange={e =>
-                                    setEditingCell(prev =>
-                                      prev ? { ...prev, value: e.target.value, error: null } : null
-                                    )
-                                  }
-                                  onKeyDown={e => {
-                                    if (e.key === 'Escape') {
-                                      e.preventDefault();
-                                      setEditingCell(null);
-                                    } else if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      void commitCellEdit(row, rowIndex, col);
-                                    } else if (e.key === 'Tab') {
-                                      e.preventDefault();
-                                      void commitCellEdit(
-                                        row,
-                                        rowIndex,
-                                        col,
-                                        e.shiftKey ? 'prev' : 'next'
-                                      );
-                                    }
-                                  }}
-                                  onBlur={() => {
-                                    if (!editingCell.saving) {
-                                      void commitCellEdit(row, rowIndex, col);
-                                    }
-                                  }}
-                                  className="fiori-input w-full min-w-[78px] px-1.5 py-0.5 text-xs font-mono"
-                                />
-                                {editingCell.error && (
-                                  <div className="text-[10px] font-medium text-[var(--fiori-negative)] leading-tight">
-                                    {editingCell.error}
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                              <div className="inline-flex items-center gap-1 max-w-full">
-                                {colIdx === 0 && isRecentlySaved && (
-                                  <Check
-                                    className="w-3.5 h-3.5 text-[var(--fiori-positive)] shrink-0"
-                                    aria-label="ذخیره شد"
-                                  />
-                                )}
-                                {col.isLtrCode ? (
-                                  <span className="fiori-ltr-code font-mono">
-                                    {col.render(row, rowIndex)}
-                                  </span>
-                                ) : (
-                                  col.render(row, rowIndex)
-                                )}
-                              </div>
-                            )}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                    {isExpanded && renderExpandedRow && (
-                      <tr className="bg-[var(--fiori-bg-subtle)]/75 hover:!bg-[var(--fiori-bg-subtle)]/75">
-                        <td colSpan={visibleColumns.length} className="!p-0">
-                          {renderExpandedRow(row, rowIndex)}
-                        </td>
-                      </tr>
-                    )}
-                  </React.Fragment>
-                );
-              })
+              displayedData.map((row, rowIndex) => renderDataRow(row, rowIndex))
             )}
           </tbody>
-          {tableFooter && sortedData.length > 0 && <tfoot>{tableFooter}</tfoot>}
+          {tableFooter && sortedData.length > 0 && (
+            <tfoot
+              className={
+                stickyFooter && effectiveMaxHeight
+                  ? 'sticky bottom-0 z-10 bg-[var(--fiori-bg-subtle)] shadow-[0_-1px_0_var(--fiori-border-default)] font-semibold'
+                  : ''
+              }
+            >
+              {tableFooter}
+            </tfoot>
+          )}
         </table>
       </div>
 
-      {/* Pagination Footer */}
-      {effectivePagination && effectivePagination.totalItems > 0 && (
+      {/* Pagination & Persistent "n از m" Counter Footer (UX-7) */}
+      {(effectivePagination || effectiveTotalCount > 0) && (
         <div className="no-print px-3.5 py-2 bg-[var(--fiori-bg-subtle)] border-t border-[var(--fiori-border-default)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--fiori-text-secondary)]">
           <div className="flex flex-wrap items-center gap-3">
             <span className="font-mono tabular-nums">
               نمایش {toPersianDigits(startItem)} تا {toPersianDigits(endItem)} از{' '}
-              {toPersianDigits(effectivePagination.totalItems)} ردیف
+              {toPersianDigits(effectiveTotalCount)} ردیف
             </span>
-            {effectivePagination.pageSizeOptions && effectivePagination.onPageSizeChange && (
+            {effectivePagination?.pageSizeOptions && effectivePagination.onPageSizeChange && (
               <label className="inline-flex items-center gap-1.5 text-[11px]">
                 <span>تعداد در صفحه:</span>
                 <select
@@ -923,7 +1143,7 @@ export function FioriDataTable<T>({
             )}
           </div>
 
-          {totalPages > 1 && (
+          {effectivePagination && totalPages > 1 && (
             <div className="flex items-center gap-1">
               <span className="text-[11px] font-mono tabular-nums ml-1.5">
                 صفحه {toPersianDigits(effectivePagination.currentPage)} از{' '}

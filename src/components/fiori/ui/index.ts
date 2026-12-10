@@ -77,4 +77,13 @@ export type {
   A4PrintSignatureSlot,
 } from '../../common/A4PrintDocumentLayout';
 
+export { FioriModuleSkeleton } from './FioriModuleSkeleton';
+export {
+  FioriNumericInput,
+  normalizeNumericInputString,
+  formatWithThousandsSeparator,
+} from './FioriNumericInput';
+export type { FioriNumericInputProps } from './FioriNumericInput';
+
+
 

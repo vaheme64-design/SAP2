@@ -79,10 +79,12 @@ export interface MrpProductionFgReceiptRecord {
   reversalReason?: string;
 }
 
-// Fallback reservations store if apiRouter hasn't registered its live provider yet
-export const activeReservationsStore: InventoryReservation[] = JSON.parse(
-  JSON.stringify(INITIAL_INVENTORY_RESERVATIONS)
-);
+import { isInMemoryDemoFallbackAllowed } from './services/demoIsolationGuard';
+
+// Ephemeral fallback reservations store (only pre-seeded when running isolated in-memory tests without DB)
+export const activeReservationsStore: InventoryReservation[] = isInMemoryDemoFallbackAllowed()
+  ? JSON.parse(JSON.stringify(INITIAL_INVENTORY_RESERVATIONS))
+  : [];
 
 export interface MrpRuntimeStoresSnapshot {
   parts: Part[];
@@ -180,7 +182,7 @@ function getLiveStores(): MrpRuntimeStoresSnapshot {
   };
 }
 
-// Runtime store for MRP Purchase Requisitions (PR) synced across frontend & snapshot
+// Ephemeral cache for MRP Purchase Requisitions (DB-backed via purchaseRequisitionService when PG active)
 export interface MrpPurchaseRequisition {
   id: string;
   prNumber: string;
@@ -198,7 +200,7 @@ export interface MrpPurchaseRequisition {
 
 export const mrpPurchaseRequisitionsStore: MrpPurchaseRequisition[] = [];
 
-// Runtime store for QC Hold (قرنطینه کیفی) overrides synced from Inventory & Coils
+// Ephemeral cache for QC Hold overrides (DB-backed via StockBalance qualityStatus when PG active)
 export interface ServerQcHoldOverride {
   key: string;
   partId?: string;
@@ -216,11 +218,13 @@ export interface ServerQcHoldOverride {
 
 export const serverQcHoldStore: Record<string, ServerQcHoldOverride> = {};
 
-// Runtime store for VIP parts (قطعات کلیدی - فقط مجموعه براکت ضدسرقت رایانه موتور)
-export const serverVipPartsStore: Record<string, boolean> = {
-  'PRT-FGD-ECU-BRK': true,
-  'SAPCO-ASY-ECU-BRK-01': true,
-};
+// Ephemeral cache for VIP parts (only pre-populated in isolated demo/test fallback; DB stores Part.isVIP)
+export const serverVipPartsStore: Record<string, boolean> = isInMemoryDemoFallbackAllowed()
+  ? {
+      'PRT-FGD-ECU-BRK': true,
+      'SAPCO-ASY-ECU-BRK-01': true,
+    }
+  : {};
 
 function getJalaliNowString(): string {
   return formatToJalali(new Date(), { includeTime: true });

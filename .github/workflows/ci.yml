@@ -1,0 +1,72 @@
+name: KPIMS CI
+
+on:
+  pull_request:
+    branches: [main, master]
+  push:
+    branches: [main, master]
+
+jobs:
+  lint-and-unit:
+    name: Typecheck, Migrations Guard & Core Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Prisma Generate
+        run: npx prisma generate
+      - name: TypeScript Lint
+        run: npm run lint
+      - name: Verify Prisma Migrations (NULLS NOT DISTINCT)
+        run: npm run verify:migrations
+      - name: Core Domain Test Suite
+        run: npm test
+      - name: ENG-1 Query Pushdown Verification
+        run: npx tsx scripts/bench-inventory-transactions-pushdown.ts
+      - name: ENG-8 Concurrency CAS Verification
+        run: npx tsx scripts/test-inventory-issue-concurrency.ts
+      - name: Production Build
+        run: npm run build
+
+  postgres-integration:
+    name: PostgreSQL 15 Integration & Concurrency Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: kpims_test
+          POSTGRES_PASSWORD: kpims_test_password
+          POSTGRES_DB: kpims_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U kpims_test -d kpims_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    env:
+      TEST_DATABASE_URL: postgresql://kpims_test:kpims_test_password@localhost:5432/kpims_test?schema=public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - name: Apply Migrations to Isolated Test DB
+        run: npm run test:db:migrate
+      - name: Verify Test DB Migrations & NULLS NOT DISTINCT
+        run: npm run test:db:verify-migrations
+      - name: Seed Master Data into Test DB
+        run: npm run test:db:seed-master
+      - name: Run Integration & Concurrency Suites
+        run: |
+          npm run test:db:integration
+          npx tsx scripts/test-wip-snapshot-concurrency.ts
+          npx tsx scripts/test-inventory-issue-concurrency.ts

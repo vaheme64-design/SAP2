@@ -1,19 +1,48 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { Suspense, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { FioriAppShell } from './components/fiori/shell';
 import { FioriErrorBoundary } from './components/fiori/ui';
+import { FioriModuleSkeleton } from './components/fiori/ui/FioriModuleSkeleton';
 import { TabKey, SubModuleNavParams, MachineSubTabKey } from './components/Sidebar';
 import { FioriLaunchpadView } from './components/fiori/FioriLaunchpadView';
-import { TransactionsVouchersView } from './components/TransactionsVouchersView';
-import { InventoryModuleView, InventorySubTab } from './components/inventory/InventoryModuleView';
-import { MasterDataHubView, MasterSubSection } from './components/MasterDataHubView';
-import { MachinesView } from './components/MachinesView';
-import { UserManagementView } from './components/UserManagementView';
-import { SapcoMaterialsView } from './components/SapcoMaterialsView';
-import { ProductionWipModuleView } from './components/wip/ProductionWipModuleView';
-import { ProductionPlanningModuleView, PlanningSubTabKey } from './components/planning/ProductionPlanningModuleView';
-import { ErpProductionWorkbenchView, ProductionWorkbenchSubTab } from './components/production/ErpProductionWorkbenchView';
-import { ManagementReportsModuleView } from './components/reports/ManagementReportsModuleView';
-import { SalesContractsModuleView } from './components/contracts/SalesContractsModuleView';
+import type { InventorySubTab } from './components/inventory/InventoryModuleView';
+import type { MasterSubSection } from './components/MasterDataHubView';
+import type { PlanningSubTabKey } from './components/planning/ProductionPlanningModuleView';
+import type { ProductionWorkbenchSubTab } from './components/production/ErpProductionWorkbenchView';
+
+// ENG-5: Route-level code splitting for heavy ERP modules
+const TransactionsVouchersView = React.lazy(() =>
+  import('./components/TransactionsVouchersView').then(m => ({ default: m.TransactionsVouchersView }))
+);
+const InventoryModuleView = React.lazy(() =>
+  import('./components/inventory/InventoryModuleView').then(m => ({ default: m.InventoryModuleView }))
+);
+const MasterDataHubView = React.lazy(() =>
+  import('./components/MasterDataHubView').then(m => ({ default: m.MasterDataHubView }))
+);
+const MachinesView = React.lazy(() =>
+  import('./components/MachinesView').then(m => ({ default: m.MachinesView }))
+);
+const UserManagementView = React.lazy(() =>
+  import('./components/UserManagementView').then(m => ({ default: m.UserManagementView }))
+);
+const SapcoMaterialsView = React.lazy(() =>
+  import('./components/SapcoMaterialsView').then(m => ({ default: m.SapcoMaterialsView }))
+);
+const ProductionWipModuleView = React.lazy(() =>
+  import('./components/wip/ProductionWipModuleView').then(m => ({ default: m.ProductionWipModuleView }))
+);
+const ProductionPlanningModuleView = React.lazy(() =>
+  import('./components/planning/ProductionPlanningModuleView').then(m => ({ default: m.ProductionPlanningModuleView }))
+);
+const ErpProductionWorkbenchView = React.lazy(() =>
+  import('./components/production/ErpProductionWorkbenchView').then(m => ({ default: m.ErpProductionWorkbenchView }))
+);
+const ManagementReportsModuleView = React.lazy(() =>
+  import('./components/reports/ManagementReportsModuleView').then(m => ({ default: m.ManagementReportsModuleView }))
+);
+const SalesContractsModuleView = React.lazy(() =>
+  import('./components/contracts/SalesContractsModuleView').then(m => ({ default: m.SalesContractsModuleView }))
+);
 import { ErpSyncModal } from './components/ErpSyncModal';
 import { TemplateSwitcherModal } from './components/TemplateSwitcherModal';
 import { AiAssistantModal } from './components/AiAssistantModal';
@@ -523,10 +552,32 @@ function AppContent() {
 
   useEffect(() => {
     let cancelled = false;
+    let idleHandle: number | null = null;
     const stopPrefetcher = startBackgroundPrefetcher(activeTab);
-    loadAllData('all', { force: true }).catch(() => {
-      if (cancelled) return;
-    });
+
+    // ENG-5: Critical-path startup loads ONLY /api/inventory/summary and /api/parts first
+    loadAllData(['summary', 'parts'], { force: true })
+      .then(() => {
+        if (cancelled) return;
+        const loadDeferredSlices = () => {
+          if (cancelled) return;
+          void loadAllData(
+            ['transactions', 'machines', 'routings', 'dies', 'operators', 'halls', 'plans', 'coils'],
+            { force: false }
+          );
+        };
+        const win = window as unknown as {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        };
+        if (typeof win.requestIdleCallback === 'function') {
+          idleHandle = win.requestIdleCallback(loadDeferredSlices, { timeout: 2200 });
+        } else {
+          idleHandle = window.setTimeout(loadDeferredSlices, 400);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+      });
 
     const handlePartsImported = () => {
       markSlicesDirty(['parts', 'summary']);
@@ -551,16 +602,31 @@ function AppContent() {
     return () => {
       cancelled = true;
       stopPrefetcher();
+      if (idleHandle !== null) {
+        const win = window as unknown as { cancelIdleCallback?: (id: number) => void };
+        if (typeof win.cancelIdleCallback === 'function') {
+          win.cancelIdleCallback(idleHandle);
+        } else {
+          window.clearTimeout(idleHandle);
+        }
+      }
       window.removeEventListener('kpims-parts-imported', handlePartsImported);
       window.removeEventListener('kpims-wip-updated', handleWipUpdated);
       window.removeEventListener(ERP_CACHE_INVALIDATE_EVENT, handleCacheInvalidate);
     };
   }, [loadAllData, markSlicesDirty]);
 
-  // Track navigation history so the Smart Background Prefetcher keeps top modules warm in IndexedDB
+  // Track navigation history & ensure active module slices are hydrated on tab switch
   useEffect(() => {
     recordModuleNavigation(activeTab);
-  }, [activeTab]);
+    if (activeTab === 'machines' || activeTab === 'master_data') {
+      void loadAllData(['machines', 'routings', 'dies', 'operators', 'halls'], { force: false });
+    } else if (activeTab === 'sapco' || activeTab === 'inventory') {
+      void loadAllData(['transactions', 'coils'], { force: false });
+    } else if (activeTab === 'planning' || activeTab === 'production' || activeTab === 'wip') {
+      void loadAllData(['plans', 'machines', 'routings'], { force: false });
+    }
+  }, [activeTab, loadAllData]);
 
   // Hydrate browser-persisted DB credentials to backend if needed & read sync preference
   useEffect(() => {
@@ -1668,6 +1734,7 @@ function AppContent() {
       )}
 
       {/* 2. Master Data Hub (Supports both Image 1 Card Hub & Image 2 Tabbed Workbench) */}
+      <Suspense fallback={<FioriModuleSkeleton />}>
       {activeTab === 'master_data' && (
         <FioriErrorBoundary
           scope="module"
@@ -2020,6 +2087,7 @@ function AppContent() {
               />
             </FioriErrorBoundary>
           )}
+      </Suspense>
     </>
   );
 

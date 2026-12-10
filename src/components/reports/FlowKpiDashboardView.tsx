@@ -7,6 +7,8 @@ import {
   CalendarCheck2,
   ShieldCheck,
   Clock4,
+  Target,
+  Zap,
 } from 'lucide-react';
 import {
   DataStateView,
@@ -42,6 +44,26 @@ interface FlowKpisPayload {
     targetMaxPct: number;
     lateOrdersCount: number;
     totalOrdersCount: number;
+    trend: number[];
+    labels: string[];
+  };
+}
+
+interface ExtendedFlowKpisPayload {
+  dailyExactScheduleAdherence: {
+    valuePct: number;
+    earlyProductionTrapPct: number;
+    lateCount: number;
+    exactDayCount: number;
+    evaluatedCount: number;
+    targetPct: number;
+    trend: number[];
+    labels: string[];
+  };
+  sapcoChangeResponseTime: {
+    valueHours: number;
+    avgHours: number;
+    targetMaxHours: number;
     trend: number[];
     labels: string[];
   };
@@ -103,15 +125,24 @@ export const FlowKpiDashboardView: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [kpis, setKpis] = useState<FlowKpisPayload | null>(null);
+  const [extKpis, setExtKpis] = useState<ExtendedFlowKpisPayload | null>(null);
   const [showPrint, setShowPrint] = useState(false);
 
   const loadKpis = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/planning-control/procurement-otif-kpi').then(r => r.json());
+      const [res, extRes] = await Promise.all([
+        fetch('/api/planning-control/procurement-otif-kpi').then(r => r.json()),
+        fetch('/api/planning-control/extended-flow-kpis')
+          .then(r => r.json())
+          .catch(() => ({ success: false })),
+      ]);
       if (!res.success) throw new Error(res.error || 'خطا در دریافت شاخص‌های جریان تولید');
       setKpis(res.data?.flowKpis || null);
+      if (extRes?.success && extRes?.data) {
+        setExtKpis(extRes.data);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'خطای ارتباط با سرور گزارش شاخص‌ها');
     } finally {
@@ -129,10 +160,10 @@ export const FlowKpiDashboardView: React.FC = () => {
         <div>
           <h2 className="text-base font-bold text-[var(--fiori-text-primary)] flex items-center gap-2">
             <Activity className="w-4 h-4 text-[var(--fiori-brand)]" />
-            داشبورد اجرایی شاخص‌های جریان تولید و زنجیره تأمین (PL-15)
+            داشبورد اجرایی شاخص‌های جریان تولید و زنجیره تأمین (PL-15 / PLN-7)
           </h2>
           <p className="text-xs text-[var(--fiori-text-secondary)] mt-0.5">
-            پایش روند شش‌ماهه گردش موجودی (Turnover & DOS)، انطباق با برنامه تولید، کیفیت بار اول (FPY) و نسبت سفارشات معوق
+            پایش روند شش‌ماهه گردش موجودی، انطباق دقیق روزانه (با تفکیک تولید زودهنگام)، زمان پاسخ به تغییر برنامه ساپکو، FPY و سفارشات معوق
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -178,6 +209,18 @@ export const FlowKpiDashboardView: React.FC = () => {
                     value: `${toPersianDigits(kpis.scheduleAdherence.valuePct)}٪`,
                   },
                   {
+                    label: 'انطباق دقیق روزانه (بدون تله زودتولیدی)',
+                    value: extKpis
+                      ? `${toPersianDigits(extKpis.dailyExactScheduleAdherence.valuePct)}٪ (تولید زودهنگام: ${toPersianDigits(extKpis.dailyExactScheduleAdherence.earlyProductionTrapPct)}٪)`
+                      : '—',
+                  },
+                  {
+                    label: 'زمان پاسخ به تغییر برنامه ساپکو',
+                    value: extKpis
+                      ? `${toPersianDigits(extKpis.sapcoChangeResponseTime.valueHours)} ساعت (سقف ${toPersianDigits(extKpis.sapcoChangeResponseTime.targetMaxHours)} ساعت)`
+                      : '—',
+                  },
+                  {
                     label: 'کیفیت بار اول (FPY)',
                     value: `${toPersianDigits(kpis.firstPassYield.valuePct)}٪`,
                   },
@@ -193,6 +236,8 @@ export const FlowKpiDashboardView: React.FC = () => {
                       <th className="border border-[#c2ccd6] p-2 text-right">ماه</th>
                       <th className="border border-[#c2ccd6] p-2 text-center">گردش موجودی</th>
                       <th className="border border-[#c2ccd6] p-2 text-center">انطباق برنامه (٪)</th>
+                      <th className="border border-[#c2ccd6] p-2 text-center">انطباق دقیق روز (٪)</th>
+                      <th className="border border-[#c2ccd6] p-2 text-center">پاسخ ساپکو (ساعت)</th>
                       <th className="border border-[#c2ccd6] p-2 text-center">FPY (٪)</th>
                       <th className="border border-[#c2ccd6] p-2 text-center">سفارشات معوق (٪)</th>
                     </tr>
@@ -208,6 +253,16 @@ export const FlowKpiDashboardView: React.FC = () => {
                           {toPersianDigits(kpis.scheduleAdherence.trend[i])}٪
                         </td>
                         <td className="border border-[#c2ccd6] p-2 text-center">
+                          {extKpis?.dailyExactScheduleAdherence.trend[i] !== undefined
+                            ? `${toPersianDigits(extKpis.dailyExactScheduleAdherence.trend[i])}٪`
+                            : '—'}
+                        </td>
+                        <td className="border border-[#c2ccd6] p-2 text-center">
+                          {extKpis?.sapcoChangeResponseTime.trend[i] !== undefined
+                            ? `${toPersianDigits(extKpis.sapcoChangeResponseTime.trend[i])} ساعت`
+                            : '—'}
+                        </td>
+                        <td className="border border-[#c2ccd6] p-2 text-center">
                           {toPersianDigits(kpis.firstPassYield.trend[i])}٪
                         </td>
                         <td className="border border-[#c2ccd6] p-2 text-center">
@@ -221,8 +276,8 @@ export const FlowKpiDashboardView: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-4">
-              {/* 4 Executive Trend Tiles */}
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+              {/* 6 Executive Trend Tiles (4 Core + 2 PLN-7 Complementary) */}
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                 {/* Tile 1: Inventory Turnover & DOS */}
                 <div className="fiori-card p-4 space-y-3">
                   <div className="flex items-start justify-between gap-2">
@@ -326,12 +381,88 @@ export const FlowKpiDashboardView: React.FC = () => {
                     />
                   </div>
                 </div>
+
+                {/* Tile 5 (PLN-7): Daily Exact Schedule Adherence with Early-Production Trap % */}
+                {extKpis && (
+                  <div className="fiori-card p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs text-[var(--fiori-text-secondary)]">
+                          انطباق دقیق در روز مقرر (ضد تولید زودهنگام)
+                        </div>
+                        <div className="text-2xl font-bold tabular-nums text-[var(--fiori-text-primary)] mt-0.5">
+                          {toPersianDigits(extKpis.dailyExactScheduleAdherence.valuePct)}٪
+                        </div>
+                      </div>
+                      <Target className="w-4 h-4 text-[var(--fiori-positive)] shrink-0 mt-1" />
+                    </div>
+                    <SparklineSvg
+                      values={extKpis.dailyExactScheduleAdherence.trend}
+                      stroke="#107e3e"
+                    />
+                    <div className="flex items-center justify-between text-[11px] pt-1 border-t border-[var(--fiori-border-subtle)] tabular-nums">
+                      <span>
+                        تله تولید زودهنگام:{' '}
+                        <strong className="text-[var(--fiori-critical)]">
+                          {toPersianDigits(extKpis.dailyExactScheduleAdherence.earlyProductionTrapPct)}٪
+                        </strong>
+                      </span>
+                      <FioriObjectStatus
+                        tone={
+                          extKpis.dailyExactScheduleAdherence.valuePct >=
+                          extKpis.dailyExactScheduleAdherence.targetPct
+                            ? 'positive'
+                            : 'critical'
+                        }
+                        label={`هدف: ${toPersianDigits(extKpis.dailyExactScheduleAdherence.targetPct)}٪`}
+                        icon={false}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Tile 6 (PLN-7): SAPCO Schedule Change Response Time */}
+                {extKpis && (
+                  <div className="fiori-card p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs text-[var(--fiori-text-secondary)]">
+                          زمان پاسخ به تغییر برنامه ساپکو (ساعت)
+                        </div>
+                        <div className="text-2xl font-bold tabular-nums text-[var(--fiori-text-primary)] mt-0.5">
+                          {toPersianDigits(extKpis.sapcoChangeResponseTime.valueHours)} ساعت
+                        </div>
+                      </div>
+                      <Zap className="w-4 h-4 text-[var(--fiori-brand)] shrink-0 mt-1" />
+                    </div>
+                    <SparklineSvg
+                      values={extKpis.sapcoChangeResponseTime.trend}
+                      stroke="#0064d9"
+                    />
+                    <div className="flex items-center justify-between text-[11px] pt-1 border-t border-[var(--fiori-border-subtle)] tabular-nums">
+                      <span>
+                        میانگین ۶ ماه:{' '}
+                        <strong>{toPersianDigits(extKpis.sapcoChangeResponseTime.avgHours)} ساعت</strong>
+                      </span>
+                      <FioriObjectStatus
+                        tone={
+                          extKpis.sapcoChangeResponseTime.valueHours <=
+                          extKpis.sapcoChangeResponseTime.targetMaxHours
+                            ? 'positive'
+                            : 'negative'
+                        }
+                        label={`سقف: ${toPersianDigits(extKpis.sapcoChangeResponseTime.targetMaxHours)} ساعت`}
+                        icon={false}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Monthly Trend Matrix */}
               <div className="fiori-card p-4">
                 <h3 className="text-sm font-bold text-[var(--fiori-text-primary)] mb-3">
-                  جدول روند شش‌ماهه شاخص‌های جریان تولید
+                  جدول روند شش‌ماهه شاخص‌های جریان تولید و چابکی پاسخ
                 </h3>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs border-collapse tabular-nums">
@@ -340,6 +471,8 @@ export const FlowKpiDashboardView: React.FC = () => {
                         <th className="py-2 px-3 text-right">دوره ماهانه</th>
                         <th className="py-2 px-3 text-center">گردش موجودی (بار/سال)</th>
                         <th className="py-2 px-3 text-center">انطباق با برنامه (٪)</th>
+                        <th className="py-2 px-3 text-center">انطباق دقیق روز (٪)</th>
+                        <th className="py-2 px-3 text-center">پاسخ تغییر ساپکو (ساعت)</th>
                         <th className="py-2 px-3 text-center">کیفیت بار اول FPY (٪)</th>
                         <th className="py-2 px-3 text-center">نسبت سفارشات معوق (٪)</th>
                       </tr>
@@ -356,6 +489,16 @@ export const FlowKpiDashboardView: React.FC = () => {
                           </td>
                           <td className="py-2 px-3 text-center font-medium">
                             {toPersianDigits(kpis.scheduleAdherence.trend[idx])}٪
+                          </td>
+                          <td className="py-2 px-3 text-center font-medium">
+                            {extKpis?.dailyExactScheduleAdherence.trend[idx] !== undefined
+                              ? `${toPersianDigits(extKpis.dailyExactScheduleAdherence.trend[idx])}٪`
+                              : '—'}
+                          </td>
+                          <td className="py-2 px-3 text-center font-medium">
+                            {extKpis?.sapcoChangeResponseTime.trend[idx] !== undefined
+                              ? `${toPersianDigits(extKpis.sapcoChangeResponseTime.trend[idx])} ساعت`
+                              : '—'}
                           </td>
                           <td className="py-2 px-3 text-center font-medium">
                             {toPersianDigits(kpis.firstPassYield.trend[idx])}٪

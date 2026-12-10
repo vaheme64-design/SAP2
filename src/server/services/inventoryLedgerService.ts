@@ -6792,125 +6792,334 @@ export async function queryStageInventorySummaryFromDb(
   };
 }
 
+export interface InventoryTransactionDbQueryFilters {
+  stageId?: string;
+  partId?: string;
+  voucherType?: string;
+  status?: string;
+  search?: string;
+  limit?: number;
+  offset?: number;
+  sortBy?: 'createdAt' | 'quantity' | 'quantityKg' | 'voucherNumber';
+  sortDir?: 'asc' | 'desc';
+  cursorDate?: string;
+  cursorId?: string;
+}
+
+export interface InventoryTransactionDbPageResult {
+  total: number;
+  data: InventoryTransaction[];
+  nextCursor: { transactionDate: string; id: string } | null;
+}
+
+function buildInventoryTransactionWhereClause(filters?: InventoryTransactionDbQueryFilters): Record<string, any> {
+  const andConditions: Record<string, any>[] = [];
+
+  if (filters?.partId && filters.partId !== 'ALL') {
+    andConditions.push({
+      OR: [
+        { partId: filters.partId },
+        { part: { partNumber: filters.partId } },
+      ],
+    });
+  }
+
+  if (filters?.status && filters.status !== 'ALL') {
+    if (filters.status === 'CONFIRMED') {
+      andConditions.push({ postingStatus: 'POSTED' });
+    } else if (filters.status === 'CANCELLED') {
+      andConditions.push({ postingStatus: { not: 'POSTED' } });
+    }
+  }
+
+  if (filters?.voucherType && filters.voucherType !== 'ALL') {
+    switch (filters.voucherType) {
+      case 'OPENING_BALANCE':
+        andConditions.push({ document: { documentType: 'INITIAL_BALANCE' } });
+        break;
+      case 'RECEIPT':
+        andConditions.push({
+          transactionType: 'INBOUND',
+          NOT: { document: { documentType: 'INITIAL_BALANCE' } },
+        });
+        break;
+      case 'CUSTOMER_DELIVERY':
+        andConditions.push({
+          transactionType: 'OUTBOUND',
+          document: { documentType: 'DELIVERY' },
+        });
+        break;
+      case 'ISSUE':
+        andConditions.push({
+          transactionType: 'OUTBOUND',
+          NOT: { document: { documentType: 'DELIVERY' } },
+        });
+        break;
+      case 'WIP_TRANSFER_DISPATCH':
+        andConditions.push({ transactionType: 'TRANSFER_OUT' });
+        break;
+      case 'WIP_TRANSFER_RECEIPT':
+        andConditions.push({ transactionType: 'TRANSFER_IN' });
+        break;
+      case 'ADJUSTMENT':
+        andConditions.push({
+          transactionType: { notIn: ['INBOUND', 'OUTBOUND', 'TRANSFER_OUT', 'TRANSFER_IN'] },
+          NOT: { document: { documentType: 'INITIAL_BALANCE' } },
+        });
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (filters?.stageId && filters.stageId !== 'ALL') {
+    switch (filters.stageId) {
+      case 'STAGE_FINISHED_STORE':
+        andConditions.push({
+          OR: [
+            { warehouse: { code: { contains: 'FIN', mode: 'insensitive' } } },
+            { part: { category: 'FINISHED_GOOD' } },
+          ],
+        });
+        break;
+      case 'STAGE_QC':
+        andConditions.push({
+          warehouse: { code: { contains: 'QC', mode: 'insensitive' } },
+        });
+        break;
+      case 'STAGE_STAMPING':
+        andConditions.push({
+          OR: [
+            { warehouse: { code: { contains: 'WIP', mode: 'insensitive' } } },
+            { part: { category: 'WIP_PART' } },
+          ],
+        });
+        break;
+      case 'STAGE_RAW_STORE':
+        andConditions.push({
+          AND: [
+            { NOT: { warehouse: { code: { contains: 'FIN', mode: 'insensitive' } } } },
+            { NOT: { warehouse: { code: { contains: 'QC', mode: 'insensitive' } } } },
+            { NOT: { warehouse: { code: { contains: 'WIP', mode: 'insensitive' } } } },
+            { part: { category: { notIn: ['FINISHED_GOOD', 'WIP_PART'] } } },
+          ],
+        });
+        break;
+      default:
+        break;
+    }
+  }
+
+  const trimmedSearch = filters?.search?.trim();
+  if (trimmedSearch) {
+    andConditions.push({
+      OR: [
+        { transactionNumber: { contains: trimmedSearch, mode: 'insensitive' } },
+        { document: { documentNumber: { contains: trimmedSearch, mode: 'insensitive' } } },
+        { document: { referenceNumber: { contains: trimmedSearch, mode: 'insensitive' } } },
+        { document: { notes: { contains: trimmedSearch, mode: 'insensitive' } } },
+        { part: { partNumber: { contains: trimmedSearch, mode: 'insensitive' } } },
+        { part: { name: { contains: trimmedSearch, mode: 'insensitive' } } },
+      ],
+    });
+  }
+
+  if (filters?.cursorDate && filters?.cursorId) {
+    const cursorDt = new Date(filters.cursorDate);
+    if (!Number.isNaN(cursorDt.getTime())) {
+      const dir = filters.sortDir === 'asc' ? 'gt' : 'lt';
+      andConditions.push({
+        OR: [
+          { transactionDate: { [dir]: cursorDt } },
+          {
+            AND: [
+              { transactionDate: cursorDt },
+              { id: { [dir]: filters.cursorId } },
+            ],
+          },
+        ],
+      });
+    }
+  }
+
+  return andConditions.length > 0 ? { AND: andConditions } : {};
+}
+
+function mapDbTransactionRow(tx: any): InventoryTransaction {
+  const whCode = String(tx.warehouse?.code || tx.warehouseId || 'WH-RAW').toUpperCase();
+  const partCategory = tx.part?.category || 'RAW_MATERIAL';
+  const stageId =
+    whCode.includes('FIN') || partCategory === 'FINISHED_GOOD'
+      ? 'STAGE_FINISHED_STORE'
+      : whCode.includes('QC')
+        ? 'STAGE_QC'
+        : whCode.includes('WIP') || partCategory === 'WIP_PART'
+          ? 'STAGE_STAMPING'
+          : 'STAGE_RAW_STORE';
+  const stageConfig = FACTORY_STAGES.find(s => s.id === stageId);
+  const stageName = stageConfig ? stageConfig.name : tx.warehouse?.name || stageId;
+
+  let voucherType: InventoryTransaction['voucherType'] = 'ADJUSTMENT';
+  const docType = String(tx.document?.documentType || '').toUpperCase();
+  const txType = String(tx.transactionType || '').toUpperCase();
+  if (docType === 'INITIAL_BALANCE') {
+    voucherType = 'OPENING_BALANCE';
+  } else if (txType === 'INBOUND') {
+    voucherType = 'RECEIPT';
+  } else if (txType === 'OUTBOUND') {
+    voucherType = docType === 'DELIVERY' ? 'CUSTOMER_DELIVERY' : 'ISSUE';
+  } else if (txType === 'TRANSFER_OUT') {
+    voucherType = 'WIP_TRANSFER_DISPATCH';
+  } else if (txType === 'TRANSFER_IN') {
+    voucherType = 'WIP_TRANSFER_RECEIPT';
+  } else {
+    voucherType = 'ADJUSTMENT';
+  }
+
+  const unit = (tx.part?.unit?.code || 'KG') as 'KG' | 'PCS';
+  const qty =
+    voucherType === 'ADJUSTMENT'
+      ? Number(tx.quantitySigned ?? tx.quantity ?? 0)
+      : Math.abs(Number(tx.quantity ?? 0));
+  const qtyKg =
+    voucherType === 'ADJUSTMENT'
+      ? Number(tx.weightKgSigned ?? tx.weightKg ?? 0)
+      : Math.abs(Number(tx.weightKg ?? 0));
+  const txDateIso = (
+    tx.transactionDate instanceof Date
+      ? tx.transactionDate
+      : tx.createdAt instanceof Date
+        ? tx.createdAt
+        : new Date()
+  ).toISOString();
+
+  return {
+    id: tx.id,
+    voucherNumber: tx.transactionNumber || tx.document?.documentNumber || tx.id,
+    voucherType,
+    partId: tx.partId,
+    partCode: tx.part?.partNumber || tx.partId,
+    partName: tx.part?.name || tx.part?.partNumber || tx.partId,
+    stageId,
+    stageName,
+    quantity: Math.round(qty * 1000) / 1000,
+    unit,
+    quantityKg: Math.round(qtyKg * 1000) / 1000,
+    referenceDoc: tx.document?.referenceNumber || tx.document?.documentNumber || '',
+    operatorName: 'اپراتور سیستم انبار',
+    shift: 'MORNING',
+    status: tx.postingStatus === 'POSTED' ? 'CONFIRMED' : 'REVERSED',
+    notes: tx.document?.notes || '',
+    createdByUid: tx.createdByUserId || 'USR-INV',
+    createdByName: 'کاربر انبار',
+    isDemo: false,
+    createdAt: txDateIso,
+  };
+}
+
+export async function queryInventoryTransactionsPageFromDb(
+  prisma: any,
+  filters?: InventoryTransactionDbQueryFilters
+): Promise<InventoryTransactionDbPageResult> {
+  if (typeof prisma.inventoryTransaction?.findMany !== 'function') {
+    return { total: 0, data: [], nextCursor: null };
+  }
+
+  const baseWhere = buildInventoryTransactionWhereClause({
+    ...filters,
+    cursorDate: undefined,
+    cursorId: undefined,
+  });
+  const pagedWhere = buildInventoryTransactionWhereClause(filters);
+
+  const dir: 'asc' | 'desc' = filters?.sortDir === 'asc' ? 'asc' : 'desc';
+  const orderBy: Array<Record<string, 'asc' | 'desc'>> =
+    filters?.sortBy === 'quantity'
+      ? [{ quantity: dir }, { transactionDate: 'desc' }, { id: dir }]
+      : filters?.sortBy === 'quantityKg'
+        ? [{ weightKg: dir }, { transactionDate: 'desc' }, { id: dir }]
+        : filters?.sortBy === 'voucherNumber'
+          ? [{ transactionNumber: dir }, { id: dir }]
+          : [{ transactionDate: dir }, { id: dir }];
+
+  const safeTake =
+    filters?.limit !== undefined && Number.isFinite(filters.limit) && filters.limit > 0
+      ? Math.min(Math.floor(filters.limit), 500)
+      : undefined;
+  const safeSkip =
+    !filters?.cursorDate && filters?.offset !== undefined && Number.isFinite(filters.offset) && filters.offset > 0
+      ? Math.floor(filters.offset)
+      : undefined;
+
+  const [total, dbTxs] = await Promise.all([
+    typeof prisma.inventoryTransaction?.count === 'function'
+      ? prisma.inventoryTransaction.count({ where: baseWhere })
+      : Promise.resolve(-1),
+    prisma.inventoryTransaction.findMany({
+      where: pagedWhere,
+      select: {
+        id: true,
+        transactionNumber: true,
+        transactionType: true,
+        partId: true,
+        warehouseId: true,
+        quantity: true,
+        quantitySigned: true,
+        weightKg: true,
+        weightKgSigned: true,
+        postingStatus: true,
+        createdByUserId: true,
+        transactionDate: true,
+        createdAt: true,
+        document: {
+          select: {
+            documentNumber: true,
+            documentType: true,
+            referenceNumber: true,
+            notes: true,
+          },
+        },
+        part: {
+          select: {
+            partNumber: true,
+            name: true,
+            category: true,
+            unit: { select: { code: true } },
+          },
+        },
+        warehouse: {
+          select: {
+            code: true,
+            name: true,
+          },
+        },
+      },
+      orderBy,
+      ...(safeSkip !== undefined ? { skip: safeSkip } : {}),
+      ...(safeTake !== undefined ? { take: safeTake } : {}),
+    }),
+  ]);
+
+  const data = (dbTxs || []).map(mapDbTransactionRow);
+  const lastRow = data.length > 0 ? data[data.length - 1] : null;
+  const nextCursor =
+    lastRow && safeTake !== undefined && data.length === safeTake
+      ? { transactionDate: lastRow.createdAt, id: lastRow.id }
+      : null;
+
+  return {
+    total: total >= 0 ? total : data.length,
+    data,
+    nextCursor,
+  };
+}
+
 export async function queryInventoryTransactionsFromDb(
   prisma: any,
-  filters?: {
-    stageId?: string;
-    partId?: string;
-    voucherType?: string;
-    search?: string;
-  }
+  filters?: InventoryTransactionDbQueryFilters
 ): Promise<InventoryTransaction[]> {
-  if (typeof prisma.inventoryTransaction?.findMany !== 'function') {
-    return [];
-  }
-  const dbTxs = await prisma.inventoryTransaction.findMany({
-    include: {
-      document: true,
-      part: { include: { unit: true } },
-      warehouse: true,
-      location: true,
-      materialLot: true,
-      physicalCoil: true,
-    },
-    orderBy: { transactionDate: 'desc' },
-  });
-
-  const mapped: InventoryTransaction[] = (dbTxs || []).map((tx: any) => {
-    const whCode = String(tx.warehouse?.code || tx.warehouseId || 'WH-RAW').toUpperCase();
-    const partCategory = tx.part?.category || 'RAW_MATERIAL';
-    const stageId =
-      whCode.includes('FIN') || partCategory === 'FINISHED_GOOD'
-        ? 'STAGE_FINISHED_STORE'
-        : whCode.includes('QC')
-          ? 'STAGE_QC'
-          : whCode.includes('WIP') || partCategory === 'WIP_PART'
-            ? 'STAGE_STAMPING'
-            : 'STAGE_RAW_STORE';
-    const stageConfig = FACTORY_STAGES.find(s => s.id === stageId);
-    const stageName = stageConfig ? stageConfig.name : tx.warehouse?.name || stageId;
-
-    let voucherType: InventoryTransaction['voucherType'] = 'ADJUSTMENT';
-    const docType = String(tx.document?.documentType || '').toUpperCase();
-    const txType = String(tx.transactionType || '').toUpperCase();
-    if (docType === 'INITIAL_BALANCE') {
-      voucherType = 'OPENING_BALANCE';
-    } else if (txType === 'INBOUND') {
-      voucherType = 'RECEIPT';
-    } else if (txType === 'OUTBOUND') {
-      voucherType = docType === 'DELIVERY' ? 'CUSTOMER_DELIVERY' : 'ISSUE';
-    } else if (txType === 'TRANSFER_OUT') {
-      voucherType = 'WIP_TRANSFER_DISPATCH';
-    } else if (txType === 'TRANSFER_IN') {
-      voucherType = 'WIP_TRANSFER_RECEIPT';
-    } else {
-      voucherType = 'ADJUSTMENT';
-    }
-
-    const unit = (tx.part?.unit?.code || 'KG') as 'KG' | 'PCS';
-    const qty =
-      voucherType === 'ADJUSTMENT'
-        ? Number(tx.quantitySigned ?? tx.quantity ?? 0)
-        : Math.abs(Number(tx.quantity ?? 0));
-    const qtyKg =
-      voucherType === 'ADJUSTMENT'
-        ? Number(tx.weightKgSigned ?? tx.weightKg ?? 0)
-        : Math.abs(Number(tx.weightKg ?? 0));
-    const txDateIso = (
-      tx.transactionDate instanceof Date
-        ? tx.transactionDate
-        : tx.createdAt instanceof Date
-          ? tx.createdAt
-          : new Date()
-    ).toISOString();
-
-    return {
-      id: tx.id,
-      voucherNumber: tx.transactionNumber || tx.document?.documentNumber || tx.id,
-      voucherType,
-      partId: tx.partId,
-      partCode: tx.part?.partNumber || tx.partId,
-      partName: tx.part?.name || tx.part?.partNumber || tx.partId,
-      stageId,
-      stageName,
-      quantity: Math.round(qty * 1000) / 1000,
-      unit,
-      quantityKg: Math.round(qtyKg * 1000) / 1000,
-      referenceDoc: tx.document?.referenceNumber || tx.document?.documentNumber || '',
-      operatorName: 'اپراتور سیستم انبار',
-      shift: 'MORNING',
-      status: tx.postingStatus === 'POSTED' ? 'CONFIRMED' : 'CANCELLED',
-      notes: tx.document?.notes || '',
-      createdByUid: tx.createdByUserId || 'USR-INV',
-      createdByName: 'کاربر انبار',
-      isDemo: false,
-      createdAt: txDateIso,
-    };
-  });
-
-  let filtered = mapped;
-  if (filters?.stageId && filters.stageId !== 'ALL') {
-    filtered = filtered.filter(t => t.stageId === filters.stageId || t.targetStageId === filters.stageId);
-  }
-  if (filters?.partId && filters.partId !== 'ALL') {
-    filtered = filtered.filter(t => t.partId === filters.partId || t.partCode === filters.partId);
-  }
-  if (filters?.voucherType && filters.voucherType !== 'ALL') {
-    filtered = filtered.filter(t => t.voucherType === filters.voucherType);
-  }
-  if (filters?.search) {
-    const q = String(filters.search).toLowerCase();
-    filtered = filtered.filter(
-      t =>
-        t.voucherNumber.toLowerCase().includes(q) ||
-        t.partName.toLowerCase().includes(q) ||
-        t.partCode.toLowerCase().includes(q) ||
-        (t.referenceDoc && t.referenceDoc.toLowerCase().includes(q)) ||
-        (t.notes && t.notes.toLowerCase().includes(q))
-    );
-  }
-
-  return filtered.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  const result = await queryInventoryTransactionsPageFromDb(prisma, filters);
+  return result.data;
 }
 
 export async function queryInventoryDocumentsFromDb(
