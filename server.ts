@@ -5,7 +5,6 @@ import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -132,15 +131,19 @@ async function startServer() {
   // In development, initialize Vite middleware asynchronously so port 3000 opens immediately
   if (isDev) {
     let viteMiddleware: express.RequestHandler | null = null;
-    const viteInitPromise = createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-        watch: null,
-      },
-      appType: 'spa',
-    })
+    const viteModuleName = 'vite';
+    const viteInitPromise = import(viteModuleName)
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: {
+            middlewareMode: true,
+            hmr: false,
+            ws: false,
+            watch: null,
+          },
+          appType: 'spa',
+        })
+      )
       .then(vite => {
         viteMiddleware = vite.middlewares;
         return vite;

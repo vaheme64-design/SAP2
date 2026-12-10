@@ -1,7 +1,16 @@
 node_modules
 dist
+server.js
 .git
 .gitignore
+.github
+.aistudio
+docs
 *.log
+*.db
+*.db-journal
+prisma/*.db
+bun.lock
 .env
 .env.local
+security_spec.md

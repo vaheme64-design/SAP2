@@ -13,8 +13,12 @@ COPY prisma ./prisma/
 RUN npm ci
 
 COPY . .
-RUN npm run build
-RUN npm prune --omit=dev
+RUN npm run build \
+  && cp -a node_modules/.prisma /tmp/.prisma-generated \
+  && npm prune --omit=dev \
+  && rm -rf node_modules/.prisma \
+  && mv /tmp/.prisma-generated node_modules/.prisma \
+  && rm -f node_modules/.prisma/client/*.d.ts
 
 # Stage 2: Minimal Non-Root Runtime
 FROM node:22-alpine AS runner

@@ -3,7 +3,6 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import esbuild from 'esbuild';
 import fs from 'node:fs';
-import { chromium, type BrowserType } from 'playwright';
 import { FioriErrorBoundary, FioriErrorBoundaryScope } from '../src/components/fiori/ui/FioriErrorBoundary';
 
 /**
@@ -14,7 +13,7 @@ import { FioriErrorBoundary, FioriErrorBoundaryScope } from '../src/components/f
  * (e.g., /ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell) or
  * an explicit PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH override, resolve the binary cleanly.
  */
-function resolveChromiumExecutablePath(browserType: BrowserType): string | undefined {
+function resolveChromiumExecutablePath(browserType: { executablePath: () => string }): string | undefined {
   const envPath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
   if (envPath && fs.existsSync(envPath)) {
     return envPath;
@@ -47,6 +46,8 @@ function resolveChromiumExecutablePath(browserType: BrowserType): string | undef
 async function runRealDomReconciliationTest(): Promise<void> {
   // Use esbuild (already in project dependencies) to bundle a self-contained React 19 DOM test harness
   // and execute it inside a real headless Chromium browser DOM via Playwright.
+  const pwModName = 'playwright';
+  const { chromium } = await import(pwModName);
   const executablePath = resolveChromiumExecutablePath(chromium);
 
   const entrySource = `
