@@ -15,6 +15,9 @@ import {
   RefreshCw,
   AlertTriangle,
   Compass,
+  BookmarkPlus,
+  BookmarkCheck,
+  Archive,
 } from 'lucide-react';
 import { AiSettings, AiActionPayload } from '../types/ai';
 import { Part, SapcoCoilReceipt } from '../types/inventory';
@@ -22,6 +25,8 @@ import { TabKey } from './Sidebar';
 import { formatNumber, toPersianDigits } from '../utils/formatters';
 import { loadQcHoldMap, loadVipPartsMap, isPartVip } from '../utils/qcHoldStore';
 import { ActivityTrackEntry, formatActivityHeadline } from '../utils/activityTrackBridge';
+import { useErpRouter } from '../context/RouterContext';
+import { saveAiAnalysisItem } from '../utils/aiAnalysisArchiveStore';
 
 interface AiAssistantModalProps {
   isOpen: boolean;
@@ -35,7 +40,7 @@ interface AiAssistantModalProps {
 }
 
 const DEFAULT_SETTINGS: AiSettings = {
-  provider: 'LOCAL_NLP',
+  provider: 'GEMINI',
   geminiModel: 'gemini-4-hydrogen',
 };
 
@@ -48,9 +53,13 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   activeActivity = null,
   onExecuteAction,
 }) => {
+  const router = useErpRouter();
   const [prompt, setPrompt] = useState('');
+  const [lastSubmittedPrompt, setLastSubmittedPrompt] = useState('');
   const [loading, setLoading] = useState(false);
   const [lastResult, setLastResult] = useState<AiActionPayload | null>(null);
+  const [savedCommandArchiveId, setSavedCommandArchiveId] = useState<string | null>(null);
+  const [savedCopilotArchiveId, setSavedCopilotArchiveId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copilotLoading, setCopilotLoading] = useState(false);
   const [copilotAnalysis, setCopilotAnalysis] = useState<string | null>(null);
@@ -99,6 +108,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
         throw new Error(json.error || 'خطا در دریافت تحلیل هوشمند گلوگاه');
       }
       setCopilotAnalysis(json.data?.analysis || '');
+      setSavedCopilotArchiveId(null);
     } catch (err: any) {
       setCopilotError(err?.message || 'خطا در ارتباط با سرویس تحلیل هوشمند');
     } finally {
@@ -157,6 +167,8 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     setLoading(true);
     setErrorMsg(null);
     setLastResult(null);
+    setSavedCommandArchiveId(null);
+    setLastSubmittedPrompt(textToSend);
 
     try {
       const res = await fetch('/api/ai/command', {
@@ -179,6 +191,76 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSaveCommandToArchive = () => {
+    if (!lastResult) return;
+    const saved = saveAiAnalysisItem({
+      title:
+        lastResult.matchedPartName
+          ? `تحلیل ${lastResult.matchedPartName} — ${lastSubmittedPrompt.slice(0, 45)}`
+          : lastSubmittedPrompt.slice(0, 72) || 'تحلیل هوشمند کارخانه',
+      question: lastSubmittedPrompt,
+      analysis: lastResult.analysisText || lastResult.message,
+      liveFacts: lastResult.liveFacts || [],
+      category: lastResult.suggestedCategory || 'تولید و برنامه‌ریزی',
+      priority: lastResult.isImportant ? 'HIGH' : 'MEDIUM',
+      recordCode: lastResult.moId || lastResult.docQuery || lastResult.matchedPartName || undefined,
+      routeSnapshot: {
+        tab: router.route.tab,
+        productionViewMode: router.route.productionViewMode,
+        productionModuleTab: router.route.productionModuleTab,
+        inventorySubTab: router.route.inventorySubTab,
+        planningSubTab: router.route.planningSubTab,
+        machineSubTab: router.route.machineSubTab,
+        wipSubTab: router.route.wipSubTab,
+        reportSubTab: router.route.reportSubTab,
+        moId: lastResult.moId ?? router.route.moId,
+        docQuery: lastResult.docQuery ?? router.route.docQuery,
+      },
+      routeLabel: router.currentRouteLabel,
+      modelUsed: lastResult.modelUsed || settings.geminiModel,
+    });
+    setSavedCommandArchiveId(saved.id);
+  };
+
+  const handleSaveCopilotToArchive = () => {
+    if (!copilotAnalysis) return;
+    const saved = saveAiAnalysisItem({
+      title: activeActivity
+        ? `تحلیل گلوگاه ${activeActivity.keyIdentifier}`
+        : 'تحلیل گلوگاه تولید',
+      question: prompt.trim() || activeActivity?.copilotHint?.suggestedPrompt || 'تحلیل هوشمند گلوگاه فعال',
+      analysis: copilotAnalysis,
+      liveFacts: copilotLiveFacts,
+      category: 'گلوگاه و تولید',
+      priority: 'HIGH',
+      recordCode: activeActivity?.keyIdentifier,
+      routeSnapshot: {
+        tab: router.route.tab,
+        productionViewMode: router.route.productionViewMode,
+        productionModuleTab: router.route.productionModuleTab,
+        inventorySubTab: router.route.inventorySubTab,
+        planningSubTab: router.route.planningSubTab,
+        machineSubTab: router.route.machineSubTab,
+        wipSubTab: router.route.wipSubTab,
+        reportSubTab: router.route.reportSubTab,
+        moId: router.route.moId,
+        docQuery: router.route.docQuery,
+      },
+      routeLabel: router.currentRouteLabel,
+    });
+    setSavedCopilotArchiveId(saved.id);
+  };
+
+  const handleOpenArchivePage = () => {
+    router.navigate({
+      tab: 'reports',
+      reportSubTab: 'ai_analyses',
+      moId: null,
+      docQuery: null,
+    });
+    onClose();
   };
 
   const handleApplyAction = () => {
@@ -274,21 +356,31 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 </span>
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#eef8f2] text-[#107e3e] border border-[#b2dfc4] flex items-center gap-1">
                   <Cpu className="w-3 h-3" />
-                  موتور پردازشگر فارسی کارخانه
+                  متصل به داده‌های زنده ERP و Gemini
                 </span>
               </div>
               <p className="text-xs text-[#666666] mt-0.5">
-                صدور سریع اسناد انبار، دستورات تولید (MO) و ناوبری هوشمند با میانبر Ctrl + Space
+                تحلیل دقیق بر اساس پایگاه داده زنده کارخانه، ردیابی دستورات تولید و صدور سریع اسناد
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded text-[#666666] hover:text-[#333333] hover:bg-[#f5f5f5] transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleOpenArchivePage}
+              className="px-2.5 py-1.5 rounded bg-[#f5f7fa] hover:bg-[#eef4ff] text-[#315fbd] border border-[#dce6f7] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>بایگانی تحلیل‌ها</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded text-[#666666] hover:text-[#333333] hover:bg-[#f5f5f5] transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Content */}
@@ -358,8 +450,34 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 )}
 
                 {copilotAnalysis && (
-                  <div className="bg-white border border-[#b3d4ff] rounded-[var(--fiori-radius-sm)] p-3 text-xs text-[#1d2d3e] whitespace-pre-line leading-relaxed">
-                    {copilotAnalysis}
+                  <div className="bg-white border border-[#b3d4ff] rounded-[var(--fiori-radius-sm)] p-3 space-y-2.5">
+                    <div className="text-xs text-[#1d2d3e] whitespace-pre-line leading-relaxed">
+                      {copilotAnalysis}
+                    </div>
+                    <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#eef1f6]">
+                      <button
+                        type="button"
+                        onClick={handleSaveCopilotToArchive}
+                        disabled={Boolean(savedCopilotArchiveId)}
+                        className={`px-2.5 py-1 rounded text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer border ${
+                          savedCopilotArchiveId
+                            ? 'bg-[#edf8f2] text-[#23845b] border-[#b7e2cd]'
+                            : 'bg-[#f5f8ff] hover:bg-[#e8f0ff] text-[#315fbd] border-[#c8dbfa]'
+                        }`}
+                      >
+                        {savedCopilotArchiveId ? (
+                          <>
+                            <BookmarkCheck className="w-3.5 h-3.5" />
+                            <span>در بایگانی ذخیره شد</span>
+                          </>
+                        ) : (
+                          <>
+                            <BookmarkPlus className="w-3.5 h-3.5" />
+                            <span>ذخیره در بایگانی تحلیل‌های مهم</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -553,16 +671,42 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                 <div className="flex items-center justify-between border-b border-[#b3ddf2] pb-2.5">
                   <div className="flex items-center gap-2 text-[#333333] font-bold text-xs">
                     <CheckCircle2 className="w-4 h-4 text-[#107e3e]" />
-                    <span>دستور با موفقیت تحلیل شد</span>
+                    <span>پاسخ و تحلیل هوشمند (بر اساس پایگاه داده زنده کارخانه)</span>
                   </div>
-                  <span className="px-2 py-0.5 rounded bg-[#e5f3fa] border border-[#b3ddf2] text-[#007cc0] font-bold text-[10px]">
-                    {lastResult.actionType}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {lastResult.matchedPartName && (
+                      <span className="px-2 py-0.5 rounded bg-white border border-[#d9d9d9] text-[#243247] font-medium text-[10px]">
+                        قطعه: {lastResult.matchedPartName}
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded bg-[#e5f3fa] border border-[#b3ddf2] text-[#007cc0] font-bold text-[10px]">
+                      {lastResult.actionType}
+                    </span>
+                  </div>
                 </div>
 
-                <p className="text-[#333333] text-xs font-medium leading-relaxed">
+                <p className="text-[#333333] text-xs font-semibold leading-relaxed">
                   {lastResult.message}
                 </p>
+
+                {lastResult.analysisText && lastResult.analysisText.trim() !== lastResult.message.trim() && (
+                  <div className="bg-white rounded p-3 border border-[#d9e4f5] text-xs text-[#243247] whitespace-pre-line leading-[1.8]">
+                    {lastResult.analysisText}
+                  </div>
+                )}
+
+                {Array.isArray(lastResult.liveFacts) && lastResult.liveFacts.length > 0 && (
+                  <div className="bg-white rounded p-3 border border-[#d9d9d9] space-y-1 text-[11px] text-[#333333]">
+                    <div className="font-bold text-[#526078]">
+                      داده‌های واقعی استخراج‌شده از پایگاه داده ERP:
+                    </div>
+                    <ul className="list-disc pr-4 space-y-0.5 leading-relaxed">
+                      {lastResult.liveFacts.map((fact, idx) => (
+                        <li key={idx}>{fact}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {lastResult.prefillReceipt && (
                   <div className="bg-white rounded p-3 border border-[#d9d9d9] space-y-1.5 text-[11px]">
@@ -640,22 +784,60 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                   </div>
                 )}
 
-                <div className="pt-2 flex items-center justify-end gap-2">
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-2">
                   <button
                     type="button"
-                    onClick={() => setLastResult(null)}
-                    className="sap-btn-standard text-xs"
+                    onClick={handleSaveCommandToArchive}
+                    disabled={Boolean(savedCommandArchiveId)}
+                    className={`px-3 py-1.5 rounded text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer border ${
+                      savedCommandArchiveId
+                        ? 'bg-[#edf8f2] text-[#23845b] border-[#b7e2cd]'
+                        : 'bg-white hover:bg-[#eef4ff] text-[#315fbd] border-[#c8dbfa]'
+                    }`}
                   >
-                    انصراف
+                    {savedCommandArchiveId ? (
+                      <>
+                        <BookmarkCheck className="w-3.5 h-3.5" />
+                        <span>در بایگانی تحلیل‌های مهم ذخیره شد</span>
+                      </>
+                    ) : (
+                      <>
+                        <BookmarkPlus className="w-3.5 h-3.5" />
+                        <span>ذخیره در بایگانی تحلیل‌های مهم</span>
+                      </>
+                    )}
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleApplyAction}
-                    className="sap-btn-emphasized text-xs flex items-center gap-1.5"
-                  >
-                    <span>تایید و انتقال به فرم مربوطه جهت ثبت نهایی</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLastResult(null)}
+                      className="sap-btn-standard text-xs"
+                    >
+                      بستن نتیجه
+                    </button>
+                    {(lastResult.actionType !== 'ANALYSIS_ANSWER' || Boolean(lastResult.targetTab)) &&
+                      lastResult.actionType !== 'UNKNOWN' && (
+                        <button
+                          type="button"
+                          onClick={handleApplyAction}
+                          className="sap-btn-emphasized text-xs flex items-center gap-1.5"
+                        >
+                          <span>
+                            {lastResult.actionType === 'OPEN_TRACK_ORDER'
+                              ? 'مشاهده در فهرست دستورات تولید'
+                              : lastResult.actionType === 'QUERY_STOCK'
+                              ? 'مشاهده در استعلام موجودی'
+                              : lastResult.actionType === 'OPEN_HEAT_TRACEABILITY'
+                              ? 'مشاهده در ردیابی کلاف و ذوب'
+                              : lastResult.actionType === 'NAVIGATE'
+                              ? 'رفتن به بخش مربوطه'
+                              : 'تایید و انتقال به فرم مربوطه'}
+                          </span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                  </div>
                 </div>
               </div>
             )}

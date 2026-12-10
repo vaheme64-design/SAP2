@@ -867,6 +867,14 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
         },
         subItems: [
           {
+            id: 'rep-ai-analyses',
+            label: 'بایگانی تحلیل‌های هوشمند (AI)',
+            keywords: 'تحلیل هوش مصنوعی بایگانی تصمیم ذخیره ai copilot',
+            icon: Sparkles,
+            routeParams: { tab: 'reports', reportSubTab: 'ai_analyses' },
+            isActive: route => route.tab === 'reports' && route.reportSubTab === 'ai_analyses',
+          },
+          {
             id: 'rep-production-logs',
             label: 'گزارش تولید و کارکرد کارگاه (روز و دستگاه)',
             keywords: 'گزارش تولید کارکرد روزانه دستگاه پرس اپراتور شیفت فیلتر تاریخچه',

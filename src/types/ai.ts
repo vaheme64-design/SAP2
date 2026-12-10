@@ -6,6 +6,7 @@ export interface AiSettings {
 }
 
 export type AiActionType =
+  | 'ANALYSIS_ANSWER'
   | 'OPEN_RECEIPT'
   | 'OPEN_ISSUE'
   | 'OPEN_TRANSFER'
@@ -21,6 +22,14 @@ export type AiActionType =
 export interface AiActionPayload {
   actionType: AiActionType;
   message: string;
+  analysisText?: string;
+  liveFacts?: string[];
+  matchedPartName?: string;
+  docQuery?: string;
+  moId?: string;
+  isImportant?: boolean;
+  suggestedCategory?: string;
+  modelUsed?: string;
   targetTab?: string;
   targetSubTab?: string;
   prefillReceipt?: {

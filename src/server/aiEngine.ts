@@ -13,44 +13,203 @@ export function convertPersianDigitsToEnglish(str: string): string {
   return res;
 }
 
+export function normalizePersianText(str: string): string {
+  return convertPersianDigitsToEnglish(str)
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/ۀ/g, 'ه')
+    .replace(/\u200c/g, ' ')
+    .replace(/[^\p{L}\p{N}\-_.\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+const PERSIAN_STOP_WORDS = new Set([
+  'پیگیری',
+  'ردیابی',
+  'زنجیره',
+  'دستور',
+  'تولید',
+  'ساخت',
+  'قطعه',
+  'فطعه',
+  'در',
+  'خط',
+  'پرس',
+  'وضعیت',
+  'گزارش',
+  'تحلیل',
+  'بررسی',
+  'برای',
+  'روی',
+  'این',
+  'آن',
+  'که',
+  'از',
+  'به',
+  'با',
+  'و',
+  'را',
+  'جدید',
+  'صدور',
+  'ایجاد',
+  'ثبت',
+  'موجودی',
+  'انبار',
+  'کالا',
+  'مواد',
+  'ورق',
+  'رول',
+  'کلاف',
+  'چقدر',
+  'چرا',
+  'چیست',
+  'کجا',
+  'رسیده',
+  'مشاهده',
+  'نمایش',
+  'بده',
+  'کن',
+  'شود',
+  'است',
+  'داریم',
+  'مجموعه',
+]);
+
+export function extractSignificantTokens(rawText: string): string[] {
+  const norm = normalizePersianText(rawText);
+  return Array.from(
+    new Set(
+      norm
+        .split(' ')
+        .map(t => t.trim())
+        .filter(t => t.length >= 2 && !PERSIAN_STOP_WORDS.has(t))
+    )
+  );
+}
+
+/**
+ * Scores parts in catalog against normalized Persian text so specific part names
+ * (e.g. «براکت لوله ترمز») accurately outrank generic partial matches
+ * (e.g. «مجموعه براکت ضدسرقت رایانه موتور»).
+ */
+export function findBestMatchingPart(rawText: string, partsCatalog: Part[]): Part | undefined {
+  const normQuery = normalizePersianText(rawText);
+  const queryTokens = extractSignificantTokens(rawText);
+  if (!normQuery || partsCatalog.length === 0) return undefined;
+
+  let bestPart: Part | undefined;
+  let bestScore = 0;
+
+  for (const part of partsCatalog) {
+    const normCode = normalizePersianText(part.code || '');
+    const normName = normalizePersianText(part.name || '');
+    const normGrade = normalizePersianText(part.materialGrade || '');
+
+    let score = 0;
+    // Exact code or full name match wins immediately
+    if (normCode && normCode.length >= 3 && normQuery.includes(normCode)) {
+      score += 120;
+    }
+    if (normName && normName.length >= 4 && normQuery.includes(normName)) {
+      score += 100;
+    }
+    if (normGrade && normGrade.length >= 3 && normQuery.includes(normGrade)) {
+      score += 45;
+    }
+
+    // Token overlap scoring (weighted by specificity & coverage)
+    const partTokens = extractSignificantTokens(`${part.name} ${part.code} ${part.materialGrade || ''}`);
+    if (queryTokens.length > 0 && partTokens.length > 0) {
+      let matchedCount = 0;
+      let exactTokenBonus = 0;
+      for (const qt of queryTokens) {
+        const hasExact = partTokens.some(pt => pt === qt);
+        const hasPartial = !hasExact && qt.length >= 3 && partTokens.some(pt => pt.includes(qt) || qt.includes(pt));
+        if (hasExact) {
+          matchedCount += 1;
+          // Distinctive non-generic words like «ترمز» or «لوله» get high bonus
+          exactTokenBonus += qt === 'براکت' ? 10 : 28;
+        } else if (hasPartial) {
+          matchedCount += 0.6;
+          exactTokenBonus += 10;
+        }
+      }
+      if (matchedCount > 0) {
+        const queryCoverage = matchedCount / queryTokens.length;
+        const partCoverage = matchedCount / partTokens.length;
+        score += exactTokenBonus + queryCoverage * 35 + partCoverage * 20;
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestPart = part;
+    }
+  }
+
+  // Require a meaningful threshold so unrelated queries don't grab a random part
+  return bestScore >= 28 ? bestPart : undefined;
+}
+
+export interface LiveErpCommandContext {
+  liveFacts: string[];
+  matchedMo?: { id: string; moNumber: string; partName: string; partCode: string; status: string };
+  matchedPart?: { id: string; code: string; name: string };
+  matchedMachine?: { code: string; name: string; status: string };
+  searchHint?: string;
+}
+
 /**
  * Intelligent Local Offline NLP Rule Engine
- * Works 100% offline without external servers.
+ * Fixed intent priority: Tracking / Tracing / Analysis ALWAYS outranks MO creation.
+ * Never fabricates unrelated hardcoded part names.
  */
 export function processLocalNlpCommand(
   promptText: string,
   partsCatalog: Part[],
-  _warehouses: WarehouseDefinition[]
+  _warehouses: WarehouseDefinition[],
+  liveCtx?: LiveErpCommandContext
 ): AiActionPayload {
   const rawText = promptText.trim();
-  const normalizedText = convertPersianDigitsToEnglish(rawText).toLowerCase();
+  const normalizedText = normalizePersianText(rawText);
 
-  // 1. Detect Intent with strict priority
-  const isCreateMo = /دستور\s*تولید|دستور\s*ساخت|برنامه\s*تولید|صدور\s*mo|ساخت\s*قطعه|تولید\s*جدید|تولید\s*بیار|بچ\s*تولید|mo-[0-9]+/i.test(rawText);
-  const isTrackOrder = /پیگیری|ردیابی\s*دستور|وضعیت\s*دستور|کد\s*پیگیری|ارسال\s*به\s*خط/i.test(rawText) && !isCreateMo;
-  const isHeatTrace = /شماره\s*ذوب|ذوب|هیت|heat|شجره\s*نامه|ذوب\s*ساپکو/i.test(rawText) && !isCreateMo;
+  // 1. Detect Intent with strict priority (Track / Query / Analysis FIRST!)
+  const hasTrackVerb =
+    /پیگیری|ردیابی|زنجیره|وضعیت\s*دستور|کد\s*پیگیری|کجا\s*رسیده|چه\s*خبر|مراحل\s*تولید|در\s*خط\s*پرس|توقفات|گلوگاه|تحلیل|علت|چرا/i.test(
+      rawText
+    );
+  const hasCreateVerb = /صدور|ایجاد|ثبت|جدید|بساز|باز\s*کن\s*فرم\s*صدور|ایجاد\s*دستور/i.test(rawText);
+  const hasMoNoun = /دستور\s*تولید|دستور\s*ساخت|برنامه\s*تولید|\bmo\b|mo-[0-9]+|mp-[0-9]+/i.test(normalizedText);
 
-  const isExplicitReceipt = /رسید\s*انبار|رسید\s*کالا|ورود\s*ورق|ورود\s*کالا|پذیرش\s*انبار|خرید\s*ورق|تحویل\s*به\s*انبار/i.test(rawText) || (/رسید|ورود/i.test(rawText) && !isCreateMo);
-  const isExplicitIssue = /حواله\s*خروج|خروج\s*از\s*انبار|مصرف\s*ورق|تحویل\s*به\s*پرس|ارسال\s*به\s*ساپکو/i.test(rawText) || (/حواله|خروج/i.test(rawText) && !isCreateMo);
+  const isTrackOrder = hasTrackVerb && (hasMoNoun || /قطعه|فطعه|خط\s*پرس|ایستگاه|سفارش|زنجیره/i.test(rawText));
+  const isHeatTrace = /شماره\s*ذوب|ذوب|هیت|heat|شجره\s*نامه|ذوب\s*ساپکو/i.test(rawText);
+  const isCreateMo = hasCreateVerb && hasMoNoun && !hasTrackVerb;
+
+  const isExplicitReceipt =
+    /رسید\s*انبار|رسید\s*کالا|ورود\s*ورق|ورود\s*کالا|پذیرش\s*انبار|خرید\s*ورق|تحویل\s*به\s*انبار/i.test(rawText) ||
+    (/رسید|ورود/i.test(rawText) && !isCreateMo && !isTrackOrder);
+  const isExplicitIssue =
+    /حواله\s*خروج|خروج\s*از\s*انبار|مصرف\s*ورق|تحویل\s*به\s*پرس|ارسال\s*به\s*ساپکو/i.test(rawText) ||
+    (/حواله|خروج/i.test(rawText) && !isCreateMo && !isTrackOrder);
   const isReorderCheck = /کسری|نقطه\s*سفارش|کمبود|سفارش\s*گذاری|بحرانی|آلارم/i.test(rawText);
   const isStockQuery = /موجودی|چقدر\s*داریم|استعلام|موجود/i.test(rawText) && !isExplicitReceipt && !isExplicitIssue;
   const isNavigate = /برو\s*به|باز\s*کن|نمایش\s*بده|صفحه|ماژول/i.test(rawText);
 
   // 2. Extract Numbers (Quantity / Weight)
   let extractedQuantity: number | undefined;
-  const qtyMatch = normalizedText.match(/(?:وزن\s*[:=]?\s*|تعداد\s*[:=]?\s*|تیراژ\s*[:=]?\s*)?([0-9]+(?:[.,][0-9]+)?)\s*(?:کیلوگرم|کیلو|تن|عدد|kg|pcs)?/i);
+  const qtyMatch = normalizedText.match(
+    /(?:وزن\s*[:=]?\s*|تعداد\s*[:=]?\s*|تیراژ\s*[:=]?\s*)?([0-9]+(?:[.,][0-9]+)?)\s*(?:کیلوگرم|کیلو|تن|عدد|kg|pcs)/i
+  );
   if (qtyMatch && qtyMatch[1]) {
     const parsed = parseFloat(qtyMatch[1].replace(/,/g, ''));
     if (!isNaN(parsed) && parsed > 0) {
-      if (/تن/i.test(rawText) && parsed < 100) {
-        extractedQuantity = parsed * 1000;
-      } else {
-        extractedQuantity = parsed;
-      }
+      extractedQuantity = /تن/i.test(rawText) && parsed < 100 ? parsed * 1000 : parsed;
     }
   }
 
-  // 3. Extract Coil Pack Number (کویل پک, CP-1234, رول)
+  // 3. Extract Coil Pack Number
   let extractedCoilPack: string | undefined;
   const coilPackMatch = normalizedText.match(/(?:کویل\s*پک|کویلپک|پک|coil\s*pack|cp)\s*[:=]?\s*([a-z0-9\-_]+)/i);
   if (coilPackMatch && coilPackMatch[1]) {
@@ -63,59 +222,48 @@ export function processLocalNlpCommand(
     if (directCp) extractedCoilPack = directCp[1].toUpperCase();
   }
 
-  // 4. Extract Heat Number (شماره ذوب / هیت)
+  // 4. Extract Heat Number
   let extractedHeatNumber: string | undefined;
   const heatMatch = normalizedText.match(/(?:ذوب|شماره\s*ذوب|هیت|heat)\s*[:=]?\s*([a-z0-9\-_]+)/i);
   if (heatMatch && heatMatch[1]) {
     extractedHeatNumber = heatMatch[1].toUpperCase();
   }
 
-  // 5. Match Part from Catalog
-  let matchedPart: Part | undefined;
-  for (const part of partsCatalog) {
-    const codeMatch = normalizedText.includes(part.code.toLowerCase());
-    const nameMatch = normalizedText.includes(part.name.toLowerCase());
-    const gradeMatch = part.materialGrade && normalizedText.includes(part.materialGrade.toLowerCase());
-    if (codeMatch || nameMatch || gradeMatch) {
-      matchedPart = part;
-      break;
-    }
-  }
-
-  if (!matchedPart) {
-    const commonGrades = ['dc01a', 'dc01', 'm6'];
-    for (const g of commonGrades) {
-      if (normalizedText.includes(g)) {
-        matchedPart = partsCatalog.find(
-          p => (p.materialGrade && p.materialGrade.toLowerCase().includes(g)) || p.code.toLowerCase().includes(g)
-        );
-        if (matchedPart) break;
-      }
-    }
-  }
+  // 5. Match Part accurately
+  const matchedPart = findBestMatchingPart(rawText, partsCatalog);
+  const resolvedPartName = liveCtx?.matchedMo?.partName || liveCtx?.matchedPart?.name || matchedPart?.name;
+  const resolvedPartCode = liveCtx?.matchedMo?.partCode || liveCtx?.matchedPart?.code || matchedPart?.code;
+  const resolvedSearch = liveCtx?.matchedMo?.moNumber || resolvedPartCode || resolvedPartName || liveCtx?.searchHint;
 
   // 6. Detect Warehouse & Ownership
   const isSapco = /ساپکو|sapco/i.test(rawText);
   const isCustomer = /مشتری|ایران خودرو|سایپا/i.test(rawText);
   const ownership = isCustomer ? 'CUSTOMER_SUPPLIED' : isSapco ? 'SAPCO_SUPPLIER_OWNED' : 'COMPANY_OWNED';
 
-  // 7. Route to Actions based on exact user intent
-  if (isCreateMo) {
-    const partName = matchedPart ? matchedPart.name : 'مجموعه براکت ضدسرقت رایانه موتور';
-    const qtyText = extractedQuantity ? `${extractedQuantity.toLocaleString('fa-IR')} عدد` : 'تیراژ مشخص‌شده';
-    return {
-      actionType: 'OPEN_CREATE_MO',
-      targetTab: 'production',
-      targetSubTab: 'MULTI_PART_SCHEDULER',
-      message: `دستور تولید جدید (MO) برای «${partName}» با تیراژ ${qtyText} شناسایی شد. انتقال به فرم صدور دستور تولید...`,
-    };
-  }
+  const factsSummary =
+    liveCtx && liveCtx.liveFacts.length > 0
+      ? liveCtx.liveFacts.join('\n')
+      : undefined;
 
+  // 7. Route accurately
   if (isTrackOrder) {
+    const targetLabel = liveCtx?.matchedMo
+      ? `${liveCtx.matchedMo.moNumber} (${liveCtx.matchedMo.partName})`
+      : resolvedPartName || 'قطعه درخواستی';
     return {
       actionType: 'OPEN_TRACK_ORDER',
       targetTab: 'production',
-      message: 'هدایت به پیشخوان تولید جهت پیگیری زنجیره کامل دستور ساخت براکت ضدسرقت.',
+      targetSubTab: 'MANUFACTURING_ORDERS_LIST',
+      moId: liveCtx?.matchedMo?.id,
+      docQuery: resolvedSearch,
+      matchedPartName: resolvedPartName,
+      liveFacts: liveCtx?.liveFacts || [],
+      analysisText: factsSummary,
+      isImportant: Boolean(liveCtx?.liveFacts?.length),
+      suggestedCategory: 'ردیابی زنجیره تولید',
+      message: liveCtx?.liveFacts?.length
+        ? `گزارش زنده زنجیره تولید برای «${targetLabel}» استخراج شد. می‌توانید جزئیات را مطالعه یا مستقیماً به کارت دستور تولید منتقل شوید.`
+        : `ردیابی و پیگیری زنجیره دستور تولید برای «${targetLabel}» آماده است. هیچ دستور ساخت منطبق دیگری با عنوان نامرتبط جایگزین نشد.`,
     };
   }
 
@@ -123,28 +271,46 @@ export function processLocalNlpCommand(
     return {
       actionType: 'OPEN_HEAT_TRACEABILITY',
       targetTab: 'sapco',
+      docQuery: extractedHeatNumber,
+      liveFacts: liveCtx?.liveFacts || [],
+      analysisText: factsSummary,
       message: `هدایت به ماژول شجره‌نامه شماره ذوب (${extractedHeatNumber || 'کلاف‌های ساپکو'}).`,
     };
   }
 
+  if (isCreateMo) {
+    const partLabel = resolvedPartName || 'قطعه انتخابی شما';
+    const qtyText = extractedQuantity ? `${extractedQuantity.toLocaleString('fa-IR')} عدد` : 'تیراژ دلخواه';
+    return {
+      actionType: 'OPEN_CREATE_MO',
+      targetTab: 'production',
+      targetSubTab: 'MANUFACTURING_ORDERS_LIST',
+      docQuery: resolvedPartCode,
+      matchedPartName: resolvedPartName,
+      liveFacts: liveCtx?.liveFacts || [],
+      message: `فرم صدور دستور تولید جدید (MO) برای «${partLabel}» با تیراژ ${qtyText} آماده انتقال است.`,
+    };
+  }
+
   if (isExplicitReceipt) {
-    const partName = matchedPart ? matchedPart.name : 'رول ورق روغنی DC01A';
-    const qtyText = extractedQuantity ? `${extractedQuantity.toLocaleString('fa-IR')} ${matchedPart?.unit || 'کیلوگرم'}` : 'مشخص‌نشده';
+    const partName = resolvedPartName || 'کالای انتخابی';
+    const qtyText = extractedQuantity
+      ? `${extractedQuantity.toLocaleString('fa-IR')} ${matchedPart?.unit || 'کیلوگرم'}`
+      : 'مشخص‌نشده';
     return {
       actionType: 'OPEN_RECEIPT',
       targetTab: 'inventory',
-      targetSubTab: 'MOVEMENTS',
+      targetSubTab: 'MOVEMENT',
       message: `فرم رسید کالا برای «${partName}» با مقدار ${qtyText} آماده شد. لطفاً اطلاعات را بازبینی و تایید فرمایید.`,
       prefillReceipt: {
         subType: isSapco ? 'SAPCO_MATERIAL' : isCustomer ? 'CUSTOMER_SUPPLIED' : 'SUPPLIER_PURCHASE',
         partId: matchedPart?.id,
-        partCode: matchedPart?.code,
-        partName: matchedPart?.name,
+        partCode: resolvedPartCode,
+        partName: resolvedPartName,
         quantity: extractedQuantity || 1000,
         unit: matchedPart?.unit || 'KG',
-        coilPackNumber: extractedCoilPack || `CP-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
-        physicalCoilCode: `COIL-${Math.floor(100 + Math.random() * 900)}`,
-        heatNumber: extractedHeatNumber || `HT-${Math.floor(10000 + Math.random() * 90000)}`,
+        coilPackNumber: extractedCoilPack,
+        heatNumber: extractedHeatNumber,
         warehouseId: 'WH-RAW',
         locationCode: 'LOC-RAW-A1',
         ownership: ownership as any,
@@ -155,17 +321,19 @@ export function processLocalNlpCommand(
   }
 
   if (isExplicitIssue) {
-    const partName = matchedPart ? matchedPart.name : 'رول ورق روغنی DC01A';
-    const qtyText = extractedQuantity ? `${extractedQuantity.toLocaleString('fa-IR')} ${matchedPart?.unit || 'کیلوگرم'}` : 'مشخص‌نشده';
+    const partName = resolvedPartName || 'کالای انتخابی';
+    const qtyText = extractedQuantity
+      ? `${extractedQuantity.toLocaleString('fa-IR')} ${matchedPart?.unit || 'کیلوگرم'}`
+      : 'مشخص‌نشده';
     return {
       actionType: 'OPEN_ISSUE',
       targetTab: 'inventory',
-      targetSubTab: 'MOVEMENTS',
+      targetSubTab: 'MOVEMENT',
       message: `فرم حواله خروج برای «${partName}» با مقدار ${qtyText} آماده شد. لطفاً انبار مقصد را بررسی و تایید فرمایید.`,
       prefillIssue: {
         partId: matchedPart?.id,
-        partCode: matchedPart?.code,
-        partName: matchedPart?.name,
+        partCode: resolvedPartCode,
+        partName: resolvedPartName,
         quantity: extractedQuantity || 500,
         unit: matchedPart?.unit || 'KG',
         warehouseId: 'WH-RAW',
@@ -180,28 +348,37 @@ export function processLocalNlpCommand(
     return {
       actionType: 'CHECK_REORDER',
       targetTab: 'inventory',
-      targetSubTab: 'REORDER_ALERTS',
+      targetSubTab: 'ALERTS',
+      liveFacts: liveCtx?.liveFacts || [],
+      analysisText: factsSummary,
       message: 'هدایت به بخش هشدارهای نقطه سفارش و کسری موجودی کالاها.',
     };
   }
 
   if (isStockQuery) {
-    const partName = matchedPart ? matchedPart.name : 'مجموعه براکت ضدسرقت رایانه موتور';
     return {
       actionType: 'QUERY_STOCK',
       targetTab: 'inventory',
-      targetSubTab: 'BALANCES',
-      message: `استعلام موجودی برای کالا «${partName}».`,
+      targetSubTab: 'INQUIRY',
+      docQuery: resolvedSearch,
+      matchedPartName: resolvedPartName,
+      liveFacts: liveCtx?.liveFacts || [],
+      analysisText: factsSummary,
+      message: resolvedPartName
+        ? `استعلام موجودی زنده برای «${resolvedPartName}» آماده شد.`
+        : 'هدایت به بخش استعلام موجودی لحظه‌ای انبارها.',
       queryResults: {
-        summary: `اطلاعات موجودی کالا در انبارها و خطوط تولید آماده گردید.`,
-        items: matchedPart ? [{ code: matchedPart.code, name: matchedPart.name, stock: matchedPart.minStock || 0, unit: matchedPart.unit }] : [],
+        summary: factsSummary || 'اطلاعات موجودی کالا در انبارها و خطوط تولید آماده گردید.',
+        items: matchedPart
+          ? [{ code: matchedPart.code, name: matchedPart.name, stock: matchedPart.minStock || 0, unit: matchedPart.unit }]
+          : [],
       },
     };
   }
 
   if (isNavigate) {
     if (/ماشین|دستگاه|پرس/i.test(rawText)) {
-      return { actionType: 'NAVIGATE', targetTab: 'machines', message: 'انتقال به بخش ماشین‌آلات، پرس‌ها و ظرفیت سنجی.' };
+      return { actionType: 'NAVIGATE', targetTab: 'machines', message: 'انتقال به بخش ماشین‌آلات، پرس‌ها و ظرفیت‌سنجی.' };
     }
     if (/برنامه|تولید|برنامه ریزی/i.test(rawText)) {
       return { actionType: 'NAVIGATE', targetTab: 'planning', message: 'انتقال به بخش برنامه‌ریزی تولید و سفارشات.' };
@@ -218,68 +395,162 @@ export function processLocalNlpCommand(
   }
 
   return {
-    actionType: 'UNKNOWN',
-    message: `دستور دریافت شد: «${rawText}». می‌توانید بگویید: «رسید ۵ تن ورق DC01A با کویل پک CP-101» یا «صدور دستور تولید براکت ضدسرقت رایانه موتور» یا «مشاهده کسری و نقطه سفارش».`,
+    actionType: 'ANALYSIS_ANSWER',
+    liveFacts: liveCtx?.liveFacts || [],
+    analysisText: factsSummary,
+    docQuery: resolvedSearch,
+    matchedPartName: resolvedPartName,
+    message: factsSummary
+      ? `داده‌های مرتبط برای «${rawText}» از سامانه استخراج شد.`
+      : `مورد منطبقی برای «${rawText}» یافت نشد. نام دقیق‌تر قطعه یا کد دستور تولید (MO) را ذکر کنید.`,
   };
 }
 
 /**
- * Factory ERP Command Dispatcher
- * Uses built-in deterministic NLP or server-configured Gemini API.
+ * Factory ERP Command & Grounded Analysis Dispatcher
+ * Always prefers live server-side Gemini (gemini-4-hydrogen) grounded with real PostgreSQL records.
  */
 export async function executeAiCommand(
   prompt: string,
   settings: AiSettings,
   partsCatalog: Part[],
-  warehouses: WarehouseDefinition[]
+  warehouses: WarehouseDefinition[],
+  liveCtx?: LiveErpCommandContext
 ): Promise<AiActionPayload> {
-  const provider = settings?.provider || 'LOCAL_NLP';
+  const apiKey = process.env.GEMINI_API_KEY;
+  const forceOffline = settings?.provider === 'LOCAL_NLP';
 
-  if (provider === 'LOCAL_NLP' || !process.env.GEMINI_API_KEY) {
-    return processLocalNlpCommand(prompt, partsCatalog, warehouses);
+  // Compute deterministic baseline first so intent & matched DB records are accurate
+  const localBaseline = processLocalNlpCommand(prompt, partsCatalog, warehouses, liveCtx);
+
+  if (forceOffline || !apiKey) {
+    return localBaseline;
   }
 
   try {
-    const catalogSummary = partsCatalog.slice(0, 20).map(p => ({
-      id: p.id,
-      code: p.code,
-      name: p.name,
-      unit: p.unit,
-      grade: p.materialGrade || '',
-      category: p.category,
-    }));
-
-    const systemPrompt = `You are KPIMS ERP Assistant for an automotive stamping factory.
-Understand Persian operator instructions and return valid JSON matching AiActionPayload for parts: ${JSON.stringify(catalogSummary)}`;
-
-    const { GoogleGenAI } = await import('@google/genai');
+    const { GoogleGenAI, Type } = await import('@google/genai');
     const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
         },
       },
     });
+
+    const topMatchedParts = partsCatalog
+      .filter(p => {
+        const tokens = extractSignificantTokens(prompt);
+        const normP = normalizePersianText(`${p.name} ${p.code} ${p.materialGrade || ''}`);
+        return tokens.some(t => normP.includes(t));
+      })
+      .slice(0, 12)
+      .map(p => ({ code: p.code, name: p.name, unit: p.unit, grade: p.materialGrade || '' }));
+
+    const systemInstruction = [
+      'شما دستیار هوشمند و تحلیل‌گر دقیق سامانه ERP کارخانه قطعه‌سازی (پرسکاری و تولید قطعات خودرو) هستید.',
+      'قوانین قطعی و بدون استثنا:',
+      '1. اگر کاربر درخواست «پیگیری»، «ردیابی»، «وضعیت»، «زنجیره»، «تحلیل»، «علت» یا «گزارش» کرد، هرگز actionType را OPEN_CREATE_MO نگذارید! برای پیگیری دستور ساخت از OPEN_TRACK_ORDER و برای تحلیل/پاسخ پرسش از ANALYSIS_ANSWER استفاده کنید.',
+      '2. فقط زمانی OPEN_CREATE_MO برگردانید که کاربر صراحتاً درخواست «صدور/ایجاد/ثبت دستور تولید جدید» کرده باشد.',
+      '3. هرگز نام یک قطعه بی‌ربط را جایگزین قطعه خواسته‌شده توسط کاربر نکنید. اگر در داده‌های زنده هیچ دستور ساخت یا قطعه‌ای دقیقاً مطابق درخواست کاربر پیدا نشد، صادقانه در analysisText اعلام کنید که رکوردی با این نام ثبت نشده یا نزدیک‌ترین موارد واقعی را لیست کنید.',
+      '4. analysisText را به زبان فارسی حرفه‌ای، دقیق، ساختاریافته و صرفاً مبتنی بر داده‌های زنده پایگاه داده بنویسید (شماره MOها، وضعیت گام‌های OP، موجودی آزاد، ایستگاه‌ها و اقدام پیشنهادی).',
+      '5. اگر پاسخ شامل تشخیص گلوگاه، کسری مهم، تأخیر بحرانی یا تحلیل زنجیره تولید مهم است، isImportant را true بگذارید تا کاربر بتواند آن را در بایگانی تحلیل‌های مهم ذخیره کند.',
+    ].join('\n');
+
+    const userContent = [
+      `پرسش یا دستور کاربر:\n${prompt}`,
+      liveCtx && liveCtx.liveFacts.length > 0
+        ? `\nداده‌های زنده استخراج‌شده از پایگاه داده PostgreSQL (مرجع قطعی حقیقت):\n- ${liveCtx.liveFacts.join('\n- ')}`
+        : '\nدر پایگاه داده PostgreSQL رکورد کاملاً منطبقی برای کلمات کلیدی این پرسش یافت نشد.',
+      topMatchedParts.length > 0
+        ? `\nاقلام مشابه موجود در کاتالوگ:\n${JSON.stringify(topMatchedParts)}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
-      contents: `${systemPrompt}\n\nUser command: ${prompt}`,
+      contents: userContent,
       config: {
+        systemInstruction,
         responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            actionType: {
+              type: Type.STRING,
+              description:
+                'One of: ANALYSIS_ANSWER, OPEN_TRACK_ORDER, OPEN_CREATE_MO, OPEN_RECEIPT, OPEN_ISSUE, OPEN_HEAT_TRACEABILITY, CHECK_REORDER, QUERY_STOCK, NAVIGATE',
+            },
+            message: {
+              type: Type.STRING,
+              description: 'Short 1-2 sentence Persian summary headline.',
+            },
+            analysisText: {
+              type: Type.STRING,
+              description: 'Detailed grounded Persian answer citing exact live MO numbers, OP stages, stock figures, and actionable recommendations.',
+            },
+            isImportant: {
+              type: Type.BOOLEAN,
+              description: 'True if this analysis contains actionable production/bottleneck/shortage insights worth archiving.',
+            },
+            suggestedCategory: {
+              type: Type.STRING,
+              description: 'Short Persian category like ردیابی زنجیره تولید, تحلیل گلوگاه, موجودی و MRP, یا ظرفیت ایستگاه.',
+            },
+          },
+          required: ['actionType', 'message', 'analysisText'],
+        },
       },
     });
 
     if (response.text) {
-      const parsed = JSON.parse(response.text.trim()) as AiActionPayload;
-      if (parsed && parsed.actionType) {
-        return parsed;
+      const parsed = JSON.parse(response.text.trim()) as Partial<AiActionPayload>;
+      const allowedTypes = new Set([
+        'ANALYSIS_ANSWER',
+        'OPEN_TRACK_ORDER',
+        'OPEN_CREATE_MO',
+        'OPEN_RECEIPT',
+        'OPEN_ISSUE',
+        'OPEN_TRANSFER',
+        'OPEN_RETURN',
+        'OPEN_HEAT_TRACEABILITY',
+        'NAVIGATE',
+        'CHECK_REORDER',
+        'QUERY_STOCK',
+        'UNKNOWN',
+      ]);
+
+      let finalActionType =
+        parsed.actionType && allowedTypes.has(parsed.actionType)
+          ? parsed.actionType
+          : localBaseline.actionType;
+
+      // Hard safety guard: never allow OPEN_CREATE_MO when user asked to track/trace/analyze
+      if (
+        finalActionType === 'OPEN_CREATE_MO' &&
+        /پیگیری|ردیابی|زنجیره|وضعیت|تحلیل|علت|چرا/i.test(prompt)
+      ) {
+        finalActionType = 'OPEN_TRACK_ORDER';
       }
+
+      return {
+        ...localBaseline,
+        actionType: finalActionType,
+        message: parsed.message || localBaseline.message,
+        analysisText: parsed.analysisText || localBaseline.analysisText,
+        isImportant: typeof parsed.isImportant === 'boolean' ? parsed.isImportant : true,
+        suggestedCategory: parsed.suggestedCategory || localBaseline.suggestedCategory || 'تحلیل هوشمند تولید',
+        liveFacts: liveCtx?.liveFacts || localBaseline.liveFacts || [],
+        modelUsed: 'gemini-4-hydrogen',
+      };
     }
-  } catch {
-    // Fallback to deterministic local NLP engine for structured commands
+  } catch (err) {
+    console.warn('[AI Command] Gemini call warning, falling back with accurate live facts:', err);
   }
 
-  return processLocalNlpCommand(prompt, partsCatalog, warehouses);
+  return localBaseline;
 }
 
 export interface CopilotBottleneckContext {
@@ -321,16 +592,16 @@ export async function analyzeBottleneckWithGemini(
 
   const systemInstruction = [
     'شما دستیار هوشمند تولید و زنجیره تامین (Copilot) در سامانه ERP کارخانه قطعه‌سازی خودرو (پرسکاری و مونتاژ) هستید.',
-    'پاسخ را کوتاه، دقیق، عملیاتی و به زبان فارسی بنویسید (حداکثر ۶ تا ۸ خط).',
+    'پاسخ را دقیق، شفاف، عملیاتی و به زبان فارسی بنویسید (حداکثر ۶ تا ۱۰ خط).',
     'ساختار پاسخ:',
-    '۱. تشخیص سریع وضعیت و گلوگاه اصلی (بر اساس داده‌های زنده ارائه‌شده).',
-    '۲. اثر احتمالی روی خط تولید یا تحویل مشتری.',
-    '۳. ۲ تا ۳ اقدام فوری و قابل اجرا در سامانه (مثلاً صدور رسید فوری، انتقال بین ایستگاه، تغییر اولویت یا ثبت نت).',
-    'هرگز عدد یا رکوردی خارج از داده‌های واقعی ارائه شده اختراع نکنید.',
+    '۱. تشخیص دقیق وضعیت بر اساس داده‌های زنده ارائه‌شده از پایگاه داده.',
+    '۲. گلوگاه، اثر اجرایی یا وضعیت زنجیره تولید.',
+    '۳. ۲ تا ۳ اقدام فوری و قابل اجرا در سامانه.',
+    'هرگز عدد، نام قطعه یا رکوردی خارج از داده‌های واقعی ارائه‌شده اختراع نکنید. اگر رکورد منطبقی در پایگاه داده یافت نشده بود، دقیقاً و صادقانه همین را اعلام کنید.',
   ].join('\n');
 
   const userPrompt = [
-    `آیتم فعال در ترک فعالیت‌ها: ${ctx.keyIdentifier}${ctx.subject ? ` (${ctx.subject})` : ''} — ${ctx.actionContext}`,
+    `موضوع یا زمینه بررسی: ${ctx.keyIdentifier}${ctx.subject ? ` (${ctx.subject})` : ''} — ${ctx.actionContext}`,
     ctx.moduleLabel ? `بخش سامانه: ${ctx.moduleLabel}` : '',
     ctx.severity && ctx.severity !== 'normal'
       ? `وضعیت حساسیت: ${ctx.severity === 'shortage' ? 'کسری مواد/سهمیه' : 'تأخیر یا توقف خط'}${ctx.severityLabel ? ` (${ctx.severityLabel})` : ''}`
@@ -338,8 +609,8 @@ export async function analyzeBottleneckWithGemini(
     ctx.metricSummary ? `خلاصه لحظه‌ای: ${ctx.metricSummary}` : '',
     ctx.liveFacts.length > 0
       ? `داده‌های زنده مرتبط از پایگاه داده ERP:\n- ${ctx.liveFacts.join('\n- ')}`
-      : 'داده تکمیلی مرتبط دیگری برای این شناسه در پایگاه داده یافت نشد.',
-    ctx.userQuestion ? `سوال یا درخواست کاربر: ${ctx.userQuestion}` : 'این گلوگاه را تحلیل کن و اقدام فوری پیشنهاد بده.',
+      : 'داده مرتبط دقیقی برای این کلمات کلیدی در پایگاه داده یافت نشد.',
+    ctx.userQuestion ? `سوال یا درخواست کاربر: ${ctx.userQuestion}` : 'این وضعیت را تحلیل کن و اقدام فوری پیشنهاد بده.',
   ]
     .filter(Boolean)
     .join('\n');
@@ -362,4 +633,3 @@ export async function analyzeBottleneckWithGemini(
     model: 'gemini-4-hydrogen',
   };
 }
-

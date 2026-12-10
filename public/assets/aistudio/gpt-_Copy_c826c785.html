@@ -1,0 +1,2506 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>میز کار برنامه‌ریز تولید</title>
+
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --surface-soft: #f8f9fc;
+      --line: #e7eaf0;
+      --line-strong: #dce2eb;
+      --text: #243247;
+      --muted: #778399;
+      --blue: #3468d4;
+      --blue-soft: #eef4ff;
+      --green: #23845b;
+      --green-soft: #edf8f2;
+      --amber: #a96c13;
+      --amber-soft: #fff7e9;
+      --red: #c34943;
+      --red-soft: #fff1ef;
+      --nav-width: 226px;
+      --panel-width: 386px;
+      --topbar-height: 66px;
+      --radius: 14px;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Vazirmatn, "IRANSansX", Tahoma, Arial, sans-serif;
+      font-size: 13px;
+      line-height: 1.65;
+    }
+
+    button,
+    input,
+    textarea {
+      font: inherit;
+    }
+
+    button {
+      color: inherit;
+      cursor: pointer;
+    }
+
+    svg {
+      display: block;
+      flex: 0 0 auto;
+    }
+
+    /* نوار بالای برنامه */
+
+    .topbar {
+      height: var(--topbar-height);
+      padding: 0 22px;
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      background: #fff;
+      border-bottom: 1px solid var(--line);
+      position: relative;
+      z-index: 3;
+    }
+
+    .brand {
+      width: 220px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: 0 0 auto;
+    }
+
+    .brand-mark {
+      width: 38px;
+      height: 38px;
+      border-radius: 12px;
+      display: grid;
+      place-items: center;
+      color: #fff;
+      background: #315fbd;
+    }
+
+    .brand-name {
+      display: block;
+      font-weight: 750;
+      font-size: 14px;
+      letter-spacing: -0.2px;
+    }
+
+    .brand-subtitle {
+      display: block;
+      color: var(--muted);
+      font-size: 11px;
+      margin-top: -2px;
+    }
+
+    .global-search {
+      width: min(440px, 42vw);
+      height: 38px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 0 12px;
+      color: #8b95a8;
+      background: #f7f8fb;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+    }
+
+    .global-search input {
+      width: 100%;
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: var(--text);
+      font-size: 12px;
+    }
+
+    .global-search input::placeholder {
+      color: #929caf;
+    }
+
+    .search-shortcut {
+      direction: ltr;
+      padding: 1px 6px;
+      border: 1px solid var(--line-strong);
+      border-radius: 5px;
+      color: #8993a6;
+      font-size: 10px;
+      white-space: nowrap;
+    }
+
+    .topbar-actions {
+      margin-inline-start: auto;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .icon-button {
+      width: 36px;
+      height: 36px;
+      display: grid;
+      place-items: center;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      background: transparent;
+      color: #69768c;
+    }
+
+    .icon-button:hover {
+      background: #f5f7fa;
+      border-color: var(--line);
+    }
+
+    .notification-button {
+      position: relative;
+    }
+
+    .notification-dot {
+      width: 7px;
+      height: 7px;
+      position: absolute;
+      top: 6px;
+      left: 6px;
+      border-radius: 50%;
+      background: var(--red);
+      border: 1px solid #fff;
+    }
+
+    .user-profile {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-inline-start: 10px;
+      border-inline-start: 1px solid var(--line);
+    }
+
+    .avatar {
+      width: 32px;
+      height: 32px;
+      display: grid;
+      place-items: center;
+      border-radius: 50%;
+      background: #eaf0fd;
+      color: #365eaa;
+      font-weight: 700;
+    }
+
+    .user-profile strong {
+      display: block;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .user-profile small {
+      display: block;
+      color: var(--muted);
+      font-size: 10px;
+    }
+
+    /* چیدمان اصلی برنامه */
+
+    .app-shell {
+      height: calc(100vh - var(--topbar-height));
+      min-height: 640px;
+      display: flex;
+      direction: rtl;
+    }
+
+    /* ناوبری سمت راست */
+
+    .right-nav {
+      width: var(--nav-width);
+      flex: 0 0 var(--nav-width);
+      display: flex;
+      flex-direction: column;
+      padding: 16px 12px 12px;
+      background: #fff;
+      border-left: 1px solid var(--line);
+    }
+
+    .workspace-switcher {
+      height: 54px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 7px 9px;
+      margin-bottom: 23px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: #fff;
+    }
+
+    .workspace-mark {
+      width: 32px;
+      height: 32px;
+      display: grid;
+      place-items: center;
+      border-radius: 9px;
+      color: #3765b9;
+      background: #edf3ff;
+      font-weight: 750;
+    }
+
+    .workspace-copy {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .workspace-copy strong {
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 11px;
+    }
+
+    .workspace-copy small {
+      display: block;
+      color: var(--muted);
+      font-size: 10px;
+    }
+
+    .workspace-arrow {
+      color: #8993a5;
+      font-size: 12px;
+    }
+
+    .nav-section-label {
+      padding: 0 10px;
+      margin: 0 0 7px;
+      color: #929bad;
+      font-size: 10px;
+      font-weight: 650;
+    }
+
+    .nav-items {
+      display: grid;
+      gap: 4px;
+    }
+
+    .nav-item {
+      height: 40px;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 10px;
+      text-align: right;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      background: transparent;
+      color: #66748a;
+      font-size: 12px;
+    }
+
+    .nav-item svg {
+      color: #8894a8;
+    }
+
+    .nav-item:hover {
+      background: #f8f9fc;
+    }
+
+    .nav-item.active {
+      background: var(--blue-soft);
+      border-color: #e3ebff;
+      color: #315fbd;
+      font-weight: 700;
+    }
+
+    .nav-item.active svg {
+      color: #315fbd;
+    }
+
+    .nav-count {
+      margin-inline-start: auto;
+      min-width: 21px;
+      height: 20px;
+      padding: 0 5px;
+      display: grid;
+      place-items: center;
+      border-radius: 7px;
+      background: #fff;
+      color: #53647e;
+      font-size: 10px;
+    }
+
+    .nav-spacer {
+      flex: 1;
+    }
+
+    .nav-help {
+      margin-bottom: 13px;
+    }
+
+    .nav-user {
+      padding: 12px 4px 2px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      border-top: 1px solid var(--line);
+    }
+
+    .nav-user .avatar {
+      width: 30px;
+      height: 30px;
+      font-size: 11px;
+    }
+
+    .nav-user strong {
+      display: block;
+      font-size: 11px;
+    }
+
+    .nav-user small {
+      display: block;
+      color: var(--muted);
+      font-size: 10px;
+    }
+
+    /* محتوای صفحه اصلی */
+
+    .main-content {
+      min-width: 0;
+      flex: 1;
+      overflow: auto;
+      padding: 27px 26px 32px;
+    }
+
+    .page-heading {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 22px;
+    }
+
+    .breadcrumb {
+      margin-bottom: 5px;
+      color: #8a95a8;
+      font-size: 10px;
+    }
+
+    .page-heading h1 {
+      margin: 0;
+      font-size: 21px;
+      letter-spacing: -0.4px;
+      font-weight: 750;
+    }
+
+    .page-heading p {
+      margin: 5px 0 0;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .page-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-top: 16px;
+    }
+
+    .sample-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      background: #f2f4f8;
+      color: #717d92;
+      font-size: 10px;
+      white-space: nowrap;
+    }
+
+    .secondary-button,
+    .primary-button,
+    .quiet-button {
+      min-height: 34px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 0 11px;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 650;
+      white-space: nowrap;
+    }
+
+    .secondary-button {
+      border: 1px solid var(--line-strong);
+      background: #fff;
+      color: #526078;
+    }
+
+    .secondary-button:hover {
+      background: #f8f9fc;
+    }
+
+    .primary-button {
+      border: 1px solid #315fbd;
+      background: #315fbd;
+      color: #fff;
+    }
+
+    .primary-button:hover {
+      background: #274f9f;
+    }
+
+    .quiet-button {
+      border: 1px solid transparent;
+      background: transparent;
+      color: #68768e;
+    }
+
+    .quiet-button:hover {
+      background: #f4f6fa;
+    }
+
+    .metric-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .metric-card {
+      min-height: 100px;
+      padding: 14px;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+    }
+
+    .metric-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 10px;
+    }
+
+    .metric-icon {
+      width: 27px;
+      height: 27px;
+      display: grid;
+      place-items: center;
+      border-radius: 8px;
+      background: #f1f4fa;
+      color: #687c9e;
+    }
+
+    .metric-value {
+      margin-top: 8px;
+      font-size: 22px;
+      line-height: 1;
+      font-weight: 750;
+      letter-spacing: -0.5px;
+    }
+
+    .metric-caption {
+      margin-top: 7px;
+      color: #8893a5;
+      font-size: 10px;
+    }
+
+    .metric-caption .up {
+      color: var(--red);
+      font-weight: 700;
+    }
+
+    .metric-caption .down {
+      color: var(--green);
+      font-weight: 700;
+    }
+
+    .content-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.28fr) minmax(240px, 0.82fr);
+      gap: 13px;
+      margin-bottom: 14px;
+    }
+
+    .surface-card {
+      min-width: 0;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+    }
+
+    .card-heading {
+      padding: 15px 16px 0;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .card-heading h2 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 720;
+    }
+
+    .card-heading p {
+      margin: 3px 0 0;
+      color: var(--muted);
+      font-size: 10px;
+    }
+
+    .small-link {
+      padding: 4px 0;
+      border: 0;
+      background: transparent;
+      color: var(--blue);
+      font-size: 10px;
+      white-space: nowrap;
+    }
+
+    .bar-chart {
+      height: 179px;
+      padding: 17px 16px 12px;
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-around;
+      gap: 12px;
+    }
+
+    .bar-column {
+      width: 52px;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 5px;
+      color: #77849a;
+      font-size: 9px;
+    }
+
+    .bar-track {
+      width: 23px;
+      height: 112px;
+      display: flex;
+      align-items: flex-end;
+      overflow: hidden;
+      border-radius: 7px;
+      background: #f0f3f8;
+    }
+
+    .bar-fill {
+      width: 100%;
+      border-radius: 7px;
+      background: #93aedf;
+    }
+
+    .bar-fill.hot {
+      background: #dfa85a;
+    }
+
+    .bar-fill.cool {
+      background: #85bca4;
+    }
+
+    .bar-value {
+      color: #56647b;
+      font-size: 9px;
+      font-weight: 700;
+    }
+
+    .brief-list {
+      padding: 9px 15px 14px;
+    }
+
+    .brief-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 11px 0;
+      border-bottom: 1px solid #f0f2f6;
+    }
+
+    .brief-row:last-child {
+      border-bottom: 0;
+      padding-bottom: 2px;
+    }
+
+    .brief-dot {
+      width: 7px;
+      height: 7px;
+      margin-top: 6px;
+      border-radius: 50%;
+      background: #d5a24c;
+      flex: 0 0 auto;
+    }
+
+    .brief-dot.green {
+      background: #65a787;
+    }
+
+    .brief-row strong {
+      display: block;
+      font-size: 10px;
+      font-weight: 700;
+    }
+
+    .brief-row small {
+      display: block;
+      margin-top: 2px;
+      color: var(--muted);
+      font-size: 9px;
+    }
+
+    .table-card {
+      overflow: hidden;
+    }
+
+    .table-wrap {
+      overflow: auto;
+      padding: 11px 14px 14px;
+    }
+
+    .production-table {
+      width: 100%;
+      border-collapse: collapse;
+      white-space: nowrap;
+      font-size: 10px;
+    }
+
+    .production-table th {
+      padding: 9px 8px;
+      color: #8994a6;
+      text-align: right;
+      font-weight: 600;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .production-table td {
+      padding: 10px 8px;
+      border-bottom: 1px solid #f0f2f6;
+      color: #56647a;
+    }
+
+    .production-table tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .table-order {
+      color: #34455f;
+      font-weight: 700;
+    }
+
+    .table-status {
+      display: inline-flex;
+      padding: 3px 7px;
+      border-radius: 6px;
+      font-size: 9px;
+    }
+
+    .table-status.wait {
+      color: #986312;
+      background: var(--amber-soft);
+    }
+
+    .table-status.running {
+      color: #31744f;
+      background: var(--green-soft);
+    }
+
+    /* پنل برنامه‌ریز */
+
+    .planner-panel {
+      width: var(--panel-width);
+      flex: 0 0 var(--panel-width);
+      height: 100%;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: #fff;
+      border-right: 1px solid var(--line);
+      box-shadow: -7px 0 20px rgba(33, 48, 73, 0.025);
+      z-index: 2;
+    }
+
+    .planner-panel.is-pinned {
+      box-shadow: -8px 0 24px rgba(48, 82, 145, 0.08);
+    }
+
+    .panel-head {
+      flex: 0 0 auto;
+      padding: 16px 17px 0;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .panel-title-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .panel-mark {
+      width: 36px;
+      height: 36px;
+      display: grid;
+      place-items: center;
+      border-radius: 11px;
+      color: #315fbd;
+      background: #eef4ff;
+    }
+
+    .panel-title {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .panel-title strong {
+      display: block;
+      font-size: 13px;
+      font-weight: 750;
+    }
+
+    .panel-title small {
+      display: block;
+      color: var(--muted);
+      font-size: 10px;
+      margin-top: 1px;
+    }
+
+    .panel-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .panel-head-actions .icon-button {
+      width: 31px;
+      height: 31px;
+    }
+
+    .panel-head-actions .icon-button.selected {
+      color: var(--blue);
+      background: var(--blue-soft);
+    }
+
+    .context-card {
+      margin-top: 14px;
+      padding: 10px 11px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: #fcfdff;
+    }
+
+    .context-topline {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 7px;
+      color: #8b96a8;
+      font-size: 9px;
+    }
+
+    .context-topline button {
+      border: 0;
+      padding: 0;
+      background: transparent;
+      color: var(--blue);
+      font-size: 9px;
+    }
+
+    .context-main {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .context-record-icon {
+      width: 30px;
+      height: 30px;
+      display: grid;
+      place-items: center;
+      border-radius: 8px;
+      color: #526b96;
+      background: #eef2f8;
+      font-size: 9px;
+      font-weight: 750;
+    }
+
+    .context-record-copy {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .context-record-copy strong {
+      display: block;
+      font-size: 10px;
+      font-weight: 750;
+    }
+
+    .context-record-copy small {
+      display: block;
+      color: var(--muted);
+      font-size: 9px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 7px;
+      border-radius: 6px;
+      font-size: 9px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .status-pill.bad {
+      background: var(--red-soft);
+      color: var(--red);
+    }
+
+    .status-pill.warning {
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .status-pill.good {
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
+    .status-pill.neutral {
+      background: #f0f2f6;
+      color: #68758a;
+    }
+
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1.2fr 1fr;
+      gap: 3px;
+      margin-top: 12px;
+    }
+
+    .tab-button {
+      min-width: 0;
+      height: 39px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 0 4px;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: #778399;
+      font-size: 10px;
+      white-space: nowrap;
+    }
+
+    .tab-button:hover {
+      color: #43536b;
+    }
+
+    .tab-button[aria-selected="true"] {
+      color: #315fbd;
+      border-bottom-color: #315fbd;
+      font-weight: 750;
+    }
+
+    .tab-count {
+      min-width: 17px;
+      height: 17px;
+      display: grid;
+      place-items: center;
+      padding: 0 4px;
+      border-radius: 5px;
+      background: #f0f2f6;
+      color: #66748a;
+      font-size: 9px;
+    }
+
+    .tab-button[aria-selected="true"] .tab-count {
+      background: #e9f0ff;
+      color: #315fbd;
+    }
+
+    .panel-scroll {
+      min-height: 0;
+      flex: 1;
+      overflow: auto;
+      padding: 15px 16px 18px;
+      scrollbar-color: #d8deea transparent;
+      scrollbar-width: thin;
+    }
+
+    .tab-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .tab-panel[hidden] {
+      display: none !important;
+    }
+
+    .panel-section-heading {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .panel-section-heading strong {
+      display: block;
+      font-size: 11px;
+      font-weight: 750;
+    }
+
+    .panel-section-heading small {
+      display: block;
+      margin-top: 2px;
+      color: var(--muted);
+      font-size: 9px;
+    }
+
+    .text-link {
+      border: 0;
+      padding: 2px 0;
+      background: transparent;
+      color: var(--blue);
+      font-size: 9px;
+      white-space: nowrap;
+    }
+
+    .filter-row {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 1px;
+    }
+
+    .filter-chip {
+      min-height: 27px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 9px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: #fff;
+      color: #6e7a8f;
+      font-size: 9px;
+      white-space: nowrap;
+    }
+
+    .filter-chip[aria-pressed="true"] {
+      border-color: #d5e1fb;
+      background: #f1f5ff;
+      color: #315fbd;
+      font-weight: 700;
+    }
+
+    .filter-number {
+      color: #8a95a7;
+      font-size: 9px;
+    }
+
+    .action-card {
+      padding: 11px;
+      border: 1px solid var(--line);
+      border-right: 3px solid #d7a14e;
+      border-radius: 11px;
+      background: #fff;
+    }
+
+    .action-card.critical {
+      border-right-color: #d16a60;
+    }
+
+    .action-card.waiting {
+      border-right-color: #8b9ab1;
+    }
+
+    .action-card[hidden] {
+      display: none !important;
+    }
+
+    .action-card-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+
+    .action-icon {
+      width: 29px;
+      height: 29px;
+      display: grid;
+      place-items: center;
+      border-radius: 8px;
+      background: var(--amber-soft);
+      color: var(--amber);
+      flex: 0 0 auto;
+    }
+
+    .action-icon.red {
+      background: var(--red-soft);
+      color: var(--red);
+    }
+
+    .action-icon.gray {
+      background: #f0f3f7;
+      color: #738098;
+    }
+
+    .action-title-wrap {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .action-category {
+      color: #8a95a6;
+      font-size: 8px;
+    }
+
+    .action-title {
+      margin: 1px 0 0;
+      color: #29384e;
+      font-size: 11px;
+      line-height: 1.45;
+      font-weight: 750;
+    }
+
+    .action-description {
+      margin: 8px 0 0;
+      color: #67758b;
+      font-size: 10px;
+      line-height: 1.7;
+    }
+
+    .action-impact {
+      margin-top: 8px;
+      padding: 7px 8px;
+      border-radius: 7px;
+      background: #fafbfc;
+      color: #66748a;
+      font-size: 9px;
+    }
+
+    .action-impact strong {
+      display: block;
+      margin-top: 1px;
+      color: #3e4e65;
+      font-size: 9px;
+      font-weight: 700;
+    }
+
+    .action-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 12px;
+      margin-top: 8px;
+      color: #7d899c;
+      font-size: 9px;
+    }
+
+    .action-meta span {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .action-buttons {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 9px;
+    }
+
+    .action-buttons .primary-button,
+    .action-buttons .secondary-button {
+      min-height: 29px;
+      padding: 0 9px;
+      font-size: 9px;
+    }
+
+    .action-buttons .icon-button {
+      width: 29px;
+      height: 29px;
+      margin-inline-start: auto;
+      border-color: var(--line);
+    }
+
+    .recent-details {
+      border-top: 1px solid var(--line);
+      padding-top: 9px;
+      color: #68768b;
+      font-size: 10px;
+    }
+
+    .recent-details summary {
+      cursor: pointer;
+      font-weight: 650;
+      list-style-position: inside;
+    }
+
+    .recent-list {
+      display: grid;
+      gap: 7px;
+      padding: 9px 20px 2px 0;
+    }
+
+    .recent-list span {
+      color: #7b8799;
+      font-size: 9px;
+    }
+
+    /* تب پرونده جاری */
+
+    .case-status-box {
+      padding: 12px;
+      border: 1px solid #f1d8d5;
+      border-radius: 11px;
+      background: #fffafa;
+    }
+
+    .case-status-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .case-status-top strong {
+      font-size: 11px;
+    }
+
+    .case-status-box p {
+      margin: 7px 0 0;
+      color: #69768a;
+      font-size: 10px;
+      line-height: 1.7;
+    }
+
+    .case-section {
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      overflow: hidden;
+    }
+
+    .case-section-heading {
+      padding: 10px 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--line);
+      background: #fcfdff;
+    }
+
+    .case-section-heading strong {
+      font-size: 10px;
+    }
+
+    .case-section-heading small {
+      color: var(--muted);
+      font-size: 9px;
+    }
+
+    .check-row {
+      min-height: 54px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 11px;
+      border-bottom: 1px solid #f0f2f6;
+    }
+
+    .check-row:last-child {
+      border-bottom: 0;
+    }
+
+    .check-symbol {
+      width: 22px;
+      height: 22px;
+      display: grid;
+      place-items: center;
+      border-radius: 7px;
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
+    .check-symbol.warning {
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .check-copy {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .check-copy strong {
+      display: block;
+      font-size: 9px;
+      font-weight: 700;
+    }
+
+    .check-copy small {
+      display: block;
+      color: var(--muted);
+      font-size: 8px;
+    }
+
+    .case-data-note {
+      padding: 8px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border-radius: 8px;
+      background: #f7f8fb;
+      color: #79869a;
+      font-size: 9px;
+    }
+
+    .case-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+    }
+
+    .case-actions .primary-button,
+    .case-actions .secondary-button {
+      min-height: 34px;
+      font-size: 9px;
+    }
+
+    /* تب سبد کار */
+
+    .basket-heading-card {
+      padding: 12px;
+      border: 1px solid #dfe8fa;
+      border-radius: 11px;
+      background: #f8faff;
+    }
+
+    .basket-heading-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .basket-heading-top strong {
+      font-size: 11px;
+    }
+
+    .basket-heading-card p {
+      margin: 5px 0 0;
+      color: #6d7b91;
+      font-size: 9px;
+    }
+
+    .basket-list {
+      display: grid;
+      gap: 7px;
+    }
+
+    .basket-item {
+      min-height: 56px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 9px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #fff;
+    }
+
+    .basket-item-icon {
+      width: 30px;
+      height: 30px;
+      display: grid;
+      place-items: center;
+      border-radius: 8px;
+      background: #f1f4f9;
+      color: #647590;
+      font-size: 8px;
+      font-weight: 750;
+    }
+
+    .basket-item-copy {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .basket-item-copy strong {
+      display: block;
+      font-size: 10px;
+    }
+
+    .basket-item-copy small {
+      display: block;
+      color: var(--muted);
+      font-size: 8px;
+    }
+
+    .remove-item {
+      width: 25px;
+      height: 25px;
+      display: grid;
+      place-items: center;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: #929bad;
+      font-size: 16px;
+    }
+
+    .remove-item:hover {
+      background: #f7f0f0;
+      color: var(--red);
+    }
+
+    .note-label {
+      display: block;
+      margin-bottom: 5px;
+      color: #69768b;
+      font-size: 9px;
+      font-weight: 700;
+    }
+
+    .basket-note {
+      width: 100%;
+      min-height: 67px;
+      resize: vertical;
+      padding: 9px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      outline: 0;
+      background: #fff;
+      color: var(--text);
+      font-size: 10px;
+      line-height: 1.7;
+    }
+
+    .basket-note:focus {
+      border-color: #9bb5e9;
+      box-shadow: 0 0 0 3px #eef4ff;
+    }
+
+    .basket-note::placeholder {
+      color: #a0a9b8;
+    }
+
+    .basket-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+    }
+
+    .basket-actions button {
+      min-height: 34px;
+      font-size: 9px;
+    }
+
+    .basket-info {
+      padding: 8px 9px;
+      display: flex;
+      gap: 7px;
+      border-radius: 8px;
+      background: #f7f8fb;
+      color: #78859a;
+      font-size: 9px;
+    }
+
+    /* فوتر و دستیار زمینه‌ای */
+
+    .panel-footer {
+      flex: 0 0 auto;
+      padding: 11px 15px 13px;
+      border-top: 1px solid var(--line);
+      background: #fff;
+    }
+
+    .assistant-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 7px;
+    }
+
+    .assistant-heading strong {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 9px;
+    }
+
+    .assistant-heading small {
+      color: #8a95a7;
+      font-size: 8px;
+    }
+
+    .assistant-form {
+      height: 37px;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 4px 3px 5px;
+      border: 1px solid var(--line-strong);
+      border-radius: 9px;
+      background: #fff;
+    }
+
+    .assistant-form:focus-within {
+      border-color: #9bb5e9;
+      box-shadow: 0 0 0 3px #eef4ff;
+    }
+
+    .assistant-form input {
+      width: 100%;
+      min-width: 0;
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: var(--text);
+      font-size: 9px;
+    }
+
+    .assistant-form input::placeholder {
+      color: #9aa4b4;
+    }
+
+    .send-button {
+      width: 28px;
+      height: 28px;
+      display: grid;
+      place-items: center;
+      border: 0;
+      border-radius: 7px;
+      background: #315fbd;
+      color: #fff;
+    }
+
+    .prompt-suggestion {
+      display: block;
+      max-width: 100%;
+      margin-top: 5px;
+      padding: 0;
+      overflow: hidden;
+      border: 0;
+      background: transparent;
+      color: #718099;
+      text-align: right;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 8px;
+    }
+
+    /* پیام‌های کوچک تعاملی */
+
+    .toast {
+      position: fixed;
+      left: 20px;
+      bottom: 20px;
+      z-index: 20;
+      max-width: min(380px, calc(100vw - 40px));
+      padding: 11px 14px;
+      border: 1px solid #dce3ef;
+      border-radius: 10px;
+      background: #243247;
+      color: #fff;
+      box-shadow: 0 8px 24px rgba(27, 41, 63, 0.17);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: 180ms ease;
+      font-size: 11px;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .reopen-panel {
+      position: fixed;
+      left: 14px;
+      bottom: 18px;
+      z-index: 10;
+      min-height: 38px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 12px;
+      border: 1px solid #dce4f1;
+      border-radius: 10px;
+      background: #fff;
+      color: #315fbd;
+      box-shadow: 0 5px 18px rgba(30, 47, 77, 0.12);
+      font-size: 10px;
+      font-weight: 700;
+    }
+
+    /* واکنش‌گرایی */
+
+    @media (max-width: 1280px) {
+      :root {
+        --nav-width: 205px;
+        --panel-width: 360px;
+      }
+
+      .main-content {
+        padding-inline: 19px;
+      }
+
+      .metric-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 1040px) {
+      :root {
+        --nav-width: 68px;
+        --panel-width: 348px;
+      }
+
+      .right-nav {
+        align-items: center;
+        padding-inline: 8px;
+      }
+
+      .workspace-switcher {
+        width: 43px;
+        justify-content: center;
+        padding: 5px;
+      }
+
+      .workspace-copy,
+      .workspace-arrow,
+      .nav-section-label,
+      .nav-item span,
+      .nav-user > div:last-child {
+        display: none;
+      }
+
+      .nav-item {
+        width: 44px;
+        justify-content: center;
+        padding: 0;
+      }
+
+      .nav-count {
+        position: absolute;
+        transform: translate(-13px, -12px);
+        min-width: 16px;
+        height: 16px;
+        padding: 0 3px;
+        font-size: 8px;
+      }
+
+      .nav-user {
+        justify-content: center;
+        width: 100%;
+      }
+
+      .content-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 760px) {
+      :root {
+        --topbar-height: 58px;
+      }
+
+      .topbar {
+        padding: 0 13px;
+        gap: 10px;
+      }
+
+      .brand {
+        width: auto;
+      }
+
+      .brand-subtitle,
+      .global-search,
+      .user-profile,
+      .topbar-actions .notification-button {
+        display: none;
+      }
+
+      .topbar-actions {
+        gap: 3px;
+      }
+
+      .app-shell {
+        height: calc(100dvh - var(--topbar-height));
+        min-height: 0;
+        display: block;
+      }
+
+      .right-nav,
+      .main-content {
+        display: none;
+      }
+
+      .planner-panel {
+        position: fixed;
+        top: var(--topbar-height);
+        right: 0;
+        left: 0;
+        width: auto;
+        height: calc(100dvh - var(--topbar-height));
+        border: 0;
+      }
+
+      .panel-head {
+        padding-inline: 14px;
+      }
+
+      .panel-scroll {
+        padding-inline: 14px;
+      }
+
+      .panel-footer {
+        padding-inline: 14px;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none">
+          <path d="M4 20V9l4-3v4l4-3v4l4-3v12H4Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+          <path d="M8 20v-4h3v4M16 14h2M16 17h2M3 20h18" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div>
+        <span class="brand-name">کارخانه‌یار</span>
+        <span class="brand-subtitle">برنامه‌ریزی تولید</span>
+      </div>
+    </div>
+
+    <label class="global-search">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.7"/>
+        <path d="m16 16 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+      </svg>
+      <input type="search" placeholder="جستجوی دستور، قطعه یا ماده">
+      <span class="search-shortcut">Ctrl K</span>
+    </label>
+
+    <div class="topbar-actions">
+      <button class="icon-button notification-button" aria-label="اعلان‌ها" data-toast="اعلان‌ها در این ماکاپ نمایشی هستند.">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9ZM10 21h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="notification-dot"></span>
+      </button>
+      <div class="user-profile">
+        <div class="avatar">م</div>
+        <div>
+          <strong>مریم احمدی</strong>
+          <small>برنامه‌ریز تولید</small>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <!-- ناوبری ماژول‌ها در سمت راست -->
+    <aside class="right-nav" aria-label="ناوبری ماژول‌ها">
+      <div class="workspace-switcher">
+        <div class="workspace-mark">ک</div>
+        <div class="workspace-copy">
+          <strong>کارخانه مرکزی</strong>
+          <small>واحد تولید</small>
+        </div>
+        <span class="workspace-arrow">⌄</span>
+      </div>
+
+      <p class="nav-section-label">فضای کاری</p>
+      <nav class="nav-items">
+        <button class="nav-item">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3.5" y="3.5" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+            <rect x="13.5" y="3.5" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+            <rect x="3.5" y="13.5" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+            <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+          </svg>
+          <span>نمای کلی</span>
+        </button>
+
+        <button class="nav-item active">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 19V5M4 19h17M8 16v-4M12 16V8M16 16v-6M20 16V5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+          <span>تحلیل WIP</span>
+        </button>
+
+        <button class="nav-item">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M5 7h14M5 12h14M5 17h14M3 7h.01M3 12h.01M3 17h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span>دستورهای ساخت</span>
+          <span class="nav-count">۱۲</span>
+        </button>
+
+        <button class="nav-item">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 8h16l-1.5 12h-13L4 8ZM8 8a4 4 0 0 1 8 0" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+          </svg>
+          <span>مواد و انبار</span>
+        </button>
+
+        <button class="nav-item">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M12 7v5l3.5 2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <span>برنامه شیفت</span>
+        </button>
+
+        <button class="nav-item">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M5 4.5h14v15H5zM8 8h8M8 12h8M8 16h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>گزارش‌ها</span>
+        </button>
+      </nav>
+
+      <div class="nav-spacer"></div>
+
+      <button class="nav-item nav-help">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M9.7 9a2.4 2.4 0 1 1 4.3 1.5c-.8 1-2 1.2-2 2.5M12 16.5h.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+        <span>راهنما و پشتیبانی</span>
+      </button>
+
+      <div class="nav-user">
+        <div class="avatar">م</div>
+        <div>
+          <strong>مریم احمدی</strong>
+          <small>برنامه‌ریز تولید</small>
+        </div>
+      </div>
+    </aside>
+
+    <!-- صفحه اصلی؛ پنل نباید محتوای این قسمت را تکرار کند -->
+    <main class="main-content">
+      <div class="page-heading">
+        <div>
+          <div class="breadcrumb">برنامه‌ریزی تولید <span>›</span> پایش</div>
+          <h1>تحلیل جریان کار تولید</h1>
+          <p>وضعیت WIP، ظرفیت ایستگاه‌ها و دستورهای در جریان</p>
+        </div>
+
+        <div class="page-toolbar">
+          <span class="sample-label">پیش‌نمایش · داده نمونه</span>
+          <button class="secondary-button" data-toast="بازه زمانی نمایشی است.">
+            شیفت صبح
+            <span>⌄</span>
+          </button>
+        </div>
+      </div>
+
+      <section class="metric-grid" aria-label="شاخص‌های تولید">
+        <article class="metric-card">
+          <div class="metric-top">
+            <span>دستورهای در جریان</span>
+            <span class="metric-icon">▤</span>
+          </div>
+          <div class="metric-value">۲۸</div>
+          <div class="metric-caption">در ۵ ایستگاه تولید</div>
+        </article>
+
+        <article class="metric-card">
+          <div class="metric-top">
+            <span>در انتظار مواد</span>
+            <span class="metric-icon">◫</span>
+          </div>
+          <div class="metric-value">۴</div>
+          <div class="metric-caption"><span class="up">۲ مورد</span> نزدیک موعد</div>
+        </article>
+
+        <article class="metric-card">
+          <div class="metric-top">
+            <span>بار برنامه‌ریزی‌شده</span>
+            <span class="metric-icon">◷</span>
+          </div>
+          <div class="metric-value">۸۶٪</div>
+          <div class="metric-caption">از ظرفیت مؤثر شیفت</div>
+        </article>
+
+        <article class="metric-card">
+          <div class="metric-top">
+            <span>دستورهای موعدگذشته</span>
+            <span class="metric-icon">⌁</span>
+          </div>
+          <div class="metric-value">۳</div>
+          <div class="metric-caption"><span class="down">۱ مورد کمتر</span> از شیفت قبل</div>
+        </article>
+      </section>
+
+      <section class="content-grid">
+        <article class="surface-card">
+          <div class="card-heading">
+            <div>
+              <h2>بار WIP به تفکیک ایستگاه</h2>
+              <p>بار برنامه‌ریزی‌شده در برابر ظرفیت مؤثر شیفت</p>
+            </div>
+            <button class="small-link" data-toast="جزئیات نمودار در ماکاپ نمایشی است.">جزئیات</button>
+          </div>
+
+          <div class="bar-chart" aria-label="نمودار نمونه بار ایستگاه‌ها">
+            <div class="bar-column">
+              <span class="bar-value">۷۲٪</span>
+              <div class="bar-track"><div class="bar-fill" style="height:72%"></div></div>
+              <span>برش</span>
+            </div>
+            <div class="bar-column">
+              <span class="bar-value">۱۰۳٪</span>
+              <div class="bar-track"><div class="bar-fill hot" style="height:96%"></div></div>
+              <span>پانچ</span>
+            </div>
+            <div class="bar-column">
+              <span class="bar-value">۸۱٪</span>
+              <div class="bar-track"><div class="bar-fill" style="height:81%"></div></div>
+              <span>خم‌کاری</span>
+            </div>
+            <div class="bar-column">
+              <span class="bar-value">۵۶٪</span>
+              <div class="bar-track"><div class="bar-fill cool" style="height:56%"></div></div>
+              <span>جوشکاری</span>
+            </div>
+            <div class="bar-column">
+              <span class="bar-value">۶۴٪</span>
+              <div class="bar-track"><div class="bar-fill" style="height:64%"></div></div>
+              <span>مونتاژ</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="surface-card">
+          <div class="card-heading">
+            <div>
+              <h2>نکات قابل توجه</h2>
+              <p>خلاصه وضعیت برنامه جاری</p>
+            </div>
+            <button class="small-link" data-toast="فهرست کامل در ماژول اصلی باز می‌شود.">مشاهده همه</button>
+          </div>
+
+          <div class="brief-list">
+            <div class="brief-row">
+              <span class="brief-dot"></span>
+              <div>
+                <strong>بار ایستگاه پانچ از ظرفیت عبور کرده</strong>
+                <small>بار ۶٫۲ ساعت · ظرفیت مؤثر ۶ ساعت</small>
+              </div>
+            </div>
+            <div class="brief-row">
+              <span class="brief-dot"></span>
+              <div>
+                <strong>۴ دستور منتظر تخصیص مواد هستند</strong>
+                <small>۲ دستور در افق همین شیفت موعد دارند</small>
+              </div>
+            </div>
+            <div class="brief-row">
+              <span class="brief-dot green"></span>
+              <div>
+                <strong>مسیر ساخت ۹۲٪ دستورها معتبر است</strong>
+                <small>۲ دستور به بررسی اطلاعات پایه نیاز دارند</small>
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <section class="surface-card table-card">
+        <div class="card-heading">
+          <div>
+            <h2>دستورهای مهم در جریان</h2>
+            <p>نمونه‌ای از موارد مرتبط با شیفت جاری</p>
+          </div>
+          <button class="small-link" data-toast="فهرست کامل دستورها در ماژول اصلی باز می‌شود.">مشاهده دستورها</button>
+        </div>
+
+        <div class="table-wrap">
+          <table class="production-table">
+            <thead>
+              <tr>
+                <th>دستور</th>
+                <th>قطعه</th>
+                <th>ایستگاه جاری</th>
+                <th>وضعیت</th>
+                <th>موعد</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="table-order">MO-104</td>
+                <td>براکت پایه</td>
+                <td>برش</td>
+                <td><span class="table-status wait">منتظر تخصیص</span></td>
+                <td>۱۰:۳۰</td>
+              </tr>
+              <tr>
+                <td class="table-order">MO-108</td>
+                <td>قاب جانبی</td>
+                <td>پانچ</td>
+                <td><span class="table-status running">در حال اجرا</span></td>
+                <td>۱۲:۰۰</td>
+              </tr>
+              <tr>
+                <td class="table-order">MO-112</td>
+                <td>پایه نگهدارنده</td>
+                <td>خم‌کاری</td>
+                <td><span class="table-status running">در حال اجرا</span></td>
+                <td>۱۴:۳۰</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- پنل میز کار برنامه‌ریز -->
+    <aside class="planner-panel" id="plannerPanel" aria-label="میز کار برنامه‌ریز">
+      <div class="panel-head">
+        <div class="panel-title-row">
+          <div class="panel-mark" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none">
+              <path d="M5 5.5h14v13H5zM8 9h8M8 12h5M8 15h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="m16.5 15.5 1.3 1.3 2.7-3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+
+          <div class="panel-title">
+            <strong>میز کار برنامه‌ریز</strong>
+            <small>اقدام‌ها و پیگیری‌های تولید</small>
+          </div>
+
+          <div class="panel-head-actions">
+            <button class="icon-button" id="pinPanel" aria-label="ثابت کردن پنل" aria-pressed="false" title="ثابت کردن پنل">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="m15 4 5 5-3 1-3 3-1 6-2-2-2-2-6 2 4-6-2-2 6-1 3-3 1-3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <button class="icon-button" id="closePanel" aria-label="بستن پنل" title="بستن پنل">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="m7 7 10 10M17 7 7 17" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="context-card">
+          <div class="context-topline">
+            <span>زمینه فعال در صفحه</span>
+            <button type="button" data-toast="انتخاب رکورد در نسخه متصل از صفحه اصلی انجام می‌شود.">تغییر رکورد</button>
+          </div>
+          <div class="context-main">
+            <div class="context-record-icon">MO</div>
+            <div class="context-record-copy">
+              <strong>دستور ساخت MO-104</strong>
+              <small>براکت پایه · ایستگاه برش</small>
+            </div>
+            <span class="status-pill bad">مسدود</span>
+          </div>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="بخش‌های میز کار">
+          <button class="tab-button" id="tab-actions" role="tab" aria-selected="true" aria-controls="panel-actions" data-tab="actions">
+            اقدام‌ها
+            <span class="tab-count">۳</span>
+          </button>
+          <button class="tab-button" id="tab-case" role="tab" aria-selected="false" aria-controls="panel-case" data-tab="case">
+            پرونده جاری
+          </button>
+          <button class="tab-button" id="tab-basket" role="tab" aria-selected="false" aria-controls="panel-basket" data-tab="basket">
+            سبد کار
+            <span class="tab-count" id="basketTabCount">۲</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="panel-scroll">
+        <!-- تب اقدام‌ها -->
+        <section class="tab-panel" id="panel-actions" role="tabpanel" aria-labelledby="tab-actions">
+          <div class="panel-section-heading">
+            <div>
+              <strong>صف اقدام‌های شما</strong>
+              <small>براساس اثر اجرایی و موعد</small>
+            </div>
+            <button class="text-link" data-toast="در نسخه کامل، همه اقدام‌ها در کارتابل باز می‌شوند.">مشاهده همه</button>
+          </div>
+
+          <div class="filter-row" role="group" aria-label="فیلتر اقدام‌ها">
+            <button class="filter-chip" aria-pressed="true" data-filter="mine">
+              نیازمند اقدام من <span class="filter-number">۲</span>
+            </button>
+            <button class="filter-chip" aria-pressed="false" data-filter="waiting">
+              منتظر دیگران <span class="filter-number">۱</span>
+            </button>
+          </div>
+
+          <article class="action-card critical" data-owner="mine">
+            <div class="action-card-head">
+              <div class="action-icon red" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                  <path d="M12 3 3.8 18h16.4L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                  <path d="M12 9v4M12 16h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="action-title-wrap">
+                <div class="action-category">مواد و تخصیص</div>
+                <h3 class="action-title">تخصیص ورق کامل نیست</h3>
+              </div>
+              <span class="status-pill bad">مسدود</span>
+            </div>
+
+            <p class="action-description">
+              برای دستور <strong>MO-104</strong>، از ۱۰۰ واحد موردنیاز، ۷۰ واحد تخصیص داده شده است.
+            </p>
+
+            <div class="action-impact">
+              اثر اجرایی
+              <strong>شروع عملیات برش تا تکمیل تخصیص ممکن نیست.</strong>
+            </div>
+
+            <div class="action-meta">
+              <span>◷ موعد: ۱۰:۳۰</span>
+              <span>اولویت: همین شیفت</span>
+            </div>
+
+            <div class="action-buttons">
+              <button class="primary-button" data-toast="در برنامه واقعی، صفحه تخصیص مواد با دستور MO-104 باز می‌شود.">
+                بررسی تخصیص
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M5 12h13M13 6l6 6-6 6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <button class="secondary-button" data-toast="جزئیات منبع و محاسبه در این ماکاپ نمایشی است.">جزئیات</button>
+              <button class="icon-button" aria-label="گزینه‌های بیشتر" data-toast="گزینه‌های بیشتر در نسخه کامل اضافه می‌شوند.">⋯</button>
+            </div>
+          </article>
+
+          <article class="action-card" data-owner="mine">
+            <div class="action-card-head">
+              <div class="action-icon" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                  <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.6"/>
+                  <path d="M12 7v5l3.5 2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="action-title-wrap">
+                <div class="action-category">ظرفیت ایستگاه</div>
+                <h3 class="action-title">بار ایستگاه پانچ بالاتر از ظرفیت است</h3>
+              </div>
+              <span class="status-pill warning">ریسک ظرفیت</span>
+            </div>
+
+            <p class="action-description">
+              بار برنامه‌ریزی‌شده در این بازه ۶٫۲ ساعت و ظرفیت مؤثر شیفت ۶ ساعت است.
+            </p>
+
+            <div class="action-impact">
+              دلیل اولویت
+              <strong>دو دستور موعددار در صف همین بازه قرار دارند.</strong>
+            </div>
+
+            <div class="action-meta">
+              <span>ایستگاه: پانچ</span>
+              <span>بازه: شیفت صبح</span>
+            </div>
+
+            <div class="action-buttons">
+              <button class="secondary-button" data-toast="در برنامه واقعی، برنامه ایستگاه پانچ برای بررسی باز می‌شود.">
+                مشاهده برنامه
+              </button>
+              <button class="icon-button" aria-label="گزینه‌های بیشتر" data-toast="گزینه‌های بیشتر در نسخه کامل اضافه می‌شوند.">⋯</button>
+            </div>
+          </article>
+
+          <article class="action-card waiting" data-owner="waiting" hidden>
+            <div class="action-card-head">
+              <div class="action-icon gray" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                  <path d="M5 6h14v11H9l-4 3V6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                  <path d="M8 10h8M8 13h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="action-title-wrap">
+                <div class="action-category">پیگیری · واحد انبار</div>
+                <h3 class="action-title">تأیید سهمیه ورق R-22</h3>
+              </div>
+              <span class="status-pill neutral">منتظر پاسخ</span>
+            </div>
+
+            <p class="action-description">
+              درخواست تأیید تخصیص سهمیه برای دستور MO-104 به واحد انبار ارسال شده است.
+            </p>
+
+            <div class="action-impact">
+              پیگیری
+              <strong>موعد پاسخ: پایان شیفت · مسئول پیگیری: مریم احمدی</strong>
+            </div>
+
+            <div class="action-buttons">
+              <button class="secondary-button" data-toast="جزئیات پیگیری R-22 در کارتابل باز می‌شود.">مشاهده پیگیری</button>
+              <button class="quiet-button" data-toast="یادآوری برای این پیگیری ثبت شد.">یادآوری</button>
+            </div>
+          </article>
+
+          <details class="recent-details">
+            <summary>صفحات اخیراً بازشده</summary>
+            <div class="recent-list">
+              <span>دستور ساخت MO-104</span>
+              <span>سهمیه ورق R-22</span>
+              <span>تحلیل جریان کار تولید</span>
+            </div>
+          </details>
+        </section>
+
+        <!-- تب پرونده جاری -->
+        <section class="tab-panel" id="panel-case" role="tabpanel" aria-labelledby="tab-case" hidden>
+          <div class="panel-section-heading">
+            <div>
+              <strong>پرونده دستور ساخت</strong>
+              <small>اطلاعات مؤثر بر شروع این دستور</small>
+            </div>
+            <button class="text-link" data-toast="صفحه کامل دستور MO-104 در ماژول اصلی باز می‌شود.">مشاهده کامل</button>
+          </div>
+
+          <div class="case-status-box">
+            <div class="case-status-top">
+              <strong>MO-104 · براکت پایه</strong>
+              <span class="status-pill bad">قابل شروع نیست</span>
+            </div>
+            <p>یک مانع تأییدشده وجود دارد: تخصیص ورق برای مقدار برنامه‌ریزی‌شده کامل نیست.</p>
+          </div>
+
+          <div class="case-section">
+            <div class="case-section-heading">
+              <strong>پیش‌نیازهای شروع</strong>
+              <small>۴ مورد</small>
+            </div>
+
+            <div class="check-row">
+              <div class="check-symbol warning">!</div>
+              <div class="check-copy">
+                <strong>تخصیص ورق</strong>
+                <small>۷۰ از ۱۰۰ واحد تخصیص داده شده</small>
+              </div>
+              <span class="status-pill warning">ناقص</span>
+            </div>
+
+            <div class="check-row">
+              <div class="check-symbol">✓</div>
+              <div class="check-copy">
+                <strong>BOM و مسیر ساخت</strong>
+                <small>اطلاعات پایه معتبر است</small>
+              </div>
+              <span class="status-pill good">معتبر</span>
+            </div>
+
+            <div class="check-row">
+              <div class="check-symbol">✓</div>
+              <div class="check-copy">
+                <strong>ورودی عملیات قبلی</strong>
+                <small>مقدار آماده تحویل ثبت شده است</small>
+              </div>
+              <span class="status-pill good">آماده</span>
+            </div>
+
+            <div class="check-row">
+              <div class="check-symbol">✓</div>
+              <div class="check-copy">
+                <strong>ظرفیت ایستگاه برش</strong>
+                <small>در بازه انتخاب‌شده محدودیت ثبت نشده</small>
+              </div>
+              <span class="status-pill good">در محدوده</span>
+            </div>
+          </div>
+
+          <div class="case-data-note">
+            <span>آخرین به‌روزرسانی داده: ۱۰:۲۲</span>
+            <span>نمایش نمونه</span>
+          </div>
+
+          <div class="case-actions">
+            <button class="primary-button" data-toast="در برنامه واقعی، صفحه تخصیص مواد با MO-104 باز می‌شود.">بررسی تخصیص ورق</button>
+            <button class="secondary-button" id="addCurrentToBasket">افزودن به سبد کار</button>
+          </div>
+        </section>
+
+        <!-- تب سبد کار -->
+        <section class="tab-panel" id="panel-basket" role="tabpanel" aria-labelledby="tab-basket" hidden>
+          <div class="panel-section-heading">
+            <div>
+              <strong>بررسی در حال انجام</strong>
+              <small>رکوردهای مرتبط را کنار هم نگه دارید</small>
+            </div>
+            <button class="text-link" data-toast="سبد کار برای ادامه بررسی ذخیره می‌شود.">ذخیره</button>
+          </div>
+
+          <div class="basket-heading-card">
+            <div class="basket-heading-top">
+              <strong>تقسیم سهمیه ورق R-22</strong>
+              <span class="status-pill neutral">در حال بررسی</span>
+            </div>
+            <p>رکوردها را مقایسه کنید و بررسی را بعداً از همین نقطه ادامه دهید.</p>
+          </div>
+
+          <div class="panel-section-heading">
+            <div>
+              <strong>رکوردهای این بررسی</strong>
+              <small><span id="basketPageCount">۲</span> رکورد در سبد</small>
+            </div>
+            <button class="text-link" data-toast="افزودن رکورد از صفحه اصلی انجام می‌شود.">افزودن رکورد</button>
+          </div>
+
+          <div class="basket-list" id="basketList">
+            <article class="basket-item" data-record-id="MO-108">
+              <div class="basket-item-icon">MO</div>
+              <div class="basket-item-copy">
+                <strong>دستور ساخت MO-108</strong>
+                <small>قاب جانبی · بررسی سهمیه مواد</small>
+              </div>
+              <button class="remove-item" aria-label="حذف MO-108 از سبد" data-remove-item="MO-108">×</button>
+            </article>
+
+            <article class="basket-item" data-record-id="R-22">
+              <div class="basket-item-icon">MAT</div>
+              <div class="basket-item-copy">
+                <strong>سهمیه ورق R-22</strong>
+                <small>مواد · تخصیص و مقدار آزاد</small>
+              </div>
+              <button class="remove-item" aria-label="حذف R-22 از سبد" data-remove-item="R-22">×</button>
+            </article>
+          </div>
+
+          <div>
+            <label class="note-label" for="basketNote">یادداشت بررسی</label>
+            <textarea class="basket-note" id="basketNote" placeholder="مثلاً: بررسی تخصیص سهمیه بین دو دستور...">بررسی تخصیص سهمیه بین دستورهای موعددار این شیفت.</textarea>
+          </div>
+
+          <div class="basket-actions">
+            <button class="secondary-button" data-toast="مقایسه رکوردها در فضای اصلی برنامه باز می‌شود.">بازکردن مقایسه</button>
+            <button class="primary-button" data-toast="در برنامه واقعی، همان صفحه و فیلترهای قبلی دوباره باز می‌شوند.">ادامه بررسی</button>
+          </div>
+
+          <div class="basket-info">
+            <span>ⓘ</span>
+            <span>هنگام ادامه بررسی، اطلاعات رکوردها باید دوباره از منبع اصلی خوانده شود.</span>
+          </div>
+        </section>
+      </div>
+
+      <footer class="panel-footer">
+        <div class="assistant-heading">
+          <strong>
+            <span style="color:#5c75b8">✦</span>
+            دستیار زمینه‌ای
+          </strong>
+          <small>بر پایه پرونده جاری</small>
+        </div>
+
+        <form class="assistant-form" id="assistantForm">
+          <input id="assistantInput" type="text" placeholder="مثلاً: چرا این دستور مسدود است؟">
+          <button class="send-button" type="submit" aria-label="ارسال پرسش">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 12h13M13 6l6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </form>
+
+        <button class="prompt-suggestion" type="button" data-prompt="چرا دستور MO-104 قابل شروع نیست؟">
+          پیشنهاد پرسش: چرا دستور MO-104 قابل شروع نیست؟
+        </button>
+      </footer>
+    </aside>
+  </div>
+
+  <button class="reopen-panel" id="reopenPanel" hidden>
+    <span>▤</span>
+    بازکردن میز کار
+  </button>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const panel = document.getElementById("plannerPanel");
+    const toastBox = document.getElementById("toast");
+    let toastTimer;
+
+    function showToast(message) {
+      toastBox.textContent = message;
+      toastBox.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        toastBox.classList.remove("show");
+      }, 2800);
+    }
+
+    // جابه‌جایی بین سه تب پنل
+    document.querySelectorAll(".tab-button").forEach((button) => {
+      button.addEventListener("click", () => {
+        const selectedTab = button.dataset.tab;
+
+        document.querySelectorAll(".tab-button").forEach((tab) => {
+          tab.setAttribute("aria-selected", String(tab === button));
+        });
+
+        document.querySelectorAll(".tab-panel").forEach((tabPanel) => {
+          tabPanel.hidden = tabPanel.id !== `panel-${selectedTab}`;
+        });
+      });
+    });
+
+    // فیلتر «نیازمند اقدام من» و «منتظر دیگران»
+    document.querySelectorAll(".filter-chip").forEach((button) => {
+      button.addEventListener("click", () => {
+        const filter = button.dataset.filter;
+
+        document.querySelectorAll(".filter-chip").forEach((chip) => {
+          chip.setAttribute("aria-pressed", String(chip === button));
+        });
+
+        document.querySelectorAll(".action-card").forEach((card) => {
+          card.hidden = card.dataset.owner !== filter;
+        });
+      });
+    });
+
+    // ثابت‌کردن پنل
+    const pinButton = document.getElementById("pinPanel");
+    pinButton.addEventListener("click", () => {
+      const isPinned = pinButton.getAttribute("aria-pressed") !== "true";
+      pinButton.setAttribute("aria-pressed", String(isPinned));
+      pinButton.classList.toggle("selected", isPinned);
+      panel.classList.toggle("is-pinned", isPinned);
+      showToast(isPinned ? "پنل ثابت شد." : "حالت ثابت پنل خاموش شد.");
+    });
+
+    // بستن و بازکردن پنل
+    const reopenButton = document.getElementById("reopenPanel");
+
+    document.getElementById("closePanel").addEventListener("click", () => {
+      panel.hidden = true;
+      reopenButton.hidden = false;
+    });
+
+    reopenButton.addEventListener("click", () => {
+      panel.hidden = false;
+      reopenButton.hidden = true;
+    });
+
+    // نمایش پیام نمونه برای دکمه‌های ماکاپ
+    document.addEventListener("click", (event) => {
+      const toastButton = event.target.closest("[data-toast]");
+      if (toastButton) {
+        showToast(toastButton.dataset.toast);
+      }
+    });
+
+    // افزودن دستور جاری به سبد کار
+    const basketList = document.getElementById("basketList");
+
+    function updateBasketCount() {
+      const count = basketList.querySelectorAll(".basket-item").length;
+      document.getElementById("basketTabCount").textContent = count;
+      document.getElementById("basketPageCount").textContent = count;
+    }
+
+    document.getElementById("addCurrentToBasket").addEventListener("click", () => {
+      const recordId = "MO-104";
+      const alreadyAdded = basketList.querySelector(`[data-record-id="${recordId}"]`);
+
+      if (alreadyAdded) {
+        showToast("دستور MO-104 از قبل در سبد کار وجود دارد.");
+        return;
+      }
+
+      const item = document.createElement("article");
+      item.className = "basket-item";
+      item.dataset.recordId = recordId;
+      item.innerHTML = `
+        <div class="basket-item-icon">MO</div>
+        <div class="basket-item-copy">
+          <strong>دستور ساخت MO-104</strong>
+          <small>براکت پایه · دستور جاری</small>
+        </div>
+        <button class="remove-item" aria-label="حذف MO-104 از سبد" data-remove-item="MO-104">×</button>
+      `;
+
+      basketList.prepend(item);
+      updateBasketCount();
+      showToast("دستور MO-104 به سبد کار اضافه شد.");
+    });
+
+    // حذف رکورد از سبد
+    document.addEventListener("click", (event) => {
+      const removeButton = event.target.closest("[data-remove-item]");
+      if (!removeButton) return;
+
+      const item = removeButton.closest(".basket-item");
+      if (item) {
+        const recordId = removeButton.dataset.removeItem;
+        item.remove();
+        updateBasketCount();
+        showToast(`${recordId} از سبد کار حذف شد.`);
+      }
+    });
+
+    // پیشنهاد پرسش برای دستیار
+    document.querySelectorAll("[data-prompt]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const input = document.getElementById("assistantInput");
+        input.value = button.dataset.prompt;
+        input.focus();
+      });
+    });
+
+    // ارسال پرسش نمونه
+    document.getElementById("assistantForm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const input = document.getElementById("assistantInput");
+      const question = input.value.trim();
+
+      if (!question) {
+        showToast("اول پرسش خود را بنویسید.");
+        return;
+      }
+
+      showToast("در نسخه متصل، پاسخ باید با استناد به داده‌های همین دستور ارائه شود.");
+      input.value = "";
+    });
+  </script>
+</body>
+</html>

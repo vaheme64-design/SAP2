@@ -1385,18 +1385,43 @@ function AppContent() {
         window.dispatchEvent(new CustomEvent('kpims:contextual-action', { detail: { actionType: 'OPEN_CREATE_MO' } }));
       }, 120);
     } else if (action.actionType === 'OPEN_TRACK_ORDER') {
-      handleDeepNavigate('production', 'MANUFACTURING_ORDERS_LIST');
-      setTimeout(() => {
-        window.dispatchEvent(new CustomEvent('kpims:contextual-action', { detail: { actionType: 'OPEN_TRACK_FIRST_ORDER' } }));
-      }, 120);
+      router.navigate({
+        tab: 'production',
+        productionViewMode: 'ERP_WORKBENCH',
+        productionModuleTab: 'MANUFACTURING_ORDERS_LIST',
+        moId: action.moId || null,
+        docQuery: action.docQuery || action.matchedPartName || null,
+      });
     } else if (action.actionType === 'OPEN_HEAT_TRACEABILITY') {
-      handleDeepNavigate('sapco');
+      router.navigate({
+        tab: 'sapco',
+        docQuery: action.docQuery || null,
+      });
     } else if (action.actionType === 'CHECK_REORDER') {
       handleDeepNavigate('inventory', 'ALERTS');
     } else if (action.actionType === 'NAVIGATE' && action.targetTab) {
-      handleDeepNavigate(action.targetTab as TabKey, action.targetSubTab);
+      if (action.targetTab === 'reports' && action.targetSubTab) {
+        router.navigate({
+          tab: 'reports',
+          reportSubTab: action.targetSubTab,
+          moId: null,
+          docQuery: action.docQuery || null,
+        });
+      } else {
+        handleDeepNavigate(action.targetTab as TabKey, action.targetSubTab);
+      }
     } else if (action.actionType === 'QUERY_STOCK') {
-      handleDeepNavigate('inventory', 'INQUIRY');
+      router.navigate({
+        tab: 'inventory',
+        inventorySubTab: 'INQUIRY',
+        docQuery: action.docQuery || action.matchedPartName || null,
+      });
+    } else if (action.actionType === 'ANALYSIS_ANSWER' && action.targetTab) {
+      router.navigate({
+        tab: action.targetTab as TabKey,
+        moId: action.moId || null,
+        docQuery: action.docQuery || null,
+      });
     }
   };
 

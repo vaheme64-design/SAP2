@@ -7,7 +7,13 @@ import {
   validateAndPrepareTransaction,
   generateVoucherNumber,
 } from './stockEngine';
-import { executeAiCommand, analyzeBottleneckWithGemini } from './aiEngine';
+import {
+  executeAiCommand,
+  analyzeBottleneckWithGemini,
+  extractSignificantTokens,
+  normalizePersianText,
+  LiveErpCommandContext,
+} from './aiEngine';
 import {
   INITIAL_PARTS,
   INITIAL_MACHINES,
@@ -23338,6 +23344,173 @@ apiRouter.get('/search', (req: Request, res: Response) => {
 // 20. FACTORY AI COMMAND ASSISTANT (LOCAL NLP / GEMINI)
 // =========================================================================
 
+async function buildLiveErpContextForQuery(queryText: string): Promise<LiveErpCommandContext> {
+  const liveFacts: string[] = [];
+  const ctx: LiveErpCommandContext = { liveFacts };
+  const cleanQuery = (queryText || '').trim();
+  if (!cleanQuery || !isDatabaseUrlConfigured()) return ctx;
+
+  const prisma = getPrismaClient();
+  const normQuery = normalizePersianText(cleanQuery);
+  const tokens = extractSignificantTokens(cleanQuery);
+
+  // Explicit MO/MP code detection (e.g. MO-2026-...)
+  const explicitCodeMatch = cleanQuery.match(/\b((?:MO|MP|CO|ORD|CP|HT|CU|PR|MCH)-[A-Z0-9\-_]+)\b/i);
+  const explicitCode = explicitCodeMatch?.[1]?.trim();
+  if (explicitCode) ctx.searchHint = explicitCode;
+
+  // 1. Score Parts in PostgreSQL against tokens so «براکت لوله ترمز» matches the exact part
+  const allParts = await prisma.part.findMany({
+    select: {
+      id: true,
+      partNumber: true,
+      name: true,
+      minSafetyStock: true,
+      unit: { select: { code: true, name: true } },
+      material: { select: { grade: true, code: true } },
+    },
+    take: 400,
+  });
+
+  const scoredParts = allParts
+    .map(p => {
+      const pCode = normalizePersianText(p.partNumber);
+      const pName = normalizePersianText(p.name);
+      const pGrade = normalizePersianText(p.material?.grade || '');
+      let score = 0;
+      if (pCode.length >= 3 && normQuery.includes(pCode)) score += 130;
+      if (pName.length >= 4 && normQuery.includes(pName)) score += 110;
+      if (pGrade.length >= 3 && normQuery.includes(pGrade)) score += 40;
+
+      const pTokens = extractSignificantTokens(`${p.name} ${p.partNumber} ${p.material?.grade || ''}`);
+      if (tokens.length > 0 && pTokens.length > 0) {
+        let hits = 0;
+        let bonus = 0;
+        for (const qt of tokens) {
+          const exact = pTokens.some(pt => pt === qt);
+          const partial = !exact && qt.length >= 3 && pTokens.some(pt => pt.includes(qt) || qt.includes(pt));
+          if (exact) {
+            hits += 1;
+            bonus += qt === 'براکت' ? 10 : 30;
+          } else if (partial) {
+            hits += 0.6;
+            bonus += 10;
+          }
+        }
+        if (hits > 0) {
+          score += bonus + (hits / tokens.length) * 35 + (hits / pTokens.length) * 20;
+        }
+      }
+      return { part: p, score };
+    })
+    .filter(x => x.score >= 28)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3);
+
+  const bestPart = scoredParts[0]?.part;
+  if (bestPart) {
+    ctx.matchedPart = { id: bestPart.id, code: bestPart.partNumber, name: bestPart.name };
+    if (!ctx.searchHint) ctx.searchHint = bestPart.partNumber;
+
+    const balances = await prisma.stockBalance.findMany({
+      where: { partId: bestPart.id },
+      include: { warehouse: true },
+    });
+    const avail = balances.reduce((s, b) => s + Number(b.quantityAvailable || 0), 0);
+    const reserved = balances.reduce((s, b) => s + Number(b.quantityReserved || 0), 0);
+    const unitFa = bestPart.unit?.code === 'KG' ? 'کیلوگرم' : (bestPart.unit?.name || 'عدد');
+    liveFacts.push(
+      `قطعه منطبق در پایگاه داده: ${bestPart.name} (کد ${bestPart.partNumber}) | موجودی آزاد: ${Math.round(avail).toLocaleString('fa-IR')} ${unitFa} | رزرو: ${Math.round(reserved).toLocaleString('fa-IR')} | حداقل اطمینان: ${Math.round(Number(bestPart.minSafetyStock || 0)).toLocaleString('fa-IR')} ${unitFa}${bestPart.material?.grade ? ` | گرید ورق: ${bestPart.material.grade}` : ''}`
+    );
+  }
+
+  // 2. Fetch Manufacturing Orders matching explicit code OR matched part(s)
+  const matchedPartIds = scoredParts.map(x => x.part.id);
+  const matchedMos = await prisma.manufacturingOrder.findMany({
+    where: explicitCode
+      ? {
+          OR: [
+            { moNumber: { contains: explicitCode, mode: 'insensitive' } },
+            ...(matchedPartIds.length > 0 ? [{ partId: { in: matchedPartIds } }] : []),
+          ],
+        }
+      : matchedPartIds.length > 0
+      ? { partId: { in: matchedPartIds } }
+      : { id: '__none__' },
+    include: {
+      part: true,
+      operations: {
+        include: { plannedMachine: true },
+        orderBy: { sequence: 'asc' },
+      },
+      transfers: {
+        orderBy: { dispatchedAt: 'desc' },
+        take: 4,
+      },
+    },
+    orderBy: [{ updatedAt: 'desc' }],
+    take: 4,
+  });
+
+  if (matchedMos.length > 0) {
+    const topMo = matchedMos[0];
+    ctx.matchedMo = {
+      id: topMo.id,
+      moNumber: topMo.moNumber,
+      partName: topMo.part?.name || '',
+      partCode: topMo.part?.partNumber || '',
+      status: String(topMo.status),
+    };
+    ctx.searchHint = topMo.moNumber;
+
+    for (const mo of matchedMos) {
+      const target = Number(mo.targetQty || 0);
+      const completed = Number(mo.completedQty || 0);
+      const rem = Math.max(0, target - completed);
+      liveFacts.push(
+        `دستور ساخت ${mo.moNumber} برای «${mo.part?.name || ''}» (${mo.part?.partNumber || ''}): وضعیت ${mo.status} | هدف ${target.toLocaleString('fa-IR')} | سالم ${completed.toLocaleString('fa-IR')} | مانده ${rem.toLocaleString('fa-IR')} | موعد ${mo.scheduledEndDate.toISOString().slice(0, 10)}`
+      );
+      for (const op of mo.operations.slice(0, 6)) {
+        const mName = op.plannedMachine ? `${op.plannedMachine.code} (${op.plannedMachine.name})` : 'تخصیص‌نشده';
+        liveFacts.push(
+          `  ↳ زنجیره ${mo.moNumber} — OP${op.stepNumber} (${op.stepName || op.stepCode || ''}) روی ایستگاه ${mName}: وضعیت ${op.status} | سالم ${Number(op.outputGoodQty).toLocaleString('fa-IR')} | حین کار ${Number(op.inProgressQty).toLocaleString('fa-IR')} | منتظر ورودی ${Number(op.waitingInputQty).toLocaleString('fa-IR')} | ضایعات ${Number(op.outputScrapQty).toLocaleString('fa-IR')}`
+        );
+      }
+      for (const tr of mo.transfers.slice(0, 2)) {
+        liveFacts.push(
+          `  ↳ حواله انتقال WIP ${tr.transferNumber}: مقدار ${Number(tr.quantity).toLocaleString('fa-IR')} از ${tr.fromStepName || 'مرحله قبل'} به ${tr.toStepName || 'مرحله بعد'} (وضعیت: ${tr.status})`
+        );
+      }
+    }
+  } else if (bestPart) {
+    liveFacts.push(
+      `برای قطعه «${bestPart.name}» (${bestPart.partNumber}) در حال حاضر هیچ دستور ساخت (MO) ثبت‌شده‌ای در پایگاه داده وجود ندارد.`
+    );
+  }
+
+  // 3. Match Machine / Press Station if mentioned
+  if (explicitCode || tokens.length > 0) {
+    const machines = await prisma.machine.findMany({ take: 60 });
+    const matchedMachine = machines.find(m => {
+      const mc = normalizePersianText(m.code);
+      const mn = normalizePersianText(m.name);
+      return (mc.length >= 3 && normQuery.includes(mc)) || (mn.length >= 4 && normQuery.includes(mn));
+    });
+    if (matchedMachine) {
+      ctx.matchedMachine = {
+        code: matchedMachine.code,
+        name: matchedMachine.name,
+        status: String(matchedMachine.status || 'ACTIVE'),
+      };
+      liveFacts.push(
+        `ایستگاه/ماشین ${matchedMachine.code} (${matchedMachine.name}): وضعیت فعلی ${matchedMachine.status || 'ACTIVE'}${matchedMachine.tonnageCapacity ? ` | ظرفیت ${Number(matchedMachine.tonnageCapacity)} تن` : ''}`
+      );
+    }
+  }
+
+  return ctx;
+}
+
 apiRouter.post('/ai/command', async (req: Request, res: Response) => {
   try {
     const { prompt, settings } = req.body;
@@ -23346,7 +23519,25 @@ apiRouter.post('/ai/command', async (req: Request, res: Response) => {
     }
 
     const currentParts = partsStore.length > 0 ? partsStore : INITIAL_PARTS;
-    const aiResult = await executeAiCommand(prompt, settings || { provider: 'LOCAL_NLP' }, currentParts, WAREHOUSES_LIST);
+    let liveCtx: LiveErpCommandContext = { liveFacts: [] };
+    try {
+      liveCtx = await buildLiveErpContextForQuery(prompt);
+    } catch (dbErr) {
+      console.warn('[AI Command] Live DB context lookup warning:', dbErr);
+    }
+
+    const effectiveSettings = {
+      provider: settings?.provider === 'LOCAL_NLP' ? 'LOCAL_NLP' : 'GEMINI',
+      geminiModel: settings?.geminiModel || 'gemini-4-hydrogen',
+    } as const;
+
+    const aiResult = await executeAiCommand(
+      prompt,
+      effectiveSettings,
+      currentParts,
+      WAREHOUSES_LIST,
+      liveCtx
+    );
 
     return res.json({ success: true, data: aiResult });
   } catch (error) {
@@ -23367,78 +23558,22 @@ apiRouter.post('/ai/copilot-analyze', async (req: Request, res: Response) => {
   if (!activity || typeof activity.keyIdentifier !== 'string') {
     return res.status(400).json({
       success: false,
-      error: 'اطلاعات آیتم فعال از ترک فعالیت‌ها ارسال نشده است.',
+      error: 'اطلاعات زمینه برای تحلیل ارسال نشده است.',
     });
   }
 
   const keyId = String(activity.keyIdentifier || '').trim();
   const subject = activity.subject ? String(activity.subject).trim() : undefined;
-  const searchNeedle = keyId
-    .replace(/^(ایستگاه|سهمیه|کلاف|قرارداد|سفارش)\s+/i, '')
-    .trim();
+  const combinedLookup = [question ? String(question) : '', keyId, subject || '']
+    .filter(Boolean)
+    .join(' ');
 
   const liveFacts: string[] = [];
 
   try {
-    const currentParts = partsStore.length > 0 ? partsStore : INITIAL_PARTS;
-    if (searchNeedle) {
-      const needleLower = searchNeedle.toLowerCase();
-      const matchedPart = currentParts.find(
-        p =>
-          p.code.toLowerCase().includes(needleLower) ||
-          p.name.toLowerCase().includes(needleLower) ||
-          (p.materialGrade && p.materialGrade.toLowerCase().includes(needleLower))
-      );
-      if (matchedPart) {
-        liveFacts.push(
-          `قطعه/ماده منطبق: ${matchedPart.name} (کد ${matchedPart.code}) | نقطه سفارش: ${matchedPart.minStock || 0} ${matchedPart.unit || 'عدد'}${matchedPart.materialGrade ? ` | گرید: ${matchedPart.materialGrade}` : ''}`
-        );
-      }
-    }
-
-    if (isDatabaseUrlConfigured() && searchNeedle) {
-      const prisma = getPrismaClient();
-      // Match Manufacturing Order by moNumber or id
-      const mo = await prisma.manufacturingOrder.findFirst({
-        where: {
-          OR: [
-            { moNumber: { contains: searchNeedle, mode: 'insensitive' } },
-            { id: searchNeedle },
-          ],
-        },
-        include: {
-          part: true,
-          operations: {
-            orderBy: { sequence: 'asc' },
-            take: 6,
-          },
-        },
-      });
-      if (mo) {
-        liveFacts.push(
-          `دستور ساخت ${mo.moNumber} (${mo.part?.name || ''}): وضعیت ${mo.status} | تیراژ هدف ${Number(mo.targetQty)} | تولید تکمیل‌شده ${Number(mo.completedQty)}${mo.scheduledEndDate ? ` | موعد ${mo.scheduledEndDate.toISOString().slice(0, 10)}` : ''}`
-        );
-        for (const op of mo.operations) {
-          liveFacts.push(
-            `مرحله OP${op.stepNumber} (${op.stepName || op.stepCode || ''}): وضعیت ${op.status} | سالم ${Number(op.outputGoodQty)} | ضایعات ${Number(op.outputScrapQty)} | منتظر ورودی ${Number(op.waitingInputQty)} | حین تولید ${Number(op.inProgressQty)}`
-          );
-        }
-      }
-
-      // Match Machine & recent downtimes
-      const machine = await prisma.machine.findFirst({
-        where: {
-          OR: [
-            { code: { contains: searchNeedle, mode: 'insensitive' } },
-            { name: { contains: searchNeedle, mode: 'insensitive' } },
-          ],
-        },
-      });
-      if (machine) {
-        liveFacts.push(
-          `ایستگاه/ماشین ${machine.code} (${machine.name}): وضعیت فعلی ${machine.status || 'ACTIVE'}`
-        );
-      }
+    const ctx = await buildLiveErpContextForQuery(combinedLookup);
+    for (const f of ctx.liveFacts) {
+      if (!liveFacts.includes(f)) liveFacts.push(f);
     }
   } catch (dbErr) {
     console.warn('[Copilot] Non-fatal live telemetry lookup warning:', dbErr);
@@ -23681,6 +23816,652 @@ apiRouter.get('/activity/quick-summary', async (req: Request, res: Response) => 
     return res.status(500).json({
       success: false,
       error: err instanceof Error ? err.message : 'خطا در دریافت خلاصه زنده رکورد',
+    });
+  }
+});
+
+// =========================================================================
+// PLANNER WORKBENCH (میز کار برنامه‌ریز) — Live Action Queue & Case Readiness
+// =========================================================================
+
+apiRouter.get('/activity/planner-workbench', async (_req: Request, res: Response) => {
+  interface PlannerActionItem {
+    id: string;
+    owner: 'mine' | 'waiting';
+    severity: 'critical' | 'warning' | 'waiting';
+    category: string;
+    title: string;
+    statusLabel: string;
+    description: string;
+    impactLabel: string;
+    impactText: string;
+    meta: string[];
+    primaryCtaLabel: string;
+    recordKey: string;
+    recordSubject: string;
+    entityType: 'mo' | 'part' | 'station' | 'quota' | 'order';
+    navTarget: {
+      tab: string;
+      planningSubTab?: string;
+      productionViewMode?: string;
+      productionModuleTab?: string;
+      inventorySubTab?: string;
+      machineSubTab?: string;
+      wipSubTab?: string;
+      moId?: string | null;
+      docQuery?: string | null;
+    };
+  }
+
+  const actions: PlannerActionItem[] = [];
+  let defaultFocusRecord: {
+    keyIdentifier: string;
+    subject: string;
+    entityType: 'mo' | 'part' | 'station' | 'quota' | 'order';
+    statusLabel: string;
+    statusTone: 'bad' | 'warning' | 'good' | 'neutral';
+    moduleLabel: string;
+    moId?: string;
+  } | null = null;
+
+  try {
+    if (isDatabaseUrlConfigured()) {
+      const prisma = getPrismaClient();
+      const now = Date.now();
+
+      const [activeMos, machines, dispatchedTransfers, activeContracts, stockBalances] = await Promise.all([
+        prisma.manufacturingOrder.findMany({
+          where: { status: { in: ['PLANNED', 'RELEASED', 'IN_PROGRESS', 'SUSPENDED'] } },
+          include: {
+            part: { include: { unit: true, material: true } },
+            operations: {
+              include: { plannedMachine: true },
+              orderBy: { sequence: 'asc' },
+            },
+            reservations: { where: { status: 'ACTIVE' } },
+          },
+          orderBy: [{ priority: 'asc' }, { scheduledEndDate: 'asc' }],
+          take: 25,
+        }),
+        prisma.machine.findMany({
+          take: 40,
+        }),
+        prisma.productionTransfer.findMany({
+          where: { status: 'DISPATCHED' },
+          include: { part: true, manufacturingOrder: true },
+          orderBy: { dispatchedAt: 'desc' },
+          take: 6,
+        }),
+        prisma.materialContract.findMany({
+          where: { status: 'ACTIVE' },
+          include: { material: true },
+          orderBy: { endDate: 'asc' },
+          take: 10,
+        }),
+        prisma.stockBalance.findMany({
+          include: { part: { include: { unit: true } } },
+          take: 200,
+        }),
+      ]);
+
+      // Build stock availability map by partId
+      const availByPart = new Map<string, { qty: number; weightKg: number; partName: string; partNumber: string; minSafety: number; unitName: string }>();
+      for (const b of stockBalances) {
+        const cur = availByPart.get(b.partId) || {
+          qty: 0,
+          weightKg: 0,
+          partName: b.part.name,
+          partNumber: b.part.partNumber,
+          minSafety: Number(b.part.minSafetyStock || 0),
+          unitName: b.part.unit?.code === 'KG' ? 'کیلوگرم' : (b.part.unit?.name || 'عدد'),
+        };
+        cur.qty += Number(b.quantityAvailable || 0);
+        cur.weightKg += Number(b.weightKgAvailable || 0);
+        availByPart.set(b.partId, cur);
+      }
+
+      // 1. Blocked / Suspended / Overdue / Unallocated MOs
+      for (const mo of activeMos) {
+        const target = Number(mo.targetQty || 0);
+        const completed = Number(mo.completedQty || 0);
+        const remaining = Math.max(0, target - completed);
+        const dueMs = mo.scheduledEndDate.getTime();
+        const isOverdue = dueMs < now && remaining > 0;
+        const isSuspended = mo.status === 'SUSPENDED';
+        const reservedQty = mo.reservations.reduce((s, r) => s + Number(r.quantity || 0), 0);
+        const firstOp = mo.operations.find(o => o.status !== 'COMPLETED') || mo.operations[0];
+        const stationLabel = firstOp?.plannedMachine?.name || firstOp?.plannedMachine?.code || 'خط تولید';
+        const dueDateStr = mo.scheduledEndDate.toISOString().slice(0, 10);
+
+        if (!defaultFocusRecord) {
+          defaultFocusRecord = {
+            keyIdentifier: mo.moNumber,
+            subject: mo.part?.name || '',
+            entityType: 'mo',
+            statusLabel: isSuspended ? 'مسدود' : isOverdue ? 'تاخیر موعد' : mo.status === 'IN_PROGRESS' ? 'در حال اجرا' : 'برنامه‌ریزی',
+            statusTone: isSuspended || isOverdue ? 'bad' : mo.status === 'IN_PROGRESS' ? 'good' : 'warning',
+            moduleLabel: stationLabel,
+            moId: mo.id,
+          };
+        }
+
+        if (isSuspended) {
+          actions.push({
+            id: `mo-susp-${mo.id}`,
+            owner: 'waiting',
+            severity: 'waiting',
+            category: 'توقف دستور ساخت',
+            title: `دستور ${mo.moNumber} معلق است`,
+            statusLabel: 'منتظر رفع مانع',
+            description: `دستور ساخت ${mo.part?.name || mo.moNumber} با مانده ${remaining.toLocaleString('fa-IR')} عدد در وضعیت تعلیق قرار دارد.`,
+            impactLabel: 'پیگیری',
+            impactText: mo.notes ? mo.notes.slice(0, 90) : 'نیازمند تأیید تأمین متریال یا آماده‌سازی قالب جهت ازسرگیری.',
+            meta: [`موعد: ${dueDateStr}`, `ایستگاه: ${stationLabel}`],
+            primaryCtaLabel: 'مشاهده دستور',
+            recordKey: mo.moNumber,
+            recordSubject: mo.part?.name || '',
+            entityType: 'mo',
+            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'MANUFACTURING_ORDERS_LIST', moId: mo.id },
+          });
+        } else if (isOverdue && actions.filter(a => a.owner === 'mine').length < 4) {
+          actions.push({
+            id: `mo-due-${mo.id}`,
+            owner: 'mine',
+            severity: 'critical',
+            category: 'موعد و اولویت تولید',
+            title: `تأخیر در تکمیل ${mo.moNumber}`,
+            statusLabel: 'موعدگذشته',
+            description: `برای ${mo.part?.name || mo.moNumber} از ${target.toLocaleString('fa-IR')} عدد هدف، هنوز ${remaining.toLocaleString('fa-IR')} عدد باقی مانده است.`,
+            impactLabel: 'اثر اجرایی',
+            impactText: `عملیات جاری (${firstOp?.stepName || `OP${firstOp?.stepNumber || 10}`}) نیازمند بازنگری اولویت روی ${stationLabel} است.`,
+            meta: [`موعد: ${dueDateStr}`, mo.priority === 1 ? 'اولویت: فوری' : `اولویت: سطح ${mo.priority}`],
+            primaryCtaLabel: 'بررسی دستور ساخت',
+            recordKey: mo.moNumber,
+            recordSubject: mo.part?.name || '',
+            entityType: 'mo',
+            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'MANUFACTURING_ORDERS_LIST', moId: mo.id },
+          });
+        } else if (mo.status === 'PLANNED' && reservedQty === 0 && mo.priority === 1 && actions.filter(a => a.owner === 'mine').length < 5) {
+          actions.push({
+            id: `mo-alloc-${mo.id}`,
+            owner: 'mine',
+            severity: 'critical',
+            category: 'مواد و تخصیص',
+            title: `تخصیص مواد برای ${mo.moNumber} ثبت نشده`,
+            statusLabel: 'نیازمند تخصیص',
+            description: `دستور فوری ${mo.part?.name || mo.moNumber} (${target.toLocaleString('fa-IR')} عدد) هنوز رزرو مواد یا ورق فعال ندارد.`,
+            impactLabel: 'اثر اجرایی',
+            impactText: `شروع عملیات ${firstOp?.stepName || 'اول'} تا تخصیص متریال با ریسک توقف همراه است.`,
+            meta: [`موعد: ${dueDateStr}`, 'اولویت: فوری'],
+            primaryCtaLabel: 'بررسی تخصیص MRP',
+            recordKey: mo.moNumber,
+            recordSubject: mo.part?.name || '',
+            entityType: 'mo',
+            navTarget: { tab: 'planning', planningSubTab: 'mrp', docQuery: mo.part?.partNumber || mo.moNumber },
+          });
+        }
+      }
+
+      // 2. Machine Breakdowns or Overloaded Press Stations
+      const opCountByMachine = new Map<string, { count: number; totalHours: number }>();
+      for (const mo of activeMos) {
+        for (const op of mo.operations) {
+          if (!op.plannedMachineId || op.status === 'COMPLETED' || op.status === 'SKIPPED') continue;
+          const remQty = Math.max(0, Number(op.plannedQty || 0) - Number(op.outputGoodQty || 0));
+          const hrs = (remQty * Number(op.standardCycleTimeSec || 20)) / 3600;
+          const cur = opCountByMachine.get(op.plannedMachineId) || { count: 0, totalHours: 0 };
+          cur.count += 1;
+          cur.totalHours += hrs;
+          opCountByMachine.set(op.plannedMachineId, cur);
+        }
+      }
+
+      for (const m of machines) {
+        const st = String(m.status || 'ACTIVE');
+        const isDown = st === 'DOWN' || st === 'MAINTENANCE' || st === 'BREAKDOWN';
+        const load = opCountByMachine.get(m.id);
+        if (isDown) {
+          actions.push({
+            id: `mch-down-${m.id}`,
+            owner: 'mine',
+            severity: 'critical',
+            category: 'توقف و نگهداری ایستگاه',
+            title: `ایستگاه ${m.code} (${m.name}) متوقف است`,
+            statusLabel: 'توقف خط',
+            description: load && load.count > 0
+              ? `${load.count.toLocaleString('fa-IR')} عملیات فعال در صف این ایستگاه متوقف مانده است.`
+              : `وضعیت دستگاه در سامانه «${st}» ثبت شده و نیازمند بررسی برنامه‌ریزی است.`,
+            impactLabel: 'اثر اجرایی',
+            impactText: 'انتقال عملیات‌های موعددار به دستگاه هم‌ظرفیت یا ثبت برنامه نت ضروری است.',
+            meta: [`ایستگاه: ${m.code}`, m.tonnageCapacity ? `ظرفیت: ${Number(m.tonnageCapacity).toLocaleString('fa-IR')} تن` : 'سالن تولید'],
+            primaryCtaLabel: 'مشاهده وضعیت ماشین',
+            recordKey: m.code,
+            recordSubject: m.name,
+            entityType: 'station',
+            navTarget: { tab: 'machines', machineSubTab: 'machines', docQuery: m.code },
+          });
+        } else if (load && (load.count >= 3 || load.totalHours > 7.5) && actions.filter(a => a.owner === 'mine').length < 6) {
+          actions.push({
+            id: `mch-load-${m.id}`,
+            owner: 'mine',
+            severity: 'warning',
+            category: 'ظرفیت ایستگاه',
+            title: `تراکم بار روی ایستگاه ${m.name}`,
+            statusLabel: 'ریسک ظرفیت',
+            description: `تعداد ${load.count.toLocaleString('fa-IR')} عملیات فعال (حدود ${load.totalHours.toFixed(1)} ساعت کاری) در صف این ایستگاه قرار دارد.`,
+            impactLabel: 'دلیل اولویت',
+            impactText: 'بار تجمعی از ظرفیت مؤثر یک شیفت ۷.۵ ساعته فراتر رفته است.',
+            meta: [`ایستگاه: ${m.code}`, 'بازه: شیفت جاری'],
+            primaryCtaLabel: 'مشاهده کنسول کارگاه',
+            recordKey: m.code,
+            recordSubject: m.name,
+            entityType: 'station',
+            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'SHOP_FLOOR_EXECUTION', docQuery: m.code },
+          });
+        }
+      }
+
+      // 3. Parts / Materials Below Safety Stock (ROP)
+      let shortageAdded = 0;
+      for (const [, info] of availByPart.entries()) {
+        if (info.minSafety > 0 && info.qty < info.minSafety && shortageAdded < 2) {
+          shortageAdded += 1;
+          const deficit = Math.ceil(info.minSafety - info.qty);
+          actions.push({
+            id: `stock-rop-${info.partNumber}`,
+            owner: 'mine',
+            severity: 'warning',
+            category: 'کسری موجودی انبار',
+            title: `موجودی ${info.partName} زیر نقطه سفارش است`,
+            statusLabel: 'کسری ROP',
+            description: `موجودی آزاد ${Math.round(info.qty).toLocaleString('fa-IR')} ${info.unitName} در برابر حداقل اطمینان ${Math.round(info.minSafety).toLocaleString('fa-IR')} ${info.unitName} (کسری ${deficit.toLocaleString('fa-IR')}).`,
+            impactLabel: 'اثر اجرایی',
+            impactText: 'در صورت ادامه مصرف خط بدون شارژ مجدد، برنامه‌های هفته آینده دچار توقف می‌شوند.',
+            meta: [`کد کالا: ${info.partNumber}`, 'انبار و تأمین'],
+            primaryCtaLabel: 'بررسی موجودی',
+            recordKey: info.partNumber,
+            recordSubject: info.partName,
+            entityType: 'part',
+            navTarget: { tab: 'inventory', inventorySubTab: 'ALERTS', docQuery: info.partNumber },
+          });
+        }
+      }
+
+      // 4. Waiting on Others: Pending WIP Transfers & Active Material Contracts with remaining quota
+      for (const tr of dispatchedTransfers.slice(0, 3)) {
+        actions.push({
+          id: `trf-${tr.id}`,
+          owner: 'waiting',
+          severity: 'waiting',
+          category: 'پیگیری · تحویل بین‌مرحله‌ای',
+          title: `تأیید دریافت حواله ${tr.transferNumber}`,
+          statusLabel: 'منتظر دریافت',
+          description: `انتقال ${Number(tr.quantity).toLocaleString('fa-IR')} عدد از ${tr.part?.name || ''} (${tr.manufacturingOrder?.moNumber || ''}) ارسال شده و منتظر تأیید واحد مقصد است.`,
+          impactLabel: 'پیگیری',
+          impactText: `مسیر: ${tr.fromStepName || 'مرحله قبل'} ← ${tr.toStepName || 'مرحله بعد'}`,
+          meta: [`دستور: ${tr.manufacturingOrder?.moNumber || '—'}`],
+          primaryCtaLabel: 'مشاهده حواله WIP',
+          recordKey: tr.manufacturingOrder?.moNumber || tr.transferNumber,
+          recordSubject: tr.part?.name || '',
+          entityType: 'mo',
+          navTarget: { tab: 'wip', wipSubTab: 'TRANSFERS', docQuery: tr.transferNumber },
+        });
+      }
+
+      for (const cnt of activeContracts.slice(0, 2)) {
+        const allocated = Number(cnt.totalAllocatedWeightKg || 0);
+        const received = Number(cnt.receivedWeightKg || 0);
+        const remainKg = Math.max(0, Math.round(allocated - received));
+        if (remainKg > 0) {
+          actions.push({
+            id: `cnt-${cnt.id}`,
+            owner: 'waiting',
+            severity: 'waiting',
+            category: 'پیگیری · سهمیه ورق و تأمین',
+            title: `مانده دریافت سهمیه ${cnt.contractNumber}`,
+            statusLabel: 'منتظر تحویل',
+            description: `از ${Math.round(allocated).toLocaleString('fa-IR')} کیلوگرم سهمیه ${cnt.material?.grade || cnt.title}، هنوز ${remainKg.toLocaleString('fa-IR')} کیلوگرم تحویل نشده است.`,
+            impactLabel: 'پیگیری',
+            impactText: `پایان مهلت قرارداد: ${cnt.endDate.toISOString().slice(0, 10)} · ${cnt.title}`,
+            meta: [`گرید: ${cnt.material?.grade || '—'}`, `مانده: ${remainKg.toLocaleString('fa-IR')} کگ`],
+            primaryCtaLabel: 'مشاهده قراردادهای ورق',
+            recordKey: cnt.contractNumber,
+            recordSubject: cnt.title,
+            entityType: 'quota',
+            navTarget: { tab: 'inventory', inventorySubTab: 'COILS', docQuery: cnt.contractNumber },
+          });
+        }
+      }
+    }
+
+    // Sort critical first & strictly deduplicate so each blocked/bottleneck record appears ONCE
+    const weightRank: Record<PlannerActionItem['severity'], number> = { critical: 0, warning: 1, waiting: 2 };
+    actions.sort((a, b) => weightRank[a.severity] - weightRank[b.severity]);
+    const seenKeys = new Set<string>();
+    const uniqueActions = actions.filter(item => {
+      const k = `${item.entityType}:${item.recordKey.toLowerCase()}`;
+      if (seenKeys.has(k)) return false;
+      seenKeys.add(k);
+      return true;
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        actions: uniqueActions.slice(0, 12),
+        mineCount: uniqueActions.filter(a => a.owner === 'mine').length,
+        waitingCount: uniqueActions.filter(a => a.owner === 'waiting').length,
+        defaultFocusRecord,
+        updatedAt: Date.now(),
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در دریافت صف اقدام‌های برنامه‌ریز',
+    });
+  }
+});
+
+apiRouter.get('/activity/case-file', async (req: Request, res: Response) => {
+  const rawKey = String(req.query.key || '').trim();
+  const entityType = String(req.query.entityType || '').trim();
+  const needle = rawKey
+    .replace(/^(ایستگاه|سهمیه|کلاف|قرارداد|سفارش|قطعه|دستور\s*ساخت)\s+/i, '')
+    .trim();
+
+  interface CaseCheckItem {
+    id: string;
+    title: string;
+    detail: string;
+    statusLabel: string;
+    tone: 'good' | 'warning' | 'bad' | 'neutral';
+  }
+
+  try {
+    let headerTitle = 'پرونده دستور ساخت';
+    let headerSubtitle = 'اطلاعات مؤثر بر شروع و اجرای این رکورد';
+    let recordCode = needle || '—';
+    let recordName = '';
+    let statusLabel = 'در حال بررسی';
+    let statusTone: 'good' | 'warning' | 'bad' | 'neutral' = 'neutral';
+    let diagnosis = 'رکورد فعالی انتخاب نشده است؛ یک دستور ساخت، قطعه یا ایستگاه را از صفحه اصلی یا جستجوی سریع انتخاب کنید.';
+    let primaryCtaLabel = 'باز کردن در ماژول اصلی';
+    let navTarget: Record<string, string | null | undefined> = {
+      tab: 'production',
+      productionViewMode: 'ERP',
+      productionModuleTab: 'MO_MANAGER',
+    };
+    const checks: CaseCheckItem[] = [];
+
+    if (isDatabaseUrlConfigured()) {
+      const prisma = getPrismaClient();
+
+      // 1. Try Manufacturing Order (explicit or fallback to latest priority MO if needle is empty/module)
+      let mo = null;
+      if (entityType === 'mo' || /^(MO|MP)-/i.test(needle)) {
+        mo = await prisma.manufacturingOrder.findFirst({
+          where: {
+            OR: [
+              { moNumber: { contains: needle, mode: 'insensitive' } },
+              { id: needle },
+            ],
+          },
+          include: {
+            part: { include: { unit: true, material: true, routes: { where: { status: 'ACTIVE' }, take: 1 } } },
+            operations: { include: { plannedMachine: true }, orderBy: { sequence: 'asc' } },
+            reservations: { where: { status: 'ACTIVE' } },
+          },
+        });
+      }
+
+      if (!mo && !needle) {
+        mo = await prisma.manufacturingOrder.findFirst({
+          where: { status: { in: ['SUSPENDED', 'IN_PROGRESS', 'RELEASED', 'PLANNED'] } },
+          orderBy: [{ priority: 'asc' }, { scheduledEndDate: 'asc' }],
+          include: {
+            part: { include: { unit: true, material: true, routes: { where: { status: 'ACTIVE' }, take: 1 } } },
+            operations: { include: { plannedMachine: true }, orderBy: { sequence: 'asc' } },
+            reservations: { where: { status: 'ACTIVE' } },
+          },
+        });
+      }
+
+      if (mo) {
+        const target = Number(mo.targetQty || 0);
+        const completed = Number(mo.completedQty || 0);
+        const remaining = Math.max(0, target - completed);
+        const reservedQty = mo.reservations.reduce((s, r) => s + Number(r.quantity || 0), 0);
+        const hasOps = mo.operations.length > 0;
+        const activeOp = mo.operations.find(o => o.status === 'IN_PROGRESS' || o.status === 'READY') || mo.operations[0];
+        const waitingInput = mo.operations.reduce((s, o) => s + Number(o.waitingInputQty || 0), 0);
+        const inProgress = mo.operations.reduce((s, o) => s + Number(o.inProgressQty || 0), 0);
+        const machine = activeOp?.plannedMachine;
+        const machineStatus = String(machine?.status || 'ACTIVE');
+        const machineDown = machineStatus === 'DOWN' || machineStatus === 'MAINTENANCE' || machineStatus === 'BREAKDOWN';
+
+        // Check part stock availability too
+        const partBalances = await prisma.stockBalance.findMany({
+          where: { partId: mo.partId },
+        });
+        const partAvail = partBalances.reduce((s, b) => s + Number(b.quantityAvailable || 0), 0);
+
+        headerTitle = 'پرونده دستور ساخت';
+        headerSubtitle = 'پیش‌نیازهای مؤثر بر شروع و ادامه تولید';
+        recordCode = mo.moNumber;
+        recordName = mo.part?.name || '';
+        primaryCtaLabel = 'باز کردن کارت دستور ساخت';
+        navTarget = {
+          tab: 'production',
+          productionViewMode: 'ERP',
+          productionModuleTab: 'MO_MANAGER',
+          moId: mo.id,
+        };
+
+        const matOk = reservedQty >= remaining || completed > 0 || inProgress > 0 || partAvail >= remaining;
+        checks.push({
+          id: 'material',
+          title: 'تخصیص مواد و ورق',
+          detail:
+            reservedQty > 0
+              ? `${Math.round(reservedQty).toLocaleString('fa-IR')} از ${Math.round(target).toLocaleString('fa-IR')} واحد رزرو شده`
+              : completed > 0 || inProgress > 0
+              ? 'ورودی تولید در خط جریان دارد'
+              : `رزرو اختصاصی ثبت نشده · موجودی آزاد ${Math.round(partAvail).toLocaleString('fa-IR')}`,
+          statusLabel: matOk ? 'موجود / جاری' : 'ناقص',
+          tone: matOk ? 'good' : 'warning',
+        });
+
+        checks.push({
+          id: 'route',
+          title: 'BOM و مسیر ساخت',
+          detail: hasOps
+            ? `${mo.operations.length.toLocaleString('fa-IR')} گام عملیاتی معتبر ثبت شده است`
+            : 'مسیر تولید برای این دستور تعریف نشده',
+          statusLabel: hasOps ? 'معتبر' : 'ناقص',
+          tone: hasOps ? 'good' : 'bad',
+        });
+
+        checks.push({
+          id: 'input',
+          title: 'ورودی و پیشرفت مراحل',
+          detail: `تولید سالم ${Math.round(completed).toLocaleString('fa-IR')} · حین کار ${Math.round(inProgress).toLocaleString('fa-IR')} · آماده ${Math.round(waitingInput).toLocaleString('fa-IR')}`,
+          statusLabel: completed >= target ? 'تکمیل' : inProgress > 0 || waitingInput > 0 ? 'آماده' : 'در انتظار',
+          tone: completed >= target || inProgress > 0 || waitingInput > 0 ? 'good' : 'neutral',
+        });
+
+        checks.push({
+          id: 'station',
+          title: machine ? `ظرفیت ایستگاه ${machine.name}` : 'وضعیت ایستگاه کاری',
+          detail: machine
+            ? machineDown
+              ? `ایستگاه ${machine.code} در وضعیت توقف / نت قرار دارد`
+              : `ایستگاه ${machine.code} فعال و آماده اجراست`
+            : 'ایستگاه مشخصی به گام جاری تخصیص داده نشده',
+          statusLabel: machineDown ? 'متوقف' : machine ? 'در محدوده' : 'نامشخص',
+          tone: machineDown ? 'bad' : machine ? 'good' : 'warning',
+        });
+
+        const blockers = checks.filter(c => c.tone === 'bad');
+        const warnings = checks.filter(c => c.tone === 'warning');
+        if (mo.status === 'SUSPENDED' || blockers.length > 0) {
+          statusLabel = 'دارای مانع اجرا';
+          statusTone = 'bad';
+          diagnosis = blockers.length > 0
+            ? `${blockers.length.toLocaleString('fa-IR')} مانع تأییدشده وجود دارد: ${blockers[0].title} (${blockers[0].detail}).`
+            : 'این دستور ساخت در وضعیت تعلیق قرار دارد و نیازمند تصمیم برنامه‌ریز است.';
+        } else if (warnings.length > 0) {
+          statusLabel = 'نیازمند بررسی';
+          statusTone = 'warning';
+          diagnosis = `مورد قابل توجه: ${warnings[0].title} — ${warnings[0].detail}.`;
+        } else {
+          statusLabel = mo.status === 'IN_PROGRESS' ? 'در حال تولید' : 'آماده اجرا';
+          statusTone = 'good';
+          diagnosis = `همه پیش‌نیازهای اصلی این دستور برقرار است (${Math.round(completed).toLocaleString('fa-IR')} از ${Math.round(target).toLocaleString('fa-IR')} عدد تکمیل شده).`;
+        }
+      } else if (needle && (entityType === 'station' || /^CU-|^PR-|^MCH-/i.test(needle))) {
+        const machine = await prisma.machine.findFirst({
+          where: {
+            OR: [
+              { code: { contains: needle, mode: 'insensitive' } },
+              { name: { contains: needle, mode: 'insensitive' } },
+            ],
+          },
+        });
+        if (machine) {
+          const st = String(machine.status || 'ACTIVE');
+          const isDown = st === 'DOWN' || st === 'MAINTENANCE' || st === 'BREAKDOWN';
+          const activeOps = await prisma.productionOperation.findMany({
+            where: { plannedMachineId: machine.id, status: { in: ['IN_PROGRESS', 'READY', 'PENDING'] } },
+            include: { manufacturingOrder: true },
+            take: 8,
+          });
+          headerTitle = 'پرونده ایستگاه کاری';
+          headerSubtitle = 'وضعیت دستگاه و صف عملیات‌های برنامه‌ریزی‌شده';
+          recordCode = machine.code;
+          recordName = machine.name;
+          statusLabel = isDown ? 'متوقف / نت' : 'فعال';
+          statusTone = isDown ? 'bad' : 'good';
+          diagnosis = isDown
+            ? `ایستگاه ${machine.name} در وضعیت ${st} قرار دارد و ${activeOps.length.toLocaleString('fa-IR')} عملیات در صف آن است.`
+            : `ایستگاه ${machine.name} فعال بوده و ${activeOps.length.toLocaleString('fa-IR')} عملیات برنامه‌ریزی‌شده دارد.`;
+          primaryCtaLabel = 'باز کردن ایستگاه در کنسول';
+          navTarget = { tab: 'machines', machineSubTab: 'LIST', docQuery: machine.code };
+
+          checks.push(
+            {
+              id: 'mch-status',
+              title: 'وضعیت عملیاتی دستگاه',
+              detail: isDown ? 'توقف یا تعمیرات فعال ثبت شده است' : 'دستگاه در مدار تولید است',
+              statusLabel: isDown ? 'متوقف' : 'فعال',
+              tone: isDown ? 'bad' : 'good',
+            },
+            {
+              id: 'mch-queue',
+              title: 'صف عملیات‌های فعال',
+              detail: `${activeOps.length.toLocaleString('fa-IR')} عملیات در انتظار یا حین اجرا`,
+              statusLabel: activeOps.length > 3 ? 'پرتراکم' : 'متعادل',
+              tone: activeOps.length > 3 ? 'warning' : 'good',
+            },
+            {
+              id: 'mch-tonnage',
+              title: 'ظرفیت و تناژ اسمی',
+              detail: machine.tonnageCapacity ? `${Number(machine.tonnageCapacity).toLocaleString('fa-IR')} تن` : 'در اطلاعات پایه ثبت نشده',
+              statusLabel: machine.tonnageCapacity ? 'ثبت‌شده' : 'نامشخص',
+              tone: machine.tonnageCapacity ? 'good' : 'neutral',
+            },
+          );
+        }
+      } else if (needle) {
+        const dbPart = await prisma.part.findFirst({
+          where: {
+            OR: [
+              { partNumber: { contains: needle, mode: 'insensitive' } },
+              { name: { contains: needle, mode: 'insensitive' } },
+              { material: { grade: { contains: needle, mode: 'insensitive' } } },
+            ],
+          },
+          include: { unit: true, material: true },
+        });
+        if (dbPart) {
+          const [balances, openMos] = await Promise.all([
+            prisma.stockBalance.findMany({ where: { partId: dbPart.id }, include: { warehouse: true } }),
+            prisma.manufacturingOrder.count({
+              where: { partId: dbPart.id, status: { in: ['PLANNED', 'RELEASED', 'IN_PROGRESS'] } },
+            }),
+          ]);
+          const avail = balances.reduce((s, b) => s + Number(b.quantityAvailable || 0), 0);
+          const reserved = balances.reduce((s, b) => s + Number(b.quantityReserved || 0), 0);
+          const minSafety = Number(dbPart.minSafetyStock || 0);
+          const deficit = Math.max(0, minSafety - avail);
+          const unitFa = dbPart.unit?.code === 'KG' ? 'کیلوگرم' : (dbPart.unit?.name || 'عدد');
+
+          headerTitle = 'پرونده کالا و موجودی';
+          headerSubtitle = 'وضعیت موجودی آزاد، نقطه سفارش و دستورات مرتبط';
+          recordCode = dbPart.partNumber;
+          recordName = dbPart.name;
+          statusLabel = deficit > 0 ? 'کسری موجودی' : 'موجودی متعادل';
+          statusTone = deficit > 0 ? 'bad' : 'good';
+          diagnosis = deficit > 0
+            ? `موجودی آزاد (${Math.round(avail).toLocaleString('fa-IR')} ${unitFa}) به اندازه ${Math.round(deficit).toLocaleString('fa-IR')} ${unitFa} کمتر از نقطه سفارش است.`
+            : `موجودی آزاد در محدوده ایمن قرار دارد و ${openMos.toLocaleString('fa-IR')} دستور ساخت باز برای این قلم فعال است.`;
+          primaryCtaLabel = 'بررسی موجودی در انبار';
+          navTarget = { tab: 'inventory', inventorySubTab: 'STOCK', docQuery: dbPart.partNumber };
+
+          checks.push(
+            {
+              id: 'part-atp',
+              title: 'موجودی آزاد (ATP)',
+              detail: `${Math.round(avail).toLocaleString('fa-IR')} ${unitFa} قابل تخصیص`,
+              statusLabel: avail > 0 ? 'موجود' : 'صفر',
+              tone: avail > 0 ? 'good' : 'bad',
+            },
+            {
+              id: 'part-rop',
+              title: 'نقطه سفارش (ROP)',
+              detail: `حداقل اطمینان ${Math.round(minSafety).toLocaleString('fa-IR')} ${unitFa}`,
+              statusLabel: deficit > 0 ? 'زیر حد' : 'ایمن',
+              tone: deficit > 0 ? 'bad' : 'good',
+            },
+            {
+              id: 'part-res',
+              title: 'مقدار رزرو شده',
+              detail: `${Math.round(reserved).toLocaleString('fa-IR')} ${unitFa} در رزرو دستورات فعال`,
+              statusLabel: reserved > 0 ? 'دارای رزرو' : 'آزاد',
+              tone: 'neutral',
+            },
+            {
+              id: 'part-mos',
+              title: 'دستورهای ساخت مرتبط',
+              detail: `${openMos.toLocaleString('fa-IR')} دستور ساخت فعال در خط تولید`,
+              statusLabel: openMos > 0 ? 'در جریان' : 'بدون دستور',
+              tone: openMos > 0 ? 'good' : 'neutral',
+            },
+          );
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        headerTitle,
+        headerSubtitle,
+        recordCode,
+        recordName,
+        statusLabel,
+        statusTone,
+        diagnosis,
+        checks,
+        primaryCtaLabel,
+        navTarget,
+        updatedAt: Date.now(),
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در دریافت پرونده جاری',
     });
   }
 });

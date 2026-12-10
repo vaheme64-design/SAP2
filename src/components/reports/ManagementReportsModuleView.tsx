@@ -44,6 +44,7 @@ import { ProductionLogReportView } from './ProductionLogReportView';
 import { ProductionWorkflowDocumentationView } from '../planning/ProductionWorkflowDocumentationView';
 import { PlantMaintenanceModuleView } from '../maintenance/PlantMaintenanceModuleView';
 import { CustomReportsView } from '../inventory/CustomReportsView';
+import { AiAnalysisArchiveView } from './AiAnalysisArchiveView';
 import { TableSkeleton, KpiCardsSkeleton, ChartSkeleton } from '../ui/Skeleton';
 import { useErpRouter } from '../../context/RouterContext';
 import { InlinePageGuideButton } from '../common/PageGuideSystem';
@@ -99,7 +100,8 @@ export type ReportTypeKey =
   | 'comprehensive_production'
   | 'production_workflow'
   | 'tpm_maintenance'
-  | 'custom_builder';
+  | 'custom_builder'
+  | 'ai_analyses';
 
 interface ManagementReportsModuleViewProps {
   parts: Part[];
@@ -174,6 +176,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
   const [drillDownItem, setDrillDownItem] = useState<DrillDownData | null>(null);
 
   const reportDefinitions: { id: ReportTypeKey; title: string; category: string; description: string }[] = [
+    { id: 'ai_analyses', title: '★ بایگانی تحلیل‌های هوشمند (AI) و تصمیمات مدیریتی', category: 'تولید', description: 'نگهداری و جستجوی تحلیل‌های مهم هوش مصنوعی درباره دستورات تولید، کسری مواد و گلوگاه‌ها همراه با یادداشت مدیریتی' },
     { id: 'production_log_report', title: '★ گزارش تولید و کارکرد کارگاه (از ابتدا تا امروز — به تفکیک روز، دستگاه، قطعه و اپراتور)', category: 'تولید', description: 'جستجو و فیلتر کامل تمامی کارکردهای ثبت‌شده تولید به تفکیک روز، دستگاه، دستور ساخت (MO)، شیفت و اپراتور با خروجی اکسل' },
     { id: 'custom_builder', title: '★ گزارش‌ساز پویا و سفارشی (موجودی ۳ سطحی پس از مصرف، انحراف BOM و زنجیره رهگیری اسناد)', category: 'انبار', description: 'ساخت گزارش سفارشی با انتخاب ستون‌ها، ذخیره قالب، خروجی اکسل و رهگیری از شماره ذوب تا محصول نهایی' },
     { id: 'plan_vs_actual', title: '۱. تطبیق برنامه در برابر تولید واقعی (Plan vs Actual)', category: 'تولید', description: 'مقایسه برنامه جامع تولید (MPS ماهانه/هفتگی/روزانه) و دستورات کار مستقل (MO) با آمار تولید واقعی کارگاه و مانده انتقالی' },
@@ -202,6 +205,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
   ];
 
   const isStandaloneModule =
+    activeReport === 'ai_analyses' ||
     activeReport === 'production_log_report' ||
     activeReport === 'custom_builder' ||
     activeReport === 'oee_module' ||
@@ -904,6 +908,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
 
             <div className="w-full sm:w-auto max-w-full flex items-center gap-1 overflow-x-auto pb-0.5">
               {[
+                { id: 'ai_analyses', label: '★ بایگانی تحلیل‌های هوشمند' },
                 { id: 'custom_builder', label: '★ گزارش‌ساز پویا و سفارشی' },
                 { id: 'comprehensive_production', label: 'گزارش جامع OEE و توقفات' },
                 { id: 'production_workflow', label: 'جریان فرآیند SAP PP' },
@@ -959,6 +964,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
       </div>
 
       {/* Standalone Analytical & Forecasting Modules (embedded mode eliminates stacked duplicate headers) */}
+      {activeReport === 'ai_analyses' && <AiAnalysisArchiveView embedded />}
       {activeReport === 'production_log_report' && <ProductionLogReportView embedded />}
       {activeReport === 'custom_builder' && <CustomReportsView embedded />}
       {activeReport === 'comprehensive_production' && <ComprehensiveProductionReportView embedded />}

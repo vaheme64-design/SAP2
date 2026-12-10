@@ -45,6 +45,7 @@ export interface PersistedWorkbenchSession {
   lastHash?: string;
   lastUpdatedAt?: number;
   scrollPositions: Record<string, number>;
+  tabSubRoutes?: Record<string, Record<string, any>>;
   mpsState?: PersistedMpsState;
   productionWorkbench?: {
     selectedCalendarDate?: string;
@@ -55,6 +56,7 @@ export interface PersistedWorkbenchSession {
 
 const DEFAULT_SESSION: PersistedWorkbenchSession = {
   scrollPositions: {},
+  tabSubRoutes: {},
 };
 
 function canUseStorage(): boolean {
@@ -73,6 +75,10 @@ export function readWorkbenchSession(): PersistedWorkbenchSession {
       scrollPositions:
         parsed?.scrollPositions && typeof parsed.scrollPositions === 'object'
           ? parsed.scrollPositions
+          : {},
+      tabSubRoutes:
+        parsed?.tabSubRoutes && typeof parsed.tabSubRoutes === 'object'
+          ? parsed.tabSubRoutes
           : {},
       mpsState: parsed?.mpsState && typeof parsed.mpsState === 'object' ? parsed.mpsState : undefined,
       productionWorkbench:
@@ -103,6 +109,28 @@ function writeWorkbenchSession(next: PersistedWorkbenchSession): void {
   } catch {
     // Ignore storage quota or private-mode errors
   }
+}
+
+export function saveTabSubRoute(tab: string, subRoute: Record<string, any>): void {
+  if (!tab) return;
+  const session = readWorkbenchSession();
+  const prev = session.tabSubRoutes?.[tab];
+  const nextSerialized = JSON.stringify(subRoute);
+  if (prev && JSON.stringify(prev) === nextSerialized) return;
+  writeWorkbenchSession({
+    ...session,
+    tabSubRoutes: {
+      ...(session.tabSubRoutes || {}),
+      [tab]: subRoute,
+    },
+  });
+}
+
+export function getTabSubRoute(tab: string): Record<string, any> | null {
+  if (!tab) return null;
+  const session = readWorkbenchSession();
+  const saved = session.tabSubRoutes?.[tab];
+  return saved && typeof saved === 'object' ? saved : null;
 }
 
 export function saveLastRouteHash(hash: string): void {

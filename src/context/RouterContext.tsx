@@ -5,7 +5,12 @@ import { ProductionWorkbenchSubTab } from '../components/production/ErpProductio
 import { PlanningSubTabKey } from '../components/planning/ProductionPlanningModuleView';
 import { DrawerTabKey } from '../components/workflow/OrderDetailsDrawer';
 import { MasterSubSection } from '../components/MasterDataHubView';
-import { getLastRouteHash, saveLastRouteHash } from '../utils/workbenchSessionStorage';
+import {
+  getLastRouteHash,
+  getTabSubRoute,
+  saveLastRouteHash,
+  saveTabSubRoute,
+} from '../utils/workbenchSessionStorage';
 
 export type ErpModalType = 'create-mo' | 'wip-check' | 'edit-mo' | 'timeline' | 'log-step' | null;
 export type WipSubTabKey = 'UNIFIED_DIRECTORY' | 'BOTTLENECK' | 'TRACEABILITY' | 'DASHBOARD' | 'ORDERS' | 'TRANSFERS' | 'STAGES';
@@ -50,6 +55,7 @@ export interface RouteNavigateParams {
   modal?: ErpModalType;
   modalOrderId?: string | null;
   modalPartId?: string | null;
+  restoreTabState?: boolean;
 }
 
 export interface HistorySnapshotEntry {
@@ -532,6 +538,7 @@ const MACHINE_SUB_LABELS: Record<string, string> = {
 };
 
 const REPORT_SUB_LABELS: Record<string, string> = {
+  ai_analyses: 'بایگانی تحلیل‌های هوشمند (AI)',
   production_log_report: 'گزارش تولید و کارکرد کارگاه (روز و دستگاه)',
   plan_vs_actual: 'مقایسه برنامه و عملکرد تولید',
   inventory_turnover: 'گردش موجودی و انبار',
@@ -607,29 +614,103 @@ export const ErpRouterProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, []);
 
-  // Persist active workbench route to localStorage so reloads return to the exact same tab
+  // Persist active workbench route & per-tab sub-route state to localStorage so switching pages or reloading returns to exact state
   useEffect(() => {
     const currentHash = serializeRouteToHash(route);
     saveLastRouteHash(currentHash);
+
+    // Save per-tab sub-state so switching between modules preserves exact sub-tab & filter query
+    const tabSnapshot: Record<string, any> = {};
+    if (route.tab === 'production') {
+      tabSnapshot.productionViewMode = route.productionViewMode;
+      tabSnapshot.productionModuleTab = route.productionModuleTab;
+    } else if (route.tab === 'inventory') {
+      tabSnapshot.inventorySubTab = route.inventorySubTab;
+    } else if (route.tab === 'planning') {
+      tabSnapshot.planningSubTab = route.planningSubTab;
+    } else if (route.tab === 'machines') {
+      tabSnapshot.machineSubTab = route.machineSubTab;
+    } else if (route.tab === 'wip') {
+      tabSnapshot.wipSubTab = route.wipSubTab;
+    } else if (route.tab === 'contracts') {
+      tabSnapshot.contractsSubTab = route.contractsSubTab;
+    } else if (route.tab === 'master_data') {
+      tabSnapshot.masterSubSection = route.masterSubSection;
+    } else if (route.tab === 'settings') {
+      tabSnapshot.settingsSubTab = route.settingsSubTab;
+    } else if (route.tab === 'reports') {
+      tabSnapshot.reportSubTab = route.reportSubTab;
+    }
+    if (route.docQuery) {
+      tabSnapshot.docQuery = route.docQuery;
+    }
+    saveTabSubRoute(route.tab, tabSnapshot);
   }, [route]);
 
   const navigate = useCallback((params: RouteNavigateParams, options?: { replace?: boolean }) => {
     setActiveLocalLabel(null);
     setRoute(prev => {
+      const { restoreTabState, ...cleanParams } = params;
+      const targetTab = cleanParams.tab || prev.tab;
+      const isSwitchingTab = Boolean(cleanParams.tab && cleanParams.tab !== prev.tab);
+
+      // When switching to another major tab without explicit sub-tab overrides (or with restoreTabState: true),
+      // restore the last active sub-tab & query state for that tab from localStorage.
+      let restoredSub: Partial<RouteState> = {};
+      if (isSwitchingTab || restoreTabState) {
+        const saved = getTabSubRoute(targetTab);
+        if (saved) {
+          if (restoreTabState) {
+            restoredSub = saved as Partial<RouteState>;
+          } else {
+            const hasExplicitSub =
+              cleanParams.productionModuleTab !== undefined ||
+              cleanParams.productionViewMode !== undefined ||
+              cleanParams.inventorySubTab !== undefined ||
+              cleanParams.planningSubTab !== undefined ||
+              cleanParams.machineSubTab !== undefined ||
+              cleanParams.wipSubTab !== undefined ||
+              cleanParams.contractsSubTab !== undefined ||
+              cleanParams.masterSubSection !== undefined ||
+              cleanParams.settingsSubTab !== undefined ||
+              cleanParams.reportSubTab !== undefined;
+            if (!hasExplicitSub) {
+              restoredSub = saved as Partial<RouteState>;
+            }
+          }
+        }
+      }
+
+      const mergedParams: RouteNavigateParams = restoreTabState
+        ? { ...cleanParams, ...restoredSub }
+        : { ...restoredSub, ...cleanParams };
+
       const next: RouteState = {
         ...prev,
-        ...params,
+        ...mergedParams,
         productionViewMode:
-          params.productionViewMode !== undefined
-            ? params.productionViewMode
-            : params.productionModuleTab
+          mergedParams.productionViewMode !== undefined
+            ? mergedParams.productionViewMode
+            : mergedParams.productionModuleTab
             ? 'ERP_WORKBENCH'
             : prev.productionViewMode,
-        moId: params.moId !== undefined ? params.moId : params.tab && params.tab !== prev.tab ? null : prev.moId,
-        drawerTab: params.drawerTab !== undefined ? params.drawerTab : params.moId ? 'TRACEABILITY' : prev.drawerTab,
-        modal: params.modal !== undefined ? params.modal : prev.modal,
-        modalOrderId: params.modalOrderId !== undefined ? params.modalOrderId : prev.modalOrderId,
-        modalPartId: params.modalPartId !== undefined ? params.modalPartId : prev.modalPartId,
+        moId:
+          mergedParams.moId !== undefined
+            ? mergedParams.moId
+            : isSwitchingTab
+            ? null
+            : prev.moId,
+        drawerTab:
+          mergedParams.drawerTab !== undefined
+            ? mergedParams.drawerTab
+            : mergedParams.moId
+            ? 'TRACEABILITY'
+            : prev.drawerTab,
+        modal: mergedParams.modal !== undefined ? mergedParams.modal : prev.modal,
+        modalOrderId:
+          mergedParams.modalOrderId !== undefined ? mergedParams.modalOrderId : prev.modalOrderId,
+        modalPartId:
+          mergedParams.modalPartId !== undefined ? mergedParams.modalPartId : prev.modalPartId,
       };
 
       const prevKey = serializeRouteToHash(prev);

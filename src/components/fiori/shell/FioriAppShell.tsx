@@ -82,6 +82,10 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
     'fiori_left_activity_track_pinned',
     false
   );
+  const [activityTrackClosed, setActivityTrackClosed] = usePersistedOpen(
+    'fiori_left_activity_track_closed',
+    false
+  );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   useEffect(() => {
@@ -316,7 +320,11 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
         <main
           id="kpims-main-content"
           className={`flex-1 min-w-0 overflow-x-hidden transition-[padding] duration-200 ${
-            activityTrackPinned ? 'md:pl-[320px]' : 'md:pl-11'
+            activityTrackClosed
+              ? 'md:pl-0'
+              : activityTrackPinned
+              ? 'md:pl-11 2xl:pl-[380px]'
+              : 'md:pl-11'
           }`}
         >
           <div className="max-w-[1440px] mx-auto w-full px-3 py-3 sm:px-5 sm:py-4 space-y-2.5">
@@ -326,7 +334,10 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
 
         <FioriLeftActivityTrack
           pinned={activityTrackPinned}
+          closed={activityTrackClosed}
           onTogglePin={() => setActivityTrackPinned(prev => !prev)}
+          onClosePanel={() => setActivityTrackClosed(true)}
+          onReopenPanel={() => setActivityTrackClosed(false)}
         />
       </div>
     </div>

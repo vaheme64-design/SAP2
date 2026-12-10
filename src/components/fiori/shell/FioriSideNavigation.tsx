@@ -879,7 +879,12 @@ export const FioriSideNavigation: React.FC<FioriSideNavigationProps> = ({
                               )}
                               <button
                                 type="button"
-                                onClick={() => handleSelectNav(item.routeParams, isMobileDrawer)}
+                                onClick={() =>
+                                  handleSelectNav(
+                                    { ...item.routeParams, restoreTabState: true },
+                                    isMobileDrawer
+                                  )
+                                }
                                 aria-current={isItemActive && !hasSubItems ? 'page' : undefined}
                                 aria-label={isRailCollapsed ? item.label : undefined}
                                 className={`flex-1 flex items-center min-w-0 ${
