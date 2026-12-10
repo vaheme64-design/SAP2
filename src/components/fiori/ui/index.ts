@@ -52,3 +52,29 @@ export type {
   FioriHorizontalBarItem,
 } from './FioriMicroCharts';
 
+export {
+  Code,
+  UiButton,
+  UiInput,
+  UiBadge,
+  DataStateView,
+} from '../../ui/BasePrimitives';
+export type {
+  CodeProps,
+  UiButtonProps,
+  UiButtonVariant,
+  UiButtonSize,
+  UiInputProps,
+  UiBadgeProps,
+  UiBadgeTone,
+  DataStateViewProps,
+} from '../../ui/BasePrimitives';
+
+export { A4PrintDocumentLayout } from '../../common/A4PrintDocumentLayout';
+export type {
+  A4PrintDocumentLayoutProps,
+  A4PrintMetaField,
+  A4PrintSignatureSlot,
+} from '../../common/A4PrintDocumentLayout';
+
+

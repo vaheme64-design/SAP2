@@ -23,27 +23,117 @@ import { GlobalSearchHit, GlobalSearchResultGroup, SearchItemType } from '../../
 import { TabKey } from '../Sidebar';
 import { InventorySubTab } from '../inventory/InventoryModuleView';
 import { recordActivity } from '../../utils/activityTrackBridge';
+import { useActivityTrack } from '../../context/ActivityTrackContext';
+import { RouteNavigateParams } from '../../context/RouterContext';
+import { SHELL_NAV_GROUPS } from '../fiori/shell/navigationConfig';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
+import { Code } from '../ui/BasePrimitives';
+
+interface EnhancedSearchHit extends GlobalSearchHit {
+  routeParams?: RouteNavigateParams;
+}
 
 interface GlobalSearchPaletteModalProps {
   isOpen: boolean;
   onClose: () => void;
   onNavigate: (tab: TabKey, subTab?: InventorySubTab, filterParam?: string) => void;
+  onNavigateRoute?: (params: RouteNavigateParams) => void;
+}
+
+function fuzzyScore(text: string, query: string): number {
+  const hay = text.toLowerCase();
+  const needle = query.toLowerCase().trim();
+  if (!needle) return 0;
+  if (hay === needle) return 100;
+  if (hay.startsWith(needle)) return 90;
+  if (hay.includes(needle)) return 75;
+  // Token match
+  const tokens = needle.split(/\s+/).filter(Boolean);
+  if (tokens.length > 1 && tokens.every(t => hay.includes(t))) return 65;
+  // Subsequence fuzzy match
+  let qi = 0;
+  for (let i = 0; i < hay.length && qi < needle.length; i++) {
+    if (hay[i] === needle[qi]) qi++;
+  }
+  return qi === needle.length ? 40 : 0;
 }
 
 export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> = ({
   isOpen,
   onClose,
   onNavigate,
+  onNavigateRoute,
 }) => {
+  const { entries: recentEntries } = useActivityTrack();
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
-  const [groups, setGroups] = useState<GlobalSearchResultGroup[]>([]);
+  const [serverGroups, setServerGroups] = useState<GlobalSearchResultGroup[]>([]);
   const [activeCategory, setActiveCategory] = useState<string>('ALL');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const modalRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(modalRef, isOpen, onClose);
+
+  // Build static index of all navigation tabs, sub-pages & reports for instant fuzzy search
+  const navCatalog = useMemo<EnhancedSearchHit[]>(() => {
+    const items: EnhancedSearchHit[] = [];
+    for (const group of SHELL_NAV_GROUPS) {
+      for (const item of group.items) {
+        items.push({
+          id: `nav-${item.id}`,
+          type: 'module',
+          code: item.tab.toUpperCase(),
+          title: item.label,
+          subtitle: `${group.title} — ${item.shortLabel}`,
+          badge: group.title,
+          badgeColor: 'blue',
+          targetTab: item.tab,
+          routeParams: item.routeParams,
+          meta: { گروه: group.title, کلیدواژه: item.keywords.slice(0, 60) },
+        });
+        for (const sub of item.subItems || []) {
+          items.push({
+            id: `sub-${sub.id}`,
+            type: 'module',
+            code: sub.id.toUpperCase(),
+            title: sub.label,
+            subtitle: `${item.shortLabel} (${group.title})`,
+            badge: item.shortLabel,
+            badgeColor: 'purple',
+            targetTab: sub.routeParams.tab || item.tab,
+            routeParams: sub.routeParams,
+            meta: { ماژول: item.shortLabel, گروه: group.title },
+          });
+        }
+      }
+    }
+    return items;
+  }, []);
+
+  // Build recent actions hits from ActivityTrackContext
+  const recentHits = useMemo<EnhancedSearchHit[]>(() => {
+    return recentEntries.slice(0, 6).map(entry => ({
+      id: `recent-${entry.id}`,
+      type: 'module',
+      code: entry.keyIdentifier || entry.id,
+      title: entry.subject
+        ? `${entry.keyIdentifier} (${entry.subject})`
+        : entry.keyIdentifier,
+      subtitle: `${entry.actionContext || 'فعالیت اخیر'} · ${entry.moduleLabel || ''}`,
+      badge: 'اقدام اخیر',
+      badgeColor: 'amber',
+      targetTab: entry.route.tab,
+      routeParams: entry.route,
+      meta: {
+        ماژول: entry.moduleLabel || entry.route.tab,
+        زمینه: entry.actionContext || 'بازدید اخیر',
+      },
+    }));
+  }, [recentEntries]);
 
   // Focus input when opened
   useEffect(() => {
@@ -51,27 +141,21 @@ export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> =
       setTimeout(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
-      }, 50);
+      }, 40);
     } else {
       setQuery('');
-      setGroups([]);
+      setServerGroups([]);
       setSelectedIndex(0);
+      setActiveCategory('ALL');
     }
   }, [isOpen]);
 
-  // Debounced search query
+  // Debounced server search query
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
-      // Load initial quick navigation modules
-      fetch(`/api/search?q=داشبورد&limit=4`)
-        .then(r => r.json())
-        .then(data => {
-          if (data.success) {
-            setGroups(data.groups);
-          }
-        })
-        .catch(() => {});
+      setServerGroups([]);
+      setLoading(false);
       return;
     }
 
@@ -80,23 +164,82 @@ export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> =
       fetch(`/api/search?q=${encodeURIComponent(trimmed)}&limit=8`)
         .then(r => r.json())
         .then(data => {
-          if (data.success) {
-            setGroups(data.groups);
+          if (data.success && Array.isArray(data.groups)) {
+            setServerGroups(data.groups);
             setSelectedIndex(0);
           }
         })
-        .catch(err => {
-          console.error('Search error:', err);
+        .catch(() => {
+          // client fuzzy results remain available even offline
         })
         .finally(() => setLoading(false));
-    }, 180);
+    }, 150);
 
     return () => clearTimeout(timer);
   }, [query]);
 
+  // Merge client fuzzy nav/report hits + recent actions + server database hits
+  const groups = useMemo<Array<GlobalSearchResultGroup & { items: EnhancedSearchHit[] }>>(() => {
+    const trimmed = query.trim();
+    const merged: Array<GlobalSearchResultGroup & { items: EnhancedSearchHit[] }> = [];
+
+    if (!trimmed) {
+      if (recentHits.length > 0) {
+        merged.push({
+          type: 'module',
+          labelFa: 'اقدامات اخیر شما',
+          count: recentHits.length,
+          items: recentHits,
+        });
+      }
+      const quickModules = navCatalog.slice(0, 8);
+      merged.push({
+        type: 'module',
+        labelFa: 'دسترسی سریع به ماژول‌ها و گزارش‌ها',
+        count: quickModules.length,
+        items: quickModules,
+      });
+      return merged;
+    }
+
+    // Add server results first (parts, MOs, coils, heat numbers, contracts, orders)
+    for (const g of serverGroups) {
+      if (g.type !== 'module') {
+        merged.push({ ...g, items: g.items as EnhancedSearchHit[] });
+      }
+    }
+
+    // Client-side fuzzy match across tabs, sub-pages & reports
+    const matchedNav = navCatalog
+      .map(item => ({
+        item,
+        score: Math.max(
+          fuzzyScore(item.title, trimmed),
+          fuzzyScore(item.subtitle, trimmed),
+          fuzzyScore(item.code, trimmed),
+          fuzzyScore(String(item.meta?.کلیدواژه || ''), trimmed)
+        ),
+      }))
+      .filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 10)
+      .map(x => x.item);
+
+    if (matchedNav.length > 0) {
+      merged.push({
+        type: 'module',
+        labelFa: 'ماژول‌ها، صفحات و گزارش‌ها',
+        count: matchedNav.length,
+        items: matchedNav,
+      });
+    }
+
+    return merged;
+  }, [query, recentHits, navCatalog, serverGroups]);
+
   // Flattened items for keyboard navigation based on selected category filter
-  const flattenedItems = useMemo(() => {
-    const list: GlobalSearchHit[] = [];
+  const flattenedItems = useMemo<EnhancedSearchHit[]>(() => {
+    const list: EnhancedSearchHit[] = [];
     groups.forEach(g => {
       if (activeCategory === 'ALL' || activeCategory === g.type) {
         list.push(...g.items);
@@ -105,7 +248,7 @@ export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> =
     return list;
   }, [groups, activeCategory]);
 
-  const activeItem: GlobalSearchHit | undefined = flattenedItems[selectedIndex] || flattenedItems[0];
+  const activeItem: EnhancedSearchHit | undefined = flattenedItems[selectedIndex] || flattenedItems[0];
 
   // Keyboard navigation
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -114,10 +257,14 @@ export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> =
       onClose();
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedIndex(prev => (prev < flattenedItems.length - 1 ? prev + 1 : 0));
+      if (flattenedItems.length > 0) {
+        setSelectedIndex(prev => (prev < flattenedItems.length - 1 ? prev + 1 : 0));
+      }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setSelectedIndex(prev => (prev > 0 ? prev - 1 : flattenedItems.length - 1));
+      if (flattenedItems.length > 0) {
+        setSelectedIndex(prev => (prev > 0 ? prev - 1 : flattenedItems.length - 1));
+      }
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (activeItem) {
@@ -126,7 +273,7 @@ export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> =
     }
   };
 
-  const handleSelectItem = (item: GlobalSearchHit) => {
+  const handleSelectItem = (item: EnhancedSearchHit) => {
     onClose();
     const entityType =
       item.type === 'mo'
@@ -146,15 +293,19 @@ export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> =
       dedupeKey: `search:${item.type}:${item.id}`,
       keyIdentifier: item.code || item.title,
       subject: item.code && item.title !== item.code ? item.title : item.subtitle,
-      actionContext: 'پرش مستقیم از سوئیچر سریع (Ctrl+K)',
+      actionContext: 'پرش مستقیم از پالت فرمان (Ctrl+K)',
       entityType,
       severity: 'normal',
-      routeOverride: {
+      routeOverride: item.routeParams || {
         tab: item.targetTab,
         docQuery: item.filterParam || item.code || null,
       },
     });
-    onNavigate(item.targetTab, item.targetSubTab, item.filterParam);
+    if (item.routeParams && onNavigateRoute) {
+      onNavigateRoute(item.routeParams);
+    } else {
+      onNavigate(item.targetTab, item.targetSubTab, item.filterParam);
+    }
   };
 
   const handleCopy = (id: string, e: React.MouseEvent) => {
@@ -197,6 +348,10 @@ export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> =
       onClick={onClose}
     >
       <div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="پالت فرمان و جستجوی سراسری"
         className="w-full max-w-4xl bg-white rounded-md shadow-xl border border-[#d9d9d9] overflow-hidden flex flex-col max-h-[85vh] animate-in fade-in zoom-in-95 duration-150"
         onClick={e => e.stopPropagation()}
         onKeyDown={handleKeyDown}
@@ -380,17 +535,7 @@ export const GlobalSearchPaletteModal: React.FC<GlobalSearchPaletteModalProps> =
                     <span className="text-[10px] uppercase font-bold tracking-wider text-[#007cc0] bg-[#e5f3fa] border border-[#b3ddf2] px-2 py-0.5 rounded">
                       پیش‌نمایش سریع
                     </span>
-                    <button
-                      onClick={e => handleCopy(activeItem.code, e)}
-                      className="text-xs text-[#666666] hover:text-[#007cc0] flex items-center gap-1 cursor-pointer font-mono"
-                    >
-                      {activeItem.code}
-                      {copiedId === activeItem.code ? (
-                        <Check className="w-3 h-3 text-[#107e3e]" />
-                      ) : (
-                        <Copy className="w-3 h-3" />
-                      )}
-                    </button>
+                    <Code copyable>{activeItem.code}</Code>
                   </div>
                   <h3 className="font-bold text-[#333333] text-sm leading-snug">
                     {activeItem.title}

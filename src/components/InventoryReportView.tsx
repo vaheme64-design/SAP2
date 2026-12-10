@@ -15,7 +15,7 @@ import {
   formatDateTime,
   exportToCsv,
 } from '../utils/formatters';
-import { TableSkeleton, KpiCardsSkeleton } from './common/Skeleton';
+import { TableSkeleton, KpiCardsSkeleton } from './ui/Skeleton';
 import { EmptyState } from './common/EmptyState';
 import { useErpRouter } from '../context/RouterContext';
 import {

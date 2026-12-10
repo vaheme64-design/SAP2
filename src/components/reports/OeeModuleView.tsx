@@ -33,7 +33,7 @@ import type {
 } from '../../types/oeeAndConsumables';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
-import { ReportModuleSkeleton } from '../common/Skeleton';
+import { ReportModuleSkeleton } from '../ui/Skeleton';
 import { useErpRouter } from '../../context/RouterContext';
 import {
   FioriDynamicPage,

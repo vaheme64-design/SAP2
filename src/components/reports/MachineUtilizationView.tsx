@@ -16,7 +16,7 @@ import {
   ShiftFilterKey,
 } from '../../types/oeeAndConsumables';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
-import { ReportModuleSkeleton } from '../common/Skeleton';
+import { ReportModuleSkeleton } from '../ui/Skeleton';
 import { useErpRouter } from '../../context/RouterContext';
 import {
   FioriDynamicPage,

@@ -1,5 +1,6 @@
-import React, { useEffect, useId } from 'react';
+import React, { useId, useRef } from 'react';
 import { X } from 'lucide-react';
+import { useFocusTrap } from '../../../hooks/useFocusTrap';
 
 export type FioriDialogSize = 'sm' | 'md' | 'lg' | 'xl';
 export type FioriDialogTone = 'default' | 'brand' | 'positive' | 'warning' | 'danger';
@@ -56,18 +57,9 @@ export const FioriDialog: React.FC<FioriDialogProps> = ({
   className = '',
 }) => {
   const titleId = useId();
+  const dialogPanelRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !disableClose) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, disableClose, onClose]);
+  useFocusTrap(dialogPanelRef, isOpen, disableClose ? undefined : onClose);
 
   if (!isOpen) return null;
 
@@ -83,6 +75,7 @@ export const FioriDialog: React.FC<FioriDialogProps> = ({
       }}
     >
       <div
+        ref={dialogPanelRef}
         onClick={e => e.stopPropagation()}
         className={`w-full ${SIZE_MAP[size]} max-h-[90vh] flex flex-col bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] shadow-[var(--fiori-shadow-dialog)] overflow-hidden ${className}`}
       >

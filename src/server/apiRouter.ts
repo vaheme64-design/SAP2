@@ -113,6 +113,31 @@ import {
   type MpsHorizon,
 } from './services/mpsPlanningService';
 import {
+  getActiveExceptions,
+  getInventoryPoliciesAndAbcXyz,
+  savePartPolicyOverride,
+  getDemandForecastAndSop,
+  updateForecastConfig,
+  pushForecastToMps,
+  lockSopCycleDecision,
+  getCapacitySmedConwip,
+  saveDieChangeoverRule,
+  saveConwipCap,
+  getMrpExceptionsAndPegging,
+  getStockStatusCycleCountCosting,
+  transitionStockStatus,
+  submitCycleCount,
+  getProcurementOtifAndFlowKpi,
+  createPurchaseOrderRecord,
+  recordThreeWayMatch,
+  applySupplierLeadTimeToMrp,
+  type ServiceLevelPct,
+  type LotSizingMethod,
+  type ForecastMethod,
+  type StockStatusThree,
+  type AdjustmentReasonCode,
+} from './services/advancedPlanningInventoryService';
+import {
   evaluateRelationalMachineEligibility,
   getRelationalMachineCapacity,
   createRelationalMachineAssignment,
@@ -26947,6 +26972,459 @@ apiRouter.put('/workspace/preferences', async (req: Request, res: Response) => {
     });
   }
 });
+
+// ============================================================================
+// Advanced Planning & Inventory Control APIs (UX-07, PL-01 .. PL-15)
+// ============================================================================
+
+const VALID_SERVICE_LEVELS = new Set<number>([90, 95, 98, 99]);
+const VALID_LOT_SIZING = new Set<string>(['L4L', 'EOQ', 'MOQ_MULTIPLE', 'FOQ']);
+const VALID_FORECAST_METHODS = new Set<string>(['MOVING_AVG', 'EXP_SMOOTHING', 'SEASONAL']);
+const VALID_SOP_SCENARIOS = new Set<string>(['BASELINE', 'OVERTIME', 'SUBCONTRACT', 'SHIFT_DEMAND']);
+const VALID_RELEASE_POLICIES = new Set<string>(['CONWIP', 'KANBAN']);
+const VALID_STOCK_STATUSES = new Set<string>(['UNRESTRICTED', 'QUALITY_INSPECTION', 'BLOCKED']);
+const VALID_ADJUSTMENT_REASONS = new Set<string>([
+  'SHRINKAGE',
+  'QUALITY_DEFECT',
+  'RECORDING_ERROR',
+  'COUNT_RECONCILIATION',
+]);
+
+function parseBoundedNumber(raw: unknown, min: number, max: number): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < min || n > max) return null;
+  return n;
+}
+
+function parseCleanString(raw: unknown, maxLen = 240): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().slice(0, maxLen);
+}
+
+// UX-07: Active Exception Center
+apiRouter.get('/planning-control/exceptions', async (_req: Request, res: Response) => {
+  try {
+    const data = await getActiveExceptions();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در دریافت مرکز استثناهای فعال',
+    });
+  }
+});
+
+// PL-01, PL-02, PL-03: Inventory Policies (Q,R), ABC/XYZ Matrix & Lot Sizing
+apiRouter.get('/planning-control/inventory-policies', async (_req: Request, res: Response) => {
+  try {
+    const data = await getInventoryPoliciesAndAbcXyz();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در محاسبه سیاست‌های موجودی و ماتریس ABC/XYZ',
+    });
+  }
+});
+
+apiRouter.put('/planning-control/inventory-policies/:partId', async (req: Request, res: Response) => {
+  try {
+    const partId = parseCleanString(req.params.partId, 120);
+    if (!partId) {
+      return res.status(400).json({ success: false, error: 'شناسه قطعه نامعتبر است.' });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const patch: Record<string, unknown> = {};
+
+    if (body.serviceLevelPct !== undefined) {
+      const sl = Number(body.serviceLevelPct);
+      if (!VALID_SERVICE_LEVELS.has(sl)) {
+        return res.status(400).json({ success: false, error: 'سطح سرویس باید یکی از مقادیر 90، 95، 98 یا 99 باشد.' });
+      }
+      patch.serviceLevelPct = sl as ServiceLevelPct;
+    }
+    if (body.lotSizingMethod !== undefined) {
+      const ls = String(body.lotSizingMethod);
+      if (!VALID_LOT_SIZING.has(ls)) {
+        return res.status(400).json({ success: false, error: 'روش لات‌سایز نامعتبر است.' });
+      }
+      patch.lotSizingMethod = ls as LotSizingMethod;
+    }
+
+    const numericFields: Array<[string, number, number]> = [
+      ['demandStdDevDaily', 0, 1_000_000],
+      ['leadTimeDays', 1, 365],
+      ['leadTimeStdDevDays', 0, 180],
+      ['moq', 1, 10_000_000],
+      ['orderMultiple', 1, 10_000_000],
+      ['orderCap', 1, 50_000_000],
+      ['aggregationDays', 1, 180],
+      ['orderingCostToman', 0, 1_000_000_000],
+      ['holdingCostRate', 0.01, 2],
+      ['reviewCycleDays', 7, 730],
+      ['unitStdMaterialCost', 0, 1_000_000_000],
+      ['unitStdOverheadCost', 0, 1_000_000_000],
+      ['unitActualCost', 0, 1_000_000_000],
+    ];
+    for (const [key, min, max] of numericFields) {
+      if (body[key] !== undefined) {
+        const parsed = parseBoundedNumber(body[key], min, max);
+        if (parsed === null) {
+          return res.status(400).json({ success: false, error: `مقدار فیلد ${key} خارج از بازه مجاز است.` });
+        }
+        patch[key] = parsed;
+      }
+    }
+
+    const saved = await savePartPolicyOverride(partId, patch);
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data: saved });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در ذخیره سیاست کنترل موجودی قطعه',
+    });
+  }
+});
+
+// PL-04 & PL-05: Demand Forecasting + Monthly Digital S&OP
+apiRouter.get('/planning-control/forecast-sop', async (_req: Request, res: Response) => {
+  try {
+    const data = await getDemandForecastAndSop();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در دریافت داده‌های پیش‌بینی تقاضا و S&OP',
+    });
+  }
+});
+
+apiRouter.put('/planning-control/forecast/:partId', async (req: Request, res: Response) => {
+  try {
+    const partId = parseCleanString(req.params.partId, 120);
+    const method = parseCleanString(req.body?.method, 40);
+    const alpha = parseBoundedNumber(req.body?.alpha ?? 0.35, 0.05, 0.95);
+    if (!partId || !VALID_FORECAST_METHODS.has(method) || alpha === null) {
+      return res.status(400).json({ success: false, error: 'پارامترهای مدل پیش‌بینی (روش یا آلفا) نامعتبر است.' });
+    }
+    const saved = await updateForecastConfig(partId, method as ForecastMethod, alpha);
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data: saved });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در به‌روزرسانی تنظیمات پیش‌بینی تقاضا',
+    });
+  }
+});
+
+apiRouter.post('/planning-control/forecast/push-mps', async (req: Request, res: Response) => {
+  try {
+    const partNumber = parseCleanString(req.body?.partNumber, 80);
+    const partName = parseCleanString(req.body?.partName, 180) || partNumber;
+    const nextMonthQty = parseBoundedNumber(req.body?.nextMonthQty, 1, 50_000_000);
+    const pushedBy = parseCleanString(req.body?.pushedBy, 120) || 'واحد برنامه‌ریزی تولید';
+    if (!partNumber || nextMonthQty === null) {
+      return res.status(400).json({ success: false, error: 'کد قطعه و مقدار پیشنهادی برای ارسال به MPS الزامی است.' });
+    }
+    const data = await pushForecastToMps({ partNumber, partName, nextMonthQty, pushedBy });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در ارسال پیش‌بینی تقاضا به MPS',
+    });
+  }
+});
+
+apiRouter.post('/planning-control/sop/lock', async (req: Request, res: Response) => {
+  try {
+    const monthLabel = parseCleanString(req.body?.monthLabel, 60);
+    const scenario = parseCleanString(req.body?.scenario, 40);
+    const decisionText = parseCleanString(req.body?.decisionText, 600);
+    const ownerName = parseCleanString(req.body?.ownerName, 120) || 'مدیر برنامه‌ریزی و عملیات';
+    const totalDemandUnits = parseBoundedNumber(req.body?.totalDemandUnits ?? 0, 0, 500_000_000) ?? 0;
+    const totalCapacityHours = parseBoundedNumber(req.body?.totalCapacityHours ?? 0, 0, 50_000_000) ?? 0;
+    const projectedMarginPct = parseBoundedNumber(req.body?.projectedMarginPct ?? 0, -100, 100) ?? 0;
+
+    if (!monthLabel || !VALID_SOP_SCENARIOS.has(scenario) || !decisionText) {
+      return res.status(400).json({ success: false, error: 'ماه، سناریوی مصوب و شرح تصمیم S&OP الزامی است.' });
+    }
+    const data = await lockSopCycleDecision({
+      monthLabel,
+      scenario: scenario as 'BASELINE' | 'OVERTIME' | 'SUBCONTRACT' | 'SHIFT_DEMAND',
+      decisionText,
+      ownerName,
+      totalDemandUnits,
+      totalCapacityHours,
+      projectedMarginPct,
+    });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در قفل‌گذاری نسخه مصوب S&OP',
+    });
+  }
+});
+
+// PL-06 (RCCP/CRP/Finite), PL-07 (SMED), PL-08 (CONWIP)
+apiRouter.get('/planning-control/capacity-smed-conwip', async (_req: Request, res: Response) => {
+  try {
+    const data = await getCapacitySmedConwip();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در محاسبه ظرفیت سه‌مرحله‌ای، SMED و CONWIP',
+    });
+  }
+});
+
+apiRouter.put('/planning-control/smed/rule', async (req: Request, res: Response) => {
+  try {
+    const id = parseCleanString(req.body?.id, 80) || `smed-${Date.now()}`;
+    const fromFamily = parseCleanString(req.body?.fromFamily, 120);
+    const toFamily = parseCleanString(req.body?.toFamily, 120);
+    const changeoverMinutes = parseBoundedNumber(req.body?.changeoverMinutes, 1, 1440);
+    const costPerMinuteToman = parseBoundedNumber(req.body?.costPerMinuteToman ?? 45_000, 0, 50_000_000);
+    if (!fromFamily || !toFamily || changeoverMinutes === null || costPerMinuteToman === null) {
+      return res.status(400).json({ success: false, error: 'خانواده‌های مبدأ/مقصد و زمان تعویض قالب نامعتبر است.' });
+    }
+    const data = await saveDieChangeoverRule({
+      id,
+      fromFamily,
+      toFamily,
+      changeoverMinutes,
+      costPerMinuteToman,
+    });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در ذخیره قاعده ماتریس SMED',
+    });
+  }
+});
+
+apiRouter.put('/planning-control/conwip/cap', async (req: Request, res: Response) => {
+  try {
+    const lineId = parseCleanString(req.body?.lineId, 80);
+    const lineName = parseCleanString(req.body?.lineName, 140);
+    const wipCap = parseBoundedNumber(req.body?.wipCap, 1, 100);
+    const releasePolicy = parseCleanString(req.body?.releasePolicy ?? 'CONWIP', 20);
+    if (!lineId || !lineName || wipCap === null || !VALID_RELEASE_POLICIES.has(releasePolicy)) {
+      return res.status(400).json({ success: false, error: 'مشخصات سقف WIP خط تولید نامعتبر است (محدوده ۱ تا ۱۰۰).' });
+    }
+    const data = await saveConwipCap(lineId, lineName, wipCap, releasePolicy as 'CONWIP' | 'KANBAN');
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در به‌روزرسانی سقف CONWIP/Kanban',
+    });
+  }
+});
+
+// PL-09: MRP Exception Messages & Full Demand Pegging Chain
+apiRouter.get('/planning-control/mrp-pegging', async (_req: Request, res: Response) => {
+  try {
+    const data = await getMrpExceptionsAndPegging();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در دریافت استثناهای MRP و زنجیره Pegging',
+    });
+  }
+});
+
+// PL-10 (3 Stock Statuses), PL-11 (Cycle Count), PL-12 (Standard Costing & WIP)
+apiRouter.get('/planning-control/stock-cycle-costing', async (_req: Request, res: Response) => {
+  try {
+    const data = await getStockStatusCycleCountCosting();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در دریافت وضعیت سه‌گانه موجودی، شمارش دوره‌ای و بهای استاندارد',
+    });
+  }
+});
+
+apiRouter.post('/planning-control/stock-status/transition', async (req: Request, res: Response) => {
+  try {
+    const partId = parseCleanString(req.body?.partId, 120);
+    const targetStatus = parseCleanString(req.body?.targetStatus, 40);
+    const quantity = parseBoundedNumber(req.body?.quantity, 0, 100_000_000);
+    const reason = parseCleanString(req.body?.reason, 280) || 'تصمیم کاربری کنترل کیفیت (Usage Decision)';
+    const updatedBy = parseCleanString(req.body?.updatedBy, 120) || 'بازرس کنترل کیفیت';
+    if (!partId || !VALID_STOCK_STATUSES.has(targetStatus) || quantity === null) {
+      return res.status(400).json({ success: false, error: 'شناسه قطعه، وضعیت مقصد و مقدار انتقال نامعتبر است.' });
+    }
+    const data = await transitionStockStatus({
+      partId,
+      targetStatus: targetStatus as StockStatusThree,
+      quantity,
+      reason,
+      updatedBy,
+    });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در تغییر وضعیت موجودی (Usage Decision)',
+    });
+  }
+});
+
+apiRouter.post('/planning-control/cycle-count/submit', async (req: Request, res: Response) => {
+  try {
+    const partId = parseCleanString(req.body?.partId, 120);
+    const partNumber = parseCleanString(req.body?.partNumber, 80);
+    const partName = parseCleanString(req.body?.partName, 180);
+    const abcRaw = parseCleanString(req.body?.abcClass ?? 'B', 4);
+    const abcClass: 'A' | 'B' | 'C' = abcRaw === 'A' || abcRaw === 'B' || abcRaw === 'C' ? abcRaw : 'B';
+    const systemQty = parseBoundedNumber(req.body?.systemQty ?? 0, 0, 100_000_000);
+    const countedQty = parseBoundedNumber(req.body?.countedQty, 0, 100_000_000);
+    const reasonCode = parseCleanString(req.body?.reasonCode, 40);
+    const countedBy = parseCleanString(req.body?.countedBy, 120) || 'انباردار کنترل موجودی';
+    const notes = parseCleanString(req.body?.notes, 400);
+
+    if (!partId || !partNumber || systemQty === null || countedQty === null || !VALID_ADJUSTMENT_REASONS.has(reasonCode)) {
+      return res.status(400).json({ success: false, error: 'اطلاعات شمارش فیزیکی یا کد علت مغایرت نامعتبر است.' });
+    }
+    const data = await submitCycleCount({
+      partId,
+      partNumber,
+      partName: partName || partNumber,
+      abcClass,
+      systemQty,
+      countedQty,
+      reasonCode: reasonCode as AdjustmentReasonCode,
+      countedBy,
+      notes: notes || undefined,
+    });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در ثبت شمارش دوره‌ای و تعدیل موجودی',
+    });
+  }
+});
+
+// PL-13 (Procurement & 3-Way Match), PL-14 (Supplier OTIF), PL-15 (Executive Flow KPI)
+apiRouter.get('/planning-control/procurement-otif-kpi', async (_req: Request, res: Response) => {
+  try {
+    const data = await getProcurementOtifAndFlowKpi();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در دریافت داده‌های تدارکات، OTIF و شاخص‌های جریان تولید',
+    });
+  }
+});
+
+apiRouter.post('/planning-control/procurement/po', async (req: Request, res: Response) => {
+  try {
+    const prNumber = parseCleanString(req.body?.prNumber, 80) || undefined;
+    const supplierCode = parseCleanString(req.body?.supplierCode, 80);
+    const supplierName = parseCleanString(req.body?.supplierName, 180);
+    const partId = parseCleanString(req.body?.partId, 120) || 'PART-MANUAL';
+    const partNumber = parseCleanString(req.body?.partNumber, 80);
+    const partName = parseCleanString(req.body?.partName, 180);
+    const orderedQty = parseBoundedNumber(req.body?.orderedQty, 1, 50_000_000);
+    const unitPriceToman = parseBoundedNumber(req.body?.unitPriceToman, 1, 10_000_000_000);
+    const leadTimeDays = parseBoundedNumber(req.body?.leadTimeDays ?? 7, 1, 365);
+
+    if (!supplierName || !partNumber || orderedQty === null || unitPriceToman === null || leadTimeDays === null) {
+      return res.status(400).json({ success: false, error: 'اطلاعات تأمین‌کننده، کالا، تعداد و قیمت واحد برای ثبت PO الزامی است.' });
+    }
+    const data = await createPurchaseOrderRecord({
+      prNumber,
+      supplierCode: supplierCode || `SUP-${Date.now().toString().slice(-4)}`,
+      supplierName,
+      partId,
+      partNumber,
+      partName: partName || partNumber,
+      orderedQty,
+      unitPriceToman,
+      leadTimeDays,
+    });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در ایجاد سفارش خرید (PO)',
+    });
+  }
+});
+
+apiRouter.post('/planning-control/procurement/three-way-match', async (req: Request, res: Response) => {
+  try {
+    const poId = parseCleanString(req.body?.poId, 120);
+    const receivedQty = parseBoundedNumber(req.body?.receivedQty, 0, 50_000_000);
+    const invoicedQty = parseBoundedNumber(req.body?.invoicedQty, 0, 50_000_000);
+    const invoicedUnitPriceToman = parseBoundedNumber(req.body?.invoicedUnitPriceToman, 0, 10_000_000_000);
+    const invoiceNumber = parseCleanString(req.body?.invoiceNumber, 80);
+    const markPaid = Boolean(req.body?.markPaid);
+
+    if (!poId || receivedQty === null || invoicedQty === null || invoicedUnitPriceToman === null) {
+      return res.status(400).json({ success: false, error: 'شناسه سفارش خرید و مقادیر رسید و فاکتور برای تطبیق سه‌طرفه نامعتبر است.' });
+    }
+    const data = await recordThreeWayMatch({
+      poId,
+      receivedQty,
+      invoicedQty,
+      invoicedUnitPriceToman,
+      invoiceNumber,
+      markPaid,
+    });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در ثبت تطبیق سه‌طرفه سفارش، رسید و فاکتور',
+    });
+  }
+});
+
+apiRouter.post('/planning-control/suppliers/apply-leadtime', async (req: Request, res: Response) => {
+  try {
+    const supplierCode = parseCleanString(req.body?.supplierCode, 80);
+    const actualLeadTimeDays = parseBoundedNumber(req.body?.actualLeadTimeDays, 1, 180);
+    const rawPartIds = Array.isArray(req.body?.partIds) ? req.body.partIds : [];
+    const partIds = rawPartIds
+      .filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+      .map((x: string) => x.trim().slice(0, 120))
+      .slice(0, 100);
+
+    if (!supplierCode || actualLeadTimeDays === null || partIds.length === 0) {
+      return res.status(400).json({ success: false, error: 'کد تأمین‌کننده، زمان تأمین واقعی و فهرست اقلام الزامی است.' });
+    }
+    const data = await applySupplierLeadTimeToMrp(supplierCode, actualLeadTimeDays, partIds);
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اعمال زمان تأمین واقعی تأمین‌کننده به MRP',
+    });
+  }
+});
+
 
 
 

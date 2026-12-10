@@ -294,23 +294,19 @@ export const SyncStatusWidget: React.FC<SyncStatusWidgetProps> = ({
           <Cloud className="w-3.5 h-3.5 shrink-0" />
         )}
 
-        <span className="hidden md:inline">وضعیت همگام‌سازی</span>
-
-        {unresolvedCount > 0 ? (
-          <span
-            className={`px-1.5 py-0.2 rounded-sm font-mono text-[10px] font-bold tabular-nums ${
-              failedItems.length > 0
-                ? 'bg-[var(--fiori-negative)] text-white'
-                : 'bg-[var(--fiori-critical)] text-white'
-            }`}
-          >
-            {toPersianDigits(unresolvedCount)}
-          </span>
-        ) : isCloudBusy ? (
-          <span className="text-[10px] hidden xl:inline font-medium">در حال سینک ابری...</span>
-        ) : (
-          <span className="text-[10px] hidden xl:inline font-medium">همگام</span>
-        )}
+        <span className="tabular-nums">
+          {!isOnline && unresolvedCount > 0
+            ? `آفلاین · ${toPersianDigits(unresolvedCount)} تغییر در انتظار ارسال`
+            : !isOnline
+            ? 'حالت آفلاین'
+            : failedItems.length > 0
+            ? `${toPersianDigits(failedItems.length)} خطا در ارسال`
+            : pendingItems.length > 0
+            ? `${toPersianDigits(pendingItems.length)} تغییر در انتظار ارسال`
+            : isCloudBusy
+            ? 'در حال همگام‌سازی...'
+            : 'همگام'}
+        </span>
       </button>
 
       {open && (

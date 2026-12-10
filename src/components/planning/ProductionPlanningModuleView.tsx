@@ -38,6 +38,7 @@ import { DailyProductionScheduleView } from './DailyProductionScheduleView';
 import { ErpProductionWorkbenchView } from '../production/ErpProductionWorkbenchView';
 import { ProductionWorkflowDocumentationView } from './ProductionWorkflowDocumentationView';
 import { MachineCapacityTimelineView } from './MachineCapacityTimelineView';
+import { AdvancedPlanningSuiteView } from './AdvancedPlanningSuiteView';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
 import { PlanningModuleSkeleton } from '../ui/Skeleton';
@@ -67,7 +68,8 @@ export type PlanningSubTabKey =
   | 'consumables'
   | 'recommendations'
   | 'orders'
-  | 'approved_plans';
+  | 'approved_plans'
+  | 'advanced_suite';
 
 interface ProductionPlanningModuleViewProps {
   parts: Part[];
@@ -620,6 +622,7 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
           tabs={[
             { id: 'mrp', label: 'نیازسنجی مواد (MRP)' },
             { id: 'daily_schedule', label: 'برنامه تولید (MPS)' },
+            { id: 'advanced_suite', label: 'پیش‌بینی، S&OP، SMED و تدارکات' },
             { id: 'erp_workbench', label: 'میز کار برنامه‌ریزی' },
             { id: 'capacity_planning', label: 'تقویم ظرفیت ماشین‌آلات' },
             { id: 'orders', label: 'سفارشات مشتریان', count: customerOrders.length },
@@ -634,6 +637,9 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
           {planToast}
         </FioriMessageStrip>
       )}
+
+      {/* Sub-Tab: Advanced Planning Suite (PL-04..09, PL-13, PL-14) */}
+      {activeSubTab === 'advanced_suite' && <AdvancedPlanningSuiteView />}
 
       {/* Sub-Tab: MRP Engine (BOM Explosion & Net Sheet Requirements) */}
       {activeSubTab === 'mrp' && (

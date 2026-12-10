@@ -22,6 +22,7 @@ import {
   MoreHorizontal,
   Truck,
   ShieldCheck,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   Part,
@@ -66,6 +67,7 @@ import {
 import { EmptyState } from '../common/EmptyState';
 import { QualityUsageDecisionView } from '../quality/QualityUsageDecisionView';
 import { InventoryReconciliationView } from './InventoryReconciliationView';
+import { InventoryControlSuiteView } from './InventoryControlSuiteView';
 import { useErpRouter } from '../../context/RouterContext';
 
 export type InventorySubTab =
@@ -80,7 +82,8 @@ export type InventorySubTab =
   | 'SAPCO'
   | 'STAGES'
   | 'QUALITY_QM'
-  | 'RECONCILIATION';
+  | 'RECONCILIATION'
+  | 'CONTROL_SUITE';
 
 interface InventoryModuleViewProps {
   parts: Part[];
@@ -567,6 +570,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
   ];
 
   const secondaryTabs: { id: InventorySubTab; label: string; icon: any; badge?: number }[] = [
+    { id: 'CONTROL_SUITE', label: 'کنترل موجودی (Q,R)، ABC/XYZ و بهای استاندارد', icon: SlidersHorizontal },
     { id: 'RECONCILIATION', label: 'تطبیق، انبارگردانی و ردیابی', icon: Scale },
     { id: 'QUALITY_QM', label: 'کنترل کیفیت و تصمیم‌گیری (QM-UD)', icon: ShieldCheck },
     { id: 'CONTRACTS', label: 'قراردادها و سهمیه مواد', icon: FileSignature },
@@ -1146,6 +1150,11 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
             if (onGlobalRefresh) await onGlobalRefresh();
           }}
         />
+      )}
+
+      {/* Sub-Tab: Advanced Inventory Control Suite (PL-01/02/03/10/11/12) */}
+      {activeSubTab === 'CONTROL_SUITE' && (
+        <InventoryControlSuiteView currentUser={currentUser} />
       )}
 
       {/* Sub-Tab: 4-Way Reconciliation, Cycle-Count & Material Traceability */}

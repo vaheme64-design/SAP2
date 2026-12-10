@@ -44,7 +44,7 @@ import {
   updateActivityFilters,
 } from '../../utils/activityTrackBridge';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
-import { ReportModuleSkeleton } from '../common/Skeleton';
+import { ReportModuleSkeleton } from '../ui/Skeleton';
 import { FormulaTooltip } from '../common/FormulaTooltip';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter } from '../../context/RouterContext';

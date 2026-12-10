@@ -19,7 +19,7 @@ import {
 } from '../../types/oeeAndConsumables';
 import { exportToCsv } from '../../utils/csvExport';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
-import { ReportModuleSkeleton } from '../common/Skeleton';
+import { ReportModuleSkeleton } from '../ui/Skeleton';
 import { useErpRouter } from '../../context/RouterContext';
 import {
   FioriDataTable,

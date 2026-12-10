@@ -14,7 +14,7 @@ import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
 import { exportToCsv } from '../../utils/csvExport';
 import { useErpRouter } from '../../context/RouterContext';
-import { TableSkeleton } from '../common/Skeleton';
+import { TableSkeleton } from '../ui/Skeleton';
 import { EmptyState } from '../common/EmptyState';
 import {
   FioriDynamicPage,

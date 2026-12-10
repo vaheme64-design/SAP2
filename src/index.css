@@ -22,10 +22,10 @@
   --fiori-border-focus: #0070f2;
 
   --fiori-text-primary: #1d2d3e;
-  --fiori-text-secondary: #556b82;
-  --fiori-text-muted: #708294;
+  --fiori-text-secondary: #475b70;
+  --fiori-text-muted: #576b7f;
 
-  --fiori-brand: #0070f2;
+  --fiori-brand: #0064d9;
   --fiori-brand-hover: #0057d2;
   --fiori-brand-bg: #ebf4ff;
   --fiori-brand-border: #b3d4ff;
@@ -384,9 +384,22 @@
   box-shadow: var(--fiori-shadow-card);
 }
 
-.fiori-focus-ring:focus-visible {
+.fiori-focus-ring:focus-visible,
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+input:focus-visible,
+[tabindex]:focus-visible {
   outline: 2px solid var(--fiori-border-focus);
-  outline-offset: 1px;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 @layer components {
@@ -486,11 +499,27 @@
     z-index: 999999 !important;
   }
 
-  /* Table styling for official printouts */
+  /* Preserve official A4 letterhead header & signature footer inside printable-area */
+  .printable-area header.a4-print-header,
+  .printable-area footer.a4-print-signatures {
+    display: block !important;
+    visibility: visible !important;
+  }
+
+  /* Table styling for official printouts with repeating thead across A4 pages */
   table {
     border-collapse: collapse !important;
     width: 100% !important;
     margin-top: 8px !important;
+    page-break-inside: auto !important;
+  }
+
+  table thead {
+    display: table-header-group !important;
+  }
+
+  table tfoot {
+    display: table-footer-group !important;
   }
 
   table th,

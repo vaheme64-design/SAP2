@@ -38,6 +38,7 @@ import {
   getAccessibleNavItems,
   isRoleAuthorizedForItem,
 } from './navigationConfig';
+import { ExceptionCenterPopover } from './ExceptionCenterPopover';
 
 export interface FioriShellBarProps {
   route: RouteState;
@@ -158,6 +159,7 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
     null
   );
   const [showNotifications, setShowNotifications] = useState(false);
+  const [unreadExceptionsCount, setUnreadExceptionsCount] = useState(0);
   const [showAppMatrix, setShowAppMatrix] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [isSearchPaletteOpen, setIsSearchPaletteOpen] = useState(false);
@@ -566,7 +568,7 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
           </button>
         )}
 
-        {/* Notifications & Sync Center Popover */}
+        {/* Live Exception Center Popover (UX-07) */}
         <div className="relative">
           <button
             type="button"
@@ -577,160 +579,35 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
             }}
             aria-expanded={showNotifications}
             aria-haspopup="dialog"
-            aria-label="اعلان‌های کارخانه و همگام‌سازی"
-            title="اعلان‌های کارخانه و همگام‌سازی آنلاین"
+            aria-label="مرکز استثناها و اعلان‌های کارخانه"
+            title="مرکز استثناها و اعلان‌های زنده کارخانه"
             className="p-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-brand-bg)] hover:text-[var(--fiori-brand)] text-[var(--fiori-text-secondary)] border border-[var(--fiori-border-default)] transition-colors cursor-pointer relative fiori-focus-ring"
           >
             <Bell className="w-4 h-4" />
-            {hasPendingNotifications && (
+            {(unreadExceptionsCount > 0 || hasPendingNotifications) && (
               <span
-                aria-label="اعلان فعال"
-                className="w-2 h-2 rounded-full bg-[var(--fiori-critical)] border border-white absolute top-1 right-1"
-              />
+                aria-label={`${toPersianDigits(unreadExceptionsCount || reorderAlertsCount || 1)} اعلان خوانده‌نشده`}
+                className="min-w-[16px] h-4 px-1 rounded-full bg-[var(--fiori-negative)] text-white text-[9px] font-bold tabular-nums flex items-center justify-center border border-white absolute -top-1 -right-1"
+              >
+                {toPersianDigits(unreadExceptionsCount > 99 ? 99 : unreadExceptionsCount || reorderAlertsCount || 1)}
+              </span>
             )}
           </button>
 
-          {showNotifications && (
-            <div
-              role="dialog"
-              aria-label="مرکز اعلان‌ها و همگام‌سازی"
-              className="absolute left-0 top-full mt-2 w-[310px] sm:w-[340px] bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-primary)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-popover)] p-3 z-50 text-xs space-y-2.5"
-            >
-              <div className="flex items-center justify-between border-b border-[var(--fiori-border-subtle)] pb-2">
-                <span className="font-semibold text-[var(--fiori-text-primary)]">
-                  مرکز اعلان‌ها و همگام‌سازی
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowNotifications(false)}
-                  aria-label="بستن اعلان‌ها"
-                  className="text-[var(--fiori-text-muted)] hover:text-[var(--fiori-text-primary)] cursor-pointer px-1"
-                >
-                  ✕
-                </button>
-              </div>
-
-              <div className="space-y-2">
-                <div
-                  className={`p-2.5 rounded-[var(--fiori-radius-sm)] border space-y-2 ${
-                    cloudSyncCheck?.state === 'REMOTE_AHEAD' ||
-                    cloudSyncCheck?.state === 'DIVERGED'
-                      ? 'bg-[var(--fiori-critical-bg)] border-[var(--fiori-critical-border)]'
-                      : 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-default)]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[var(--fiori-text-primary)] flex items-center gap-1">
-                      <Database className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-                      همگام‌سازی آنلاین
-                    </span>
-                    <span className="text-[10px] font-semibold text-[var(--fiori-brand)]">
-                      {cloudSyncCheck?.state === 'REMOTE_AHEAD'
-                        ? 'آپدیت جدید موجود'
-                        : cloudSyncCheck?.state === 'LOCAL_AHEAD'
-                        ? 'نیازمند Push'
-                        : cloudSyncCheck?.state === 'DIVERGED'
-                        ? 'تغییر همزمان'
-                        : cloudSyncCheck?.state === 'IN_SYNC'
-                        ? 'همگام'
-                        : 'آماده بررسی'}
-                    </span>
-                  </div>
-
-                  {cloudSyncCheck?.messageFa && (
-                    <div className="text-[11px] text-[var(--fiori-text-secondary)] leading-relaxed">
-                      {cloudSyncCheck.messageFa}
-                    </div>
-                  )}
-
-                  {onToggleAutoCloudCheck && (
-                    <label className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--fiori-text-primary)] cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={autoCheckCloudUpdates}
-                        onChange={e => onToggleAutoCloudCheck(e.target.checked)}
-                        className="w-3.5 h-3.5 accent-[var(--fiori-brand)] cursor-pointer"
-                      />
-                      <span>بررسی خودکار آپدیت آنلاین حین اجرا</span>
-                    </label>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    {onCheckCloudUpdates && (
-                      <button
-                        type="button"
-                        onClick={() => onCheckCloudUpdates(true)}
-                        disabled={Boolean(cloudSyncBusy)}
-                        className="px-2 py-1 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-input)] hover:bg-[var(--fiori-bg-hover)] text-[10px] font-semibold cursor-pointer disabled:opacity-50"
-                      >
-                        {cloudSyncBusy === 'CHECK' ? 'در حال چک...' : 'چک آنلاین'}
-                      </button>
-                    )}
-                    {onCloudPull && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await onCloudPull();
-                          setShowNotifications(false);
-                        }}
-                        disabled={Boolean(cloudSyncBusy)}
-                        className="px-2 py-1 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-hover)] text-white text-[10px] font-semibold cursor-pointer disabled:opacity-50"
-                      >
-                        {cloudSyncBusy === 'PULL' ? 'در حال Pull...' : 'آپدیت از آنلاین (Pull)'}
-                      </button>
-                    )}
-                    {onCloudPush && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await onCloudPush();
-                          setShowNotifications(false);
-                        }}
-                        disabled={Boolean(cloudSyncBusy)}
-                        className="px-2 py-1 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-brand)] text-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-bg)] text-[10px] font-semibold cursor-pointer disabled:opacity-50"
-                      >
-                        {cloudSyncBusy === 'PUSH' ? 'در حال Push...' : 'آپلود (Push)'}
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {reorderAlertsCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onNavigateRoute({ tab: 'inventory', inventorySubTab: 'ALERTS', docQuery: null });
-                      setShowNotifications(false);
-                    }}
-                    className="w-full text-right p-2.5 bg-[var(--fiori-critical-bg)] hover:bg-[#ffe8cc] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-critical-border)] cursor-pointer block"
-                  >
-                    <div className="font-medium text-[var(--fiori-critical)]">
-                      هشدار کسری نقطه سفارش ({toPersianDigits(reorderAlertsCount)} قلم کالا)
-                    </div>
-                    <div className="text-[11px] text-[#7d3c0a] mt-0.5">
-                      بررسی جدول کسری‌ها و صدور دستور خرید یا تولید جبرانی
-                    </div>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    onNavigateRoute({ tab: 'inventory', inventorySubTab: 'COILS', docQuery: null });
-                    setShowNotifications(false);
-                  }}
-                  className="w-full text-right p-2.5 bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-brand-bg)] rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)] cursor-pointer block"
-                >
-                  <div className="font-medium text-[var(--fiori-text-primary)]">
-                    موجودی کلاف‌های ورق در انبار
-                  </div>
-                  <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
-                    {toPersianDigits(coilsCount)} رول فیزیکی با برچسب و کویل‌پک در سامانه ثبت شده است.
-                  </div>
-                </button>
-              </div>
-            </div>
-          )}
+          <ExceptionCenterPopover
+            isOpen={showNotifications}
+            onClose={() => setShowNotifications(false)}
+            reorderAlertsCount={reorderAlertsCount}
+            cloudSyncCheck={cloudSyncCheck}
+            autoCheckCloudUpdates={autoCheckCloudUpdates}
+            cloudSyncBusy={cloudSyncBusy}
+            onToggleAutoCloudCheck={onToggleAutoCloudCheck}
+            onCheckCloudUpdates={onCheckCloudUpdates}
+            onCloudPull={onCloudPull}
+            onCloudPush={onCloudPush}
+            onNavigateRoute={onNavigateRoute}
+            onUnreadCountChange={setUnreadExceptionsCount}
+          />
         </div>
 
         {/* User Profile, Active Session & System Menu */}
@@ -972,6 +849,7 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
       <GlobalSearchPaletteModal
         isOpen={isSearchPaletteOpen}
         onClose={() => setIsSearchPaletteOpen(false)}
+        onNavigateRoute={onNavigateRoute}
         onNavigate={(tab, subTab) => {
           if (onLegacyNavigate) {
             onLegacyNavigate(tab, subTab);

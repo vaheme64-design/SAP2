@@ -16,6 +16,7 @@ import {
 import { toPersianDigits } from '../utils/formatters';
 import { formatToJalali } from '../utils/jalali';
 import { getActiveFactoryUser } from '../utils/userDirectoryStorage';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 export interface AuditTrailEntry {
   id: string;
@@ -101,12 +102,25 @@ export type RecordAuditInput = {
   afterSnapshot?: any;
 };
 
+export interface OptimisticMutationOptions<TResult = void> {
+  applyOptimistic: () => void;
+  rollback: () => void;
+  request: () => Promise<TResult>;
+  successTitle: string;
+  successDetail?: string;
+  errorTitle?: string;
+  onUndo?: () => Promise<void> | void;
+}
+
 interface EnterpriseUxContextValue {
   auditLogs: AuditTrailEntry[];
   recordAudit: (entry: RecordAuditInput) => void;
   requestConfirm: (options: ConfirmDialogOptions) => void;
   showUndoToast: (options: UndoToastOptions) => void;
   openQuickEditDrawer: (options: QuickEditDrawerOptions) => void;
+  runOptimisticMutation: <TResult = void>(
+    options: OptimisticMutationOptions<TResult>
+  ) => Promise<{ ok: boolean; result?: TResult; error?: string }>;
 }
 
 const INITIAL_AUDIT_LOGS: AuditTrailEntry[] = [
@@ -189,6 +203,16 @@ export const EnterpriseUxProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const [quickEditState, setQuickEditState] = useState<QuickEditDrawerOptions | null>(null);
   const [quickEditForm, setQuickEditForm] = useState<Record<string, any>>({});
 
+  const confirmModalRef = useRef<HTMLDivElement>(null);
+  const quickEditDrawerRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(confirmModalRef, Boolean(confirmState), () => {
+    if (!confirmLoading) setConfirmState(null);
+  });
+  useFocusTrap(quickEditDrawerRef, Boolean(quickEditState), () => {
+    setQuickEditState(null);
+  });
+
   useEffect(() => {
     try {
       localStorage.setItem('kpims_enterprise_audit_trail_v1', JSON.stringify(auditLogs.slice(0, 150)));
@@ -253,6 +277,50 @@ export const EnterpriseUxProvider: React.FC<{ children: React.ReactNode }> = ({ 
     });
   }, []);
 
+  const runOptimisticMutation = useCallback(
+    async <TResult = void,>(
+      options: OptimisticMutationOptions<TResult>
+    ): Promise<{ ok: boolean; result?: TResult; error?: string }> => {
+      options.applyOptimistic();
+      try {
+        const result = await options.request();
+        showUndoToast({
+          title: options.successTitle,
+          detail:
+            options.successDetail ||
+            (options.onUndo
+              ? 'در صورت نیاز تا ۸ ثانیه می‌توانید این تغییر را به حالت قبل بازگردانید.'
+              : undefined),
+          variant: 'success',
+          onUndo: options.onUndo
+            ? () => {
+                options.rollback();
+                Promise.resolve(options.onUndo?.()).catch(() => {
+                  showUndoToast({
+                    title: 'خطا در بازگردانی تغییر',
+                    detail: 'بازگردانی سمت سرور ناموفق بود. لطفاً صفحه را تازه‌سازی کنید.',
+                    variant: 'danger',
+                  });
+                });
+              }
+            : undefined,
+        });
+        return { ok: true, result };
+      } catch (err: any) {
+        options.rollback();
+        const message = err?.message || 'ذخیره‌سازی در سرور ناموفق بود و مقدار قبلی بازگردانده شد.';
+        showUndoToast({
+          title: options.errorTitle || 'خطا در ثبت تغییر (بازگشت خودکار انجام شد)',
+          detail: message,
+          variant: 'danger',
+          durationMs: 9000,
+        });
+        return { ok: false, error: message };
+      }
+    },
+    [showUndoToast]
+  );
+
   const handleConfirmExecute = async () => {
     if (!confirmState) return;
     setConfirmLoading(true);
@@ -313,6 +381,7 @@ export const EnterpriseUxProvider: React.FC<{ children: React.ReactNode }> = ({ 
         requestConfirm,
         showUndoToast,
         openQuickEditDrawer,
+        runOptimisticMutation,
       }}
     >
       {children}
@@ -327,6 +396,9 @@ export const EnterpriseUxProvider: React.FC<{ children: React.ReactNode }> = ({ 
           onClick={() => !confirmLoading && setConfirmState(null)}
         >
           <div
+            ref={confirmModalRef}
+            role="dialog"
+            aria-modal="true"
             className="bg-[#ffffff] border border-[#d9d9d9] rounded-sm max-w-md w-full p-5 shadow-md space-y-3.5 text-right"
             onClick={e => e.stopPropagation()}
           >
@@ -426,6 +498,9 @@ export const EnterpriseUxProvider: React.FC<{ children: React.ReactNode }> = ({ 
           onClick={() => setQuickEditState(null)}
         >
           <div
+            ref={quickEditDrawerRef}
+            role="dialog"
+            aria-modal="true"
             className="relative w-full max-w-lg bg-[#ffffff] h-full shadow-lg border-r border-[#d9d9d9] flex flex-col justify-between overflow-y-auto"
             onClick={e => e.stopPropagation()}
           >
@@ -544,11 +619,20 @@ export const EnterpriseUxProvider: React.FC<{ children: React.ReactNode }> = ({ 
       {/* ================================================================== */}
       {toastState && (
         <div
-          className="fixed bottom-5 left-5 z-[95] max-w-md w-full bg-[#333333] text-white rounded-sm p-3.5 shadow-lg border border-[#555555] flex items-center justify-between gap-4 animate-in fade-in"
+          role={toastState.variant === 'danger' ? 'alert' : 'status'}
+          className={`fixed bottom-5 left-5 z-[95] max-w-md w-full rounded-sm p-3.5 shadow-lg border flex items-center justify-between gap-4 animate-in fade-in ${
+            toastState.variant === 'danger'
+              ? 'bg-[#7f1d1d] text-white border-[#b91c1c]'
+              : 'bg-[#1d2d3e] text-white border-[#354a5f]'
+          }`}
           dir="rtl"
         >
           <div className="flex items-start gap-2.5">
-            <CheckCircle2 className="w-4 h-4 text-[#75c98e] shrink-0 mt-0.5" />
+            {toastState.variant === 'danger' ? (
+              <AlertTriangle className="w-4 h-4 text-[#fca5a5] shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-[#75c98e] shrink-0 mt-0.5" />
+            )}
             <div className="text-xs">
               <div className="font-semibold text-white">{toastState.title}</div>
               {(toastState.detail || toastState.description) && (

@@ -31,7 +31,7 @@ import {
   type FioriStatusTone,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
-import { ReportModuleSkeleton } from '../common/Skeleton';
+import { ReportModuleSkeleton } from '../ui/Skeleton';
 
 interface PlantMaintenanceModuleViewProps {
   machines: Machine[];

@@ -173,6 +173,7 @@ const INV_SLUG_TO_SUBTAB: Record<string, InventorySubTab> = {
   quality_qm: 'QUALITY_QM',
   qm: 'QUALITY_QM',
   reconciliation: 'RECONCILIATION',
+  control_suite: 'CONTROL_SUITE',
 };
 
 const INV_SUBTAB_TO_SLUG: Record<InventorySubTab, string> = {
@@ -188,6 +189,7 @@ const INV_SUBTAB_TO_SLUG: Record<InventorySubTab, string> = {
   STAGES: 'stages',
   QUALITY_QM: 'quality_qm',
   RECONCILIATION: 'reconciliation',
+  CONTROL_SUITE: 'control_suite',
 };
 
 // Planning SubTab slug mapping
@@ -202,6 +204,7 @@ const PLAN_SLUG_TO_SUBTAB: Record<string, PlanningSubTabKey> = {
   recommendations: 'recommendations',
   dashboard: 'dashboard',
   workflow: 'workflow_doc',
+  advanced_suite: 'advanced_suite',
 };
 
 const PLAN_SUBTAB_TO_SLUG: Record<PlanningSubTabKey, string> = {
@@ -215,6 +218,7 @@ const PLAN_SUBTAB_TO_SLUG: Record<PlanningSubTabKey, string> = {
   recommendations: 'recommendations',
   dashboard: 'dashboard',
   workflow_doc: 'workflow',
+  advanced_suite: 'advanced_suite',
 };
 
 function parseUrlToRoute(): RouteState {
@@ -498,6 +502,8 @@ const INV_SUB_LABELS: Record<string, string> = {
   SAPCO: 'مواد امانی ساپکو',
   STAGES: 'موجودی مراحل تولید',
   QUALITY_QM: 'کنترل کیفیت و قرنطینه (QM)',
+  RECONCILIATION: 'تطبیق، انبارگردانی و ردیابی',
+  CONTROL_SUITE: 'سیاست (Q,R)، ABC/XYZ و بهای استاندارد',
 };
 
 const PROD_SUB_LABELS: Record<string, string> = {
@@ -524,6 +530,7 @@ const PLAN_SUB_LABELS: Record<string, string> = {
   recommendations: 'پیشنهادات و دستورات ساخت (MRP)',
   dashboard: 'داشبورد شاخص‌های برنامه‌ریزی',
   workflow_doc: 'مستندات فرآیند برنامه‌ریزی',
+  advanced_suite: 'پیش‌بینی تقاضا، S&OP، SMED و تدارکات',
 };
 
 const MACHINE_SUB_LABELS: Record<string, string> = {
@@ -538,6 +545,7 @@ const MACHINE_SUB_LABELS: Record<string, string> = {
 };
 
 const REPORT_SUB_LABELS: Record<string, string> = {
+  flow_kpi: 'داشبورد اجرایی شاخص‌های جریان تولید (KPI)',
   ai_analyses: 'بایگانی تحلیل‌های هوشمند (AI)',
   production_log_report: 'گزارش تولید و کارکرد کارگاه (روز و دستگاه)',
   plan_vs_actual: 'مقایسه برنامه و عملکرد تولید',
