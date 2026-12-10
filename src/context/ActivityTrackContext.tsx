@@ -9,23 +9,30 @@ import React, {
 } from 'react';
 import { RouteState, formatRouteLabel, useErpRouter } from './RouterContext';
 import {
+  ACTIVITY_DELTA_EVENT,
   ACTIVITY_RECORD_EVENT,
   ACTIVITY_RESTORE_FILTERS_EVENT,
   ACTIVITY_UPDATE_FILTERS_EVENT,
+  ActivityBaselineMetrics,
+  ActivityDeltaNotification,
   ActivityEntityType,
   ActivitySeverity,
   ActivityTrackEntry,
   RecordActivityInput,
+  extractCopyableCode,
 } from '../utils/activityTrackBridge';
 import { Machine, Part, ProductionPlan, SapcoCoilReceipt } from '../types/inventory';
+import { toPersianDigits } from '../utils/formatters';
 
-const STORAGE_KEY = 'kpims_activity_track_v1';
+const STORAGE_KEY = 'kpims_activity_track_v2';
+const LEGACY_STORAGE_KEY = 'kpims_activity_track_v1';
 const MAX_STORED_ENTRIES = 24;
 export const MAX_VISIBLE_ACTIVITY_ITEMS = 7;
 
 interface ActivityTrackContextValue {
   entries: ActivityTrackEntry[];
   visibleEntries: Array<{ entry: ActivityTrackEntry; absoluteIndex: number }>;
+  followUpEntries: Array<{ entry: ActivityTrackEntry; absoluteIndex: number }>;
   activeIndex: number;
   activeEntry: ActivityTrackEntry | null;
   canGoBack: boolean;
@@ -33,6 +40,8 @@ interface ActivityTrackContextValue {
   goBackActivity: () => void;
   goForwardActivity: () => void;
   jumpToActivity: (absoluteIndex: number) => void;
+  toggleFollowUp: (entryId: string) => void;
+  dismissDelta: (entryId: string) => void;
   recordActivity: (input: RecordActivityInput) => void;
   clearHistory: () => void;
 }
@@ -120,7 +129,7 @@ function getRouteSignature(r: RouteState): string {
 function loadPersistedState(): { entries: ActivityTrackEntry[]; activeIndex: number } {
   if (typeof window === 'undefined') return { entries: [], activeIndex: 0 };
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(STORAGE_KEY) || window.localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return { entries: [], activeIndex: 0 };
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed?.entries)) return { entries: [], activeIndex: 0 };
@@ -154,6 +163,36 @@ function persistState(entries: ActivityTrackEntry[], activeIndex: number): void 
   }
 }
 
+function prunePreservingFollowUps(list: ActivityTrackEntry[]): ActivityTrackEntry[] {
+  if (list.length <= MAX_STORED_ENTRIES) return list;
+  const kept: ActivityTrackEntry[] = [];
+  const followUps: ActivityTrackEntry[] = [];
+  for (const item of list) {
+    if (kept.length < MAX_STORED_ENTRIES) {
+      kept.push(item);
+    } else if (item.isFollowUp) {
+      followUps.push(item);
+    }
+  }
+  if (followUps.length === 0) return kept;
+  // Swap out oldest non-follow-up items at the tail so pinned follow-ups are never lost
+  const result = [...kept];
+  for (const pinned of followUps) {
+    let replaceIdx = -1;
+    for (let i = result.length - 1; i >= 1; i--) {
+      if (!result[i].isFollowUp) {
+        replaceIdx = i;
+        break;
+      }
+    }
+    if (replaceIdx >= 0) {
+      result.splice(replaceIdx, 1);
+      result.push(pinned);
+    }
+  }
+  return result;
+}
+
 function inferSemanticEntryFromRoute(
   route: RouteState,
   catalog: {
@@ -169,7 +208,8 @@ function inferSemanticEntryFromRoute(
   const qLower = query.toLowerCase();
 
   // 1. Explicit MO drawer or Timeline or MO search
-  const moTarget = route.moId || route.timelineMoId || route.modalOrderId || (/^(MO|MP)-/i.test(query) ? query : null);
+  const moTarget =
+    route.moId || route.timelineMoId || route.modalOrderId || (/^(MO|MP)-/i.test(query) ? query : null);
   if (moTarget) {
     const matchedPlan = catalog.plans.find(
       p => p.id === moTarget || (p as any).planNumber === moTarget || (p as any).moNumber === moTarget,
@@ -203,6 +243,12 @@ function inferSemanticEntryFromRoute(
       entityType: 'mo',
       severity: 'normal',
       route,
+      baselineMetrics: matchedPlan
+        ? {
+            status: (matchedPlan as any).status,
+            completedQty: Number((matchedPlan as any).completedQuantity || (matchedPlan as any).producedQuantity || 0),
+          }
+        : undefined,
       copilotHint: {
         entityCode: moTarget,
         entityName: matchedPart?.name,
@@ -217,7 +263,8 @@ function inferSemanticEntryFromRoute(
       m => m.code.toLowerCase() === qLower || m.id.toLowerCase() === qLower || m.name.toLowerCase().includes(qLower),
     );
     if (matchedMachine) {
-      const isDown = (matchedMachine.status as string) === 'DOWN' || (matchedMachine.status as string) === 'MAINTENANCE';
+      const mStatus = String(matchedMachine.status || 'ACTIVE');
+      const isDown = mStatus === 'DOWN' || mStatus === 'MAINTENANCE' || mStatus === 'BREAKDOWN';
       return {
         dedupeKey: `station:${matchedMachine.code}:${route.tab}`,
         keyIdentifier: `ایستگاه ${matchedMachine.code}`,
@@ -228,6 +275,7 @@ function inferSemanticEntryFromRoute(
         severity: isDown ? 'delay' : 'normal',
         severityLabel: isDown ? 'ایستگاه متوقف / نیاز به بررسی' : undefined,
         route,
+        baselineMetrics: { machineStatus: mStatus },
         copilotHint: {
           entityCode: matchedMachine.code,
           entityName: matchedMachine.name,
@@ -237,9 +285,7 @@ function inferSemanticEntryFromRoute(
     }
 
     const matchedCoil = catalog.coils.find(
-      c =>
-        c.coilNumber?.toLowerCase() === qLower ||
-        c.heatNumber?.toLowerCase() === qLower,
+      c => c.coilNumber?.toLowerCase() === qLower || c.heatNumber?.toLowerCase() === qLower,
     );
     if (matchedCoil) {
       const isHold = (matchedCoil.status as string) === 'QUARANTINE';
@@ -253,6 +299,10 @@ function inferSemanticEntryFromRoute(
         severity: isHold ? 'delay' : 'normal',
         severityLabel: isHold ? 'در قرنطینه کیفی' : undefined,
         route,
+        baselineMetrics: {
+          status: String(matchedCoil.status || ''),
+          stockQty: Number((matchedCoil as any).remainingWeightKg ?? (matchedCoil as any).weightKg ?? 0),
+        },
         copilotHint: {
           entityCode: matchedCoil.coilNumber || query,
           entityName: matchedCoil.materialGrade,
@@ -307,20 +357,21 @@ function inferSemanticEntryFromRoute(
     };
   }
 
-  // 3. Semantic module states (shortage alerts, MRP, bottleneck, downtime, etc.)
+  // 3. Semantic module states
   if (route.tab === 'inventory' && route.inventorySubTab === 'ALERTS') {
     const hasShortage = catalog.reorderAlertsCount > 0;
     return {
       dedupeKey: 'module:inventory:ALERTS',
       keyIdentifier: 'هشدارهای کسری انبار (ROP)',
       actionContext: hasShortage
-        ? `بررسی ${catalog.reorderAlertsCount.toLocaleString('fa-IR')} قلم زیر نقطه سفارش`
+        ? `بررسی ${toPersianDigits(catalog.reorderAlertsCount)} قلم زیر نقطه سفارش`
         : 'پایش اقلام بحرانی انبار',
       moduleLabel,
       entityType: 'quota',
       severity: hasShortage ? 'shortage' : 'normal',
       severityLabel: hasShortage ? 'کسری موجودی فعال' : undefined,
       route,
+      baselineMetrics: { reorderAlertsCount: catalog.reorderAlertsCount },
       copilotHint: {
         entityCode: 'ROP-ALERTS',
         metricSummary: `${catalog.reorderAlertsCount} قلم زیر نقطه سفارش`,
@@ -363,7 +414,6 @@ function inferSemanticEntryFromRoute(
     };
   }
 
-  // Fallback contextual label (still concise & non-repetitive)
   const routeLabel = formatRouteLabel(route);
   const sig = getRouteSignature(route);
   let entityType: ActivityEntityType = 'module';
@@ -429,58 +479,152 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
   activeIndexRef.current = activeIndex;
   routeRef.current = router.route;
 
-  // Persist to localStorage
   useEffect(() => {
     persistState(entries, activeIndex);
   }, [entries, activeIndex]);
 
-  const pushOrUpdateEntry = useCallback((raw: Omit<ActivityTrackEntry, 'id' | 'timestamp'>, replaceCurrent = false) => {
+  // Passive real-time delta detection against live ERP catalog changes (coils, machines, reorder alerts)
+  useEffect(() => {
+    if (entriesRef.current.length === 0) return;
     setEntries(prev => {
-      const curIdx = activeIndexRef.current;
-      const now = Date.now();
-      const newEntry: ActivityTrackEntry = {
-        ...raw,
-        id: `ACT-${now}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: now,
-      };
+      let changed = false;
+      const next = prev.map((entry, idx) => {
+        // Don't flag deltas on the currently open item unless explicit
+        if (idx === activeIndexRef.current) return entry;
+        const base: ActivityBaselineMetrics | undefined = entry.baselineMetrics;
+        if (!base) return entry;
 
-      // If replacing current entry or updating the exact same active dedupeKey in-place
-      const currentActive = prev[curIdx];
-      if (
-        currentActive &&
-        (replaceCurrent || currentActive.dedupeKey === newEntry.dedupeKey)
-      ) {
-        const merged: ActivityTrackEntry = {
-          ...currentActive,
-          ...newEntry,
-          id: currentActive.id,
-          filtersSnapshot: newEntry.filtersSnapshot ?? currentActive.filtersSnapshot,
-          filterScope: newEntry.filterScope ?? currentActive.filterScope,
-          severity:
-            newEntry.severity !== 'normal'
-              ? newEntry.severity
-              : currentActive.severity !== 'normal' && newEntry.dedupeKey === currentActive.dedupeKey
-              ? currentActive.severity
-              : newEntry.severity,
-          severityLabel: newEntry.severityLabel ?? (newEntry.severity === 'normal' ? undefined : currentActive.severityLabel),
-        };
-        const updated = [...prev];
-        updated[curIdx] = merged;
-        return updated;
-      }
+        const code = extractCopyableCode(entry).toLowerCase();
 
-      // Discard forward branch if user branched off after stepping back
-      const baseList = curIdx > 0 ? prev.slice(curIdx) : prev;
+        // 1. Machine status changed (e.g. went DOWN / MAINTENANCE or back ACTIVE)
+        if (entry.entityType === 'station' && base.machineStatus) {
+          const m = machines.find(x => x.code.toLowerCase() === code || x.id.toLowerCase() === code);
+          if (m && String(m.status || 'ACTIVE') !== base.machineStatus) {
+            const nextStatus = String(m.status || 'ACTIVE');
+            const isDown = nextStatus === 'DOWN' || nextStatus === 'MAINTENANCE' || nextStatus === 'BREAKDOWN';
+            const deltaText = isDown ? 'توقف / خرابی ایستگاه ثبت شد' : 'ایستگاه به حالت فعال برگشت';
+            if (entry.deltaSummary !== deltaText) {
+              changed = true;
+              const nextTone: ActivityTrackEntry['deltaTone'] = isDown ? 'warning' : 'positive';
+              return {
+                ...entry,
+                deltaSummary: deltaText,
+                deltaTone: nextTone,
+                deltaUpdatedAt: Date.now(),
+                severity: isDown ? 'delay' : entry.severity,
+              };
+            }
+          }
+        }
 
-      // Remove older duplicate with same dedupeKey so the list stays crisp and scannable
-      const filtered = baseList.filter(item => item.dedupeKey !== newEntry.dedupeKey);
-      const next = [newEntry, ...filtered].slice(0, MAX_STORED_ENTRIES);
-      setActiveIndex(0);
-      return next;
+        // 2. Coil weight/status changed
+        if (entry.entityType === 'coil' && typeof base.stockQty === 'number') {
+          const c = coils.find(x => x.coilNumber?.toLowerCase() === code);
+          if (c) {
+            const liveKg = Number((c as any).remainingWeightKg ?? (c as any).weightKg ?? base.stockQty);
+            const diff = Math.round(liveKg - base.stockQty);
+            if (Math.abs(diff) >= 1) {
+              const deltaText =
+                diff < 0
+                  ? `موجودی ${toPersianDigits(Math.abs(diff))} کیلوگرم کم شد`
+                  : `موجودی ${toPersianDigits(diff)} کیلوگرم افزایش یافت`;
+              if (entry.deltaSummary !== deltaText) {
+                changed = true;
+                const nextTone: ActivityTrackEntry['deltaTone'] = diff < 0 ? 'negative' : 'positive';
+                return {
+                  ...entry,
+                  deltaSummary: deltaText,
+                  deltaTone: nextTone,
+                  deltaUpdatedAt: Date.now(),
+                };
+              }
+            }
+          }
+        }
+
+        // 3. Reorder alerts count changed
+        if (entry.dedupeKey === 'module:inventory:ALERTS' && typeof base.reorderAlertsCount === 'number') {
+          const diff = reorderAlertsCount - base.reorderAlertsCount;
+          if (diff !== 0) {
+            const deltaText =
+              diff > 0
+                ? `${toPersianDigits(diff)} کسری جدید اضافه شد`
+                : `${toPersianDigits(Math.abs(diff))} کسری برطرف شد`;
+            if (entry.deltaSummary !== deltaText) {
+              changed = true;
+              const nextTone: ActivityTrackEntry['deltaTone'] = diff > 0 ? 'negative' : 'positive';
+              return {
+                ...entry,
+                deltaSummary: deltaText,
+                deltaTone: nextTone,
+                deltaUpdatedAt: Date.now(),
+              };
+            }
+          }
+        }
+
+        return entry;
+      });
+      return changed ? next : prev;
     });
-  }, []);
+  }, [machines, coils, reorderAlertsCount]);
 
-  // Public semantic recorder
+  const pushOrUpdateEntry = useCallback(
+    (raw: Omit<ActivityTrackEntry, 'id' | 'timestamp'>, replaceCurrent = false) => {
+      setEntries(prev => {
+        const curIdx = activeIndexRef.current;
+        const now = Date.now();
+        const existingMatch = prev.find(item => item.dedupeKey === raw.dedupeKey);
+
+        const newEntry: ActivityTrackEntry = {
+          ...raw,
+          id: existingMatch?.id || `ACT-${now}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now,
+          isFollowUp: existingMatch?.isFollowUp ?? false,
+          // Revisiting clears stale delta badge since user now sees the latest state
+          deltaSummary: undefined,
+          deltaTone: undefined,
+          deltaUpdatedAt: undefined,
+        };
+
+        const currentActive = prev[curIdx];
+        if (currentActive && (replaceCurrent || currentActive.dedupeKey === newEntry.dedupeKey)) {
+          const merged: ActivityTrackEntry = {
+            ...currentActive,
+            ...newEntry,
+            id: currentActive.id,
+            isFollowUp: currentActive.isFollowUp ?? newEntry.isFollowUp,
+            filtersSnapshot: newEntry.filtersSnapshot ?? currentActive.filtersSnapshot,
+            filterScope: newEntry.filterScope ?? currentActive.filterScope,
+            baselineMetrics: newEntry.baselineMetrics ?? currentActive.baselineMetrics,
+            severity:
+              newEntry.severity !== 'normal'
+                ? newEntry.severity
+                : currentActive.severity !== 'normal' && newEntry.dedupeKey === currentActive.dedupeKey
+                ? currentActive.severity
+                : newEntry.severity,
+            severityLabel:
+              newEntry.severityLabel ?? (newEntry.severity === 'normal' ? undefined : currentActive.severityLabel),
+          };
+          const updated = [...prev];
+          updated[curIdx] = merged;
+          return updated;
+        }
+
+        // Preserve pinned follow-ups even if they were in the forward branch
+        const forwardFollowUps = curIdx > 0 ? prev.slice(0, curIdx).filter(e => e.isFollowUp) : [];
+        const baseList = curIdx > 0 ? prev.slice(curIdx) : prev;
+        const mergedBase = [...baseList, ...forwardFollowUps];
+
+        const filtered = mergedBase.filter(item => item.dedupeKey !== newEntry.dedupeKey);
+        const next = prunePreservingFollowUps([newEntry, ...filtered]);
+        setActiveIndex(0);
+        return next;
+      });
+    },
+    [],
+  );
+
   const recordActivity = useCallback(
     (input: RecordActivityInput) => {
       lastExplicitRecordAtRef.current = Date.now();
@@ -488,8 +632,7 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
         ? { ...routeRef.current, ...input.routeOverride }
         : routeRef.current;
       const dedupeKey =
-        input.dedupeKey ||
-        `${input.entityType || 'module'}:${input.keyIdentifier}:${input.actionContext}`;
+        input.dedupeKey || `${input.entityType || 'module'}:${input.keyIdentifier}:${input.actionContext}`;
 
       pushOrUpdateEntry(
         {
@@ -504,6 +647,7 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
           route: currentRoute,
           filterScope: input.filterScope,
           filtersSnapshot: input.filtersSnapshot,
+          baselineMetrics: input.baselineMetrics,
           copilotHint: input.copilotHint || {
             entityCode: input.keyIdentifier,
             entityName: input.subject,
@@ -517,7 +661,7 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
     [pushOrUpdateEntry],
   );
 
-  // Automatic route tracking (creates clean semantic entries when user navigates)
+  // Automatic route tracking
   useEffect(() => {
     const sig = getRouteSignature(router.route);
     if (isRestoringRef.current) {
@@ -527,7 +671,6 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
     if (sig === lastAutoRouteSigRef.current) return;
     lastAutoRouteSigRef.current = sig;
 
-    // If an explicit rich semantic activity was just recorded within 250ms for this route, don't overwrite it
     if (Date.now() - lastExplicitRecordAtRef.current < 250) {
       return;
     }
@@ -540,7 +683,6 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
       reorderAlertsCount,
     });
 
-    // On initial mount, if we already have persisted entries and the top one matches the route, don't duplicate
     const existingTop = entriesRef.current[activeIndexRef.current];
     if (existingTop && getRouteSignature(existingTop.route) === sig) {
       return;
@@ -549,7 +691,7 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
     pushOrUpdateEntry(inferred, false);
   }, [router.route, parts, machines, coils, plans, reorderAlertsCount, pushOrUpdateEntry]);
 
-  // Listen to imperative bridge events from any ERP view or modal
+  // Listen to imperative bridge events (record, filter sync, live delta notifications)
   useEffect(() => {
     const onRecord = (ev: Event) => {
       const detail = (ev as CustomEvent<RecordActivityInput>).detail;
@@ -575,15 +717,39 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
       });
     };
 
+    const onDelta = (ev: Event) => {
+      const detail = (ev as CustomEvent<ActivityDeltaNotification>).detail;
+      if (!detail || !detail.entityNeedle || !detail.deltaSummary) return;
+      const needle = detail.entityNeedle.trim().toLowerCase();
+      if (!needle) return;
+      setEntries(prev => {
+        let matched = false;
+        const next = prev.map(entry => {
+          const hay = `${entry.keyIdentifier} ${entry.subject || ''} ${entry.dedupeKey} ${entry.copilotHint?.entityCode || ''}`.toLowerCase();
+          if (!hay.includes(needle)) return entry;
+          matched = true;
+          return {
+            ...entry,
+            deltaSummary: detail.deltaSummary,
+            deltaTone: detail.tone || 'info',
+            deltaUpdatedAt: Date.now(),
+            severity: detail.severity || entry.severity,
+          };
+        });
+        return matched ? next : prev;
+      });
+    };
+
     window.addEventListener(ACTIVITY_RECORD_EVENT, onRecord);
     window.addEventListener(ACTIVITY_UPDATE_FILTERS_EVENT, onUpdateFilters);
+    window.addEventListener(ACTIVITY_DELTA_EVENT, onDelta);
     return () => {
       window.removeEventListener(ACTIVITY_RECORD_EVENT, onRecord);
       window.removeEventListener(ACTIVITY_UPDATE_FILTERS_EVENT, onUpdateFilters);
+      window.removeEventListener(ACTIVITY_DELTA_EVENT, onDelta);
     };
   }, [recordActivity]);
 
-  // Restore exact route + filters snapshot for any entry index
   const jumpToActivity = useCallback(
     (absoluteIndex: number) => {
       const list = entriesRef.current;
@@ -594,6 +760,17 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
       isRestoringRef.current = true;
       setActiveIndex(absoluteIndex);
       lastAutoRouteSigRef.current = getRouteSignature(target.route);
+
+      // Clear delta indicator once user explicitly revisits that item
+      if (target.deltaSummary) {
+        setEntries(prev =>
+          prev.map((item, idx) =>
+            idx === absoluteIndex
+              ? { ...item, deltaSummary: undefined, deltaTone: undefined, deltaUpdatedAt: undefined }
+              : item,
+          ),
+        );
+      }
 
       router.navigate(target.route, { replace: false });
 
@@ -611,7 +788,6 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
         }
       };
 
-      // Dispatch immediately + once after module mounts/hydrates
       window.requestAnimationFrame(dispatchRestore);
       window.setTimeout(() => {
         dispatchRestore();
@@ -621,9 +797,23 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
     [router],
   );
 
-  // Back = move to older item (higher index in newest-first list)
+  const toggleFollowUp = useCallback((entryId: string) => {
+    setEntries(prev =>
+      prev.map(item => (item.id === entryId ? { ...item, isFollowUp: !item.isFollowUp } : item)),
+    );
+  }, []);
+
+  const dismissDelta = useCallback((entryId: string) => {
+    setEntries(prev =>
+      prev.map(item =>
+        item.id === entryId
+          ? { ...item, deltaSummary: undefined, deltaTone: undefined, deltaUpdatedAt: undefined }
+          : item,
+      ),
+    );
+  }, []);
+
   const canGoBack = activeIndex < entries.length - 1;
-  // Forward = move to newer item (lower index in newest-first list)
   const canGoForward = activeIndex > 0;
 
   const goBackActivity = useCallback(() => {
@@ -641,7 +831,6 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
   }, [jumpToActivity]);
 
   // Global Keyboard Shortcuts: Alt + [ (Back) and Alt + ] (Forward)
-  // Uses both e.code ('BracketLeft'/'BracketRight') and e.key so Persian keyboard layout works seamlessly!
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!e.altKey || e.ctrlKey || e.metaKey) return;
@@ -662,16 +851,18 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
 
   const clearHistory = useCallback(() => {
     const current = entriesRef.current[activeIndexRef.current];
+    const keptFollowUps = entriesRef.current.filter(
+      e => e.isFollowUp && (!current || e.id !== current.id),
+    );
     if (current) {
-      setEntries([current]);
+      setEntries([current, ...keptFollowUps]);
       setActiveIndex(0);
     } else {
-      setEntries([]);
+      setEntries(keptFollowUps);
       setActiveIndex(0);
     }
   }, []);
 
-  // Compute the 5–7 item visible slice centered around activeIndex with previous items below active
   const visibleEntries = useMemo(() => {
     if (entries.length <= MAX_VISIBLE_ACTIVITY_ITEMS) {
       return entries.map((entry, idx) => ({ entry, absoluteIndex: idx }));
@@ -684,12 +875,21 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
     }));
   }, [entries, activeIndex]);
 
+  const followUpEntries = useMemo(
+    () =>
+      entries
+        .map((entry, absoluteIndex) => ({ entry, absoluteIndex }))
+        .filter(item => Boolean(item.entry.isFollowUp)),
+    [entries],
+  );
+
   const activeEntry = entries[activeIndex] || entries[0] || null;
 
   const value = useMemo<ActivityTrackContextValue>(
     () => ({
       entries,
       visibleEntries,
+      followUpEntries,
       activeIndex,
       activeEntry,
       canGoBack,
@@ -697,12 +897,15 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
       goBackActivity,
       goForwardActivity,
       jumpToActivity,
+      toggleFollowUp,
+      dismissDelta,
       recordActivity,
       clearHistory,
     }),
     [
       entries,
       visibleEntries,
+      followUpEntries,
       activeIndex,
       activeEntry,
       canGoBack,
@@ -710,6 +913,8 @@ export const ActivityTrackProvider: React.FC<ActivityTrackProviderProps> = ({
       goBackActivity,
       goForwardActivity,
       jumpToActivity,
+      toggleFollowUp,
+      dismissDelta,
       recordActivity,
       clearHistory,
     ],

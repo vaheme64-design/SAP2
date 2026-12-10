@@ -35,6 +35,7 @@ import {
 import { EmptyState } from '../common/EmptyState';
 import {
   ACTIVITY_RESTORE_FILTERS_EVENT,
+  notifyActivityDelta,
   recordActivity,
   updateActivityFilters,
 } from '../../utils/activityTrackBridge';
@@ -922,6 +923,14 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'خطا در ثبت گزارش تولید کارگاه');
       }
+      const goodCount = Number(reportGoodQty) || 0;
+      if (goodCount > 0 && reportTarget.moNumber) {
+        notifyActivityDelta({
+          entityNeedle: reportTarget.moNumber,
+          deltaSummary: `تولید +${toPersianDigits(goodCount)} عدد ثبت شد`,
+          tone: 'positive',
+        });
+      }
       setReportTarget(null);
       setBanner({ type: 'success', message: json.message || 'گزارش تولید با موفقیت ثبت شد.' });
       await fetchBoard();
@@ -980,6 +989,12 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
           hideCompleted,
           searchTerm,
         },
+      });
+      notifyActivityDelta({
+        entityNeedle: stationCode,
+        deltaSummary: `توقف ${toPersianDigits(Number(dtDurationMin) || 0)} دقیقه‌ای ثبت شد`,
+        tone: 'warning',
+        severity: 'delay',
       });
       setDowntimeModalOpen(false);
       setBanner({ type: 'success', message: json.message || 'توقف ماشین ثبت شد.' });

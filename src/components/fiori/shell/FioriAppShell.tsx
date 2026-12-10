@@ -316,7 +316,7 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
         <main
           id="kpims-main-content"
           className={`flex-1 min-w-0 overflow-x-hidden transition-[padding] duration-200 ${
-            activityTrackPinned ? 'md:pl-[312px]' : 'md:pl-11'
+            activityTrackPinned ? 'md:pl-[320px]' : 'md:pl-11'
           }`}
         >
           <div className="max-w-[1440px] mx-auto w-full px-3 py-3 sm:px-5 sm:py-4 space-y-2.5">

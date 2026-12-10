@@ -23479,6 +23479,212 @@ apiRouter.post('/ai/copilot-analyze', async (req: Request, res: Response) => {
   }
 });
 
+apiRouter.get('/activity/quick-summary', async (req: Request, res: Response) => {
+  const rawKey = String(req.query.key || '').trim();
+  const entityType = String(req.query.entityType || '').trim();
+  const needle = rawKey
+    .replace(/^(ایستگاه|سهمیه|کلاف|قرارداد|سفارش|قطعه|دستور\s*ساخت)\s+/i, '')
+    .trim();
+
+  const metrics: Array<{ label: string; value: string; tone?: 'neutral' | 'positive' | 'warning' | 'negative' }> = [];
+  const lines: string[] = [];
+  let title = rawKey || 'خلاصه رکورد';
+  let subtitle = '';
+  let statusText = '';
+
+  try {
+    const currentParts = partsStore.length > 0 ? partsStore : INITIAL_PARTS;
+    if (isDatabaseUrlConfigured() && needle) {
+      const prisma = getPrismaClient();
+
+      // 1. Check ManufacturingOrder first for MO/MP codes or mo entityType
+      if (entityType === 'mo' || /^(MO|MP)-/i.test(needle)) {
+        const mo = await prisma.manufacturingOrder.findFirst({
+          where: {
+            OR: [
+              { moNumber: { contains: needle, mode: 'insensitive' } },
+              { id: needle },
+            ],
+          },
+          include: {
+            part: true,
+            operations: {
+              orderBy: { sequence: 'asc' },
+              take: 6,
+            },
+          },
+        });
+        if (mo) {
+          const target = Number(mo.targetQty || 0);
+          const completed = Number(mo.completedQty || 0);
+          const remaining = Math.max(0, target - completed);
+          const pct = target > 0 ? Math.min(100, Math.round((completed / target) * 100)) : 0;
+          title = mo.moNumber;
+          subtitle = mo.part?.name || '';
+          statusText = String(mo.status);
+          metrics.push(
+            { label: 'تیراژ هدف', value: `${target.toLocaleString('fa-IR')} عدد`, tone: 'neutral' },
+            { label: 'تولید سالم', value: `${completed.toLocaleString('fa-IR')} عدد (${pct}٪)`, tone: pct >= 100 ? 'positive' : 'neutral' },
+            { label: 'مانده تولید', value: `${remaining.toLocaleString('fa-IR')} عدد`, tone: remaining > 0 ? 'warning' : 'positive' },
+            { label: 'اولویت', value: mo.priority === 1 ? 'فوری' : `سطح ${mo.priority}`, tone: mo.priority === 1 ? 'negative' : 'neutral' },
+          );
+          for (const op of mo.operations) {
+            lines.push(
+              `OP${op.stepNumber} ${op.stepName || op.stepCode || ''}: سالم ${Number(op.outputGoodQty).toLocaleString('fa-IR')} · حین کار ${Number(op.inProgressQty).toLocaleString('fa-IR')} · آماده ${Number(op.waitingInputQty).toLocaleString('fa-IR')}`,
+            );
+          }
+        }
+      }
+
+      // 2. Check CustomerOrder
+      if (metrics.length === 0 && (entityType === 'order' || /^(ORD|CO)-/i.test(needle))) {
+        const order = await prisma.customerOrder.findFirst({
+          where: {
+            OR: [
+              { orderNumber: { contains: needle, mode: 'insensitive' } },
+              { customerContractNumber: { contains: needle, mode: 'insensitive' } },
+            ],
+          },
+          include: {
+            customer: true,
+            orderLines: { include: { part: true }, take: 4 },
+          },
+        });
+        if (order) {
+          title = order.orderNumber;
+          subtitle = order.customer?.name || '';
+          statusText = String(order.documentStatus);
+          metrics.push(
+            { label: 'اولویت', value: order.priority === 1 ? 'فوری' : order.priority === 2 ? 'عادی' : 'مازاد', tone: order.priority === 1 ? 'negative' : 'neutral' },
+            { label: 'تعداد ردیف', value: `${order.orderLines.length.toLocaleString('fa-IR')} قلم`, tone: 'neutral' },
+            { label: 'موعد تحویل', value: order.requestedDeliveryDate.toISOString().slice(0, 10), tone: order.requestedDeliveryDate.getTime() < Date.now() ? 'negative' : 'neutral' },
+          );
+          for (const ln of order.orderLines) {
+            lines.push(`${ln.part?.name || ln.partId}: سفارش ${Number(ln.orderedQty).toLocaleString('fa-IR')} · تحویل ${Number(ln.deliveredQty).toLocaleString('fa-IR')}`);
+          }
+        }
+      }
+
+      // 3. Check Machine / Station
+      if (metrics.length === 0 && (entityType === 'station' || /^CU-|^PR-|^MCH-/i.test(needle))) {
+        const machine = await prisma.machine.findFirst({
+          where: {
+            OR: [
+              { code: { contains: needle, mode: 'insensitive' } },
+              { name: { contains: needle, mode: 'insensitive' } },
+            ],
+          },
+        });
+        if (machine) {
+          const st = String(machine.status || 'ACTIVE');
+          const isDown = st === 'DOWN' || st === 'MAINTENANCE' || st === 'BREAKDOWN';
+          title = `ایستگاه ${machine.code}`;
+          subtitle = machine.name;
+          statusText = st;
+          metrics.push(
+            { label: 'وضعیت ایستگاه', value: isDown ? 'متوقف / نت' : 'فعال', tone: isDown ? 'negative' : 'positive' },
+            { label: 'تناژ / ظرفیت', value: machine.tonnageCapacity ? `${Number(machine.tonnageCapacity).toLocaleString('fa-IR')} تن` : '—', tone: 'neutral' },
+          );
+          const activeOps = await prisma.productionOperation.findMany({
+            where: {
+              plannedMachineId: machine.id,
+              status: { in: ['IN_PROGRESS', 'READY', 'PENDING'] },
+            },
+            include: { manufacturingOrder: { include: { part: true } } },
+            take: 4,
+          });
+          metrics.push({ label: 'صف عملیات فعال', value: `${activeOps.length.toLocaleString('fa-IR')} عملیات`, tone: activeOps.length > 2 ? 'warning' : 'neutral' });
+          for (const op of activeOps) {
+            lines.push(`${op.manufacturingOrder.moNumber} (${op.manufacturingOrder.part?.name || ''}) — OP${op.stepNumber} (${op.status})`);
+          }
+        }
+      }
+
+      // 4. Check Part / Sheet Quota & Live StockBalance
+      if (metrics.length === 0) {
+        const dbPart = await prisma.part.findFirst({
+          where: {
+            OR: [
+              { partNumber: { contains: needle, mode: 'insensitive' } },
+              { name: { contains: needle, mode: 'insensitive' } },
+              { material: { grade: { contains: needle, mode: 'insensitive' } } },
+              { material: { code: { contains: needle, mode: 'insensitive' } } },
+            ],
+          },
+          include: {
+            unit: true,
+            material: true,
+          },
+        });
+        if (dbPart) {
+          const balances = await prisma.stockBalance.findMany({
+            where: { partId: dbPart.id },
+            include: { warehouse: true },
+          });
+          const totalAvailable = balances.reduce((s, b) => s + Number(b.quantityAvailable || 0), 0);
+          const totalOnHand = balances.reduce((s, b) => s + Number(b.quantityOnHand || 0), 0);
+          const totalReserved = balances.reduce((s, b) => s + Number(b.quantityReserved || 0), 0);
+          const totalWeightAvailable = balances.reduce((s, b) => s + Number(b.weightKgAvailable || 0), 0);
+          const minStock = Number(dbPart.minSafetyStock || 0);
+          const deficit = Math.max(0, minStock - totalAvailable);
+          const isWeight = dbPart.unit?.code === 'KG' || totalWeightAvailable > 0;
+          const unitFa = isWeight ? 'کیلوگرم' : (dbPart.unit?.name || 'عدد');
+          const availDisplay = isWeight && totalWeightAvailable > 0 ? totalWeightAvailable : totalAvailable;
+
+          title = dbPart.partNumber;
+          subtitle = dbPart.name;
+          statusText = deficit > 0 ? 'زیر نقطه سفارش' : 'موجودی متعادل';
+          metrics.push(
+            { label: 'موجودی آزاد (ATP)', value: `${Math.round(availDisplay).toLocaleString('fa-IR')} ${unitFa}`, tone: availDisplay <= 0 ? 'negative' : 'positive' },
+            { label: 'فیزیکی / رزرو', value: `${Math.round(totalOnHand).toLocaleString('fa-IR')} / ${Math.round(totalReserved).toLocaleString('fa-IR')}`, tone: 'neutral' },
+            { label: 'نقطه سفارش (ROP)', value: `${Math.round(minStock).toLocaleString('fa-IR')} ${unitFa}`, tone: 'neutral' },
+            { label: 'وضعیت کسری', value: deficit > 0 ? `${Math.round(deficit).toLocaleString('fa-IR')} ${unitFa}` : 'بدون کسری', tone: deficit > 0 ? 'negative' : 'positive' },
+          );
+          for (const b of balances.slice(0, 4)) {
+            lines.push(`${b.warehouse?.name || b.warehouseId}: آزاد ${Math.round(Number(b.quantityAvailable || 0)).toLocaleString('fa-IR')} · وضعیت ${b.qualityStatus}`);
+          }
+        }
+      }
+    }
+
+    // Fallback to in-memory parts catalog when DB isn't matched
+    if (metrics.length === 0 && needle) {
+      const needleLower = needle.toLowerCase();
+      const part = currentParts.find(
+        p =>
+          p.code.toLowerCase().includes(needleLower) ||
+          p.name.toLowerCase().includes(needleLower) ||
+          (p.materialGrade && p.materialGrade.toLowerCase().includes(needleLower)),
+      );
+      if (part) {
+        title = part.code;
+        subtitle = part.name;
+        metrics.push(
+          { label: 'گرید ماده', value: part.materialGrade || '—', tone: 'neutral' },
+          { label: 'نقطه سفارش', value: `${(part.minStock || 0).toLocaleString('fa-IR')} ${part.unit || 'عدد'}`, tone: 'neutral' },
+        );
+      }
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        title,
+        subtitle,
+        statusText,
+        metrics,
+        lines,
+        fetchedAt: Date.now(),
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در دریافت خلاصه زنده رکورد',
+    });
+  }
+});
+
 // =========================================================================
 // 20. MATERIAL REQUIREMENTS PLANNING (MRP) & PREDICTIVE STOCK NETTING
 // =========================================================================
