@@ -24,7 +24,7 @@ import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { EmptyState } from '../common/EmptyState';
-import { useErpRouter } from '../../context/RouterContext';
+import { useErpRouter, useRouteSubView } from '../../context/RouterContext';
 import type { OeeAnalyticsResponse } from '../../types/oeeAndConsumables';
 import {
   FioriToolbar,
@@ -123,7 +123,15 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
   const [oeeLoading, setOeeLoading] = useState<boolean>(false);
 
   // View & Grouping
-  const [viewMode, setViewMode] = useState<GroupViewMode>('DETAILED');
+  const [viewMode, setViewMode] = useRouteSubView<GroupViewMode>('DETAILED', [
+    'DETAILED',
+    'BY_DAY',
+    'DAILY_OEE',
+    'BY_MACHINE',
+    'BY_DAY_MACHINE',
+    'BY_PART_MO',
+    'BY_OPERATOR_SHIFT',
+  ]);
   const [expandedGroupKey, setExpandedGroupKey] = useState<string | null>(null);
 
   // Filters

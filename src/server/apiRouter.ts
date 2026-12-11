@@ -24074,7 +24074,7 @@ apiRouter.get('/activity/planner-workbench', async (_req: Request, res: Response
             recordKey: mo.moNumber,
             recordSubject: mo.part?.name || '',
             entityType: 'mo',
-            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'MANUFACTURING_ORDERS_LIST', moId: mo.id },
+            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'MANUFACTURING_ORDERS_LIST', moId: mo.id, docQuery: mo.moNumber },
           });
         } else if (isOverdue && actions.filter(a => a.owner === 'mine').length < 4) {
           actions.push({
@@ -24092,7 +24092,7 @@ apiRouter.get('/activity/planner-workbench', async (_req: Request, res: Response
             recordKey: mo.moNumber,
             recordSubject: mo.part?.name || '',
             entityType: 'mo',
-            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'MANUFACTURING_ORDERS_LIST', moId: mo.id },
+            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'MANUFACTURING_ORDERS_LIST', moId: mo.id, docQuery: mo.moNumber },
           });
         } else if (mo.status === 'PLANNED' && reservedQty === 0 && mo.priority === 1 && actions.filter(a => a.owner === 'mine').length < 5) {
           actions.push({
@@ -24247,6 +24247,221 @@ apiRouter.get('/activity/planner-workbench', async (_req: Request, res: Response
       }
     }
 
+    // Fallback to synced in-memory/disk stores when PostgreSQL is not configured (e.g. AI Studio cloud sync) or returned empty
+    if (actions.length === 0 && (manufacturingOrdersStore.length > 0 || machinesStore.length > 0 || partsStore.length > 0)) {
+      const now = Date.now();
+      const activeMos = manufacturingOrdersStore
+        .filter(mo => mo.status === 'PLANNED' || mo.status === 'RELEASED' || mo.status === 'IN_PROGRESS')
+        .slice()
+        .sort((a, b) => new Date(a.dueDate || a.startDate || 0).getTime() - new Date(b.dueDate || b.startDate || 0).getTime())
+        .slice(0, 25);
+
+      for (const mo of activeMos) {
+        const target = Number(mo.targetQuantity || 0);
+        const completed = Number(mo.completedQuantity || 0);
+        const remaining = Math.max(0, target - completed);
+        const dueMs = new Date(mo.dueDate || mo.startDate || 0).getTime();
+        const isOverdue = !Number.isNaN(dueMs) && dueMs > 0 && dueMs < now && remaining > 0;
+        const firstOp = (mo.operations || []).find(o => o.status !== 'COMPLETED') || (mo.operations || [])[0];
+        const stationLabel = firstOp?.machineName || firstOp?.machineCode || 'خط تولید';
+        const dueDateStr = (mo.dueDate || mo.startDate || '').slice(0, 10) || '—';
+
+        if (!defaultFocusRecord) {
+          defaultFocusRecord = {
+            keyIdentifier: mo.moNumber,
+            subject: mo.partName || '',
+            entityType: 'mo',
+            statusLabel: isOverdue ? 'تاخیر موعد' : mo.status === 'IN_PROGRESS' ? 'در حال اجرا' : 'برنامه‌ریزی',
+            statusTone: isOverdue ? 'bad' : mo.status === 'IN_PROGRESS' ? 'good' : 'warning',
+            moduleLabel: stationLabel,
+            moId: mo.id,
+          };
+        }
+
+        if (isOverdue && actions.filter(a => a.owner === 'mine').length < 4) {
+          actions.push({
+            id: `mo-due-${mo.id}`,
+            owner: 'mine',
+            severity: 'critical',
+            category: 'موعد و اولویت تولید',
+            title: `تأخیر در تکمیل ${mo.moNumber}`,
+            statusLabel: 'موعدگذشته',
+            description: `برای ${mo.partName || mo.moNumber} از ${target.toLocaleString('fa-IR')} عدد هدف، هنوز ${remaining.toLocaleString('fa-IR')} عدد باقی مانده است.`,
+            impactLabel: 'اثر اجرایی',
+            impactText: `عملیات جاری (${firstOp?.stepName || `OP${firstOp?.stepNumber || 10}`}) نیازمند بازنگری اولویت روی ${stationLabel} است.`,
+            meta: [`موعد: ${dueDateStr}`, `کد قطعه: ${mo.partCode}`],
+            primaryCtaLabel: 'بررسی دستور ساخت',
+            recordKey: mo.moNumber,
+            recordSubject: mo.partName || '',
+            entityType: 'mo',
+            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'MANUFACTURING_ORDERS_LIST', moId: mo.id, docQuery: mo.moNumber },
+          });
+        } else if (mo.status === 'PLANNED' && Number(mo.totalIssuedMaterialKg || 0) <= 0 && Number(mo.initialInputQuantity || 0) <= 0 && actions.filter(a => a.owner === 'mine').length < 5) {
+          actions.push({
+            id: `mo-alloc-${mo.id}`,
+            owner: 'mine',
+            severity: 'warning',
+            category: 'مواد و تخصیص',
+            title: `تخصیص مواد برای ${mo.moNumber} ثبت نشده`,
+            statusLabel: 'نیازمند تخصیص',
+            description: `دستور ساخت ${mo.partName || mo.moNumber} (${target.toLocaleString('fa-IR')} عدد) هنوز ورودی یا تخصیص ورق فعال ندارد.`,
+            impactLabel: 'اثر اجرایی',
+            impactText: `شروع عملیات ${firstOp?.stepName || 'اول'} تا تخصیص متریال با ریسک توقف همراه است.`,
+            meta: [`موعد: ${dueDateStr}`, `ایستگاه: ${stationLabel}`],
+            primaryCtaLabel: 'بررسی دستور ساخت',
+            recordKey: mo.moNumber,
+            recordSubject: mo.partName || '',
+            entityType: 'mo',
+            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'MANUFACTURING_ORDERS_LIST', moId: mo.id, docQuery: mo.moNumber },
+          });
+        }
+      }
+
+      // Machines down or overloaded
+      const opCountByMachine = new Map<string, { count: number; totalHours: number }>();
+      for (const mo of activeMos) {
+        for (const op of mo.operations || []) {
+          const mKey = op.machineId || op.machineCode;
+          if (!mKey || op.status === 'COMPLETED') continue;
+          const remQty = Math.max(0, Number(op.plannedQty || mo.targetQuantity || 0) - Number(op.goodOutputQty || 0));
+          const hrs = (remQty * Number(op.standardCycleTimeSec || 20)) / 3600;
+          const cur = opCountByMachine.get(mKey) || { count: 0, totalHours: 0 };
+          cur.count += 1;
+          cur.totalHours += hrs;
+          opCountByMachine.set(mKey, cur);
+        }
+      }
+
+      for (const m of machinesStore.slice(0, 40)) {
+        const st = String((m as any).status || 'ACTIVE').toUpperCase();
+        const isDown = st === 'DOWN' || st === 'MAINTENANCE' || st === 'BREAKDOWN';
+        const load = opCountByMachine.get(m.id) || opCountByMachine.get(m.code);
+        if (isDown) {
+          actions.push({
+            id: `mch-down-${m.id}`,
+            owner: 'mine',
+            severity: 'critical',
+            category: 'توقف و نگهداری ایستگاه',
+            title: `ایستگاه ${m.code} (${m.name}) متوقف است`,
+            statusLabel: 'توقف خط',
+            description: load && load.count > 0
+              ? `${load.count.toLocaleString('fa-IR')} عملیات فعال در صف این ایستگاه متوقف مانده است.`
+              : `وضعیت دستگاه در سامانه «${st}» ثبت شده و نیازمند بررسی برنامه‌ریزی است.`,
+            impactLabel: 'اثر اجرایی',
+            impactText: 'انتقال عملیات‌های موعددار به دستگاه هم‌ظرفیت یا ثبت برنامه نت ضروری است.',
+            meta: [`ایستگاه: ${m.code}`, 'سالن تولید'],
+            primaryCtaLabel: 'مشاهده وضعیت ماشین',
+            recordKey: m.code,
+            recordSubject: m.name,
+            entityType: 'station',
+            navTarget: { tab: 'machines', machineSubTab: 'machines', docQuery: m.code },
+          });
+        } else if (load && (load.count >= 3 || load.totalHours > 7.5) && actions.filter(a => a.owner === 'mine').length < 6) {
+          actions.push({
+            id: `mch-load-${m.id}`,
+            owner: 'mine',
+            severity: 'warning',
+            category: 'ظرفیت ایستگاه',
+            title: `تراکم بار روی ایستگاه ${m.name}`,
+            statusLabel: 'ریسک ظرفیت',
+            description: `تعداد ${load.count.toLocaleString('fa-IR')} عملیات فعال (حدود ${load.totalHours.toFixed(1)} ساعت کاری) در صف این ایستگاه قرار دارد.`,
+            impactLabel: 'دلیل اولویت',
+            impactText: 'بار تجمعی از ظرفیت مؤثر یک شیفت ۷.۵ ساعته فراتر رفته است.',
+            meta: [`ایستگاه: ${m.code}`, 'بازه: شیفت جاری'],
+            primaryCtaLabel: 'مشاهده کنسول کارگاه',
+            recordKey: m.code,
+            recordSubject: m.name,
+            entityType: 'station',
+            navTarget: { tab: 'production', productionViewMode: 'ERP_WORKBENCH', productionModuleTab: 'SHOP_FLOOR_EXECUTION', docQuery: m.code },
+          });
+        }
+      }
+
+      // Parts below safety stock
+      try {
+        const ledgerResult = calculateInventoryLedger(transactionsStore, partsStore);
+        let shortageAdded = 0;
+        for (const p of partsStore) {
+          const minSafety = Number((p as any).minStock || (p as any).minSafetyStock || 0);
+          const stockInfo = ledgerResult.partStockMap?.[p.id];
+          const avail = Number(stockInfo?.totalQty ?? 0);
+          if (minSafety > 0 && avail < minSafety && shortageAdded < 2) {
+            shortageAdded += 1;
+            const deficit = Math.ceil(minSafety - avail);
+            actions.push({
+              id: `stock-rop-${p.code}`,
+              owner: 'mine',
+              severity: 'warning',
+              category: 'کسری موجودی انبار',
+              title: `موجودی ${p.name} زیر نقطه سفارش است`,
+              statusLabel: 'کسری ROP',
+              description: `موجودی آزاد ${Math.round(avail).toLocaleString('fa-IR')} در برابر حداقل اطمینان ${Math.round(minSafety).toLocaleString('fa-IR')} (کسری ${deficit.toLocaleString('fa-IR')}).`,
+              impactLabel: 'اثر اجرایی',
+              impactText: 'در صورت ادامه مصرف خط بدون شارژ مجدد، برنامه‌های هفته آینده دچار توقف می‌شوند.',
+              meta: [`کد کالا: ${p.code}`, 'انبار و تأمین'],
+              primaryCtaLabel: 'بررسی موجودی',
+              recordKey: p.code,
+              recordSubject: p.name,
+              entityType: 'part',
+              navTarget: { tab: 'inventory', inventorySubTab: 'ALERTS', docQuery: p.code },
+            });
+          }
+        }
+      } catch {
+        // non-fatal ledger fallback
+      }
+
+      // Pending WIP transfers
+      const pendingTransfers = wipTransfersStore.filter(tr => tr.status === 'PENDING_APPROVAL').slice(0, 3);
+      for (const tr of pendingTransfers) {
+        actions.push({
+          id: `trf-${tr.id}`,
+          owner: 'waiting',
+          severity: 'waiting',
+          category: 'پیگیری · تحویل بین‌مرحله‌ای',
+          title: `تأیید دریافت حواله ${tr.transferNumber}`,
+          statusLabel: 'منتظر دریافت',
+          description: `انتقال ${Number(tr.quantity).toLocaleString('fa-IR')} عدد از ${tr.partName || ''} (${tr.moNumber || ''}) ارسال شده و منتظر تأیید واحد مقصد است.`,
+          impactLabel: 'پیگیری',
+          impactText: `مسیر: ${tr.fromStepName || 'مرحله قبل'} ← ${tr.toStepName || 'مرحله بعد'}`,
+          meta: [`دستور: ${tr.moNumber || '—'}`],
+          primaryCtaLabel: 'مشاهده حواله WIP',
+          recordKey: tr.moNumber || tr.transferNumber,
+          recordSubject: tr.partName || '',
+          entityType: 'mo',
+          navTarget: { tab: 'wip', wipSubTab: 'TRANSFERS', docQuery: tr.transferNumber },
+        });
+      }
+
+      // Active material contracts with remaining quota
+      const activeContractsMem = contractsStore.filter((c: any) => String(c.status || 'ACTIVE').toUpperCase() === 'ACTIVE').slice(0, 2);
+      for (const cnt of activeContractsMem as any[]) {
+        const allocated = Number(cnt.totalAllocatedWeightKg || cnt.allocatedWeightKg || 0);
+        const received = Number(cnt.receivedWeightKg || 0);
+        const remainKg = Math.max(0, Math.round(allocated - received));
+        if (remainKg > 0) {
+          const cNum = cnt.contractNumber || cnt.code || cnt.id;
+          actions.push({
+            id: `cnt-${cnt.id}`,
+            owner: 'waiting',
+            severity: 'waiting',
+            category: 'پیگیری · سهمیه ورق و تأمین',
+            title: `مانده دریافت سهمیه ${cNum}`,
+            statusLabel: 'منتظر تحویل',
+            description: `از ${Math.round(allocated).toLocaleString('fa-IR')} کیلوگرم سهمیه ${cnt.title || cNum}، هنوز ${remainKg.toLocaleString('fa-IR')} کیلوگرم تحویل نشده است.`,
+            impactLabel: 'پیگیری',
+            impactText: `پایان مهلت قرارداد: ${String(cnt.endDate || '—').slice(0, 10)} · ${cnt.title || ''}`,
+            meta: [`مانده: ${remainKg.toLocaleString('fa-IR')} کگ`],
+            primaryCtaLabel: 'مشاهده قراردادهای ورق',
+            recordKey: cNum,
+            recordSubject: cnt.title || '',
+            entityType: 'quota',
+            navTarget: { tab: 'inventory', inventorySubTab: 'COILS', docQuery: cNum },
+          });
+        }
+      }
+    }
+
     // Sort critical first & strictly deduplicate so each blocked/bottleneck record appears ONCE
     const weightRank: Record<PlannerActionItem['severity'], number> = { critical: 0, warning: 1, waiting: 2 };
     actions.sort((a, b) => weightRank[a.severity] - weightRank[b.severity]);
@@ -24302,8 +24517,8 @@ apiRouter.get('/activity/case-file', async (req: Request, res: Response) => {
     let primaryCtaLabel = 'باز کردن در ماژول اصلی';
     let navTarget: Record<string, string | null | undefined> = {
       tab: 'production',
-      productionViewMode: 'ERP',
-      productionModuleTab: 'MO_MANAGER',
+      productionViewMode: 'ERP_WORKBENCH',
+      productionModuleTab: 'MANUFACTURING_ORDERS_LIST',
     };
     const checks: CaseCheckItem[] = [];
 
@@ -24366,9 +24581,10 @@ apiRouter.get('/activity/case-file', async (req: Request, res: Response) => {
         primaryCtaLabel = 'باز کردن کارت دستور ساخت';
         navTarget = {
           tab: 'production',
-          productionViewMode: 'ERP',
-          productionModuleTab: 'MO_MANAGER',
+          productionViewMode: 'ERP_WORKBENCH',
+          productionModuleTab: 'MANUFACTURING_ORDERS_LIST',
           moId: mo.id,
+          docQuery: mo.moNumber,
         };
 
         const matOk = reservedQty >= remaining || completed > 0 || inProgress > 0 || partAvail >= remaining;

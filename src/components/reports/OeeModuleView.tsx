@@ -34,7 +34,7 @@ import type {
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
 import { ReportModuleSkeleton } from '../ui/Skeleton';
-import { useErpRouter } from '../../context/RouterContext';
+import { useErpRouter, useRouteSubView } from '../../context/RouterContext';
 import {
   FioriDynamicPage,
   FioriDataTable,
@@ -184,7 +184,13 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
   const [hallFilter, setHallFilter] = useState<string>('ALL');
 
   // Navigation & UI state
-  const [activeTab, setActiveTab] = useState<AnalyticsTabKey>('machines');
+  const [activeTab, setActiveTab] = useRouteSubView<AnalyticsTabKey>('machines', [
+    'machines',
+    'shifts',
+    'operations',
+    'daily',
+    'sources',
+  ]);
   const [sourceSubTab, setSourceSubTab] = useState<SourceSubTabKey>('reports');
   const [showFormulas, setShowFormulas] = useState(false);
   const [drilldown, setDrilldown] = useState<DrilldownTarget>(null);

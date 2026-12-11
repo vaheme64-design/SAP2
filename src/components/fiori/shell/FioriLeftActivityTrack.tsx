@@ -381,6 +381,18 @@ export const FioriLeftActivityTrack: React.FC<FioriLeftActivityTrackProps> = ({
     fetchWorkbenchActions();
   }, [fetchWorkbenchActions, router.route.tab, router.route.moId]);
 
+  useEffect(() => {
+    const onDataSynced = () => {
+      void fetchWorkbenchActions();
+    };
+    window.addEventListener('kpims-master-data-updated', onDataSynced);
+    window.addEventListener('kpims-wip-updated', onDataSynced);
+    return () => {
+      window.removeEventListener('kpims-master-data-updated', onDataSynced);
+      window.removeEventListener('kpims-wip-updated', onDataSynced);
+    };
+  }, [fetchWorkbenchActions]);
+
   // Strictly deduplicate actions (each blocked/bottleneck record shows ONCE) and exclude resolved/dismissed ones
   const { activeActions, dismissedInQueueCount } = useMemo(() => {
     const dismissedSet = new Set(dismissedKeys);
@@ -967,7 +979,14 @@ export const FioriLeftActivityTrack: React.FC<FioriLeftActivityTrackProps> = ({
                       <div className="mt-2.5 flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => navigateWithFilters(item.navTarget, undefined, isMobileDrawer)}
+                          onClick={() => {
+                            const enhancedTarget =
+                              item.entityType === 'mo' && !item.navTarget.docQuery && item.recordKey
+                                ? { ...item.navTarget, docQuery: item.recordKey }
+                                : item.navTarget;
+                            navigateWithFilters(enhancedTarget, undefined, isMobileDrawer);
+                            if (!pinned) setHovered(false);
+                          }}
                           className={`min-h-[28px] inline-flex items-center justify-center gap-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                             isCrit
                               ? 'bg-[#315fbd] hover:bg-[#274f9f] text-white'

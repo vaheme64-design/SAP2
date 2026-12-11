@@ -3171,204 +3171,201 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
   const uniqueHalls = ['سالن برش', 'سالن پرس', 'سالن پرس سنگین', 'سالن جوشکاری', 'سالن رنگ', 'سالن کیفیت'];
 
+  const handleSyncWithMo = React.useCallback(() => {
+    requestConfirm({
+      title: 'پاکسازی پیش‌نویس‌های محلی و همگام‌سازی با MO',
+      message:
+        'آیا مطمئن هستید؟ تمامی پیش‌نویس‌های محلی بدون دستور ساخت (MO) از ماتریس پاک می‌شوند و برنامه صرفاً با دستورات ساخت واقعی (MO) همگام‌سازی می‌گردد.',
+      confirmLabel: 'پاکسازی و همگام‌سازی با MO',
+      variant: 'warning',
+      onConfirm: async () => {
+        setLocalDraftItems([]);
+        try {
+          window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify([]));
+        } catch {
+          // ignore
+        }
+        await fetchRealManufacturingOrders();
+        setToastNotice({
+          type: 'success',
+          title: 'ماتریس با دستورات ساخت واقعی (MO) همگام‌سازی شد',
+          detail: 'تمامی پیش‌نویس‌های محلی پاکسازی شدند و صرفاً دستورات ساخت واقعی نمایش داده می‌شوند.',
+        });
+      },
+    });
+  }, [fetchRealManufacturingOrders, requestConfirm]);
+
+  const showCompactActionFilterBar =
+    activeModuleTab !== 'SHOP_FLOOR_EXECUTION' && activeModuleTab !== 'MANUFACTURING_ORDERS_LIST';
+
   return (
-    <div className="space-y-4 text-right font-sans" dir="rtl">
-      {/* ==================================================================== */}
-      {/* SAP FIORI WORKSPACE ICON TAB BAR & FILTER BAR                        */}
-      {/* Always visible across ALL PP sub-tabs for seamless UI continuity     */}
-      {/* ==================================================================== */}
-      <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)]">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 px-3 border-b border-[var(--fiori-border-subtle)] rounded-t-[var(--fiori-radius-md)]">
-          <div className="sap-icon-tab-bar border-b-0 flex-1">
-            {[
-              { id: 'SHOP_FLOOR_EXECUTION' as const, title: '۰. اجرای کارگاه و کنترل تولید (Shop Floor)', icon: Hammer },
-              { id: 'MANUFACTURING_ORDERS_LIST' as const, title: 'مدیریت دستورات ساخت (MO) و سرکلاف', icon: Layers },
-              { id: 'MULTI_PART_SCHEDULER' as const, title: '۱. برنامه مراحل تولید (OP)', icon: Calendar },
-              { id: 'DAILY_DISPATCH_SHEET' as const, title: '۲. برگه کار روزانه شیفت', icon: Printer },
-              { id: 'LIVE_WIP_OP_TRACKER' as const, title: '۳. موجودی پای خط (WIP)', icon: ArrowRightLeft },
-              { id: 'PRODUCTION_LOG_REPORT' as const, title: 'گزارش تولید و کارکرد', icon: FileText },
-              { id: 'KPI_OEE_REPORTS' as const, title: '۴. شاخص‌های OEE و راندمان', icon: Gauge },
-              { id: 'MATERIAL_REQUIREMENT_PROJECTION' as const, title: '۵. کسری ورق و مواد (MRP)', icon: Boxes },
-              { id: 'TREE_TIMELINE_REPORT' as const, title: '۶. نمودار درختی و توقفات', icon: Activity },
-              { id: 'SAP_PP_WORKFLOW' as const, title: '۷. راهنمای گردش کار', icon: GitBranch },
-            ].map(tab => {
-              const Icon = tab.icon;
-              const active = activeModuleTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => handleSelectModuleTab(tab.id)}
-                  className={`sap-icon-tab ${active ? 'sap-icon-tab-active' : ''}`}
+    <div className="space-y-3 text-right font-sans" dir="rtl">
+      {/* Compact Utility Strip for Shop Floor (single slim row, zero bulky header) */}
+      {activeModuleTab === 'SHOP_FLOOR_EXECUTION' && (
+        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setIsVisualMoGuideOpen(true)}
+            className="px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] hover:bg-[var(--fiori-bg-selected)] text-[var(--fiori-brand)] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            title="راهنمای تصویری گام‌به‌گام ثبت دستور ساخت (MO) و شارژ OP10"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>راهنمای MO / OP10</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleSyncWithMo}
+            className="sap-btn-standard flex items-center gap-1.5 px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
+            title="همگام‌سازی مجدد دستورات ساخت واقعی از سرور"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>همگام‌سازی با MO</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => router.openCreateMoModal()}
+            className="sap-btn-emphasized flex items-center gap-1.5 px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>دستور کار جدید</span>
+          </button>
+        </div>
+      )}
+
+      {/* Unified Compact Filter + 3-Action Toolbar for Schedule/Analytics PP Sub-Tabs */}
+      {showCompactActionFilterBar && (
+        <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] p-2.5 space-y-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 text-xs items-center">
+            <div className="lg:col-span-3 relative">
+              <Search className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)] absolute right-2.5 top-2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={e => {
+                  setSearchQuery(e.target.value);
+                  setCurrentPage(1);
+                }}
+                placeholder="جستجوی قطعه، کد، MO، OP یا دستگاه..."
+                className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] pr-8 pl-2.5 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
+              />
+            </div>
+
+            <div className="lg:col-span-2">
+              <select
+                value={selectedStatusScope}
+                onChange={e => {
+                  setSelectedStatusScope(e.target.value as any);
+                  setCurrentPage(1);
+                }}
+                className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1.5 text-[var(--fiori-text-primary)] font-medium focus:outline-none focus:border-[var(--fiori-border-focus)] cursor-pointer"
+                title="فیلتر وضعیت تولید"
+              >
+                <option value="ALL">همه وضعیت‌ها</option>
+                <option value="ACTIVE">فقط فعال</option>
+                <option value="IN_PROGRESS">حین تولید</option>
+                <option value="PLANNED">برنامه‌ریزی‌شده</option>
+                <option value="COMPLETED">تکمیل‌شده ({toPersianDigits(completedScheduleCount)})</option>
+              </select>
+            </div>
+
+            <div className="lg:col-span-2">
+              <select
+                value={selectedCarFilter}
+                onChange={e => {
+                  setSelectedCarFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1.5 text-[var(--fiori-text-primary)] font-medium focus:outline-none focus:border-[var(--fiori-border-focus)] cursor-pointer"
+              >
+                <option value="ALL">همه خودروها ({toPersianDigits(uniqueCars.length)})</option>
+                {uniqueCars.map(car => (
+                  <option key={car} value={car}>
+                    {car}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="lg:col-span-2">
+              <select
+                value={selectedHallFilter}
+                onChange={e => {
+                  setSelectedHallFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2 py-1.5 text-[var(--fiori-text-primary)] font-medium focus:outline-none focus:border-[var(--fiori-border-focus)] cursor-pointer"
+              >
+                <option value="ALL">همه سالن‌ها</option>
+                {uniqueHalls.map(h => (
+                  <option key={h} value={h}>
+                    {h}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="lg:col-span-3 flex items-center gap-1.5">
+              <JalaliDatePicker
+                value={selectedCalendarDate}
+                onChange={(_jalali, iso) => handleSelectCalendarDate(iso)}
+                placeholder="تاریخ اجرا..."
+                className="flex-1 min-w-0"
+              />
+              {activeModuleTab === 'MULTI_PART_SCHEDULER' && (
+                <label
+                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-white text-[11px] font-medium text-[var(--fiori-text-primary)] cursor-pointer select-none whitespace-nowrap shrink-0"
+                  title="نمایش صرفاً برنامه‌های دارای مرحله در تاریخ انتخاب‌شده"
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{tab.title}</span>
-                </button>
-              );
-            })}
+                  <input
+                    type="checkbox"
+                    checked={filterOpBySelectedDate}
+                    onChange={e => {
+                      setFilterOpBySelectedDate(e.target.checked);
+                      setCurrentPage(1);
+                    }}
+                    className="accent-[var(--fiori-brand)] w-3.5 h-3.5 cursor-pointer"
+                  />
+                  <span>فقط این تاریخ</span>
+                </label>
+              )}
+            </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0 py-1.5 lg:py-0 flex-wrap">
-            {onOpenVouchers && (
+          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--fiori-border-subtle)] flex-wrap">
+            <span className="text-[11px] text-[var(--fiori-text-secondary)]">
+              دسترسی سریع عملیات تولید و دستورات ساخت (MO)
+            </span>
+            <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"
-                onClick={onOpenVouchers}
-                className="fiori-btn-ghost flex items-center gap-1 px-2 py-1 text-[11px] cursor-pointer whitespace-nowrap"
-                title="ثبت قبض تکی کارگاه (MIGO)"
+                onClick={() => setIsVisualMoGuideOpen(true)}
+                className="px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] hover:bg-[var(--fiori-bg-selected)] text-[var(--fiori-brand)] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                title="راهنمای تصویری گام‌به‌گام ثبت دستور ساخت (MO) و رفع خطای متناظر پیدا نشد"
               >
-                <FileText className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)]" />
-                <span>قبض تکی (MIGO)</span>
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>راهنمای MO / OP10</span>
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setIsVisualMoGuideOpen(true)}
-              className="px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] hover:bg-[var(--fiori-bg-selected)] text-[var(--fiori-brand)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              title="راهنمای تصویری گام‌به‌گام ثبت دستور ساخت (MO) و رفع خطای متناظر پیدا نشد"
-            >
-              <BookOpen className="w-3.5 h-3.5" />
-              <span>راهنمای تصویری MO / OP10</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                requestConfirm({
-                  title: 'پاکسازی پیش‌نویس‌های محلی و همگام‌سازی با MO',
-                  message: 'آیا مطمئن هستید؟ تمامی پیش‌نویس‌های محلی بدون دستور ساخت (MO) از ماتریس پاک می‌شوند و برنامه صرفاً با دستورات ساخت واقعی (MO) همگام‌سازی می‌گردد.',
-                  confirmLabel: 'پاکسازی و همگام‌سازی با MO',
-                  variant: 'warning',
-                  onConfirm: async () => {
-                    setLocalDraftItems([]);
-                    try {
-                      window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify([]));
-                    } catch {
-                      // ignore
-                    }
-                    await fetchRealManufacturingOrders();
-                    setToastNotice({
-                      type: 'success',
-                      title: 'ماتریس با دستورات ساخت واقعی (MO) همگام‌سازی شد',
-                      detail: 'تمامی پیش‌نویس‌های محلی پاکسازی شدند و صرفاً دستورات ساخت واقعی نمایش داده می‌شوند.',
-                    });
-                  },
-                });
-              }}
-              className="sap-btn-standard flex items-center gap-1.5 px-2.5 py-1.5 text-xs cursor-pointer whitespace-nowrap"
-              title="حذف پیش‌نویس‌های محلی و بارگذاری مجدد دستورات ساخت واقعی از سرور"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>همگام‌سازی با MO</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => router.openCreateMoModal()}
-              className="sap-btn-emphasized flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>دستور کار جدید</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Compact Single-Row Search & Filter Bar (only for schedule-based PP sub-tabs) */}
-        {activeModuleTab !== 'SHOP_FLOOR_EXECUTION' && activeModuleTab !== 'MANUFACTURING_ORDERS_LIST' && (
-        <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2 text-xs items-center bg-[var(--fiori-bg-subtle)] rounded-b-[var(--fiori-radius-md)]">
-          <div className="lg:col-span-3 relative">
-            <Search className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)] absolute right-3 top-2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={e => {
-                setSearchQuery(e.target.value);
-                setCurrentPage(1);
-              }}
-              placeholder="جستجوی قطعه، کد، MO، مرحله OP یا دستگاه..."
-              className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] pr-8 pl-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)]"
-            />
-          </div>
-
-          <div className="lg:col-span-2">
-            <select
-              value={selectedStatusScope}
-              onChange={e => {
-                setSelectedStatusScope(e.target.value as any);
-                setCurrentPage(1);
-              }}
-              className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-[var(--fiori-text-primary)] font-medium focus:outline-none focus:border-[var(--fiori-border-focus)] cursor-pointer"
-              title="فیلتر وضعیت تولید (تکمیل‌شده‌ها همیشه در پایین نمایش داده می‌شوند)"
-            >
-              <option value="ALL">همه وضعیت‌ها (تکمیل‌شده در پایین)</option>
-              <option value="ACTIVE">فقط فعال (حین تولید و برنامه‌ریزی)</option>
-              <option value="IN_PROGRESS">فقط حین تولید</option>
-              <option value="PLANNED">فقط برنامه‌ریزی‌شده</option>
-              <option value="COMPLETED">فقط تکمیل‌شده ({toPersianDigits(completedScheduleCount)})</option>
-            </select>
-          </div>
-
-          <div className="lg:col-span-2">
-            <select
-              value={selectedCarFilter}
-              onChange={e => {
-                setSelectedCarFilter(e.target.value);
-                setCurrentPage(1);
-              }}
-              className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-[var(--fiori-text-primary)] font-medium focus:outline-none focus:border-[var(--fiori-border-focus)] cursor-pointer"
-            >
-              <option value="ALL">همه خودروها ({toPersianDigits(uniqueCars.length)})</option>
-              {uniqueCars.map(car => (
-                <option key={car} value={car}>
-                  {car}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="lg:col-span-2">
-            <select
-              value={selectedHallFilter}
-              onChange={e => {
-                setSelectedHallFilter(e.target.value);
-                setCurrentPage(1);
-              }}
-              className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-[var(--fiori-text-primary)] font-medium focus:outline-none focus:border-[var(--fiori-border-focus)] cursor-pointer"
-            >
-              <option value="ALL">همه سالن‌ها</option>
-              {uniqueHalls.map(h => (
-                <option key={h} value={h}>
-                  {h}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="lg:col-span-3 flex items-center gap-1.5">
-            <JalaliDatePicker
-              value={selectedCalendarDate}
-              onChange={(_jalali, iso) => handleSelectCalendarDate(iso)}
-              placeholder="تاریخ اجرا..."
-              className="flex-1 min-w-0"
-            />
-            {activeModuleTab === 'MULTI_PART_SCHEDULER' && (
-              <label
-                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-white text-[11px] font-medium text-[var(--fiori-text-primary)] cursor-pointer select-none whitespace-nowrap shrink-0"
-                title="نمایش صرفاً برنامه‌های دارای مرحله در تاریخ انتخاب‌شده"
+              <button
+                type="button"
+                onClick={handleSyncWithMo}
+                className="sap-btn-standard flex items-center gap-1.5 px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
+                title="حذف پیش‌نویس‌های محلی و بارگذاری مجدد دستورات ساخت واقعی از سرور"
               >
-                <input
-                  type="checkbox"
-                  checked={filterOpBySelectedDate}
-                  onChange={e => {
-                    setFilterOpBySelectedDate(e.target.checked);
-                    setCurrentPage(1);
-                  }}
-                  className="accent-[var(--fiori-brand)] w-3.5 h-3.5 cursor-pointer"
-                />
-                <span>فقط این تاریخ</span>
-              </label>
-            )}
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>همگام‌سازی با MO</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => router.openCreateMoModal()}
+                className="sap-btn-emphasized flex items-center gap-1.5 px-2.5 py-1 text-[11px] cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>دستور کار جدید</span>
+              </button>
+            </div>
           </div>
         </div>
-        )}
-      </div>
+      )}
 
       {/* Live Toast Notification */}
       {toastNotice && (
@@ -3396,7 +3393,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           parts={parts}
           routings={routings}
           onRefreshData={handleUnifiedRefresh}
-          onOpenVouchers={onOpenVouchers}
+          onSyncWithMo={handleSyncWithMo}
         />
       )}
 

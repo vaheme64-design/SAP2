@@ -32,7 +32,7 @@ import {
 } from '../fiori/ui';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
-import { useErpRouter, RouteNavigateParams } from '../../context/RouterContext';
+import { useErpRouter, useRouteSubView, RouteNavigateParams } from '../../context/RouterContext';
 import { PlanningExtensionsWorkbench } from './PlanningExtensionsWorkbench';
 
 type SuiteTab =
@@ -280,7 +280,15 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
   const { runOptimisticMutation, showUndoToast } = useEnterpriseUx();
   const { navigate } = useErpRouter();
 
-  const [activeTab, setActiveTab] = useState<SuiteTab>('forecast');
+  const [activeTab, setActiveTab] = useRouteSubView<SuiteTab>('forecast', [
+    'forecast',
+    'sop',
+    'capacity',
+    'smed_conwip',
+    'mrp_pegging',
+    'procurement_otif',
+    'extensions',
+  ]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 

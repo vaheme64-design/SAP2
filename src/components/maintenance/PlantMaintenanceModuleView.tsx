@@ -32,6 +32,7 @@ import {
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
 import { ReportModuleSkeleton } from '../ui/Skeleton';
+import { useRouteSubView } from '../../context/RouterContext';
 
 interface PlantMaintenanceModuleViewProps {
   machines: Machine[];
@@ -81,7 +82,14 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
   onRefreshGlobalData,
   embedded = false,
 }) => {
-  const [activeTab, setActiveTab] = useState<MaintenanceSubTab>('WORK_ORDERS');
+  const [activeTab, setActiveTab] = useRouteSubView<MaintenanceSubTab>('WORK_ORDERS', [
+    'WORK_ORDERS',
+    'PREVENTIVE_PLANS',
+    'EQUIPMENT_LEDGER',
+    'DIE_TOOLING',
+    'SPARE_PARTS',
+    'TPM_ANALYTICS',
+  ]);
   const [loading, setLoading] = useState(false);
 
   // Data Stores

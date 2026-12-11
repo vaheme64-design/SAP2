@@ -36,7 +36,7 @@ import { MetricTooltip } from './common/MetricTooltip';
 import { FormulaTooltip } from './common/FormulaTooltip';
 import { MachineOverlapAlertWidget } from './planning/MachineOverlapAlertWidget';
 import { D3MaterialFlowDiagram } from './production/D3MaterialFlowDiagram';
-import { useErpRouter } from '../context/RouterContext';
+import { useErpRouter, useRouteSubView } from '../context/RouterContext';
 
 interface DashboardViewProps {
   currentUser?: UserRoleProfile;
@@ -145,7 +145,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOrderDrawerChange,
 }) => {
   const { traceDocument } = useErpRouter();
-  const [activeWorkspace, setActiveWorkspace] = useState<DashboardWorkspaceTab>('WORKBENCH');
+  const [activeWorkspace, setActiveWorkspace] = useRouteSubView<DashboardWorkspaceTab>('WORKBENCH', [
+    'WORKBENCH',
+    'TRACEABILITY_FLOW',
+    'ANALYTICS_ITR',
+  ]);
   const [selectedHorizon, setSelectedHorizon] = useState<HorizonDays>(30);
   const [vipMap, setVipMap] = useState<Record<string, boolean>>(() => loadVipPartsMap());
   const [tierStock, setTierStock] = useState<TierStockItem[]>([]);

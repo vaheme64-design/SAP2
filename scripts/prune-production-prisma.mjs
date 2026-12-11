@@ -16,7 +16,6 @@ if (fs.existsSync(runtimeDir)) {
     /mysql/i,
     /sqlserver/i,
     /sqlite/i,
-    /wasm-base64/i,
     /\.map$/i,
   ];
 

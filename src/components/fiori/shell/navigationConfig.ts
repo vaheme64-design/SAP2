@@ -36,6 +36,7 @@ import {
   Clock,
   BarChart3,
   BookOpen,
+  Gauge,
 } from 'lucide-react';
 import { UserRoleProfile } from '../../../types/inventory';
 import { TabKey } from '../../Sidebar';
@@ -525,6 +526,70 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
               route.tab === 'production' &&
               route.productionViewMode === 'ERP_WORKBENCH' &&
               route.productionModuleTab === 'PRODUCTION_LOG_REPORT',
+          },
+          {
+            id: 'prod-oee-kpi',
+            label: 'شاخص‌های OEE و راندمان خط',
+            keywords: 'شاخص oee راندمان کارایی اثربخشی نیروی انسانی ماشین آلات',
+            icon: Gauge,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'KPI_OEE_REPORTS',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'KPI_OEE_REPORTS',
+          },
+          {
+            id: 'prod-mrp-projection',
+            label: 'کسری ورق و مواد خط (MRP)',
+            keywords: 'کسری ورق مواد اولیه پیش بینی مصرف mrp',
+            icon: Boxes,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'MATERIAL_REQUIREMENT_PROJECTION',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'MATERIAL_REQUIREMENT_PROJECTION',
+          },
+          {
+            id: 'prod-tree-timeline',
+            label: 'نمودار درختی و توقفات',
+            keywords: 'نمودار درختی تایم لاین توقفات گانت تولید',
+            icon: Activity,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'TREE_TIMELINE_REPORT',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'TREE_TIMELINE_REPORT',
+          },
+          {
+            id: 'prod-pp-workflow',
+            label: 'راهنمای گردش کار تولید (PP)',
+            keywords: 'راهنمای گردش کار sap pp آموزش فرآیند تولید',
+            icon: GitBranch,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'SAP_PP_WORKFLOW',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'SAP_PP_WORKFLOW',
           },
           {
             id: 'prod-vouchers',

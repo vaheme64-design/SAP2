@@ -29,7 +29,7 @@ import {
 } from '../fiori/ui';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
-import { useErpRouter } from '../../context/RouterContext';
+import { useErpRouter, useRouteSubView } from '../../context/RouterContext';
 import { InventoryExtensionsPanel } from './InventoryExtensionsPanel';
 
 type ControlSubTab = 'qr_lot' | 'abc_xyz' | 'stock_status' | 'cycle_count' | 'costing_wip' | 'risk_fefo_health';
@@ -241,7 +241,14 @@ export const InventoryControlSuiteView: React.FC<{
   const { runOptimisticMutation, recordAudit } = useEnterpriseUx();
   const { route } = useErpRouter();
 
-  const [activeTab, setActiveTab] = useState<ControlSubTab>('qr_lot');
+  const [activeTab, setActiveTab] = useRouteSubView<ControlSubTab>('qr_lot', [
+    'qr_lot',
+    'abc_xyz',
+    'stock_status',
+    'cycle_count',
+    'costing_wip',
+    'risk_fefo_health',
+  ]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [policiesData, setPoliciesData] = useState<PoliciesResponse | null>(null);

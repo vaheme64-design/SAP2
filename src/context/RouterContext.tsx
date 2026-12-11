@@ -27,6 +27,8 @@ export interface RouteState {
   masterSubSection?: MasterSubSection;
   settingsSubTab?: 'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox';
   reportSubTab?: string;
+  /** Dedicated 3rd-level sub-page slug for nested suites/tabs (e.g. #/planning/advanced_suite/sop) */
+  subView?: string | null;
   moId: string | null;
   drawerTab: DrawerTabKey | null;
   timelineMoId: string | null;
@@ -52,6 +54,7 @@ export interface RouteNavigateParams {
   masterSubSection?: MasterSubSection;
   settingsSubTab?: 'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox';
   reportSubTab?: string;
+  subView?: string | null;
   moId?: string | null;
   drawerTab?: DrawerTabKey | null;
   timelineMoId?: string | null;
@@ -114,6 +117,7 @@ const DEFAULT_ROUTE: RouteState = {
   masterSubSection: 'PARTS',
   settingsSubTab: 'rbac',
   reportSubTab: 'plan_vs_actual',
+  subView: null,
   moId: null,
   drawerTab: null,
   timelineMoId: null,
@@ -231,6 +235,104 @@ const PLAN_SUBTAB_TO_SLUG: Record<PlanningSubTabKey, string> = {
   advanced_suite: 'advanced_suite',
 };
 
+// Master Data SubSection slug mapping
+const MASTER_SLUG_TO_SECTION: Record<string, MasterSubSection> = {
+  hub: 'HUB',
+  parts: 'PARTS',
+  raw_materials: 'RAW_MATERIALS',
+  bom: 'BOM',
+  product_structure: 'PRODUCT_STRUCTURE',
+  parallel_flows: 'PARALLEL_FLOWS',
+  parallel_flow: 'PARALLEL_FLOWS',
+  routings: 'ROUTINGS',
+  operations: 'OPERATIONS',
+  factory_halls: 'FACTORY_HALLS',
+  halls: 'FACTORY_HALLS',
+  warehouses: 'WAREHOUSES',
+  units: 'UNITS',
+  shifts: 'SHIFTS',
+  customers: 'CUSTOMERS',
+  machines: 'MACHINES',
+  dies: 'DIES',
+  car_models: 'CAR_MODELS',
+  orders: 'ORDERS',
+};
+
+const MASTER_SECTION_TO_SLUG: Record<MasterSubSection, string> = {
+  HUB: 'hub',
+  PARTS: 'parts',
+  RAW_MATERIALS: 'raw_materials',
+  BOM: 'bom',
+  PRODUCT_STRUCTURE: 'product_structure',
+  PARALLEL_FLOWS: 'parallel_flows',
+  ROUTINGS: 'routings',
+  OPERATIONS: 'operations',
+  FACTORY_HALLS: 'factory_halls',
+  WAREHOUSES: 'warehouses',
+  UNITS: 'units',
+  SHIFTS: 'shifts',
+  CUSTOMERS: 'customers',
+  MACHINES: 'machines',
+  DIES: 'dies',
+  CAR_MODELS: 'car_models',
+  ORDERS: 'orders',
+};
+
+// WIP SubTab slug mapping
+const WIP_SLUG_TO_SUBTAB: Record<string, WipSubTabKey> = {
+  unified: 'UNIFIED_DIRECTORY',
+  unified_directory: 'UNIFIED_DIRECTORY',
+  bottleneck: 'BOTTLENECK',
+  traceability: 'TRACEABILITY',
+  dashboard: 'DASHBOARD',
+  orders: 'ORDERS',
+  transfers: 'TRANSFERS',
+  stages: 'STAGES',
+};
+
+const WIP_SUBTAB_TO_SLUG: Record<WipSubTabKey, string> = {
+  UNIFIED_DIRECTORY: 'unified',
+  BOTTLENECK: 'bottleneck',
+  TRACEABILITY: 'traceability',
+  DASHBOARD: 'dashboard',
+  ORDERS: 'orders',
+  TRANSFERS: 'transfers',
+  STAGES: 'stages',
+};
+
+// Contracts SubTab slug mapping
+const CONTRACTS_SLUG_TO_SUBTAB: Record<string, 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS'> = {
+  quotas: 'CONTRACTS_QUOTAS',
+  contracts_quotas: 'CONTRACTS_QUOTAS',
+  orders: 'CUSTOMER_ORDERS',
+  customer_orders: 'CUSTOMER_ORDERS',
+};
+
+const CONTRACTS_SUBTAB_TO_SLUG: Record<'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS', string> = {
+  CONTRACTS_QUOTAS: 'quotas',
+  CUSTOMER_ORDERS: 'orders',
+};
+
+// Settings SubTab slug mapping
+const SETTINGS_SLUG_TO_SUBTAB: Record<string, 'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox'> = {
+  rbac: 'rbac',
+  users: 'rbac',
+  db_architecture: 'db_architecture',
+  db: 'db_architecture',
+  database: 'db_architecture',
+  data_integrity: 'data_integrity',
+  integrity: 'data_integrity',
+  offline_outbox: 'offline_outbox',
+  outbox: 'offline_outbox',
+};
+
+const SETTINGS_SUBTAB_TO_SLUG: Record<'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox', string> = {
+  rbac: 'rbac',
+  db_architecture: 'db_architecture',
+  data_integrity: 'data_integrity',
+  offline_outbox: 'offline_outbox',
+};
+
 function parseUrlToRoute(): RouteState {
   if (typeof window === 'undefined') return DEFAULT_ROUTE;
 
@@ -248,6 +350,7 @@ function parseUrlToRoute(): RouteState {
   const pathSegments = hashPath.split('/').filter(Boolean);
   const primaryPath = (pathSegments[0] || window.location.pathname.replace(/^\//, '')).split('/')[0].toLowerCase();
   const secondaryPath = (pathSegments[1] || '').toLowerCase();
+  const tertiaryPath = (pathSegments[2] || '').toLowerCase();
 
   const VALID_TABS: Record<string, TabKey> = {
     dashboard: 'dashboard',
@@ -278,7 +381,9 @@ function parseUrlToRoute(): RouteState {
   // Sub-tabs & parameters
   const rawProdViewMode = searchParams.get('viewMode') || searchParams.get('mode');
   const productionViewMode: 'ERP_WORKBENCH' | 'VOUCHERS' =
-    rawProdViewMode === 'VOUCHERS' ? 'VOUCHERS' : 'ERP_WORKBENCH';
+    rawProdViewMode === 'VOUCHERS' || (tab === 'production' && secondaryPath === 'vouchers')
+      ? 'VOUCHERS'
+      : 'ERP_WORKBENCH';
 
   // Determine production module tab from subpath (e.g. /#/production/matrix or /#/production/wip) or search param
   let productionModuleTab: ProductionWorkbenchSubTab = 'MULTI_PART_SCHEDULER';
@@ -309,7 +414,6 @@ function parseUrlToRoute(): RouteState {
     planningSubTab = PLAN_SLUG_TO_SUBTAB[searchParams.get('subTab')!];
   }
 
-  const rawMachineSubTab = searchParams.get('mchTab') || searchParams.get('subTab');
   const validMachineSubTabs: MachineSubTabKey[] = [
     'machines',
     'diagnostics',
@@ -320,6 +424,12 @@ function parseUrlToRoute(): RouteState {
     'halls',
     'operators',
   ];
+  const rawMachineSubTab =
+    (tab === 'machines' && secondaryPath && validMachineSubTabs.includes(secondaryPath as any)
+      ? secondaryPath
+      : null) ||
+    searchParams.get('mchTab') ||
+    searchParams.get('subTab');
   const machineSubTab: MachineSubTabKey = validMachineSubTabs.includes(rawMachineSubTab as any)
     ? (rawMachineSubTab as MachineSubTabKey)
     : 'machines';
@@ -345,15 +455,32 @@ function parseUrlToRoute(): RouteState {
   const modalOrderId = searchParams.get('orderId') || searchParams.get('mo') || null;
   const modalPartId = searchParams.get('partId') || null;
 
-  const rawMasterSubSection = searchParams.get('masterSubSection') || searchParams.get('section');
+  const rawMasterSubSection =
+    (tab === 'master_data' && secondaryPath && MASTER_SLUG_TO_SECTION[secondaryPath]
+      ? MASTER_SLUG_TO_SECTION[secondaryPath]
+      : null) ||
+    searchParams.get('masterSubSection') ||
+    searchParams.get('section');
   const masterSubSection: MasterSubSection = (rawMasterSubSection as MasterSubSection) || 'PARTS';
   const docQuery = searchParams.get('doc') || searchParams.get('q') || null;
-  const rawWipSubTab = searchParams.get('wipTab') as WipSubTabKey | null;
+
+  const rawWipSubTab =
+    (tab === 'wip' && secondaryPath && WIP_SLUG_TO_SUBTAB[secondaryPath]
+      ? WIP_SLUG_TO_SUBTAB[secondaryPath]
+      : null) || (searchParams.get('wipTab') as WipSubTabKey | null);
   const wipSubTab: WipSubTabKey = rawWipSubTab || 'UNIFIED_DIRECTORY';
-  const rawContractsSubTab = searchParams.get('contractsTab');
+
+  const rawContractsSubTab =
+    (tab === 'contracts' && secondaryPath && CONTRACTS_SLUG_TO_SUBTAB[secondaryPath]
+      ? CONTRACTS_SLUG_TO_SUBTAB[secondaryPath]
+      : null) || searchParams.get('contractsTab');
   const contractsSubTab: 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS' =
     rawContractsSubTab === 'CUSTOMER_ORDERS' ? 'CUSTOMER_ORDERS' : 'CONTRACTS_QUOTAS';
-  const rawSettingsSubTab = searchParams.get('settingsTab');
+
+  const rawSettingsSubTab =
+    (tab === 'settings' && secondaryPath && SETTINGS_SLUG_TO_SUBTAB[secondaryPath]
+      ? SETTINGS_SLUG_TO_SUBTAB[secondaryPath]
+      : null) || searchParams.get('settingsTab');
   const settingsSubTab: 'rbac' | 'db_architecture' | 'data_integrity' | 'offline_outbox' =
     rawSettingsSubTab === 'db_architecture'
       ? 'db_architecture'
@@ -362,7 +489,17 @@ function parseUrlToRoute(): RouteState {
         : rawSettingsSubTab === 'offline_outbox'
           ? 'offline_outbox'
           : 'rbac';
-  const reportSubTab = searchParams.get('reportTab') || 'plan_vs_actual';
+
+  const reportSubTab =
+    (tab === 'reports' && secondaryPath ? secondaryPath : null) ||
+    searchParams.get('reportTab') ||
+    'plan_vs_actual';
+
+  // 3rd-level nested sub-view slug (or 2nd-level for dashboard/sapco)
+  const subView =
+    (tab === 'dashboard' || tab === 'sapco' ? secondaryPath || null : tertiaryPath || null) ||
+    searchParams.get('sub') ||
+    null;
 
   const rawPage = searchParams.get('page');
   const parsedPage = rawPage ? parseInt(rawPage, 10) : NaN;
@@ -382,6 +519,7 @@ function parseUrlToRoute(): RouteState {
     masterSubSection,
     settingsSubTab,
     reportSubTab,
+    subView,
     moId,
     drawerTab,
     timelineMoId,
@@ -399,21 +537,46 @@ function serializeRouteToHash(state: RouteState): string {
   let basePath = `#/${state.tab}`;
 
   if (state.tab === 'production') {
-    const slug = PROD_SUBTAB_TO_SLUG[state.productionModuleTab] || 'matrix';
-    basePath = `#/production/${slug}`;
+    if (state.productionViewMode === 'VOUCHERS') {
+      basePath = '#/production/vouchers';
+    } else {
+      const slug = PROD_SUBTAB_TO_SLUG[state.productionModuleTab] || 'matrix';
+      basePath = `#/production/${slug}`;
+    }
   } else if (state.tab === 'inventory') {
     const slug = INV_SUBTAB_TO_SLUG[state.inventorySubTab] || 'dashboard';
     basePath = `#/inventory/${slug}`;
   } else if (state.tab === 'planning') {
     const slug = PLAN_SUBTAB_TO_SLUG[state.planningSubTab] || 'workbench';
     basePath = `#/planning/${slug}`;
+  } else if (state.tab === 'master_data') {
+    const slug = MASTER_SECTION_TO_SLUG[state.masterSubSection || 'PARTS'] || 'parts';
+    basePath = `#/master_data/${slug}`;
+  } else if (state.tab === 'machines') {
+    const slug = state.machineSubTab || 'machines';
+    basePath = `#/machines/${slug}`;
+  } else if (state.tab === 'wip') {
+    const slug = WIP_SUBTAB_TO_SLUG[state.wipSubTab || 'UNIFIED_DIRECTORY'] || 'unified';
+    basePath = `#/wip/${slug}`;
+  } else if (state.tab === 'contracts') {
+    const slug = CONTRACTS_SUBTAB_TO_SLUG[state.contractsSubTab || 'CONTRACTS_QUOTAS'] || 'quotas';
+    basePath = `#/contracts/${slug}`;
+  } else if (state.tab === 'reports') {
+    const slug = (state.reportSubTab || 'plan_vs_actual').toLowerCase();
+    basePath = `#/reports/${slug}`;
+  } else if (state.tab === 'settings') {
+    const slug = SETTINGS_SUBTAB_TO_SLUG[state.settingsSubTab || 'rbac'] || 'rbac';
+    basePath = `#/settings/${slug}`;
+  }
+
+  if (state.subView) {
+    const cleanSub = state.subView.trim().toLowerCase();
+    if (cleanSub) {
+      basePath = `${basePath}/${encodeURIComponent(cleanSub)}`;
+    }
   }
 
   const params = new URLSearchParams();
-
-  if (state.tab === 'production' && state.productionViewMode !== 'ERP_WORKBENCH') {
-    params.set('viewMode', state.productionViewMode);
-  }
 
   if (state.modal) {
     params.set('modal', state.modal);
@@ -432,36 +595,12 @@ function serializeRouteToHash(state: RouteState): string {
     }
   }
 
-  if (state.tab === 'master_data' && state.masterSubSection && state.masterSubSection !== 'PARTS') {
-    params.set('section', state.masterSubSection);
-  }
-
   if (state.timelineMoId) {
     params.set('timeline', state.timelineMoId);
   }
 
   if (state.docQuery) {
     params.set('doc', state.docQuery);
-  }
-
-  if (state.tab === 'machines' && state.machineSubTab && state.machineSubTab !== 'machines') {
-    params.set('mchTab', state.machineSubTab);
-  }
-
-  if (state.tab === 'wip' && state.wipSubTab && state.wipSubTab !== 'UNIFIED_DIRECTORY') {
-    params.set('wipTab', state.wipSubTab);
-  }
-
-  if (state.tab === 'contracts' && state.contractsSubTab && state.contractsSubTab !== 'CONTRACTS_QUOTAS') {
-    params.set('contractsTab', state.contractsSubTab);
-  }
-
-  if (state.tab === 'settings' && state.settingsSubTab && state.settingsSubTab !== 'rbac') {
-    params.set('settingsTab', state.settingsSubTab);
-  }
-
-  if (state.tab === 'reports' && state.reportSubTab && state.reportSubTab !== 'plan_vs_actual') {
-    params.set('reportTab', state.reportSubTab);
   }
 
   if (state.page && state.page > 1) {
@@ -680,6 +819,9 @@ export const ErpRouterProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     } else if (route.tab === 'reports') {
       tabSnapshot.reportSubTab = route.reportSubTab;
     }
+    if (route.subView) {
+      tabSnapshot.subView = route.subView;
+    }
     if (route.docQuery) {
       tabSnapshot.docQuery = route.docQuery;
     }
@@ -724,9 +866,30 @@ export const ErpRouterProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ? { ...cleanParams, ...restoredSub }
         : { ...restoredSub, ...cleanParams };
 
+      const parentSubTabChanged =
+        isSwitchingTab ||
+        (cleanParams.productionModuleTab !== undefined && cleanParams.productionModuleTab !== prev.productionModuleTab) ||
+        (cleanParams.productionViewMode !== undefined && cleanParams.productionViewMode !== prev.productionViewMode) ||
+        (cleanParams.inventorySubTab !== undefined && cleanParams.inventorySubTab !== prev.inventorySubTab) ||
+        (cleanParams.planningSubTab !== undefined && cleanParams.planningSubTab !== prev.planningSubTab) ||
+        (cleanParams.machineSubTab !== undefined && cleanParams.machineSubTab !== prev.machineSubTab) ||
+        (cleanParams.wipSubTab !== undefined && cleanParams.wipSubTab !== prev.wipSubTab) ||
+        (cleanParams.contractsSubTab !== undefined && cleanParams.contractsSubTab !== prev.contractsSubTab) ||
+        (cleanParams.masterSubSection !== undefined && cleanParams.masterSubSection !== prev.masterSubSection) ||
+        (cleanParams.settingsSubTab !== undefined && cleanParams.settingsSubTab !== prev.settingsSubTab) ||
+        (cleanParams.reportSubTab !== undefined && cleanParams.reportSubTab !== prev.reportSubTab);
+
+      const nextSubView =
+        mergedParams.subView !== undefined
+          ? mergedParams.subView
+          : parentSubTabChanged
+          ? null
+          : prev.subView;
+
       const next: RouteState = {
         ...prev,
         ...mergedParams,
+        subView: nextSubView,
         productionViewMode:
           mergedParams.productionViewMode !== undefined
             ? mergedParams.productionViewMode
@@ -1034,4 +1197,30 @@ export function useErpRouter(): RouterContextType {
     throw new Error('useErpRouter must be used within an ErpRouterProvider');
   }
   return ctx;
+}
+
+/**
+ * Syncs a nested view's sub-tab state with the URL's dedicated 3rd path segment (`#/<module>/<page>/<subView>`).
+ * Supports case-insensitive URL matching so links like `#/production/production_logs/daily_oee` work seamlessly.
+ */
+export function useRouteSubView<T extends string>(
+  defaultValue: T,
+  validValues: readonly T[],
+): [T, (next: T) => void] {
+  const { route, navigate } = useErpRouter();
+  const matched = useMemo(() => {
+    const raw = (route.subView || '').trim().toLowerCase();
+    if (!raw) return defaultValue;
+    const found = validValues.find(v => v.toLowerCase() === raw);
+    return found ?? defaultValue;
+  }, [route.subView, defaultValue, validValues]);
+
+  const setSubView = useCallback(
+    (next: T) => {
+      navigate({ subView: next === defaultValue ? null : next.toLowerCase() });
+    },
+    [navigate, defaultValue],
+  );
+
+  return [matched, setSubView];
 }

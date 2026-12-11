@@ -53,6 +53,7 @@ interface ManufacturingOrdersManagementViewProps {
   parts: Part[];
   routings: Routing[];
   onRefreshData?: () => void;
+  onSyncWithMo?: () => void;
   onOpenVouchers?: () => void;
 }
 
@@ -113,7 +114,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   parts,
   routings,
   onRefreshData,
-  onOpenVouchers,
+  onSyncWithMo,
 }) => {
   const router = useErpRouter();
   const [orders, setOrders] = useState<ManufacturingOrder[]>([]);
@@ -128,16 +129,45 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
     map: expandedMoCardsMap,
     isExpanded: isMoCardExpanded,
     toggle: toggleMoCard,
+    setExpanded: setMoCardExpanded,
     expandAll: expandAllMoCards,
     collapseAll: collapseAllMoCards,
     expandedCount: expandedMoCardsCount,
   } = usePersistedExpandMap('mo_mgmt_cards_expanded', {});
 
+  // Sync deep-link docQuery / moId -> auto-filter immediately to that exact MO (no scrolling)
   useEffect(() => {
-    if (router.route.docQuery !== undefined && router.route.docQuery !== null) {
-      setSearchQuery(router.route.docQuery);
+    const incomingQuery = (router.route.docQuery || '').trim();
+    if (incomingQuery) {
+      setSearchQuery(incomingQuery);
+      setStatusFilter('ALL');
+      setHideCompleted(false);
     }
   }, [router.route.docQuery]);
+
+  // When orders load or deep-link targets a specific MO (via moId or exact docQuery), auto-filter & auto-expand it right at the top
+  const focusedMoOrder = useMemo(() => {
+    const targetId = (router.route.moId || '').trim();
+    const targetDoc = (router.route.docQuery || '').trim().toLowerCase();
+    if (!targetId && !targetDoc) return null;
+    return (
+      orders.find(
+        o =>
+          (targetId && o.id === targetId) ||
+          (targetDoc && (o.moNumber.toLowerCase() === targetDoc || o.id.toLowerCase() === targetDoc))
+      ) || null
+    );
+  }, [orders, router.route.moId, router.route.docQuery]);
+
+  useEffect(() => {
+    if (!focusedMoOrder) return;
+    if (searchQuery.trim().toLowerCase() !== focusedMoOrder.moNumber.toLowerCase()) {
+      setSearchQuery(focusedMoOrder.moNumber);
+    }
+    setStatusFilter('ALL');
+    setHideCompleted(false);
+    setMoCardExpanded(focusedMoOrder.id, true);
+  }, [focusedMoOrder?.id, focusedMoOrder?.moNumber, setMoCardExpanded]);
 
   const [isVisualGuideOpen, setIsVisualGuideOpen] = useState(false);
   const [notice, setNotice] = useState<{
@@ -1258,77 +1288,155 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   );
 
   return (
-    <FioriDynamicPage
-      title="مدیریت دستورات ساخت (MO)"
-      subtitle="صدور و رهگیری دستورات ساخت، شارژ سرکلاف OP10، ثبت خروجی ایستگاه‌ها و ابطال معکوس انبار"
-      status={
-        <FioriObjectStatus
-          tone={kpis.activeOrders > 0 ? 'positive' : 'neutral'}
-          label={`${toPersianDigits(kpis.activeOrders)} دستور فعال`}
-          variant="dot"
-          size="sm"
-        />
-      }
-      activeFiltersCount={activeFiltersCount}
-      onResetFilters={handleResetFilters}
-      headerActions={
-        <div className="flex items-center gap-2 flex-wrap">
-          {onOpenVouchers && (
+    <div dir="rtl" className="space-y-2.5">
+      {/* Compact Zero-Scroll Header + Inline Metrics + Filter Band */}
+      <section className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
+        {/* Top Row: Title + Compact Inline KPI Metrics + 3 Consolidated Actions */}
+        <div className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fiori-border-subtle)]">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <h2 className="text-[14px] font-semibold text-[var(--fiori-text-primary)] whitespace-nowrap">
+              مدیریت دستورات ساخت (MO)
+            </h2>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+              <button
+                type="button"
+                onClick={() => setStatusFilter('ALL')}
+                className={`px-2 py-0.5 rounded-[var(--fiori-radius-sm)] border cursor-pointer transition whitespace-nowrap ${
+                  statusFilter === 'ALL'
+                    ? 'bg-[var(--fiori-brand-bg)] border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] font-semibold'
+                    : 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)] hover:bg-[var(--fiori-bg-hover)]'
+                }`}
+                title="نمایش همه دستورات ساخت"
+              >
+                کل: <strong className="font-mono">{toPersianDigits(kpis.totalOrders)}</strong>
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter(prev => (prev === 'IN_PROGRESS' ? 'ALL' : 'IN_PROGRESS'))}
+                className={`px-2 py-0.5 rounded-[var(--fiori-radius-sm)] border cursor-pointer transition whitespace-nowrap ${
+                  statusFilter === 'IN_PROGRESS'
+                    ? 'bg-[var(--fiori-critical-bg)] border-[var(--fiori-critical-border)] text-[var(--fiori-critical)] font-semibold'
+                    : 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)] hover:bg-[var(--fiori-bg-hover)]'
+                }`}
+                title="فیلتر دستورات فعال و در حال تولید"
+              >
+                فعال: <strong className="font-mono text-[var(--fiori-brand)]">{toPersianDigits(kpis.activeOrders)}</strong>
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter(prev => (prev === 'COMPLETED' ? 'ALL' : 'COMPLETED'))}
+                className={`px-2 py-0.5 rounded-[var(--fiori-radius-sm)] border cursor-pointer transition whitespace-nowrap ${
+                  statusFilter === 'COMPLETED'
+                    ? 'bg-[var(--fiori-positive-bg)] border-[var(--fiori-positive-border)] text-[var(--fiori-positive)] font-semibold'
+                    : 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)] hover:bg-[var(--fiori-bg-hover)]'
+                }`}
+                title="فیلتر دستورات تکمیل‌شده"
+              >
+                تکمیل: <strong className="font-mono text-[var(--fiori-positive)]">{toPersianDigits(kpis.completedOrders)}</strong>
+              </button>
+              <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)] whitespace-nowrap">
+                <span>تحقق:</span>
+                <strong className="font-mono text-[var(--fiori-text-primary)]">
+                  {formatNumber(kpis.totalCompleted)} / {formatNumber(kpis.totalTarget)}
+                </strong>
+                <span className="font-mono text-[var(--fiori-positive)] font-semibold">
+                  ({toPersianDigits(kpis.overallProgressPct)}٪)
+                </span>
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
             <button
               type="button"
-              onClick={onOpenVouchers}
-              className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              title="ثبت قبض تکی کارگاه (MIGO)"
+              onClick={() => setIsVisualGuideOpen(true)}
+              className="px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] hover:bg-[var(--fiori-bg-selected)] text-[var(--fiori-brand)] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              title="راهنمای تصویری گام‌به‌گام دستور ساخت (MO) و شارژ سرکلاف OP10"
             >
-              <FileText className="w-3.5 h-3.5 text-[var(--fiori-text-secondary)]" />
-              <span>قبض تکی (MIGO)</span>
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>راهنمای MO / OP10</span>
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() => {
+                void fetchOrders();
+                onSyncWithMo?.();
+              }}
+              disabled={loading}
+              className="sap-btn-standard px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              title="همگام‌سازی و بروزرسانی فهرست دستورات ساخت واقعی"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>همگام‌سازی با MO</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsCreateMoOpen(true)}
+              className="sap-btn-emphasized px-2.5 py-1 text-[11px] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>دستور کار جدید</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Compact Single-Row Filter Bar */}
+        <div className="px-3.5 py-2 bg-[var(--fiori-bg-subtle)]/70">
+          <FioriFilterBar
+            searchValue={searchQuery}
+            onSearchChange={val => {
+              setSearchQuery(val);
+              if (!val && (router.route.docQuery || router.route.moId)) {
+                router.navigate({ docQuery: null, moId: null }, { replace: true });
+              }
+            }}
+            searchPlaceholder="جستجوی شماره MO، کد یا نام قطعه، دستور مادر..."
+            searchAriaLabel="جستجو در دستورات ساخت"
+            segments={filterSegments}
+            activeSegment={statusFilter}
+            onSegmentChange={id => setStatusFilter(id as 'ALL' | ManufacturingOrderStatus)}
+            hasActiveFilters={activeFiltersCount > 0}
+            onReset={() => {
+              handleResetFilters();
+              if (router.route.moId) {
+                router.navigate({ moId: null, docQuery: null }, { replace: true });
+              }
+            }}
+          />
+        </div>
+      </section>
+
+      {/* Focused MO Deep-Link Banner (when arriving directly from left sidebar / notification) */}
+      {(focusedMoOrder || (router.route.docQuery && filteredOrders.length <= 2)) && (
+        <div className="px-3 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <Layers className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0" />
+            <span className="font-semibold text-[var(--fiori-brand)]">
+              نمایش متمرکز دستور ساخت:
+            </span>
+            <span className="font-mono font-bold text-[var(--fiori-text-primary)]">
+              {focusedMoOrder?.moNumber || router.route.docQuery}
+            </span>
+            {focusedMoOrder?.partName && (
+              <span className="text-[var(--fiori-text-secondary)] truncate">
+                ({focusedMoOrder.partName})
+              </span>
+            )}
+          </div>
           <button
             type="button"
-            onClick={() => setIsVisualGuideOpen(true)}
-            className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            onClick={() => {
+              setSearchQuery('');
+              setStatusFilter('ALL');
+              router.navigate({ docQuery: null, moId: null }, { replace: true });
+            }}
+            className="sap-btn-standard px-2.5 py-0.5 text-[11px] cursor-pointer whitespace-nowrap"
           >
-            <BookOpen className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
-            <span>راهنمای تصویری</span>
-          </button>
-          <button
-            type="button"
-            onClick={fetchOrders}
-            disabled={loading}
-            className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>بروزرسانی</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setIsCreateMoOpen(true)}
-            className="sap-btn-emphasized px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>صدور دستور ساخت جدید (MO)</span>
+            نمایش همه دستورات ساخت ({toPersianDigits(orders.length)})
           </button>
         </div>
-      }
-      kpiStrip={<FioriKpiStrip items={kpiItems} loading={loading && orders.length === 0} columns={5} />}
-      filterBar={
-        <FioriFilterBar
-          searchValue={searchQuery}
-          onSearchChange={val => {
-            setSearchQuery(val);
-            if (!val && router.route.docQuery) router.clearDocQuery();
-          }}
-          searchPlaceholder="جستجوی شماره MO، کد یا نام قطعه، دستور مادر..."
-          searchAriaLabel="جستجو در دستورات ساخت"
-          segments={filterSegments}
-          activeSegment={statusFilter}
-          onSegmentChange={id => setStatusFilter(id as 'ALL' | ManufacturingOrderStatus)}
-          hasActiveFilters={activeFiltersCount > 0}
-          onReset={handleResetFilters}
-        />
-      }
-    >
+      )}
+
       {/* FEEDBACK BANNER */}
       {notice && (
         <FioriMessageStrip
@@ -1764,6 +1872,6 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         onClose={() => setIsVisualGuideOpen(false)}
         onOpenCreateMo={() => setIsCreateMoOpen(true)}
       />
-    </FioriDynamicPage>
+    </div>
   );
 };

@@ -20,6 +20,7 @@ import {
   FilterX,
   ShieldAlert,
 } from 'lucide-react';
+import { useRouteSubView } from '../../context/RouterContext';
 import {
   DetailedStockBalance,
   Part,
@@ -229,7 +230,13 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
 }) => {
   const { recordAudit } = useEnterpriseUx();
 
-  const [activeTab, setActiveTab] = useState<QualityTab>('DASHBOARD');
+  const [activeTab, setActiveTab] = useRouteSubView<QualityTab>('DASHBOARD', [
+    'DASHBOARD',
+    'INSPECTIONS',
+    'NCR',
+    'REWORK',
+    'UD_AND_HISTORY',
+  ]);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
