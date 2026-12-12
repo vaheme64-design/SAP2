@@ -239,6 +239,16 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
           ? crypto.randomUUID()
           : `WIP-${Date.now()}-${Math.random().toString(36).slice(2)}`);
       setIdempotencyKey(submissionKey);
+      const liveRelationalVersion = Number((selectedRelationalOperation as any)?.version);
+      const propVersion = Number(operation.version);
+      const resolvedExpectedVersion =
+        reconciledBoostQty > 0
+          ? Number.isFinite(liveRelationalVersion) && liveRelationalVersion > 0
+            ? liveRelationalVersion
+            : undefined
+          : Number.isFinite(liveRelationalVersion) && liveRelationalVersion > 0
+          ? Math.max(liveRelationalVersion, Number.isFinite(propVersion) ? propVersion : 0)
+          : operation.version;
       const res = await onSubmit({
         moId: operation.moId,
         operationId: operation.id,
@@ -257,16 +267,18 @@ export const OperationProductionModal: React.FC<OperationProductionModalProps> =
         relationalMachineId: relationalMachineId || undefined,
         reportDate: productionDate ? `${productionDate}T12:00:00.000Z` : undefined,
         idempotencyKey: submissionKey,
-        expectedVersion: operation.version,
+        expectedVersion: resolvedExpectedVersion,
       });
 
       if (res.success) {
         setIdempotencyKey('');
         onClose();
       } else {
+        setIdempotencyKey('');
         setErrorMsg(res.error || 'خطا در ثبت عملکرد تولید');
       }
     } catch (err: any) {
+      setIdempotencyKey('');
       setErrorMsg(err.message || 'خطا در ارتباط با سرور');
     } finally {
       setIsSubmitting(false);

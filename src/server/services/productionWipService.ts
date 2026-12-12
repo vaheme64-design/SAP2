@@ -225,7 +225,8 @@ async function computeRecoverableOp1StageQtyInTx(
         if (bomPieces > maxBomComponentPieces) {
           maxBomComponentPieces = bomPieces;
         }
-      } else if (unitWeightKg > 0 && totals.weightKg > 0) {
+      }
+      if (unitWeightKg > 0 && totals.weightKg > 0) {
         const wPieces = Math.floor((totals.weightKg + 1e-6) / unitWeightKg);
         if (wPieces > maxWeightDerivedPieces) {
           maxWeightDerivedPieces = wPieces;
@@ -239,12 +240,13 @@ async function computeRecoverableOp1StageQtyInTx(
   if (samePartPieces > 0) {
     computedPieces = samePartPieces;
     derivationMethod = 'SAME_PART_ISSUE_LINE';
-  } else if (maxBomComponentPieces > 0) {
-    computedPieces = moTargetQty > 0 ? Math.min(maxBomComponentPieces, moTargetQty) : maxBomComponentPieces;
-    derivationMethod = 'BOM_RATIO_CONVERSION';
-  } else if (maxWeightDerivedPieces > 0) {
-    computedPieces = moTargetQty > 0 ? Math.min(maxWeightDerivedPieces, moTargetQty) : maxWeightDerivedPieces;
-    derivationMethod = 'PART_WEIGHT_CONVERSION';
+  } else if (maxBomComponentPieces > 0 || maxWeightDerivedPieces > 0) {
+    const bestDerived = Math.max(maxBomComponentPieces, maxWeightDerivedPieces);
+    computedPieces = moTargetQty > 0 ? Math.min(bestDerived, moTargetQty) : bestDerived;
+    derivationMethod =
+      maxWeightDerivedPieces > maxBomComponentPieces
+        ? 'PART_WEIGHT_CONVERSION'
+        : 'BOM_RATIO_CONVERSION';
   }
 
   if (computedPieces <= 0 && (coilIssues || []).length > 0) {
@@ -4023,7 +4025,14 @@ export async function postWipProductionDb(input: {
           );
         }
 
-        if (op.status === 'COMPLETED' || op.status === 'SKIPPED') {
+        if (op.status === 'SKIPPED') {
+          throw new WipServiceError('این مرحله قبلاً رد شده است و امکان ثبت گزارش جدید وجود ندارد.', 409);
+        }
+        const canReopenCompletedOp =
+          op.status === 'COMPLETED' &&
+          round6(num(op.inProgressQty) + num(op.waitingInputQty)) > 1e-6 &&
+          (num(op.plannedQty) <= 0 || num(op.outputGoodQty) < num(op.plannedQty) - 1e-6);
+        if (op.status === 'COMPLETED' && !canReopenCompletedOp) {
           throw new WipServiceError('این مرحله قبلاً تکمیل یا رد شده است و امکان ثبت گزارش جدید وجود ندارد.', 409);
         }
         if (await isOperationPausedInTx(tx, op.id)) {
@@ -4205,27 +4214,22 @@ export async function postWipProductionDb(input: {
         });
         let availableStockQty = scopedSources.reduce((sum: number, item) => sum + item.allowedQty, 0);
         if (availableStockQty + 1e-6 < totalReported && availableStationQty + 1e-6 >= totalReported) {
-          // Only auto-reconcile if this MO has ZERO POSTED ledger history at this staging location
-          // (e.g. MO was created/staged in snapshot sync mode and pulled to PostgreSQL without staging ledger rows).
-          // If the MO already has ledger rows here, strictly block to preserve cross-MO stock isolation.
-          const existingMoLedgerAtLoc = await tx.inventoryTransaction.findMany({
-            where: {
-              manufacturingOrderId: mo.id,
-              partId: part.id,
-              warehouseId: sourceLocation.warehouseId,
-              locationId: sourceLocation.id,
-              qualityStatus: 'AVAILABLE',
-              postingStatus: 'POSTED',
-            },
-            select: { id: true },
-            take: 1,
-          });
-          if (!Array.isArray(existingMoLedgerAtLoc) || existingMoLedgerAtLoc.length === 0) {
-            const reconcileQty = round6(availableStationQty);
+          // Strictly MO-scoped WIP stage-to-cardex reconciliation:
+          // Never touches or borrows stock from any other MO. When THIS MO legitimately holds
+          // availableStationQty >= totalReported at this operation (e.g., after ECN yield/target increase,
+          // same-location OP10->OP20 transfer, or snapshot sync), reconcile ONLY the exact MO-scoped
+          // shortfall (availableStationQty - availableStockQty) with an audited INBOUND ledger entry.
+          const prevOp = opIndex > 0 ? opsSorted[opIndex - 1] : null;
+          const hasUpstreamMoProof =
+            (opIndex === 0 && (num(mo.initialInputQty) > 0 || availableStationQty > 0)) ||
+            (opIndex > 0 && (num(prevOp?.outputGoodQty) > 0 || availableStationQty > 0));
+          const shortfallQty = round6(availableStationQty - availableStockQty);
+          if (hasUpstreamMoProof && shortfallQty > 1e-6) {
             const effectiveUnitWt = unitWeightKg > 0 ? unitWeightKg : num(part.weightGrossKg);
-            const reconcileWeightKg = round6(reconcileQty * (effectiveUnitWt > 0 ? effectiveUnitWt : 0));
+            const reconcileWeightKg = round6(shortfallQty * (effectiveUnitWt > 0 ? effectiveUnitWt : 0));
+            const existingPrimary = scopedSources[0]?.balance || null;
             const openIssueRef =
-              typeof tx.coilIssueReturnRecord?.findFirst === 'function'
+              !existingPrimary && typeof tx.coilIssueReturnRecord?.findFirst === 'function'
                 ? await tx.coilIssueReturnRecord
                     .findFirst({
                       where: { manufacturingOrderId: mo.id },
@@ -4233,38 +4237,47 @@ export async function postWipProductionDb(input: {
                     })
                     .catch(() => null)
                 : null;
-            const stageOwnership = openIssueRef?.contractId ? 'SAPCO_SUPPLIER_OWNED' : 'COMPANY_OWNED';
+            const stageOwnership =
+              existingPrimary?.ownership ||
+              (openIssueRef?.contractId ? 'SAPCO_SUPPLIER_OWNED' : 'COMPANY_OWNED');
+            const stageContractId = existingPrimary?.contractId || openIssueRef?.contractId || null;
+            const stageContractNumber = existingPrimary?.contractNumber || null;
+            const stageMaterialLotId = existingPrimary?.materialLotId || null;
+            const stagePhysicalCoilId = existingPrimary?.physicalCoilId || null;
+
             const stageAfter = await adjustStockBalance(tx, {
               partId: part.id,
               warehouseId: sourceLocation.warehouseId,
               locationId: sourceLocation.id,
-              materialLotId: null,
-              physicalCoilId: null,
+              materialLotId: stageMaterialLotId,
+              physicalCoilId: stagePhysicalCoilId,
               ownership: stageOwnership,
-              contractId: openIssueRef?.contractId || null,
-              contractNumber: null,
+              contractId: stageContractId,
+              contractNumber: stageContractNumber,
               qualityStatus: 'AVAILABLE',
-              quantity: reconcileQty,
+              quantity: shortfallQty,
               weightKg: reconcileWeightKg,
               direction: 1,
               now: reportDate,
             });
             await tx.inventoryTransaction.create({
               data: {
-                transactionNumber: `TRX-WIP-STG-SYNC-${mo.moNumber}-OP${op.stepNumber}-${randomUUID().slice(0, 6).toUpperCase()}`,
+                transactionNumber: `TRX-WIP-STG-RECON-${mo.moNumber}-OP${op.stepNumber}-${randomUUID().slice(0, 6).toUpperCase()}`,
                 partId: part.id,
+                materialLotId: stageMaterialLotId,
+                physicalCoilId: stagePhysicalCoilId,
                 productionOperationId: op.id,
                 warehouseId: sourceLocation.warehouseId,
                 locationId: sourceLocation.id,
                 transactionType: 'INBOUND',
-                quantity: reconcileQty,
-                quantitySigned: reconcileQty,
+                quantity: shortfallQty,
+                quantitySigned: shortfallQty,
                 unitId,
                 weightKg: reconcileWeightKg,
                 weightKgSigned: reconcileWeightKg,
                 ownership: stageOwnership,
-                contractId: openIssueRef?.contractId || null,
-                contractNumber: null,
+                contractId: stageContractId,
+                contractNumber: stageContractNumber,
                 qualityStatus: 'AVAILABLE',
                 balanceAfter: stageAfter.quantityAfter,
                 balanceKgAfter: stageAfter.weightAfter,
@@ -4272,6 +4285,19 @@ export async function postWipProductionDb(input: {
                 postingStatus: 'POSTED',
                 createdByUserId: postingUser.id,
                 manufacturingOrderId: mo.id,
+              },
+            });
+            logWipStageDiagnostic('INFO', 'WIP_STAGE_LEDGER_AUTO_RECONCILED', {
+              moId: mo.id,
+              moNumber: mo.moNumber,
+              operationId: op.id,
+              stepNumber: op.stepNumber,
+              details: {
+                locationCode: sourceLocation.code,
+                priorCardexQty: availableStockQty,
+                availableStationQty,
+                reconciledShortfallQty: shortfallQty,
+                totalReported,
               },
             });
             scopedSources = await resolveMoScopedBalancesInTx(tx, {
@@ -4681,7 +4707,9 @@ export async function postWipProductionDb(input: {
         const nextInProgress = round6(inProgress - consumeFromInProgress);
         const autoComplete = input.autoCompleteOperation !== false;
         const opDrained = nextWaiting <= 1e-6 && nextInProgress <= 1e-6 && num(op.readyForTransferQty) <= 1e-6;
-        const opFinished = autoComplete && opDrained;
+        const nextGoodTotal = round6(num(op.outputGoodQty) + goodQty);
+        const reachedPlan = num(op.plannedQty) <= 0 || nextGoodTotal >= num(op.plannedQty) - 1e-6;
+        const opFinished = autoComplete && opDrained && reachedPlan;
         const nextOpStatus = opFinished
           ? 'COMPLETED'
           : autoComplete && num(op.readyForTransferQty) > 0 && nextWaiting <= 1e-6 && nextInProgress <= 1e-6
@@ -4701,7 +4729,7 @@ export async function postWipProductionDb(input: {
             transferredQty: { increment: goodQty },
             status: nextOpStatus,
             startDate: op.startDate || reportDate,
-            ...(opFinished ? { endDate: reportDate } : {}),
+            ...(opFinished ? { endDate: reportDate } : op.status === 'COMPLETED' ? { endDate: null } : {}),
             lastActivityAt: reportDate,
             version: { increment: 1 },
           },
@@ -4716,11 +4744,18 @@ export async function postWipProductionDb(input: {
           (part.category === 'FINISHED_GOOD' ? 'انبار محصول نهایی' : 'انبار نیمه‌ساخته');
         if (goodQty > 0) {
           if (nextOp) {
+            const nextStatusAfterTransfer =
+              nextOp.status === 'PENDING'
+                ? 'READY'
+                : nextOp.status === 'COMPLETED'
+                ? 'IN_PROGRESS'
+                : nextOp.status;
             const nextOpCas = await tx.productionOperation.updateMany({
               where: { id: nextOp.id, version: nextOp.version },
               data: {
                 waitingInputQty: { increment: goodQty },
-                status: nextOp.status === 'PENDING' ? 'READY' : nextOp.status,
+                status: nextStatusAfterTransfer,
+                ...(nextOp.status === 'COMPLETED' ? { endDate: null } : {}),
                 lastActivityAt: reportDate,
                 version: { increment: 1 },
               },
@@ -5188,14 +5223,75 @@ export async function createOperationTransferDb(params: {
         }
 
         // Move MO-scoped stock: source AVAILABLE -> destination IN_TRANSIT
-        const scopedSrcBalances = await resolveMoScopedBalancesInTx(tx, {
+        let scopedSrcBalances = await resolveMoScopedBalancesInTx(tx, {
           moId: mo.id,
           partId: mo.partId,
           warehouseId: fromLoc.warehouseId,
           locationId: fromLoc.id,
           qualityStatus: 'AVAILABLE',
         });
-        const totalAvail = scopedSrcBalances.reduce((s: number, item) => s + item.allowedQty, 0);
+        let totalAvail = scopedSrcBalances.reduce((s: number, item) => s + item.allowedQty, 0);
+        if (totalAvail + 1e-6 < qty) {
+          // Since fromOp already passed the conditional readyForTransferQty >= qty check for THIS MO,
+          // reconcile only the exact MO-scoped cardex shortfall at fromLoc (never touching other MOs).
+          const shortfallQty = round6(qty - totalAvail);
+          if (shortfallQty > 1e-6) {
+            const effectiveUnitWt = unitWeightKg > 0 ? unitWeightKg : num(mo.part.weightGrossKg);
+            const reconcileWeightKg = round6(shortfallQty * (effectiveUnitWt > 0 ? effectiveUnitWt : 0));
+            const primaryExisting = scopedSrcBalances[0]?.balance || null;
+            const stageOwnership = primaryExisting?.ownership || 'COMPANY_OWNED';
+            const stageAfter = await adjustStockBalance(tx, {
+              partId: mo.partId,
+              warehouseId: fromLoc.warehouseId,
+              locationId: fromLoc.id,
+              materialLotId: primaryExisting?.materialLotId || null,
+              physicalCoilId: primaryExisting?.physicalCoilId || null,
+              ownership: stageOwnership,
+              contractId: primaryExisting?.contractId || null,
+              contractNumber: primaryExisting?.contractNumber || null,
+              qualityStatus: 'AVAILABLE',
+              quantity: shortfallQty,
+              weightKg: reconcileWeightKg,
+              direction: 1,
+              now,
+            });
+            await tx.inventoryTransaction.create({
+              data: {
+                transactionNumber: `TRX-WIP-TRF-RECON-${mo.moNumber}-OP${fromOp.stepNumber}-${randomUUID().slice(0, 6).toUpperCase()}`,
+                partId: mo.partId,
+                materialLotId: primaryExisting?.materialLotId || null,
+                physicalCoilId: primaryExisting?.physicalCoilId || null,
+                productionOperationId: fromOp.id,
+                warehouseId: fromLoc.warehouseId,
+                locationId: fromLoc.id,
+                transactionType: 'INBOUND',
+                quantity: shortfallQty,
+                quantitySigned: shortfallQty,
+                unitId: mo.part.unitId,
+                weightKg: reconcileWeightKg,
+                weightKgSigned: reconcileWeightKg,
+                ownership: stageOwnership,
+                contractId: primaryExisting?.contractId || null,
+                contractNumber: primaryExisting?.contractNumber || null,
+                qualityStatus: 'AVAILABLE',
+                balanceAfter: stageAfter.quantityAfter,
+                balanceKgAfter: stageAfter.weightAfter,
+                transactionDate: now,
+                postingStatus: 'POSTED',
+                createdByUserId: postingUser.id,
+                manufacturingOrderId: mo.id,
+              },
+            });
+            scopedSrcBalances = await resolveMoScopedBalancesInTx(tx, {
+              moId: mo.id,
+              partId: mo.partId,
+              warehouseId: fromLoc.warehouseId,
+              locationId: fromLoc.id,
+              qualityStatus: 'AVAILABLE',
+            });
+            totalAvail = scopedSrcBalances.reduce((s: number, item) => s + item.allowedQty, 0);
+          }
+        }
         if (totalAvail + 1e-6 < qty) {
           throw new WipServiceError(
             `موجودی کاردکس متعلق به دستور ساخت ${mo.moNumber} در مبدأ (${totalAvail}) برای صدور حواله انتقال (${qty}) کافی نیست.`,
@@ -7303,9 +7399,14 @@ export async function reviseManufacturingOrderDb(params: {
         frozenOtherReportsCount = frozen.frozenReportsCount;
         frozenOtherLogsCount = frozen.frozenLogsCount;
 
+        const oldGross = num(mo.part?.weightGrossKg);
+        const nextGross = oldGross > 0 && oldWt > 0 ? round6(oldGross * (newWt / oldWt)) : newWt;
         await tx.part.update({
           where: { id: mo.partId },
-          data: { weightNetKg: newWt },
+          data: {
+            weightNetKg: newWt,
+            weightGrossKg: nextGross,
+          },
         });
       }
 
@@ -7365,36 +7466,132 @@ export async function reviseManufacturingOrderDb(params: {
 
       // 3. Update operations plannedQty and auto-reopen any operation that fell below new target
       let reopenedOperationsCount = 0;
-      for (const op of mo.operations || []) {
+      const sortedOps = [...(mo.operations || [])].sort(
+        (a: any, b: any) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
+      );
+      const firstOp = sortedOps[0] || null;
+      let ecnYieldCreditedQty = 0;
+
+      // If part unit weight was reduced (newWt < oldWt) and target increased on an MO that already
+      // received raw material, the already-issued steel yields extra pieces directly into OP-1 & its cardex.
+      if (targetDelta > 0 && weightChanged && newWt < oldWt && firstOp) {
+        const baseLoadedQty = Math.max(
+          num(mo.initialInputQty),
+          round6(num(firstOp.inputQty) + num(firstOp.waitingInputQty) + num(firstOp.inProgressQty)),
+        );
+        if (baseLoadedQty > 0) {
+          let issuedWeightYieldExtra = 0;
+          if (typeof tx.coilIssueReturnRecord?.findMany === 'function') {
+            const moCoilIssues = await tx.coilIssueReturnRecord
+              .findMany({ where: { manufacturingOrderId: mo.id, issuedWeightKg: { gt: 0 } } })
+              .catch(() => []);
+            const totalCoilKg = (moCoilIssues || []).reduce((s: number, r: any) => s + num(r.issuedWeightKg), 0);
+            if (totalCoilKg > 0 && newWt > 0) {
+              issuedWeightYieldExtra = Math.max(0, Math.floor((totalCoilKg + 1e-6) / newWt) - baseLoadedQty);
+            }
+          }
+          const ratioYieldExtra = Math.max(0, Math.round(baseLoadedQty * (oldWt / newWt) - baseLoadedQty));
+          ecnYieldCreditedQty = Math.min(targetDelta, Math.max(ratioYieldExtra, issuedWeightYieldExtra));
+        }
+      }
+
+      for (const op of sortedOps) {
+        const isFirst = firstOp && op.id === firstOp.id;
+        const creditHere = isFirst && ecnYieldCreditedQty > 0 ? ecnYieldCreditedQty : 0;
         const opGood = num(op.outputGoodQty);
-        const shouldReopen = op.status === 'COMPLETED' && opGood < nextTarget;
+        const shouldReopen = (op.status === 'COMPLETED' && opGood < nextTarget) || (creditHere > 0 && op.status === 'COMPLETED');
         const nextOpStatus = shouldReopen
-          ? opGood > 0 || num(op.inProgressQty) > 0 || num(op.waitingInputQty) > 0
+          ? opGood > 0 || num(op.inProgressQty) > 0 || num(op.waitingInputQty) + creditHere > 0
             ? 'IN_PROGRESS'
             : 'PENDING'
+          : creditHere > 0 && op.status === 'PENDING'
+          ? 'READY'
           : op.status;
 
         await tx.productionOperation.update({
           where: { id: op.id },
           data: {
             plannedQty: nextTarget,
-            ...(shouldReopen ? { status: nextOpStatus, endDate: null, lastActivityAt: now } : {}),
+            ...(creditHere > 0 ? { waitingInputQty: { increment: creditHere }, lastActivityAt: now } : {}),
+            ...(shouldReopen || (creditHere > 0 && op.status === 'PENDING')
+              ? { status: nextOpStatus, ...(shouldReopen ? { endDate: null } : {}), lastActivityAt: now }
+              : {}),
             version: { increment: 1 },
           },
         });
         if (shouldReopen) reopenedOperationsCount += 1;
       }
 
+      if (ecnYieldCreditedQty > 0 && firstOp && mo.part) {
+        const firstStageLoc = await resolveOperationStagingLocationInTx(tx, firstOp);
+        if (firstStageLoc) {
+          const effectiveUnitWt = newWt > 0 ? newWt : num(mo.part.weightNetKg);
+          const creditWeightKg = round6(ecnYieldCreditedQty * (effectiveUnitWt > 0 ? effectiveUnitWt : 0));
+          const existingFirstBalances = await resolveMoScopedBalancesInTx(tx, {
+            moId: mo.id,
+            partId: mo.partId,
+            warehouseId: firstStageLoc.warehouseId,
+            locationId: firstStageLoc.id,
+            qualityStatus: 'AVAILABLE',
+          });
+          const primaryBal = existingFirstBalances[0]?.balance || null;
+          const stageAfter = await adjustStockBalance(tx, {
+            partId: mo.partId,
+            warehouseId: firstStageLoc.warehouseId,
+            locationId: firstStageLoc.id,
+            materialLotId: primaryBal?.materialLotId || null,
+            physicalCoilId: primaryBal?.physicalCoilId || null,
+            ownership: primaryBal?.ownership || 'COMPANY_OWNED',
+            contractId: primaryBal?.contractId || null,
+            contractNumber: primaryBal?.contractNumber || null,
+            qualityStatus: 'AVAILABLE',
+            quantity: ecnYieldCreditedQty,
+            weightKg: creditWeightKg,
+            direction: 1,
+            now,
+          });
+          await tx.inventoryTransaction.create({
+            data: {
+              transactionNumber: `TRX-WIP-ECN-YIELD-${mo.moNumber}-OP${firstOp.stepNumber}-${randomUUID().slice(0, 6).toUpperCase()}`,
+              partId: mo.partId,
+              materialLotId: primaryBal?.materialLotId || null,
+              physicalCoilId: primaryBal?.physicalCoilId || null,
+              productionOperationId: firstOp.id,
+              warehouseId: firstStageLoc.warehouseId,
+              locationId: firstStageLoc.id,
+              transactionType: 'INBOUND',
+              quantity: ecnYieldCreditedQty,
+              quantitySigned: ecnYieldCreditedQty,
+              unitId: mo.part.unitId,
+              weightKg: creditWeightKg,
+              weightKgSigned: creditWeightKg,
+              ownership: primaryBal?.ownership || 'COMPANY_OWNED',
+              contractId: primaryBal?.contractId || null,
+              contractNumber: primaryBal?.contractNumber || null,
+              qualityStatus: 'AVAILABLE',
+              balanceAfter: stageAfter.quantityAfter,
+              balanceKgAfter: stageAfter.weightAfter,
+              transactionDate: now,
+              postingStatus: 'POSTED',
+              createdByUserId: postingUser.id,
+              manufacturingOrderId: mo.id,
+            },
+          });
+        }
+      }
+
       // 4. Update MO targetQty, reopen if COMPLETED and now < nextTarget, append ECN audit note
       const reopenedMo = mo.status === 'COMPLETED' && completedQty < nextTarget;
       const wtNote = weightChanged ? ` | اصلاح وزن: ${oldWt} ← ${newWt} kg` : '';
-      const revisionLine = `[ECN ${now.toISOString().slice(0, 10)}] اصلاح تیراژ هدف: ${previousTargetQuantity} ← ${nextTarget} عدد${wtNote} | دلیل: ${params.reason}${params.actorName ? ` (${params.actorName})` : ''}`;
+      const yieldNote = ecnYieldCreditedQty > 0 ? ` | شارژ راندمان ایستگاه اول: +${ecnYieldCreditedQty} عدد` : '';
+      const revisionLine = `[ECN ${now.toISOString().slice(0, 10)}] اصلاح تیراژ هدف: ${previousTargetQuantity} ← ${nextTarget} عدد${wtNote}${yieldNote} | دلیل: ${params.reason}${params.actorName ? ` (${params.actorName})` : ''}`;
       const nextNotes = mo.notes ? `${mo.notes}\n${revisionLine}` : revisionLine;
 
       await tx.manufacturingOrder.update({
         where: { id: mo.id },
         data: {
           targetQty: nextTarget,
+          ...(ecnYieldCreditedQty > 0 ? { initialInputQty: { increment: ecnYieldCreditedQty } } : {}),
           notes: nextNotes,
           ...(reopenedMo ? { status: 'IN_PROGRESS', actualEndDate: null, closedAt: null } : {}),
           version: { increment: 1 },

@@ -803,10 +803,11 @@ export function registerOperationProduction(params: {
     return { success: false, error: 'حداقل یکی از مقادیر تولید سالم، ضایعات یا دوباره‌کاری باید ثبت شود.' };
   }
 
-  if (totalReported > op.inProgressQty) {
+  const availableQty = (op.inProgressQty || 0) + (op.waitingInputQty || 0);
+  if (totalReported > availableQty) {
     return {
       success: false,
-      error: `مجموع قطعات اعلامی (${totalReported}) از موجودی در حال ساخت پای دستگاه (${op.inProgressQty}) بیشتر است.`,
+      error: `مجموع قطعات اعلامی (${totalReported}) از مجموع موجودی قابل پردازش ایستگاه (${availableQty}) بیشتر است.`,
     };
   }
 
@@ -816,7 +817,10 @@ export function registerOperationProduction(params: {
 
   // Post production and automatically transfer good output to the next operation.
   const postedAt = new Date().toISOString();
-  op.inProgressQty -= totalReported;
+  const takeFromInProgress = Math.min(op.inProgressQty || 0, totalReported);
+  const takeFromWaiting = Math.max(0, totalReported - takeFromInProgress);
+  op.inProgressQty = Math.max(0, (op.inProgressQty || 0) - takeFromInProgress);
+  op.waitingInputQty = Math.max(0, (op.waitingInputQty || 0) - takeFromWaiting);
   op.goodOutputQty += good;
   op.scrapQty += scrap;
   op.reworkQty += rework;
@@ -847,10 +851,20 @@ export function registerOperationProduction(params: {
   const autoComplete = params.autoCompleteOperation !== false;
   const nextOp = mo.operations.find(candidate => candidate.sequence === op.sequence + 1);
   op.transferredQty += good;
+  const plannedCap = Number(op.plannedQty || mo.targetQuantity || 0);
+  const reachedPlan = plannedCap <= 0 || op.goodOutputQty >= plannedCap;
   if (autoComplete && op.inProgressQty === 0 && op.waitingInputQty === 0) {
-    op.status = op.readyForTransferQty > 0 ? 'READY' : 'COMPLETED';
-  } else if (!autoComplete) {
+    if (op.readyForTransferQty > 0) {
+      op.status = 'READY';
+    } else if (reachedPlan) {
+      op.status = 'COMPLETED';
+    } else {
+      op.status = 'IN_PROGRESS';
+      op.endDate = null;
+    }
+  } else {
     op.status = 'IN_PROGRESS';
+    op.endDate = null;
   }
 
   // Good output is posted directly into the next operation's waiting queue.
@@ -858,7 +872,12 @@ export function registerOperationProduction(params: {
   if (good > 0) {
     if (nextOp) {
       nextOp.waitingInputQty += good;
-      if (nextOp.status === 'PENDING') nextOp.status = 'READY';
+      if (nextOp.status === 'PENDING') {
+        nextOp.status = 'READY';
+      } else if (nextOp.status === 'COMPLETED') {
+        nextOp.status = 'IN_PROGRESS';
+        nextOp.endDate = null;
+      }
       nextOp.lastActivityAt = postedAt;
     } else {
       mo.completedQuantity += good;
@@ -1651,10 +1670,29 @@ export function reviseManufacturingOrderInWipEngine(params: {
 
   const now = new Date().toISOString();
   const previousTargetQuantity = Number(mo.targetQuantity || 0);
+  const targetDelta = nextTarget - previousTargetQuantity;
   mo.targetQuantity = nextTarget;
 
+  const oldWt = Number(params.oldUnitWeightKg || 0);
+  const newWt = Number(params.newUnitWeightKg || 0);
+  const sortedOps = [...(mo.operations || [])].sort(
+    (a, b) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber),
+  );
+  const firstOp = sortedOps[0] || null;
+  let ecnYieldCreditedQty = 0;
+  if (targetDelta > 0 && oldWt > 0 && newWt > 0 && newWt < oldWt && firstOp) {
+    const baseLoadedQty = Number(mo.initialInputQuantity || 0);
+    if (baseLoadedQty > 0) {
+      ecnYieldCreditedQty = Math.min(targetDelta, Math.max(0, Math.round(baseLoadedQty * (oldWt / newWt) - baseLoadedQty)));
+      if (ecnYieldCreditedQty > 0) {
+        firstOp.waitingInputQty = Number(firstOp.waitingInputQty || 0) + ecnYieldCreditedQty;
+        mo.initialInputQuantity = baseLoadedQty + ecnYieldCreditedQty;
+      }
+    }
+  }
+
   let reopenedOperationsCount = 0;
-  for (const op of mo.operations || []) {
+  for (const op of sortedOps) {
     op.plannedQty = nextTarget;
     op.moTargetQuantity = nextTarget;
     if (op.status === 'COMPLETED' && Number(op.goodOutputQty || 0) < nextTarget) {
@@ -1667,6 +1705,9 @@ export function reviseManufacturingOrderInWipEngine(params: {
       op.endDate = null;
       op.lastActivityAt = now;
       reopenedOperationsCount += 1;
+    } else if (firstOp && op.id === firstOp.id && ecnYieldCreditedQty > 0 && op.status === 'PENDING') {
+      op.status = 'READY';
+      op.lastActivityAt = now;
     }
   }
 
@@ -1680,8 +1721,6 @@ export function reviseManufacturingOrderInWipEngine(params: {
 
   // Freeze or explicitly recalculate historical logs for this MO
   let updatedMoLogsCount = 0;
-  const oldWt = Number(params.oldUnitWeightKg || 0);
-  const newWt = Number(params.newUnitWeightKg || 0);
   if (params.recalculateMoHistoricalWeights && newWt > 0) {
     for (const log of productionLogsStore) {
       if (log.moId === mo.id || log.moNumber === mo.moNumber) {
