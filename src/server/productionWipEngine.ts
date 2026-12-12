@@ -1575,3 +1575,147 @@ export function deleteManufacturingOrdersFromWipEngine(params: {
     deletedLogsCount: beforeLogs - remainingLogs.length,
   };
 }
+
+const WEIGHT_SNAPSHOT_REGEX = /\s*\[WT_SNAP:([0-9]+(?:\.[0-9]+)?)\]/i;
+
+export function upsertWeightSnapshotTag(notes: string | undefined | null, weightKg: number, overwrite = false): string {
+  const safeWeight = Math.round(Number(weightKg) * 1000000) / 1000000;
+  if (!Number.isFinite(safeWeight) || safeWeight <= 0) return String(notes || '');
+  const current = String(notes || '');
+  if (WEIGHT_SNAPSHOT_REGEX.test(current)) {
+    if (!overwrite) return current;
+    return current.replace(WEIGHT_SNAPSHOT_REGEX, ` [WT_SNAP:${safeWeight}]`).trim();
+  }
+  return `${current}${current.trim() ? ' ' : ''}[WT_SNAP:${safeWeight}]`.trim();
+}
+
+export function freezeHistoricalLogWeightsInWipEngine(params: {
+  partId?: string;
+  partCode?: string;
+  previousUnitWeightKg: number;
+}): number {
+  const prevWt = Number(params.previousUnitWeightKg);
+  if (!Number.isFinite(prevWt) || prevWt <= 0) return 0;
+  const partCodeUpper = String(params.partCode || '').trim().toUpperCase();
+  let updated = 0;
+
+  for (const log of productionLogsStore) {
+    const matchesPart =
+      (params.partId && log.partId === params.partId) ||
+      (partCodeUpper && String(log.partCode || '').trim().toUpperCase() === partCodeUpper);
+    if (!matchesPart) continue;
+    if (!WEIGHT_SNAPSHOT_REGEX.test(String(log.notes || ''))) {
+      log.notes = upsertWeightSnapshotTag(log.notes, prevWt, false);
+      updated += 1;
+    }
+  }
+  return updated;
+}
+
+export function reviseManufacturingOrderInWipEngine(params: {
+  moIdOrNumber: string;
+  newTargetQuantity: number;
+  oldUnitWeightKg?: number;
+  newUnitWeightKg?: number;
+  preserveHistoricalReports?: boolean;
+  recalculateMoHistoricalWeights?: boolean;
+  reason: string;
+  actorName?: string;
+}): {
+  mo: ManufacturingOrder;
+  previousTargetQuantity: number;
+  newTargetQuantity: number;
+  reopenedOperationsCount: number;
+  reopenedMo: boolean;
+  updatedMoLogsCount: number;
+} {
+  const key = String(params.moIdOrNumber || '').trim();
+  const mo = manufacturingOrdersStore.find(m => m.id === key || m.moNumber === key);
+  if (!mo) {
+    throw new Error('دستور تولید مورد نظر یافت نشد.');
+  }
+  if (mo.status === 'CANCELLED') {
+    throw new Error('امکان اصلاح دستور تولید لغوشده وجود ندارد.');
+  }
+
+  const nextTarget = Math.round(Number(params.newTargetQuantity));
+  if (!Number.isFinite(nextTarget) || nextTarget <= 0) {
+    throw new Error('تیراژ هدف جدید باید یک عدد صحیح و بزرگ‌تر از صفر باشد.');
+  }
+  const completedQty = Number(mo.completedQuantity || 0);
+  if (nextTarget < completedQty) {
+    throw new Error(
+      `تیراژ هدف جدید (${nextTarget}) نمی‌تواند کمتر از تعداد سالم تکمیل‌شده قبلی (${completedQty}) باشد.`,
+    );
+  }
+
+  const now = new Date().toISOString();
+  const previousTargetQuantity = Number(mo.targetQuantity || 0);
+  mo.targetQuantity = nextTarget;
+
+  let reopenedOperationsCount = 0;
+  for (const op of mo.operations || []) {
+    op.plannedQty = nextTarget;
+    op.moTargetQuantity = nextTarget;
+    if (op.status === 'COMPLETED' && Number(op.goodOutputQty || 0) < nextTarget) {
+      op.status =
+        Number(op.goodOutputQty || 0) > 0 ||
+        Number(op.inProgressQty || 0) > 0 ||
+        Number(op.waitingInputQty || 0) > 0
+          ? 'IN_PROGRESS'
+          : 'PENDING';
+      op.endDate = null;
+      op.lastActivityAt = now;
+      reopenedOperationsCount += 1;
+    }
+  }
+
+  let reopenedMo = false;
+  if (mo.status === 'COMPLETED' && completedQty < nextTarget) {
+    mo.status = 'IN_PROGRESS';
+    mo.actualEndDate = null;
+    mo.closedAt = undefined;
+    reopenedMo = true;
+  }
+
+  // Freeze or explicitly recalculate historical logs for this MO
+  let updatedMoLogsCount = 0;
+  const oldWt = Number(params.oldUnitWeightKg || 0);
+  const newWt = Number(params.newUnitWeightKg || 0);
+  if (params.recalculateMoHistoricalWeights && newWt > 0) {
+    for (const log of productionLogsStore) {
+      if (log.moId === mo.id || log.moNumber === mo.moNumber) {
+        log.notes = upsertWeightSnapshotTag(log.notes, newWt, true);
+        updatedMoLogsCount += 1;
+      }
+    }
+  } else if (params.preserveHistoricalReports !== false && oldWt > 0 && newWt > 0 && Math.abs(oldWt - newWt) > 1e-6) {
+    for (const log of productionLogsStore) {
+      if (log.moId === mo.id || log.moNumber === mo.moNumber) {
+        if (!WEIGHT_SNAPSHOT_REGEX.test(String(log.notes || ''))) {
+          log.notes = upsertWeightSnapshotTag(log.notes, oldWt, false);
+          updatedMoLogsCount += 1;
+        }
+      }
+    }
+  }
+
+  const wtText =
+    oldWt > 0 && newWt > 0 && Math.abs(oldWt - newWt) > 1e-6
+      ? ` | اصلاح وزن: ${oldWt} ← ${newWt} kg`
+      : '';
+  const revisionNote = `[ECN ${now.slice(0, 10)}] اصلاح تیراژ هدف: ${previousTargetQuantity} ← ${nextTarget} عدد${wtText} | دلیل: ${params.reason}${params.actorName ? ` (${params.actorName})` : ''}`;
+  mo.notes = mo.notes ? `${mo.notes}\n${revisionNote}` : revisionNote;
+  mo.updatedAt = now;
+  mo.version = (mo.version || 1) + 1;
+
+  return {
+    mo,
+    previousTargetQuantity,
+    newTargetQuantity: nextTarget,
+    reopenedOperationsCount,
+    reopenedMo,
+    updatedMoLogsCount,
+  };
+}
+

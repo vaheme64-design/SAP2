@@ -46,6 +46,7 @@ import { PlantMaintenanceModuleView } from '../maintenance/PlantMaintenanceModul
 import { CustomReportsView } from '../inventory/CustomReportsView';
 import { AiAnalysisArchiveView } from './AiAnalysisArchiveView';
 import { FlowKpiDashboardView } from './FlowKpiDashboardView';
+import { SystemChangeLogView } from './SystemChangeLogView';
 import { TableSkeleton, KpiCardsSkeleton, ChartSkeleton } from '../ui/Skeleton';
 import { useErpRouter } from '../../context/RouterContext';
 import { InlinePageGuideButton } from '../common/PageGuideSystem';
@@ -103,7 +104,8 @@ export type ReportTypeKey =
   | 'production_workflow'
   | 'tpm_maintenance'
   | 'custom_builder'
-  | 'ai_analyses';
+  | 'ai_analyses'
+  | 'system_change_log';
 
 interface ManagementReportsModuleViewProps {
   parts: Part[];
@@ -178,6 +180,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
   const [drillDownItem, setDrillDownItem] = useState<DrillDownData | null>(null);
 
   const reportDefinitions: { id: ReportTypeKey; title: string; category: string; description: string }[] = [
+    { id: 'system_change_log', title: '★ دفتر جامع تغییرات و اسناد سیستم (همه اسناد انبار، تولید، ECN و ممیزی)', category: 'انبار', description: 'لیست کامل تمام اسناد صادرشده و تغییرات سیستم همراه با شرح کامل فارسی، فیلتر حوزه، نوع عملیات، کاربر، بازه تاریخ و مقایسه قبل و بعد' },
     { id: 'flow_kpi', title: '★ داشبورد اجرایی شاخص‌های جریان تولید (Turnover/DOS، Schedule Adherence، FPY، Late Orders)', category: 'تولید', description: 'روند شش‌ماهه چهار شاخص کلیدی جریان تولید و زنجیره تأمین با نسخه رسمی چاپ A4 (PL-15)' },
     { id: 'ai_analyses', title: '★ بایگانی تحلیل‌های هوشمند (AI) و تصمیمات مدیریتی', category: 'تولید', description: 'نگهداری و جستجوی تحلیل‌های مهم هوش مصنوعی درباره دستورات تولید، کسری مواد و گلوگاه‌ها همراه با یادداشت مدیریتی' },
     { id: 'production_log_report', title: '★ گزارش تولید و کارکرد کارگاه (از ابتدا تا امروز — به تفکیک روز، دستگاه، قطعه و اپراتور)', category: 'تولید', description: 'جستجو و فیلتر کامل تمامی کارکردهای ثبت‌شده تولید به تفکیک روز، دستگاه، دستور ساخت (MO)، شیفت و اپراتور با خروجی اکسل' },
@@ -208,6 +211,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
   ];
 
   const isStandaloneModule =
+    activeReport === 'system_change_log' ||
     activeReport === 'flow_kpi' ||
     activeReport === 'ai_analyses' ||
     activeReport === 'production_log_report' ||
@@ -912,6 +916,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
 
             <div className="w-full sm:w-auto max-w-full flex items-center gap-1 overflow-x-auto pb-0.5">
               {[
+                { id: 'system_change_log', label: '★ دفتر تغییرات و اسناد سیستم' },
                 { id: 'flow_kpi', label: '★ داشبورد شاخص‌های جریان (KPI)' },
                 { id: 'ai_analyses', label: '★ بایگانی تحلیل‌های هوشمند' },
                 { id: 'custom_builder', label: '★ گزارش‌ساز پویا و سفارشی' },
@@ -969,6 +974,7 @@ export const ManagementReportsModuleView: React.FC<ManagementReportsModuleViewPr
       </div>
 
       {/* Standalone Analytical & Forecasting Modules (embedded mode eliminates stacked duplicate headers) */}
+      {activeReport === 'system_change_log' && <SystemChangeLogView embedded />}
       {activeReport === 'flow_kpi' && <FlowKpiDashboardView />}
       {activeReport === 'ai_analyses' && <AiAnalysisArchiveView embedded />}
       {activeReport === 'production_log_report' && <ProductionLogReportView embedded />}

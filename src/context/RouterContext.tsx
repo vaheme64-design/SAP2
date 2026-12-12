@@ -715,6 +715,7 @@ const MACHINE_SUB_LABELS: Record<string, string> = {
 };
 
 const REPORT_SUB_LABELS: Record<string, string> = {
+  system_change_log: 'دفتر جامع تغییرات و اسناد سیستم',
   flow_kpi: 'داشبورد اجرایی شاخص‌های جریان تولید (KPI)',
   ai_analyses: 'بایگانی تحلیل‌های هوشمند (AI)',
   production_log_report: 'گزارش تولید و کارکرد کارگاه (روز و دستگاه)',

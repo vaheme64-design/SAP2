@@ -19,6 +19,8 @@ import {
   PackagePlus,
   ListTree,
   Warehouse,
+  SlidersHorizontal,
+  Calculator,
 } from 'lucide-react';
 import { Part, Routing } from '../../types/inventory';
 import {
@@ -199,6 +201,18 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   );
   const [cascadeSubMos, setCascadeSubMos] = useState(true);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // Standard ERP ECN Weight / Target Revision Modal state
+  const [reviseTargetOrder, setReviseTargetOrder] = useState<ManufacturingOrder | null>(null);
+  const [reviseNewTargetQty, setReviseNewTargetQty] = useState('');
+  const [reviseOldWeightKg, setReviseOldWeightKg] = useState('');
+  const [reviseNewWeightKg, setReviseNewWeightKg] = useState('');
+  const [reviseUpdateMasterWeight, setReviseUpdateMasterWeight] = useState(true);
+  const [reviseSyncPlanLine, setReviseSyncPlanLine] = useState(true);
+  const [reviseRecalcMoLogs, setReviseRecalcMoLogs] = useState(false);
+  const [reviseReason, setReviseReason] = useState('');
+  const [reviseError, setReviseError] = useState<string | null>(null);
+  const [isRevising, setIsRevising] = useState(false);
 
   const fetchOrders = useCallback(async () => {
     setLoading(true);
@@ -552,6 +566,148 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
     setLoadMaterialNotes('');
   }, []);
 
+  const openReviseDialog = useCallback(
+    (mo: ManufacturingOrder) => {
+      const matchedPart = parts.find(p => p.id === mo.partId || p.code === mo.partCode);
+      const currentWt = Number(matchedPart?.weightPerUnitKg || 0);
+      setReviseTargetOrder(mo);
+      setReviseNewTargetQty(String(mo.targetQuantity || 0));
+      setReviseOldWeightKg(currentWt > 0 ? String(currentWt) : '');
+      setReviseNewWeightKg('');
+      setReviseUpdateMasterWeight(true);
+      setReviseSyncPlanLine(Boolean(mo.planLineId || mo.planId));
+      setReviseRecalcMoLogs(false);
+      setReviseReason('');
+      setReviseError(null);
+    },
+    [parts],
+  );
+
+  const reviseCalculations = useMemo(() => {
+    if (!reviseTargetOrder) {
+      return { ratioSuggestedTarget: null as number | null, materialSuggestedTarget: null as number | null };
+    }
+    const oldWt = parseFloat(reviseOldWeightKg);
+    const newWt = parseFloat(reviseNewWeightKg);
+    const currentTarget = Number(reviseTargetOrder.targetQuantity || 0);
+    const issuedKg = Number(reviseTargetOrder.totalIssuedMaterialKg || 0);
+
+    const ratioSuggestedTarget =
+      Number.isFinite(oldWt) && oldWt > 0 && Number.isFinite(newWt) && newWt > 0 && currentTarget > 0
+        ? Math.round(currentTarget * (oldWt / newWt))
+        : null;
+
+    const materialSuggestedTarget =
+      Number.isFinite(newWt) && newWt > 0 && issuedKg > 0
+        ? Math.floor(issuedKg / newWt)
+        : null;
+
+    return { ratioSuggestedTarget, materialSuggestedTarget };
+  }, [reviseTargetOrder, reviseOldWeightKg, reviseNewWeightKg]);
+
+  const handleConfirmReviseMo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviseTargetOrder) return;
+    setReviseError(null);
+
+    const parsedTarget = Math.round(Number(reviseNewTargetQty));
+    if (!Number.isFinite(parsedTarget) || parsedTarget <= 0) {
+      setReviseError('تیراژ هدف جدید باید یک عدد صحیح و بزرگ‌تر از صفر باشد.');
+      return;
+    }
+    if (parsedTarget < Number(reviseTargetOrder.completedQuantity || 0)) {
+      setReviseError(
+        `تیراژ هدف جدید (${formatNumber(parsedTarget)}) نمی‌تواند کمتر از تعداد تکمیل‌شده قبلی (${formatNumber(
+          reviseTargetOrder.completedQuantity || 0,
+        )}) باشد.`,
+      );
+      return;
+    }
+
+    const oldWtNum = parseFloat(reviseOldWeightKg);
+    const newWtNum = parseFloat(reviseNewWeightKg);
+    const effectiveReason =
+      reviseReason.trim() ||
+      (Number.isFinite(oldWtNum) && oldWtNum > 0 && Number.isFinite(newWtNum) && newWtNum > 0
+        ? `اصلاح مهندسی وزن خالص قطعه از ${oldWtNum} به ${newWtNum} کیلوگرم و بروزرسانی تیراژ هدف به ${parsedTarget} عدد`
+        : `اصلاح تیراژ هدف دستور ساخت از ${reviseTargetOrder.targetQuantity} به ${parsedTarget} عدد`);
+
+    if (effectiveReason.length < 3) {
+      setReviseError('لطفاً علت اصلاح را وارد کنید (حداقل ۳ کاراکتر).');
+      return;
+    }
+
+    setIsRevising(true);
+    try {
+      const activeUser = getActiveFactoryUser();
+      const res = await fetch(
+        `/api/wip/manufacturing-orders/${encodeURIComponent(reviseTargetOrder.id)}/revise`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            newTargetQuantity: parsedTarget,
+            oldUnitWeightKg: Number.isFinite(oldWtNum) && oldWtNum > 0 ? oldWtNum : undefined,
+            newUnitWeightKg: Number.isFinite(newWtNum) && newWtNum > 0 ? newWtNum : undefined,
+            updatePartMasterWeight: Boolean(
+              reviseUpdateMasterWeight && Number.isFinite(newWtNum) && newWtNum > 0,
+            ),
+            syncLinkedMpsPlanLine: Boolean(reviseSyncPlanLine),
+            preserveHistoricalReports: !reviseRecalcMoLogs,
+            recalculateMoHistoricalWeights: Boolean(
+              reviseRecalcMoLogs && Number.isFinite(newWtNum) && newWtNum > 0,
+            ),
+            reason: effectiveReason,
+            user: {
+              uid: activeUser.uid,
+              displayName: activeUser.displayName,
+            },
+          }),
+        },
+      );
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        setReviseError(json.error || 'خطا در ثبت اصلاح استاندارد دستور ساخت.');
+        return;
+      }
+
+      const sum = json.summary || {};
+      const detailParts: string[] = [
+        `تیراژ هدف از ${formatNumber(sum.previousTargetQuantity ?? reviseTargetOrder.targetQuantity)} به ${formatNumber(
+          sum.newTargetQuantity ?? parsedTarget,
+        )} عدد اصلاح شد.`,
+      ];
+      if (sum.reopenedOperationsCount > 0) {
+        detailParts.push(`${toPersianDigits(sum.reopenedOperationsCount)} مرحله عملیاتی جهت ادامه تولید مجدداً باز شد.`);
+      }
+      if (sum.syncedPlanLineId && sum.newPlanLineQty) {
+        detailParts.push(`ردیف برنامه تولید (MPS) مرتبط نیز به ${formatNumber(sum.newPlanLineQty)} عدد همگام‌سازی شد.`);
+      }
+      if (sum.updatedPartMasterWeight) {
+        detailParts.push('وزن قطعه در کاتالوگ برای برنامه‌های آینده بروزرسانی و سوابق گذشته با وزن قبلی قفل شدند.');
+      }
+      if (reviseRecalcMoLogs) {
+        detailParts.push('وزن تئوری گزارش‌های ثبت‌شده همین دستور ساخت با وزن جدید بازمحاسبه شد.');
+      } else {
+        detailParts.push('اسناد انبار و گزارش‌های ثبت‌شده قبلی دست‌نخورده حفظ شدند.');
+      }
+
+      setNotice({
+        type: 'success',
+        title: `اصلاح استاندارد (ECN) دستور ساخت «${reviseTargetOrder.moNumber}» ثبت شد`,
+        detail: detailParts.join(' '),
+      });
+      setReviseTargetOrder(null);
+      await fetchOrders();
+      onRefreshData?.();
+      window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
+    } catch (err: any) {
+      setReviseError(err?.message || 'خطا در ارتباط با سرور هنگام اصلاح دستور ساخت.');
+    } finally {
+      setIsRevising(false);
+    }
+  };
+
   // Master Table Columns (SAP Fiori Horizon List Report — sized to fit 1440px with expanded sidebar without horizontal clipping)
   const moColumns = useMemo<FioriTableColumn<ManufacturingOrder>[]>(
     () => [
@@ -872,12 +1028,24 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
                     docQuery: mo.partCode,
                   })
                 }
-                className="sap-btn-standard p-1.5 text-[var(--fiori-positive)] cursor-pointer hidden 2xl:inline-flex"
+                className="sap-btn-standard p-1.5 text-[var(--fiori-positive)] cursor-pointer inline-flex items-center"
                 title="کاردکس و موجودی انبار قطعه"
                 aria-label="کاردکس انبار"
               >
                 <Warehouse className="w-3.5 h-3.5" />
               </button>
+
+              {mo.status !== 'CANCELLED' && (
+                <button
+                  type="button"
+                  onClick={() => openReviseDialog(mo)}
+                  className="sap-btn-standard p-1.5 text-[var(--fiori-brand)] cursor-pointer"
+                  title="اصلاح استاندارد تیراژ هدف و بازبینی وزن (ECN)"
+                  aria-label="اصلاح تیراژ و وزن دستور ساخت"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                </button>
+              )}
 
               <button
                 type="button"
@@ -893,7 +1061,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         },
       },
     ],
-    [isMoCardExpanded, toggleMoCard, openLoadMaterialDialog, router]
+    [isMoCardExpanded, toggleMoCard, openLoadMaterialDialog, openReviseDialog, router]
   );
 
   // Expanded Row Detail Renderer (Operation Flow Chain + Operations Table)
@@ -1863,6 +2031,294 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
               </div>
             </form>
           </div>
+        )}
+      </FioriDialog>
+
+      {/* Standard ERP ECN Weight & Target Revision Modal */}
+      <FioriDialog
+        isOpen={Boolean(reviseTargetOrder)}
+        onClose={() => !isRevising && setReviseTargetOrder(null)}
+        title="اصلاح استاندارد تیراژ و بازبینی وزن دستور ساخت (ECN)"
+        subtitle={
+          reviseTargetOrder ? (
+            <span>
+              دستور ساخت{' '}
+              <span className="fiori-ltr-code font-mono font-bold">
+                {reviseTargetOrder.moNumber}
+              </span>{' '}
+              — {reviseTargetOrder.partName}{' '}
+              <span className="fiori-ltr-code font-mono">({reviseTargetOrder.partCode})</span>
+            </span>
+          ) : undefined
+        }
+        icon={<SlidersHorizontal className="w-4 h-4" />}
+        size="lg"
+        disableClose={isRevising}
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setReviseTargetOrder(null)}
+              disabled={isRevising}
+              className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              form="mo-ecn-revise-form"
+              disabled={isRevising || !reviseNewTargetQty || Number(reviseNewTargetQty) <= 0}
+              className="sap-btn-emphasized px-4 py-1.5 text-xs cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>{isRevising ? 'در حال ثبت اصلاح استاندارد...' : 'ثبت اصلاح تیراژ و ثبت ممیزی'}</span>
+            </button>
+          </>
+        }
+      >
+        {reviseTargetOrder && (
+          <form id="mo-ecn-revise-form" onSubmit={handleConfirmReviseMo} className="space-y-4 text-xs">
+            <FioriMessageStrip
+              tone="info"
+              title="رویه استاندارد حفظ سوابق (بدون به‌هم‌ریختن اسناد گذشته):"
+              compact
+            >
+              اسناد انبار و گزارش‌های ثبت‌شده قبلی به‌صورت پیش‌فرض دست‌نخورده و با وزن زمان ثبت قفل
+              می‌مانند. فقط سقف تیراژ هدف این دستور ساخت و ایستگاه‌های عملیاتی آن اصلاح می‌شود (و در
+              صورت تکمیل قبلی، مراحل بازمانده به‌طور خودکار برای ادامه تولید باز می‌شوند).
+            </FioriMessageStrip>
+
+            {reviseError && (
+              <FioriMessageStrip tone="error" compact>
+                {reviseError}
+              </FioriMessageStrip>
+            )}
+
+            {/* Current MO Summary Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-surface-subtle)] border border-[var(--fiori-border-subtle)]">
+              <div>
+                <div className="text-[10px] text-[var(--fiori-text-muted)]">تیراژ هدف فعلی</div>
+                <div className="font-mono font-bold text-sm text-[var(--fiori-text-primary)] tabular-nums">
+                  {formatNumber(reviseTargetOrder.targetQuantity)} عدد
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[var(--fiori-text-muted)]">تکمیل‌شده تاکنون</div>
+                <div className="font-mono font-bold text-sm text-[var(--fiori-positive)] tabular-nums">
+                  {formatNumber(reviseTargetOrder.completedQuantity || 0)} عدد
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[var(--fiori-text-muted)]">ورق/ماده تحویلی به خط</div>
+                <div className="font-mono font-bold text-sm text-[var(--fiori-brand)] tabular-nums">
+                  {reviseTargetOrder.totalIssuedMaterialKg
+                    ? `${formatNumber(reviseTargetOrder.totalIssuedMaterialKg)} kg`
+                    : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[var(--fiori-text-muted)]">وضعیت فعلی</div>
+                <div className="font-semibold text-[var(--fiori-text-primary)]">
+                  {STATUS_META[reviseTargetOrder.status]?.label || reviseTargetOrder.status}
+                </div>
+              </div>
+            </div>
+
+            {/* Weight-to-Target Calculator */}
+            <div className="p-3 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border)] bg-[var(--fiori-surface)] space-y-3">
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--fiori-text-primary)]">
+                <Calculator className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                <span>محاسبه‌گر تبدیل اصلاح وزن خالص به تیراژ جدید (اختیاری)</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--fiori-text-secondary)] block">
+                    وزن خالص قبلی هر قطعه (کیلوگرم)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="0"
+                    value={reviseOldWeightKg}
+                    onChange={e => setReviseOldWeightKg(e.target.value)}
+                    placeholder="مثلاً 0.420"
+                    className="fiori-input w-full px-2.5 py-1.5 font-mono tabular-nums"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--fiori-text-secondary)] block">
+                    وزن خالص واقعی جدید هر قطعه (کیلوگرم)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="0"
+                    value={reviseNewWeightKg}
+                    onChange={e => setReviseNewWeightKg(e.target.value)}
+                    placeholder="مثلاً 0.360"
+                    className="fiori-input w-full px-2.5 py-1.5 font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+
+              {(reviseCalculations.ratioSuggestedTarget || reviseCalculations.materialSuggestedTarget) && (
+                <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+                  {reviseCalculations.ratioSuggestedTarget && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReviseNewTargetQty(String(reviseCalculations.ratioSuggestedTarget))
+                      }
+                      className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1.5"
+                    >
+                      <span>
+                        پیشنهاد بر اساس نسبت وزن:{' '}
+                        <strong className="font-mono tabular-nums text-[var(--fiori-brand)]">
+                          {formatNumber(reviseCalculations.ratioSuggestedTarget)}
+                        </strong>{' '}
+                        عدد
+                      </span>
+                      <span className="text-[10px] text-[var(--fiori-brand)] font-bold">اعمال</span>
+                    </button>
+                  )}
+                  {reviseCalculations.materialSuggestedTarget && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReviseNewTargetQty(String(reviseCalculations.materialSuggestedTarget))
+                      }
+                      className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer inline-flex items-center gap-1.5"
+                    >
+                      <span>
+                        ظرفیت بر اساس ورق تحویلی:{' '}
+                        <strong className="font-mono tabular-nums text-[var(--fiori-positive)]">
+                          {formatNumber(reviseCalculations.materialSuggestedTarget)}
+                        </strong>{' '}
+                        عدد
+                      </span>
+                      <span className="text-[10px] text-[var(--fiori-positive)] font-bold">اعمال</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* New Target Quantity */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="font-semibold text-[var(--fiori-text-primary)] block">
+                  تیراژ هدف جدید دستور ساخت (عدد){' '}
+                  <span className="text-[var(--fiori-negative)]">*</span>
+                </label>
+                <input
+                  type="number"
+                  required
+                  min={Math.max(1, Number(reviseTargetOrder.completedQuantity || 0))}
+                  step="1"
+                  value={reviseNewTargetQty}
+                  onChange={e => setReviseNewTargetQty(e.target.value)}
+                  className="fiori-input w-full px-3 py-2 font-mono font-bold text-sm tabular-nums"
+                />
+                <div className="text-[10px] text-[var(--fiori-text-muted)]">
+                  حداقل مجاز: {formatNumber(Math.max(1, Number(reviseTargetOrder.completedQuantity || 0)))} عدد
+                  {Number(reviseNewTargetQty) > 0 &&
+                    Number(reviseNewTargetQty) !== Number(reviseTargetOrder.targetQuantity) && (
+                      <span className="mr-2 font-semibold text-[var(--fiori-brand)]">
+                        (تغییر:{' '}
+                        {Number(reviseNewTargetQty) > Number(reviseTargetOrder.targetQuantity) ? '+' : ''}
+                        {formatNumber(
+                          Number(reviseNewTargetQty) - Number(reviseTargetOrder.targetQuantity),
+                        )}{' '}
+                        عدد)
+                      </span>
+                    )}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold text-[var(--fiori-text-primary)] block">
+                  علت اصلاح مهندسی / برنامه‌ریزی (ثبت در لاگ ممیزی)
+                </label>
+                <input
+                  type="text"
+                  value={reviseReason}
+                  onChange={e => setReviseReason(e.target.value)}
+                  placeholder="مثلاً: اصلاح وزن خالص قطعه از ۰٫۴۲۰ به ۰٫۳۶۰ کیلوگرم"
+                  className="fiori-input w-full px-3 py-2"
+                />
+              </div>
+            </div>
+
+            {/* Controlled ERP Revision Options */}
+            <div className="space-y-2 p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-surface-subtle)] border border-[var(--fiori-border-subtle)]">
+              <div className="font-semibold text-[var(--fiori-text-primary)] text-[11px] mb-1">
+                تنظیمات کنترل تاثیر روی سایر بخش‌ها:
+              </div>
+
+              {Number(reviseNewWeightKg) > 0 && (
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reviseUpdateMasterWeight}
+                    onChange={e => setReviseUpdateMasterWeight(e.target.checked)}
+                    className="mt-0.5 accent-[var(--fiori-brand)]"
+                  />
+                  <span>
+                    <strong className="text-[var(--fiori-text-primary)]">
+                      بروزرسانی وزن خالص قطعه در کاتالوگ اطلاعات پایه ({toPersianDigits(reviseNewWeightKg)} kg)
+                    </strong>
+                    <span className="block text-[10px] text-[var(--fiori-text-secondary)]">
+                      فقط برای برنامه‌ها و گزارش‌های آینده اعمال می‌شود؛ سوابق ثبت‌شده قبلی به‌طور
+                      خودکار با وزن پیشین قفل و حفظ می‌شوند. (در صورت نیاز، مصرف ناخالص ورق در BOM را
+                      نیز بازبینی کنید.)
+                    </span>
+                  </span>
+                </label>
+              )}
+
+              {(reviseTargetOrder.planLineId || reviseTargetOrder.planId) && (
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reviseSyncPlanLine}
+                    onChange={e => setReviseSyncPlanLine(e.target.checked)}
+                    className="mt-0.5 accent-[var(--fiori-brand)]"
+                  />
+                  <span>
+                    <strong className="text-[var(--fiori-text-primary)]">
+                      هماهنگ‌سازی تیراژ ردیف برنامه تولید (MPS) مرتبط
+                    </strong>
+                    <span className="block text-[10px] text-[var(--fiori-text-secondary)]">
+                      ردیف برنامه تولید مادر نیز متناسب با تیراژ جدید اصلاح می‌شود تا گزارش انحراف
+                      برنامه (Plan vs Actual) دقیق بماند.
+                    </span>
+                  </span>
+                </label>
+              )}
+
+              {Number(reviseNewWeightKg) > 0 && (
+                <label className="flex items-start gap-2 cursor-pointer pt-1 border-t border-[var(--fiori-border-subtle)]">
+                  <input
+                    type="checkbox"
+                    checked={reviseRecalcMoLogs}
+                    onChange={e => setReviseRecalcMoLogs(e.target.checked)}
+                    className="mt-0.5 accent-[var(--fiori-critical)]"
+                  />
+                  <span>
+                    <strong className="text-[var(--fiori-critical)]">
+                      بازمحاسبه اختیاری وزن تئوری گزارش‌های ثبت‌شده همین دستور ساخت با وزن جدید
+                    </strong>
+                    <span className="block text-[10px] text-[var(--fiori-text-secondary)]">
+                      به‌صورت پیش‌فرض خاموش است تا سوابق قبلی تغییر نکند. تنها اگر می‌خواهید وزن
+                      گزارش‌های قبلی <strong>همین دستور ساخت</strong> نیز با وزن جدید (
+                      {toPersianDigits(reviseNewWeightKg)} kg) بازمحاسبه شود این گزینه را فعال کنید
+                      (اسناد انبار و سایر دستورات ساخت تغییر نمی‌کنند).
+                    </span>
+                  </span>
+                </label>
+              )}
+            </div>
+          </form>
         )}
       </FioriDialog>
 

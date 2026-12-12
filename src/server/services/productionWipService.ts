@@ -7107,4 +7107,380 @@ export async function reconcileZeroStageBalanceFromIssuedMaterialsDb(params: {
   return outcome;
 }
 
+const DB_WEIGHT_SNAPSHOT_REGEX = /\s*\[WT_SNAP:([0-9]+(?:\.[0-9]+)?)\]/i;
+
+function applyDbWeightSnapshotTag(notes: string | null | undefined, weightKg: number, overwrite = false): string {
+  const safeWeight = Math.round(Number(weightKg) * 1000000) / 1000000;
+  if (!Number.isFinite(safeWeight) || safeWeight <= 0) return String(notes || '');
+  const current = String(notes || '');
+  if (DB_WEIGHT_SNAPSHOT_REGEX.test(current)) {
+    if (!overwrite) return current;
+    return current.replace(DB_WEIGHT_SNAPSHOT_REGEX, ` [WT_SNAP:${safeWeight}]`).trim();
+  }
+  return `${current}${current.trim() ? ' ' : ''}[WT_SNAP:${safeWeight}]`.trim();
+}
+
+/**
+ * Freezes the previous unit weight onto all historical ProductionReport & ProductionActivityLog
+ * records of a part that do not yet carry a [WT_SNAP:...] tag, so updating Part.weightNetKg
+ * never silently corrupts historical production weights.
+ */
+export async function freezeHistoricalReportWeightsDb(params: {
+  partId?: string;
+  partCode?: string;
+  previousUnitWeightKg: number;
+  excludeMoId?: string;
+  tx?: any;
+}): Promise<{ frozenReportsCount: number; frozenLogsCount: number }> {
+  const prevWt = Number(params.previousUnitWeightKg);
+  if (!Number.isFinite(prevWt) || prevWt <= 0) {
+    return { frozenReportsCount: 0, frozenLogsCount: 0 };
+  }
+
+  const db = params.tx || getWipPrisma();
+  const part = await db.part.findFirst({
+    where: {
+      OR: [
+        ...(params.partId ? [{ id: params.partId }] : []),
+        ...(params.partCode ? [{ partNumber: params.partCode }] : []),
+      ],
+    },
+    select: { id: true },
+  });
+  if (!part) return { frozenReportsCount: 0, frozenLogsCount: 0 };
+
+  const moWhere: any = { partId: part.id };
+  if (params.excludeMoId) {
+    moWhere.id = { not: params.excludeMoId };
+  }
+  const mos = await db.manufacturingOrder.findMany({
+    where: moWhere,
+    select: { id: true },
+  });
+  const moIds = mos.map((m: any) => m.id);
+  if (moIds.length === 0) return { frozenReportsCount: 0, frozenLogsCount: 0 };
+
+  const [reports, logs] = await Promise.all([
+    db.productionReport.findMany({
+      where: { manufacturingOrderId: { in: moIds } },
+      select: { id: true, notes: true },
+    }),
+    db.productionActivityLog
+      .findMany({
+        where: {
+          manufacturingOrderId: { in: moIds },
+          activityType: { in: ['PRODUCTION_REPORT', 'PRODUCTION_RUN', 'OPERATION_PRODUCTION'] },
+        },
+        select: { id: true, notes: true },
+      })
+      .catch(() => []),
+  ]);
+
+  let frozenReportsCount = 0;
+  for (const r of reports) {
+    if (!DB_WEIGHT_SNAPSHOT_REGEX.test(String(r.notes || ''))) {
+      await db.productionReport.update({
+        where: { id: r.id },
+        data: { notes: applyDbWeightSnapshotTag(r.notes, prevWt, false) },
+      });
+      frozenReportsCount += 1;
+    }
+  }
+
+  let frozenLogsCount = 0;
+  for (const l of logs as any[]) {
+    if (!DB_WEIGHT_SNAPSHOT_REGEX.test(String(l.notes || ''))) {
+      await db.productionActivityLog.update({
+        where: { id: l.id },
+        data: { notes: applyDbWeightSnapshotTag(l.notes, prevWt, false) },
+      });
+      frozenLogsCount += 1;
+    }
+  }
+
+  return { frozenReportsCount, frozenLogsCount };
+}
+
+/**
+ * Standard ERP Engineering Change / Target Revision for a Manufacturing Order:
+ * - Updates ManufacturingOrder.targetQty & all ProductionOperation.plannedQty
+ * - Automatically re-opens COMPLETED operations / MO if goodOutput < newTargetQty
+ * - Preserves historical inventory documents and past reports by freezing previous unit weights
+ * - Optionally syncs linked MPS ProductionPlanLine.plannedQty
+ * - Optionally updates Part.weightNetKg for future orders (after freezing historical weights)
+ * - Strictly opt-in recalculation of THIS MO's historical report weights if explicitly requested
+ */
+export async function reviseManufacturingOrderDb(params: {
+  moIdOrNumber: string;
+  newTargetQuantity: number;
+  oldUnitWeightKg?: number;
+  newUnitWeightKg?: number;
+  updatePartMasterWeight?: boolean;
+  syncLinkedMpsPlanLine?: boolean;
+  preserveHistoricalReports?: boolean;
+  recalculateMoHistoricalWeights?: boolean;
+  reason: string;
+  requestedUserId?: string;
+  actorName?: string;
+}) {
+  const prisma = getWipPrisma();
+  const rawMoId = String(params.moIdOrNumber || '').trim();
+  if (!rawMoId) {
+    throw new WipServiceError('شناسه دستور تولید الزامی است.', 400);
+  }
+
+  const nextTarget = Math.round(Number(params.newTargetQuantity));
+  if (!Number.isFinite(nextTarget) || nextTarget <= 0) {
+    throw new WipServiceError('تیراژ هدف جدید باید یک عدد صحیح و بزرگ‌تر از صفر باشد.', 400);
+  }
+
+  const outcome = await prisma.$transaction(
+    async (tx: any) => {
+      let mo = await tx.manufacturingOrder.findFirst({
+        where: { OR: [{ id: rawMoId }, { moNumber: rawMoId }] },
+        include: {
+          ...MO_INCLUDE,
+          planLine: true,
+        },
+      });
+      if (!mo) {
+        const link = await tx.wipManufacturingOrderLink.findUnique({
+          where: { wipManufacturingOrderId: rawMoId },
+          select: { manufacturingOrderId: true },
+        });
+        if (link) {
+          mo = await tx.manufacturingOrder.findUnique({
+            where: { id: link.manufacturingOrderId },
+            include: {
+              ...MO_INCLUDE,
+              planLine: true,
+            },
+          });
+        }
+      }
+
+      if (!mo) {
+        throw new WipServiceError('دستور تولید مورد نظر یافت نشد.', 404);
+      }
+      if (mo.status === 'CANCELLED' || mo.status === 'CLOSED') {
+        throw new WipServiceError('امکان اصلاح تیراژ برای دستور تولید لغوشده یا بسته‌شده وجود ندارد.', 409);
+      }
+
+      const completedQty = num(mo.completedQty);
+      if (nextTarget < completedQty) {
+        throw new WipServiceError(
+          `تیراژ هدف جدید (${nextTarget}) نمی‌تواند کمتر از تعداد سالم تکمیل‌شده قبلی (${completedQty}) باشد.`,
+          400,
+        );
+      }
+
+      const now = new Date();
+      const postingUser = await resolvePostingUser(tx, params.requestedUserId);
+      const previousTargetQuantity = Math.round(num(mo.targetQty));
+      const targetDelta = nextTarget - previousTargetQuantity;
+
+      const currentPartWeight = num(mo.part?.weightNetKg);
+      const oldWt =
+        Number.isFinite(Number(params.oldUnitWeightKg)) && Number(params.oldUnitWeightKg) > 0
+          ? Number(params.oldUnitWeightKg)
+          : currentPartWeight;
+      const newWt =
+        Number.isFinite(Number(params.newUnitWeightKg)) && Number(params.newUnitWeightKg) > 0
+          ? Number(params.newUnitWeightKg)
+          : 0;
+      const weightChanged = newWt > 0 && oldWt > 0 && Math.abs(oldWt - newWt) > 1e-6;
+
+      // 1. Freeze historical reports BEFORE any Part master weight change so past documents stay intact
+      let frozenOtherReportsCount = 0;
+      let frozenOtherLogsCount = 0;
+      if (params.updatePartMasterWeight && weightChanged && mo.partId) {
+        const frozen = await freezeHistoricalReportWeightsDb({
+          partId: mo.partId,
+          previousUnitWeightKg: oldWt,
+          excludeMoId: params.recalculateMoHistoricalWeights ? mo.id : undefined,
+          tx,
+        });
+        frozenOtherReportsCount = frozen.frozenReportsCount;
+        frozenOtherLogsCount = frozen.frozenLogsCount;
+
+        await tx.part.update({
+          where: { id: mo.partId },
+          data: { weightNetKg: newWt },
+        });
+      }
+
+      // 2. Handle THIS MO's existing reports: freeze at oldWt by default, or recalculate with newWt ONLY if opted-in
+      let updatedMoReportsCount = 0;
+      if (weightChanged || (params.recalculateMoHistoricalWeights && newWt > 0)) {
+        const [moReports, moLogs] = await Promise.all([
+          tx.productionReport.findMany({
+            where: { manufacturingOrderId: mo.id },
+            select: { id: true, notes: true },
+          }),
+          tx.productionActivityLog
+            .findMany({
+              where: {
+                manufacturingOrderId: mo.id,
+                activityType: { in: ['PRODUCTION_REPORT', 'PRODUCTION_RUN', 'OPERATION_PRODUCTION'] },
+              },
+              select: { id: true, notes: true },
+            })
+            .catch(() => []),
+        ]);
+
+        if (params.recalculateMoHistoricalWeights && newWt > 0) {
+          for (const r of moReports) {
+            await tx.productionReport.update({
+              where: { id: r.id },
+              data: { notes: applyDbWeightSnapshotTag(r.notes, newWt, true) },
+            });
+            updatedMoReportsCount += 1;
+          }
+          for (const l of moLogs as any[]) {
+            await tx.productionActivityLog.update({
+              where: { id: l.id },
+              data: { notes: applyDbWeightSnapshotTag(l.notes, newWt, true) },
+            });
+          }
+        } else if (params.preserveHistoricalReports !== false && oldWt > 0) {
+          for (const r of moReports) {
+            if (!DB_WEIGHT_SNAPSHOT_REGEX.test(String(r.notes || ''))) {
+              await tx.productionReport.update({
+                where: { id: r.id },
+                data: { notes: applyDbWeightSnapshotTag(r.notes, oldWt, false) },
+              });
+              updatedMoReportsCount += 1;
+            }
+          }
+          for (const l of moLogs as any[]) {
+            if (!DB_WEIGHT_SNAPSHOT_REGEX.test(String(l.notes || ''))) {
+              await tx.productionActivityLog.update({
+                where: { id: l.id },
+                data: { notes: applyDbWeightSnapshotTag(l.notes, oldWt, false) },
+              });
+            }
+          }
+        }
+      }
+
+      // 3. Update operations plannedQty and auto-reopen any operation that fell below new target
+      let reopenedOperationsCount = 0;
+      for (const op of mo.operations || []) {
+        const opGood = num(op.outputGoodQty);
+        const shouldReopen = op.status === 'COMPLETED' && opGood < nextTarget;
+        const nextOpStatus = shouldReopen
+          ? opGood > 0 || num(op.inProgressQty) > 0 || num(op.waitingInputQty) > 0
+            ? 'IN_PROGRESS'
+            : 'PENDING'
+          : op.status;
+
+        await tx.productionOperation.update({
+          where: { id: op.id },
+          data: {
+            plannedQty: nextTarget,
+            ...(shouldReopen ? { status: nextOpStatus, endDate: null, lastActivityAt: now } : {}),
+            version: { increment: 1 },
+          },
+        });
+        if (shouldReopen) reopenedOperationsCount += 1;
+      }
+
+      // 4. Update MO targetQty, reopen if COMPLETED and now < nextTarget, append ECN audit note
+      const reopenedMo = mo.status === 'COMPLETED' && completedQty < nextTarget;
+      const wtNote = weightChanged ? ` | اصلاح وزن: ${oldWt} ← ${newWt} kg` : '';
+      const revisionLine = `[ECN ${now.toISOString().slice(0, 10)}] اصلاح تیراژ هدف: ${previousTargetQuantity} ← ${nextTarget} عدد${wtNote} | دلیل: ${params.reason}${params.actorName ? ` (${params.actorName})` : ''}`;
+      const nextNotes = mo.notes ? `${mo.notes}\n${revisionLine}` : revisionLine;
+
+      await tx.manufacturingOrder.update({
+        where: { id: mo.id },
+        data: {
+          targetQty: nextTarget,
+          notes: nextNotes,
+          ...(reopenedMo ? { status: 'IN_PROGRESS', actualEndDate: null, closedAt: null } : {}),
+          version: { increment: 1 },
+        },
+      });
+
+      // 5. Optionally sync linked MPS ProductionPlanLine.plannedQty so plan-vs-actual reports match
+      let syncedPlanLineId: string | null = null;
+      let previousPlanLineQty: number | null = null;
+      let newPlanLineQty: number | null = null;
+      if (params.syncLinkedMpsPlanLine && mo.planLineId && mo.planLine) {
+        previousPlanLineQty = Math.round(num(mo.planLine.plannedQty));
+        newPlanLineQty = Math.max(nextTarget, previousPlanLineQty + targetDelta);
+        const reopenPlanLine = mo.planLine.status === 'COMPLETED' && num(mo.planLine.producedQty) < newPlanLineQty;
+        await tx.productionPlanLine.update({
+          where: { id: mo.planLineId },
+          data: {
+            plannedQty: newPlanLineQty,
+            ...(reopenPlanLine ? { status: 'IN_PROGRESS' } : {}),
+          },
+        });
+        syncedPlanLineId = mo.planLineId;
+      }
+
+      // 6. Write immutable ERP AuditLog entry
+      if (typeof tx.auditLog?.create === 'function') {
+        await tx.auditLog
+          .create({
+            data: {
+              userId: postingUser?.id || null,
+              action: 'REVISE_MO_TARGET_ECN',
+              entityName: 'ManufacturingOrder',
+              entityId: mo.id,
+              oldValues: {
+                moNumber: mo.moNumber,
+                partCode: mo.part?.partNumber || null,
+                partName: mo.part?.name || null,
+                targetQty: previousTargetQuantity,
+                unitWeightKg: oldWt || null,
+                planLineQty: previousPlanLineQty,
+              },
+              newValues: {
+                moNumber: mo.moNumber,
+                partCode: mo.part?.partNumber || null,
+                partName: mo.part?.name || null,
+                targetQty: nextTarget,
+                unitWeightKg: newWt || null,
+                updatePartMasterWeight: Boolean(params.updatePartMasterWeight),
+                syncLinkedMpsPlanLine: Boolean(syncedPlanLineId),
+                planLineQty: newPlanLineQty,
+                preserveHistoricalReports: params.preserveHistoricalReports !== false,
+                recalculateMoHistoricalWeights: Boolean(params.recalculateMoHistoricalWeights),
+                reason: params.reason,
+                auditNote: revisionLine,
+              },
+            },
+          })
+          .catch(() => {});
+      }
+
+      const updatedMo = await tx.manufacturingOrder.findUnique({
+        where: { id: mo.id },
+        include: MO_INCLUDE,
+      });
+
+      return {
+        mo: mapRelationalMoToWipDto(updatedMo),
+        previousTargetQuantity,
+        newTargetQuantity: nextTarget,
+        reopenedOperationsCount,
+        reopenedMo,
+        updatedPartMasterWeight: Boolean(params.updatePartMasterWeight && weightChanged),
+        syncedPlanLineId,
+        previousPlanLineQty,
+        newPlanLineQty,
+        frozenOtherReportsCount,
+        frozenOtherLogsCount,
+        updatedMoReportsCount,
+      };
+    },
+    { isolationLevel: 'Serializable', maxWait: 10000, timeout: 30000 },
+  );
+
+  await syncWipReadCacheFromPostgres();
+  return outcome;
+}
+
+
 

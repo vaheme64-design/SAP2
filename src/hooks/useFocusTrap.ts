@@ -1,4 +1,4 @@
-import { RefObject, useEffect, useState } from 'react';
+import { RefObject, useEffect, useRef, useState } from 'react';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -9,17 +9,28 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
+const PREFERRED_INITIAL_FOCUS_SELECTOR = [
+  'input:not([disabled]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"])',
+  'textarea:not([disabled])',
+  'select:not([disabled])',
+].join(', ');
+
 /**
  * Accessibility focus trap for dialogs & drawers (UX-11):
  * - Traps Tab / Shift+Tab inside containerRef
  * - Closes on Escape (unless disabled)
  * - Restores focus to the triggering element on unmount/close
+ * - Uses a ref for onEscape so parent re-renders (e.g. typing in inputs)
+ *   never tear down the trap or steal focus back to the close button.
  */
 export function useFocusTrap(
   containerRef: RefObject<HTMLElement | null>,
   active: boolean,
   onEscape?: () => void,
 ): void {
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+
   useEffect(() => {
     if (!active) return;
 
@@ -34,16 +45,24 @@ export function useFocusTrap(
     };
 
     const focusTimer = window.setTimeout(() => {
+      if (!container || container.contains(document.activeElement)) return;
+      const preferredInput = Array.from(
+        container.querySelectorAll<HTMLElement>(PREFERRED_INITIAL_FOCUS_SELECTOR),
+      ).find(el => el.offsetParent !== null);
+      if (preferredInput) {
+        preferredInput.focus();
+        return;
+      }
       const list = getFocusable();
-      if (list.length > 0 && container && !container.contains(document.activeElement)) {
+      if (list.length > 0) {
         list[0].focus();
       }
     }, 20);
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && onEscape) {
+      if (e.key === 'Escape' && onEscapeRef.current) {
         e.preventDefault();
-        onEscape();
+        onEscapeRef.current();
         return;
       }
       if (e.key !== 'Tab') return;
@@ -77,7 +96,7 @@ export function useFocusTrap(
         }
       }
     };
-  }, [containerRef, active, onEscape]);
+  }, [containerRef, active]);
 }
 
 /**

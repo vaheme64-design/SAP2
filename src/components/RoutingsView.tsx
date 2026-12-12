@@ -268,13 +268,50 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     });
   }, [routings, parts, searchQuery, selectedCarModel]);
 
+  const hasActiveFilter = Boolean(searchQuery.trim()) || selectedCarModel !== 'ALL';
+
   const activeRouting = useMemo(() => {
+    if (hasActiveFilter) {
+      if (filteredRoutings.length === 0) return null;
+      if (selectedRoutingId) {
+        const matchedInFilter = filteredRoutings.find(r => r.id === selectedRoutingId);
+        if (matchedInFilter) return matchedInFilter;
+      }
+      return filteredRoutings[0];
+    }
     if (selectedRoutingId) {
       const found = routings.find(r => r.id === selectedRoutingId);
       if (found) return found;
     }
     return filteredRoutings[0] || routings[0] || null;
-  }, [routings, selectedRoutingId, filteredRoutings]);
+  }, [routings, selectedRoutingId, filteredRoutings, hasActiveFilter]);
+
+  useEffect(() => {
+    if (filteredRoutings.length === 0) return;
+    if (!selectedRoutingId || !filteredRoutings.some(r => r.id === selectedRoutingId)) {
+      setSelectedRoutingId(filteredRoutings[0].id);
+    }
+  }, [filteredRoutings, selectedRoutingId]);
+
+  const filteredDirectoryParts = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    return parts.filter(p => {
+      const r = routings.find(rt => rt.partId === p.id || rt.partCode === p.code);
+      const matchesSearch =
+        !q ||
+        p.code.toLowerCase().includes(q) ||
+        p.name.toLowerCase().includes(q) ||
+        (p.carModel && p.carModel.toLowerCase().includes(q)) ||
+        Boolean(r?.operations.some(op => op.stepName.toLowerCase().includes(q)));
+
+      const matchesCar =
+        selectedCarModel === 'ALL' ||
+        (p.carModel && p.carModel.includes(selectedCarModel)) ||
+        p.name.includes(selectedCarModel);
+
+      return matchesSearch && matchesCar;
+    });
+  }, [parts, routings, searchQuery, selectedCarModel]);
 
   const filteredSharedParts = useMemo(() => {
     const q = sharedPartSearch.trim().toLowerCase();
@@ -957,14 +994,56 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
               }}
               className="fiori-input px-2.5 py-1 text-xs font-bold cursor-pointer"
             >
-              {filteredRoutings.map(r => (
-                <option key={r.id} value={r.id}>
-                  [{r.partCode}] {r.partName} ({toPersianDigits(r.operations.length)} مرحله)
-                </option>
-              ))}
+              {filteredRoutings.length === 0 ? (
+                <option value="">مسیر منطبقی یافت نشد</option>
+              ) : (
+                filteredRoutings.map(r => (
+                  <option key={r.id} value={r.id}>
+                    [{r.partCode}] {r.partName} ({toPersianDigits(r.operations.length)} مرحله)
+                  </option>
+                ))
+              )}
             </select>
           </div>
         </div>
+
+        {/* Quick selectable matches when search matches multiple parts */}
+        {searchQuery.trim() && filteredRoutings.length > 0 && viewMode === 'STEPPER' && (
+          <div className="pt-2 border-t border-[var(--fiori-border-subtle)] flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="text-[var(--fiori-text-secondary)] font-semibold ml-1">
+              نتایج جستجو ({toPersianDigits(filteredRoutings.length)} مسیر):
+            </span>
+            {filteredRoutings.slice(0, 12).map(r => {
+              const isSelected = activeRouting?.id === r.id;
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedRoutingId(r.id);
+                    setViewMode('STEPPER');
+                  }}
+                  className={`px-2 py-0.5 rounded-[var(--fiori-radius-sm)] border transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                    isSelected
+                      ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)] font-bold'
+                      : 'bg-[var(--fiori-surface)] text-[var(--fiori-text-primary)] border-[var(--fiori-border)] hover:border-[var(--fiori-brand)]'
+                  }`}
+                >
+                  <span className="font-mono fiori-ltr-code">{r.partCode}</span>
+                  <span className="truncate max-w-[140px]">{r.partName}</span>
+                  <span className={isSelected ? 'text-white/80' : 'text-[var(--fiori-text-muted)]'}>
+                    ({toPersianDigits(r.operations.length)} مرحله)
+                  </span>
+                </button>
+              );
+            })}
+            {filteredRoutings.length > 12 && (
+              <span className="text-[var(--fiori-text-muted)]">
+                و {toPersianDigits(filteredRoutings.length - 12)} مورد دیگر در فهرست بالا
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Missing Routing CTA for searched/linked part */}
@@ -1024,8 +1103,8 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                 <span>وضعیت تخصیص مسیر تولید به قطعات کاتالوگ کارخانه</span>
               </span>
             }
-            count={parts.length}
-            countLabel="قطعه در کاتالوگ"
+            count={filteredDirectoryParts.length}
+            countLabel={hasActiveFilter ? 'قطعه منطبق با فیلتر' : 'قطعه در کاتالوگ'}
             endContent={
               <FioriObjectStatus
                 tone="positive"
@@ -1048,19 +1127,27 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--fiori-border-subtle)] text-[var(--fiori-text-primary)]">
-                {parts.length === 0 ? (
+                {filteredDirectoryParts.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="p-4">
                       <EmptyState
                         compact
-                        variant="NO_DATA"
-                        title="هیچ قطعه‌ای در کاتالوگ ثبت نشده است"
-                        description="ابتدا قطعات را در کاتالوگ ثبت کنید تا وضعیت مسیر تولید آن‌ها نمایش داده شود."
+                        variant={hasActiveFilter ? 'SEARCH_NO_MATCH' : 'NO_DATA'}
+                        title={
+                          hasActiveFilter
+                            ? 'قطعه‌ای منطبق با جستجو یا فیلتر خودرو یافت نشد'
+                            : 'هیچ قطعه‌ای در کاتالوگ ثبت نشده است'
+                        }
+                        description={
+                          hasActiveFilter
+                            ? 'عبارت جستجو یا فیلتر مدل خودرو را تغییر دهید تا سایر قطعات نمایش داده شوند.'
+                            : 'ابتدا قطعات را در کاتالوگ ثبت کنید تا وضعیت مسیر تولید آن‌ها نمایش داده شود.'
+                        }
                       />
                     </td>
                   </tr>
                 ) : (
-                  parts.map(p => {
+                  filteredDirectoryParts.map(p => {
                     const r = routings.find(rt => rt.partId === p.id || rt.partCode === p.code);
                     return (
                       <tr key={p.id} className="hover:bg-[var(--fiori-bg-hover)] transition-colors">

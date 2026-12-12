@@ -979,6 +979,19 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
                   )}
                 </div>
 
+                {editingPart &&
+                  Number(editingPart.weightPerUnitKg || 0) > 0 &&
+                  Number(formData.weightPerUnitKg || 0) > 0 &&
+                  Math.abs(Number(formData.weightPerUnitKg || 0) - Number(editingPart.weightPerUnitKg || 0)) >
+                    1e-6 && (
+                    <FioriMessageStrip tone="info" compact>
+                      با ذخیره وزن جدید، وزن گزارش‌های تولید و اسناد انبار ثبت‌شده قبلی به‌صورت خودکار با
+                      وزن قبلی ({editingPart.weightPerUnitKg} کیلوگرم) قفل و حفظ می‌شوند و تغییر وزن فقط روی
+                      برنامه‌ها و اسناد آینده اعمال می‌شود. برای اصلاح تیراژ هدف دستور ساخت در حال اجرا، از
+                      دکمه «اصلاح تیراژ و وزن (ECN)» در فهرست دستورات ساخت استفاده کنید.
+                    </FioriMessageStrip>
+                  )}
+
                 {isRollOrLength && (
                   <FioriMessageStrip tone="info" compact>
                     واحد انبارداری این کالا «{getUomFullLabelFa(formData.unit || 'ROLL')}» ثبت می‌شود. هنگام تعریف BOM می‌توانید مصرف قطعه را به «سانتی‌متر (CM)» یا «متر (M)» وارد کنید و سیستم تبدیل واحد بین حلقه/متر و سانتی‌متر را خودکار محاسبه می‌کند.

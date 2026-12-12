@@ -306,6 +306,8 @@ import {
   reconcileWipEngineWithParts,
   collectDependentMoTree,
   deleteManufacturingOrdersFromWipEngine,
+  freezeHistoricalLogWeightsInWipEngine,
+  reviseManufacturingOrderInWipEngine,
   getLocationForProcess,
 } from './productionWipEngine';
 import {
@@ -332,11 +334,14 @@ import {
   rejectOperationTransferDb,
   analyzeMoRollbackImpactDb,
   deleteManufacturingOrderWithRollbackDb,
+  freezeHistoricalReportWeightsDb,
+  reviseManufacturingOrderDb,
   repairMisplacedAssemblyWipBalancesDb,
   getWipStageBalanceDiagnosticsDb,
   reconcileZeroStageBalanceFromIssuedMaterialsDb,
   getRecentWipStageDiagnosticLogs,
 } from './services/productionWipService';
+import { buildSystemChangeDocumentLog } from './services/systemChangeLogService';
 import {
   calculateNetRequirements,
   evaluateMachineEligibility,
@@ -3505,6 +3510,24 @@ async function handleUpsertPart(req: Request, res: Response, forcedPartId?: stri
         return res.status(500).json({
           success: false,
           error: `به‌روزرسانی در پایگاه داده اصلی PostgreSQL ناموفق بود: ${pgSync.error}`,
+        });
+      }
+
+      const prevWeight = Number(prevSnapshot.weightPerUnitKg || 0);
+      const nextWeight = Number(updatedPart.weightPerUnitKg || 0);
+      const weightChanged = prevWeight > 0 && nextWeight > 0 && Math.abs(prevWeight - nextWeight) > 1e-6;
+      if (weightChanged) {
+        if (isDatabaseUrlConfigured()) {
+          await freezeHistoricalReportWeightsDb({
+            partId: prevSnapshot.id,
+            partCode: oldCode || code,
+            previousUnitWeightKg: prevWeight,
+          }).catch(() => {});
+        }
+        freezeHistoricalLogWeightsInWipEngine({
+          partId: prevSnapshot.id,
+          partCode: oldCode || code,
+          previousUnitWeightKg: prevWeight,
         });
       }
 
@@ -14665,6 +14688,47 @@ apiRouter.get('/inventory/audit-logs', async (_req: Request, res: Response) => {
 });
 
 /**
+ * 16.12b. Unified System Change & Document Ledger (دفتر جامع تغییرات و اسناد سیستم)
+ * Aggregates every document & system change across Warehouse, Production MO/OP, Reports, WIP Transfers,
+ * Coils, ECN/Master Data, Planning/Orders, QC, and AuditLog with Persian descriptions and rich filters.
+ */
+apiRouter.get('/system/change-document-log', async (req: Request, res: Response) => {
+  try {
+    const result = await buildSystemChangeDocumentLog(
+      {
+        category: typeof req.query.category === 'string' ? req.query.category : undefined,
+        actionType: typeof req.query.actionType === 'string' ? req.query.actionType : undefined,
+        actor: typeof req.query.actor === 'string' ? req.query.actor : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        startDate: typeof req.query.startDate === 'string' ? req.query.startDate : undefined,
+        endDate: typeof req.query.endDate === 'string' ? req.query.endDate : undefined,
+        limit: req.query.limit ? Number(req.query.limit) : undefined,
+      },
+      {
+        auditLogsStore,
+        inventoryDocsStore,
+        manufacturingOrdersStore,
+        productionLogsStore,
+        wipTransfersStore,
+        customerOrdersStore,
+        planSuggestionsStore,
+        partsStore,
+      },
+    );
+
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در دریافت دفتر جامع تغییرات و اسناد سیستم',
+    });
+  }
+});
+
+/**
  * 16.13. Physical Coils & Partial-Coil Management
  */
 apiRouter.get('/inventory/coils/issue-options', async (_req: Request, res: Response) => {
@@ -18790,6 +18854,186 @@ apiRouter.get('/wip/manufacturing-orders/:id/rollback-preview', async (req: Requ
 });
 
 /**
+ * 17.4b2. Standard ERP Engineering Weight / Target Revision (ECN) on Manufacturing Order
+ * Preserves historical inventory documents & production reports by default; allows controlled
+ * revision of open target quantity, operation planned quantities, optional linked MPS plan line,
+ * optional master part weight for future orders, and strictly opt-in recalculation of this MO's logs.
+ */
+apiRouter.patch('/wip/manufacturing-orders/:id/revise', async (req: Request, res: Response) => {
+  try {
+    if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER'], 'اصلاح استاندارد تیراژ و بازبینی وزن دستور ساخت (ECN)')) {
+      return;
+    }
+
+    const rawNewTarget = Number(req.body?.newTargetQuantity);
+    if (!Number.isFinite(rawNewTarget) || Math.round(rawNewTarget) <= 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'تیراژ هدف جدید باید یک عدد صحیح و بزرگ‌تر از صفر باشد.',
+      });
+    }
+
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (reason.length < 3) {
+      return res.status(400).json({
+        success: false,
+        error: 'ذکر علت اصلاح (حداقل ۳ کاراکتر) جهت ثبت در لاگ ممیزی الزامی است.',
+      });
+    }
+
+    const oldUnitWeightKg =
+      req.body?.oldUnitWeightKg !== undefined && req.body?.oldUnitWeightKg !== null && req.body?.oldUnitWeightKg !== ''
+        ? Number(req.body.oldUnitWeightKg)
+        : undefined;
+    const newUnitWeightKg =
+      req.body?.newUnitWeightKg !== undefined && req.body?.newUnitWeightKg !== null && req.body?.newUnitWeightKg !== ''
+        ? Number(req.body.newUnitWeightKg)
+        : undefined;
+    const updatePartMasterWeight = Boolean(req.body?.updatePartMasterWeight);
+    const syncLinkedMpsPlanLine = req.body?.syncLinkedMpsPlanLine !== false;
+    const preserveHistoricalReports = req.body?.preserveHistoricalReports !== false;
+    const recalculateMoHistoricalWeights = Boolean(req.body?.recalculateMoHistoricalWeights);
+    const actorUser = {
+      uid: req.body?.user?.uid || 'USR-ADMIN',
+      displayName: req.body?.user?.displayName || 'مدیر برنامه‌ریزی / تولید',
+    };
+
+    if (isDatabaseUrlConfigured()) {
+      const outcome = await reviseManufacturingOrderDb({
+        moIdOrNumber: req.params.id,
+        newTargetQuantity: Math.round(rawNewTarget),
+        oldUnitWeightKg,
+        newUnitWeightKg,
+        updatePartMasterWeight,
+        syncLinkedMpsPlanLine,
+        preserveHistoricalReports,
+        recalculateMoHistoricalWeights,
+        reason,
+        requestedUserId: actorUser.uid,
+        actorName: actorUser.displayName,
+      });
+
+      // Keep partsStore read cache aligned if Part master weight was updated
+      if (outcome.updatedPartMasterWeight && newUnitWeightKg && newUnitWeightKg > 0) {
+        const idx = partsStore.findIndex(
+          p => p.id === outcome.mo.partId || p.code === outcome.mo.partCode,
+        );
+        if (idx >= 0) {
+          partsStore[idx] = {
+            ...partsStore[idx],
+            weightPerUnitKg: newUnitWeightKg,
+            updatedAt: new Date().toISOString(),
+          };
+          await persistInventoryAppState().catch(() => {});
+        }
+      }
+
+      return res.json({
+        success: true,
+        message: `اصلاح استاندارد دستور ساخت «${outcome.mo.moNumber}» از ${outcome.previousTargetQuantity} به ${outcome.newTargetQuantity} عدد با حفظ سوابق قبلی ثبت شد.`,
+        data: outcome.mo,
+        summary: {
+          previousTargetQuantity: outcome.previousTargetQuantity,
+          newTargetQuantity: outcome.newTargetQuantity,
+          reopenedOperationsCount: outcome.reopenedOperationsCount,
+          reopenedMo: outcome.reopenedMo,
+          updatedPartMasterWeight: outcome.updatedPartMasterWeight,
+          syncedPlanLineId: outcome.syncedPlanLineId,
+          previousPlanLineQty: outcome.previousPlanLineQty,
+          newPlanLineQty: outcome.newPlanLineQty,
+          frozenOtherReportsCount: outcome.frozenOtherReportsCount,
+          updatedMoReportsCount: outcome.updatedMoReportsCount,
+        },
+      });
+    }
+
+    // In-memory / durable-disk mode
+    const existingMo = manufacturingOrdersStore.find(
+      m => m.id === req.params.id || m.moNumber === req.params.id,
+    );
+    if (!existingMo) {
+      return res.status(404).json({ success: false, error: 'دستور تولید مورد نظر یافت نشد.' });
+    }
+
+    const partIdx = partsStore.findIndex(p => p.id === existingMo.partId || p.code === existingMo.partCode);
+    const currentPartWt = partIdx >= 0 ? Number(partsStore[partIdx].weightPerUnitKg || 0) : 0;
+    const effectiveOldWt = oldUnitWeightKg && oldUnitWeightKg > 0 ? oldUnitWeightKg : currentPartWt;
+    const weightChanged =
+      Boolean(newUnitWeightKg && newUnitWeightKg > 0 && effectiveOldWt > 0 && Math.abs(effectiveOldWt - newUnitWeightKg) > 1e-6);
+
+    let frozenOtherLogsCount = 0;
+    let updatedPartMasterWeight = false;
+    if (updatePartMasterWeight && newUnitWeightKg && newUnitWeightKg > 0 && partIdx >= 0) {
+      if (effectiveOldWt > 0 && weightChanged) {
+        frozenOtherLogsCount = freezeHistoricalLogWeightsInWipEngine({
+          partId: partsStore[partIdx].id,
+          partCode: partsStore[partIdx].code,
+          previousUnitWeightKg: effectiveOldWt,
+        });
+      }
+      partsStore[partIdx] = {
+        ...partsStore[partIdx],
+        weightPerUnitKg: newUnitWeightKg,
+        updatedAt: new Date().toISOString(),
+      };
+      updatedPartMasterWeight = true;
+    }
+
+    const result = reviseManufacturingOrderInWipEngine({
+      moIdOrNumber: req.params.id,
+      newTargetQuantity: Math.round(rawNewTarget),
+      oldUnitWeightKg: effectiveOldWt,
+      newUnitWeightKg,
+      preserveHistoricalReports,
+      recalculateMoHistoricalWeights,
+      reason,
+      actorName: actorUser.displayName,
+    });
+
+    auditLogsStore.unshift({
+      id: `AUD-MO-ECN-${Date.now()}`,
+      action: 'REVISE_MO_TARGET_ECN',
+      entityName: 'ManufacturingOrder',
+      entityId: result.mo.id,
+      user: actorUser,
+      details: `اصلاح استاندارد (ECN) دستور ساخت «${result.mo.moNumber}»: تیراژ هدف از ${result.previousTargetQuantity} به ${result.newTargetQuantity} عدد${
+        weightChanged ? ` | اصلاح وزن خالص از ${effectiveOldWt} به ${newUnitWeightKg} kg` : ''
+      } | دلیل: ${reason}`,
+      timestamp: new Date().toISOString(),
+    });
+
+    await persistProductionWipState();
+    await persistInventoryAppState();
+
+    return res.json({
+      success: true,
+      message: `اصلاح استاندارد دستور ساخت «${result.mo.moNumber}» از ${result.previousTargetQuantity} به ${result.newTargetQuantity} عدد با حفظ سوابق قبلی ثبت شد.`,
+      data: result.mo,
+      summary: {
+        previousTargetQuantity: result.previousTargetQuantity,
+        newTargetQuantity: result.newTargetQuantity,
+        reopenedOperationsCount: result.reopenedOperationsCount,
+        reopenedMo: result.reopenedMo,
+        updatedPartMasterWeight,
+        syncedPlanLineId: null,
+        previousPlanLineQty: null,
+        newPlanLineQty: null,
+        frozenOtherReportsCount: frozenOtherLogsCount,
+        updatedMoReportsCount: result.updatedMoLogsCount,
+      },
+    });
+  } catch (error) {
+    if (error instanceof WipServiceError) {
+      return res.status(error.statusCode).json({ success: false, error: error.message });
+    }
+    return res.status(400).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اصلاح تیراژ دستور ساخت',
+    });
+  }
+});
+
+/**
  * 17.4c. Cascading Delete Manufacturing Order + Reversal of Consumed/Produced Inventory
  */
 apiRouter.delete('/wip/manufacturing-orders/:id', async (req: Request, res: Response) => {
@@ -22363,7 +22607,14 @@ apiRouter.get('/reports/production-logs', async (_req: Request, res: Response) =
         const reworkQty = Number(log.reworkQty ?? 0);
         const rejectedQty = Number(log.rejectedQty ?? 0);
         const totalQty = goodQty + scrapQty;
-        const unitWt = Number(part?.unitWeightKg ?? part?.weightNetKg ?? part?.weightGrossKg ?? 0);
+        const rawNotes = String(log.notes || '');
+        const wtSnapMatch = rawNotes.match(/\[WT_SNAP:([0-9]+(?:\.[0-9]+)?)\]/i);
+        const snapshotUnitWt = wtSnapMatch ? Number(wtSnapMatch[1]) : NaN;
+        const unitWt =
+          Number.isFinite(snapshotUnitWt) && snapshotUnitWt > 0
+            ? snapshotUnitWt
+            : Number(part?.unitWeightKg ?? part?.weightNetKg ?? part?.weightGrossKg ?? 0);
+        const cleanNotes = rawNotes.replace(/\s*\[WT_SNAP:[0-9]+(?:\.[0-9]+)?\]/gi, '').trim();
         const netWeightKg = Math.round(goodQty * unitWt * 1000) / 1000;
         const scrapWeightKg = Math.round(scrapQty * unitWt * 1000) / 1000;
 
@@ -22400,13 +22651,14 @@ apiRouter.get('/reports/production-logs', async (_req: Request, res: Response) =
           rejectedQty,
           totalQty,
           scrapRatePercent: totalQty > 0 ? Math.round((scrapQty / totalQty) * 10000) / 100 : 0,
+          unitWeightKg: unitWt,
           netWeightKg,
           scrapWeightKg,
           runTimeMinutes: Number(log.runTimeMinutes || 0),
           downtimeMinutes: Number(log.downtimeMinutes || 0),
           downtimeReason: String(log.downtimeReason || ''),
           scrapReason: String(log.scrapReason || ''),
-          notes: String(log.notes || ''),
+          notes: cleanNotes,
           sourceType: 'ACTIVITY_LOG' as const,
         };
       });
@@ -22511,7 +22763,14 @@ apiRouter.get('/reports/production-logs', async (_req: Request, res: Response) =
       const reworkQty = Number(r.reworkQuantity || 0);
       const rejectedQty = Number(r.rejectedQuantity || 0);
       const totalQty = goodQty + scrapQty;
-      const unitWt = Number(part?.weightNetKg || part?.weightGrossKg || 0);
+      const rawReportNotes = String(r.notes || '');
+      const reportSnapMatch = rawReportNotes.match(/\[WT_SNAP:([0-9]+(?:\.[0-9]+)?)\]/i);
+      const reportSnapWt = reportSnapMatch ? Number(reportSnapMatch[1]) : NaN;
+      const unitWt =
+        Number.isFinite(reportSnapWt) && reportSnapWt > 0
+          ? reportSnapWt
+          : Number(part?.weightNetKg || part?.weightGrossKg || 0);
+      const cleanReportNotes = rawReportNotes.replace(/\s*\[WT_SNAP:[0-9]+(?:\.[0-9]+)?\]/gi, '').trim();
       const netWeightKg = Math.round(goodQty * unitWt * 1000) / 1000;
       const detailedScrapKg = (r.scraps || []).reduce((s: number, sc: any) => s + Number(sc.weightKg || 0), 0);
       const scrapWeightKg = detailedScrapKg > 0 ? Math.round(detailedScrapKg * 1000) / 1000 : Math.round(scrapQty * unitWt * 1000) / 1000;
@@ -22549,13 +22808,14 @@ apiRouter.get('/reports/production-logs', async (_req: Request, res: Response) =
         rejectedQty,
         totalQty,
         scrapRatePercent: totalQty > 0 ? Math.round((scrapQty / totalQty) * 10000) / 100 : 0,
+        unitWeightKg: unitWt,
         netWeightKg,
         scrapWeightKg,
         runTimeMinutes: Number(r.runTimeMinutes || 0),
         downtimeMinutes: Number(r.downtimeMinutes || 0),
         downtimeReason: r.downtimeReason || '',
         scrapReason: r.scrapReasonText || (r.scraps?.[0]?.scrapReason ? String(r.scraps[0].scrapReason) : ''),
-        notes: r.notes || '',
+        notes: cleanReportNotes,
         sourceType: 'PRODUCTION_REPORT' as const,
       });
     }
@@ -22570,7 +22830,14 @@ apiRouter.get('/reports/production-logs', async (_req: Request, res: Response) =
       const reworkQty = Number(log.reworkQty ?? 0);
       const rejectedQty = Number(log.rejectedQty ?? 0);
       const totalQty = goodQty + scrapQty;
-      const unitWt = Number(part?.weightNetKg || part?.weightGrossKg || 0);
+      const rawLogNotes = String(log.notes || '');
+      const logSnapMatch = rawLogNotes.match(/\[WT_SNAP:([0-9]+(?:\.[0-9]+)?)\]/i);
+      const logSnapWt = logSnapMatch ? Number(logSnapMatch[1]) : NaN;
+      const unitWt =
+        Number.isFinite(logSnapWt) && logSnapWt > 0
+          ? logSnapWt
+          : Number(part?.weightNetKg || part?.weightGrossKg || 0);
+      const cleanLogNotes = rawLogNotes.replace(/\s*\[WT_SNAP:[0-9]+(?:\.[0-9]+)?\]/gi, '').trim();
 
       rows.push({
         id: log.id,
@@ -22605,13 +22872,14 @@ apiRouter.get('/reports/production-logs', async (_req: Request, res: Response) =
         rejectedQty,
         totalQty,
         scrapRatePercent: totalQty > 0 ? Math.round((scrapQty / totalQty) * 10000) / 100 : 0,
+        unitWeightKg: unitWt,
         netWeightKg: Math.round(goodQty * unitWt * 1000) / 1000,
         scrapWeightKg: Math.round(scrapQty * unitWt * 1000) / 1000,
         runTimeMinutes: 0,
         downtimeMinutes: 0,
         downtimeReason: '',
         scrapReason: log.scrapReason || '',
-        notes: log.notes || '',
+        notes: cleanLogNotes,
         sourceType: 'ACTIVITY_LOG' as const,
       });
     }
