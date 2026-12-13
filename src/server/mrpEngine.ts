@@ -17,7 +17,11 @@ import {
   MrpPurchaseRequisitionLineSnapshot,
 } from '../types/mrp';
 import { INITIAL_PARTS, INITIAL_SAPCO_COILS, INITIAL_ROUTINGS } from './sampleData';
-import { convertBomQuantityToStockQuantity, normalizeUomCode } from '../utils/uomConversion';
+import {
+  convertBomQuantityToStockQuantity,
+  normalizeUomCode,
+  roundQuantityByUom,
+} from '../utils/uomConversion';
 import { customerOrdersStore } from './productionPlanningEngine';
 import { manufacturingOrdersStore, wipTransfersStore } from './productionWipEngine';
 import {
@@ -1814,8 +1818,10 @@ export function runFullMrp(options?: {
           packSizeUnit: cmp.packSizeUnit,
           explicitFactor: cmp.uomConversionFactor,
         });
-        const componentQty = Math.round(convertedStock.stockQty * 1000) / 1000;
+        const componentQty = roundQuantityByUom(convertedStock.stockQty, convertedStock.stockUnit);
         const grossWeightKg = demandCalc.requiredWeightKg;
+        const isNonMassRawMaterial =
+          cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit !== 'KG' && bomConsumptionUnit !== 'KG';
 
         let materialKey = cmp.componentPartCode;
         let materialName = cmp.componentPartName;
@@ -1823,7 +1829,10 @@ export function runFullMrp(options?: {
         let thickness = cmpPart?.thicknessMm || partObj?.thicknessMm || 0;
         let width = 0;
 
-        if (cmp.componentType === 'RAW_SHEET' || (cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit === 'KG')) {
+        if (
+          (cmp.componentType === 'RAW_SHEET' && !isNonMassRawMaterial) ||
+          (cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit === 'KG')
+        ) {
           const resolved = resolveRawMaterialForSheetComponent(
             parts,
             cmpPart,
@@ -1836,13 +1845,15 @@ export function runFullMrp(options?: {
           grade = resolved.grade;
           thickness = resolved.thicknessMm;
           width = resolved.widthMm;
-        } else if (cmp.componentType === 'FASTENER_HARDWARE') {
+        } else if (cmp.componentType === 'FASTENER_HARDWARE' || isNonMassRawMaterial) {
           grade = cmp.componentPartCode.includes('NUT') ? 'FST-NUT-M6' : cmp.componentPartCode.includes('BOLT') ? 'FST-BOLT-M6' : (cmpPart?.materialGrade || 'FASTENER');
           thickness = 0;
           width = 0;
         }
 
-        const isWeightBased = bomConsumptionUnit === 'KG' || cmp.componentType === 'RAW_SHEET';
+        const isWeightBased =
+          bomConsumptionUnit === 'KG' ||
+          (cmp.componentType === 'RAW_SHEET' && !isNonMassRawMaterial);
         const resolvedUnitCode = isWeightBased ? 'KG' : warehouseStockUnit;
         const existing = rawMap.get(materialKey) || {
           materialCode: materialKey,
@@ -2882,7 +2893,11 @@ export function checkMoMaterialAvailability(
   if (bom && bom.components.length > 0) {
     bom.components.forEach(cmp => {
       const cmpPart = parts.find(p => p.id === cmp.componentPartId || p.code === cmp.componentPartCode);
-      const isRawSheet = cmp.componentType === 'RAW_SHEET' || (cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit === 'KG');
+      const isNonMassRawMaterial =
+        cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit !== 'KG' && cmp.unit !== 'KG';
+      const isRawSheet =
+        (cmp.componentType === 'RAW_SHEET' && !isNonMassRawMaterial) ||
+        (cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit === 'KG');
       const resolvedRaw = isRawSheet
         ? resolveRawMaterialForSheetComponent(parts, cmpPart, moPart, cmp.componentPartName, cmp.componentPartCode)
         : null;

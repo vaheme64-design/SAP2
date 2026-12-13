@@ -3,6 +3,7 @@ import { getPrismaClient, isDatabaseUrlConfigured } from '../db/prisma';
 import { createManufacturingOrderDb } from './productionWipService';
 import { invalidateAllApiReadCache } from './apiReadCache';
 import { PlanVsActualItem, ReportFilterParams } from '../../types/managementReports';
+import { isDiscreteCountUnit, normalizeUomCode, roundQuantityByUom } from '../../utils/uomConversion';
 
 export type MpsHorizon = 'DAILY' | 'WEEKLY' | 'MONTHLY';
 
@@ -554,12 +555,19 @@ export async function getUnifiedMpsScheduleDb(options?: {
     const walkItem = (item: (typeof bom.items)[number], multiplierQty: number) => {
       const qtyPer = Math.max(0, num(item.quantityPerAssembly) || 1);
       const scrapPct = Math.max(0, num(item.scrapAllowancePercent));
-      const reqQty = round2(multiplierQty * qtyPer * (1 + scrapPct / 100));
+      const itemUnitCode = normalizeUomCode(item.unit || item.componentPart?.unit?.code || 'PCS');
+      const partUnitCode = normalizeUomCode(item.componentPart?.unit?.code || itemUnitCode);
+      const rawReqQty = multiplierQty * qtyPer * (1 + scrapPct / 100);
+      const reqQty = isDiscreteCountUnit(itemUnitCode)
+        ? roundQuantityByUom(rawReqQty, itemUnitCode)
+        : round2(rawReqQty);
       const grossW = num(item.grossWeightKg || item.componentPart?.weightGrossKg);
+      const isNonMassRaw =
+        item.componentPart?.category === 'RAW_MATERIAL' && partUnitCode !== 'KG' && itemUnitCode !== 'KG';
       const isRawSheet =
-        item.componentType === 'RAW_SHEET' ||
-        item.componentPart?.category === 'RAW_MATERIAL' ||
-        item.unit === 'KG';
+        (item.componentType === 'RAW_SHEET' && !isNonMassRaw) ||
+        (item.componentPart?.category === 'RAW_MATERIAL' && partUnitCode === 'KG') ||
+        itemUnitCode === 'KG';
       const reqWeightKg = isRawSheet
         ? round2(grossW > 0 ? multiplierQty * qtyPer * grossW * (1 + scrapPct / 100) : reqQty)
         : round2(grossW > 0 ? reqQty * grossW : 0);
@@ -577,10 +585,17 @@ export async function getUnifiedMpsScheduleDb(options?: {
             )
           : availableStockByPartId.get(compPartId) || 0;
 
-      const demandMetric = isRawSheet && item.unit === 'KG' ? reqWeightKg : reqQty;
+      const resolvedUnit = isRawSheet && grossW > 0 ? 'KG' : itemUnitCode;
+      const demandMetric = isRawSheet && itemUnitCode === 'KG'
+        ? reqWeightKg
+        : isDiscreteCountUnit(resolvedUnit)
+          ? roundQuantityByUom(reqQty, resolvedUnit)
+          : reqQty;
       const existing = byCompPart.get(compPartId);
       if (existing) {
-        existing.requiredQty = round2(existing.requiredQty + demandMetric);
+        existing.requiredQty = isDiscreteCountUnit(existing.unit)
+          ? roundQuantityByUom(existing.requiredQty + demandMetric, existing.unit)
+          : round2(existing.requiredQty + demandMetric);
         existing.requiredWeightKg = round2(existing.requiredWeightKg + reqWeightKg);
         existing.shortageQty = round2(Math.max(0, existing.requiredQty - existing.availableQty));
         existing.hasShortage = existing.shortageQty > 0;
@@ -591,7 +606,7 @@ export async function getUnifiedMpsScheduleDb(options?: {
           partCode: item.componentPart?.partNumber || compPartId,
           partName: item.componentPart?.name || compPartId,
           componentType: item.componentType,
-          unit: isRawSheet && grossW > 0 ? 'KG' : item.unit || item.componentPart?.unit?.code || 'PCS',
+          unit: resolvedUnit,
           requiredQty: demandMetric,
           requiredWeightKg: reqWeightKg,
           availableQty: round2(availableRaw),

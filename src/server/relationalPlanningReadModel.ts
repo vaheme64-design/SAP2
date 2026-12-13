@@ -5,6 +5,7 @@ import {
   isPressMachineLike,
   isPressProcessType,
 } from '../utils/factoryLineStandards';
+import { isDiscreteCountUnit, roundQuantityByUom } from '../utils/uomConversion';
 
 export interface RelationalMachineCandidate {
   id: string;
@@ -557,8 +558,12 @@ async function computeRelationalPlanningReadModel() {
 
         const qtyPerParent = n(cmp.quantity) > 0 ? n(cmp.quantity) : 1;
         const scrapPct = Math.max(0, n(cmp.scrapFactor));
-        const grossRequired = round2(parentQty * qtyPerParent * (1 + scrapPct / 100));
         const matchedPart = anyPartByCode.get(childCodeUpper) || null;
+        const unitCode = matchedPart?.unit?.code || childItem.unit || 'PCS';
+        const rawGross = parentQty * qtyPerParent * (1 + scrapPct / 100);
+        const grossRequired = isDiscreteCountUnit(unitCode)
+          ? roundQuantityByUom(rawGross, unitCode)
+          : round2(rawGross);
 
         let wipCredited = 0;
         let netRequired = grossRequired;
@@ -569,10 +574,13 @@ async function computeRelationalPlanningReadModel() {
           if (wipCredited > 0) {
             remainingWipByPart.set(matchedPart.id, round2(Math.max(0, availWip - wipCredited)));
           }
-          netRequired = round2(Math.max(0, grossRequired - wipCredited));
+          netRequired = Math.max(
+            0,
+            isDiscreteCountUnit(unitCode)
+              ? roundQuantityByUom(grossRequired - wipCredited, unitCode)
+              : round2(grossRequired - wipCredited)
+          );
         }
-
-        const unitCode = matchedPart?.unit?.code || childItem.unit || 'PCS';
         let availableQty = 0;
         if (!hasGrandchildren) {
           if (matchedPart && remainingRawByPartId.has(matchedPart.id)) {

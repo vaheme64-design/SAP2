@@ -40,9 +40,11 @@ import {
   BomConsumptionFlowMode,
   computeBomToStockConversion,
   getUomShortLabelFa,
+  isDiscreteCountUnit,
   isLengthUnit,
   isPackBasedUnit,
   normalizeUomCode,
+  roundQuantityByUom,
 } from '../../utils/uomConversion';
 import { MasterDataDifferenceGuideModal } from '../common/MasterDataDifferenceGuideModal';
 import { SearchableSelect } from '../common/SearchableSelect';
@@ -495,9 +497,9 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
     setCompPackSizeUnit('M');
     setCompCustomFactor(1);
     setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
-    setCompGross(1.0);
-    setCompNet(0.85);
-    setCompScrap(15);
+    setCompGross(0);
+    setCompNet(0);
+    setCompScrap(0);
     setCompJoining((defaultStep?.processType as JoiningProcessType) || 'NONE');
     setCompSubMo(false);
     setCompStepJoined(defaultStep ? Number(defaultStep.stepNumber) : 0);
@@ -1248,10 +1250,20 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                         {/* Scrap % */}
                         <td className="whitespace-nowrap text-center tabular-nums">
                           {comp.scrapAllowancePercent > 0 ? (
-                            <FioriObjectStatus
-                              tone="critical"
-                              label={<span className="font-mono tabular-nums">{toPersianDigits(comp.scrapAllowancePercent)}%</span>}
-                            />
+                            <div className="inline-flex flex-col items-center gap-0.5">
+                              <FioriObjectStatus
+                                tone="critical"
+                                label={<span className="font-mono tabular-nums">{toPersianDigits(comp.scrapAllowancePercent)}%</span>}
+                              />
+                              {isDiscreteCountUnit(comp.stockUnit || comp.unit) && (
+                                <span
+                                  className="text-[9px] text-[#8a5300] font-medium"
+                                  title="برای واحدهای شمارشی، در حواله انبار به عدد صحیح رو به بالا گرد می‌شود"
+                                >
+                                  گرد به عدد صحیح
+                                </span>
+                              )}
+                            </div>
                           ) : (
                             <span className="text-[11px] text-[var(--fiori-text-secondary)] font-mono">۰%</span>
                           )}
@@ -1721,10 +1733,19 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                   setCompPartCode(found.code);
                   setCompPartName(found.name);
                   const partStockUom = normalizeUomCode(found.unit || 'PCS');
+                  const partText = `${found.name} ${found.code}`;
                   const looksLikeRubberOrStrip = /لاستیک|نوار|درزگیر|گردگیر|شلنگ|پروفیل|rubber|seal|strip/i.test(
-                    `${found.name} ${found.code}`,
+                    partText,
+                  );
+                  const looksLikeFastener = /مهره|پیچ|واشر|خار|پرچ|پین|اشپیل|بست|پولی|nut|bolt|washer|rivet|screw|pin|clip/i.test(
+                    partText,
+                  );
+                  const looksLikeChemical = /رنگ|چسب|تینر|روغن|لاک|گریس|گاز|سیم\s*جوش|پودر|chemical|paint|glue|oil/i.test(
+                    partText,
                   );
                   setCompStockUnit(looksLikeRubberOrStrip && partStockUom === 'PCS' ? 'ROLL' : partStockUom);
+                  setCompCustomFactor(1);
+                  setCompScrap(0);
                   if (looksLikeRubberOrStrip) {
                     setCompType('RUBBER_SEAL');
                     setCompUnit('CM');
@@ -1734,21 +1755,36 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                     setCompSubMo(false);
                     setCompNet(found.weightPerUnitKg || 0);
                     setCompGross(found.weightPerUnitKg || 0);
+                  } else if (looksLikeFastener || (found.category === 'RAW_MATERIAL' && partStockUom !== 'KG')) {
+                    setCompType('FASTENER_HARDWARE');
+                    setCompUnit(partStockUom);
+                    setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
+                    setCompSubMo(false);
+                    setCompNet(found.weightPerUnitKg || 0);
+                    setCompGross(found.weightPerUnitKg || 0);
+                  } else if (looksLikeChemical) {
+                    setCompType('CHEMICAL_CONSUMABLE');
+                    setCompUnit(partStockUom);
+                    setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
+                    setCompSubMo(false);
+                    setCompNet(found.weightPerUnitKg || 0);
+                    setCompGross(found.weightPerUnitKg || 0);
                   } else if (found.category === 'RAW_MATERIAL') {
                     setCompType('RAW_SHEET');
                     setCompUnit(partStockUom === 'ROLL' || partStockUom === 'M' ? 'CM' : partStockUom);
                     setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
                     setCompSubMo(false);
-                    setCompNet(found.weightPerUnitKg || 0.5);
-                    setCompGross(Math.round((found.weightPerUnitKg || 0.5) * 1.15 * 100) / 100);
+                    setCompNet(found.weightPerUnitKg || 0);
+                    setCompGross(found.weightPerUnitKg || 0);
                   } else if (found.category === 'WIP_PART') {
                     setCompType('WIP_SUB_PART');
                     setCompUnit(partStockUom);
                     setCompFlowMode('INTERMEDIATE_CUT_OPERATION');
                     setCompSubMo(true);
-                    setCompNet(found.weightPerUnitKg || 0.5);
-                    setCompGross(Math.round((found.weightPerUnitKg || 0.5) * 1.15 * 100) / 100);
+                    setCompNet(found.weightPerUnitKg || 0);
+                    setCompGross(found.weightPerUnitKg || 0);
                   } else {
+                    setCompType('WIP_SUB_PART');
                     setCompUnit(partStockUom);
                     setCompFlowMode('DIRECT_WITH_UOM_CONVERSION');
                     setCompSubMo(false);
@@ -1949,7 +1985,13 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
               </label>
               <select
                 value={compUnit}
-                onChange={e => setCompUnit(e.target.value)}
+                onChange={e => {
+                  const next = e.target.value;
+                  setCompUnit(next);
+                  if (normalizeUomCode(next) === normalizeUomCode(compStockUnit)) {
+                    setCompCustomFactor(1);
+                  }
+                }}
                 className="fiori-input w-full px-3 py-1.5 cursor-pointer"
               >
                 {STANDARD_UOM_OPTIONS.map(u => (
@@ -1965,7 +2007,13 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
               </label>
               <select
                 value={compStockUnit}
-                onChange={e => setCompStockUnit(e.target.value)}
+                onChange={e => {
+                  const next = e.target.value;
+                  setCompStockUnit(next);
+                  if (normalizeUomCode(compUnit) === normalizeUomCode(next)) {
+                    setCompCustomFactor(1);
+                  }
+                }}
                 className="fiori-input w-full px-3 py-1.5 cursor-pointer"
               >
                 {STANDARD_UOM_OPTIONS.map(u => (
@@ -2194,6 +2242,11 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
                 onChange={e => setCompScrap(Number(e.target.value))}
                 className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
               />
+              {isDiscreteCountUnit(compStockUnit || compUnit) && Number(compScrap) > 0 && (
+                <span className="text-[10px] text-[#8a5300] block mt-0.5 leading-snug">
+                  برای اقلام شمارشی (مثل مهره/قطعه)، در حواله انبار به عدد صحیح گرد می‌شود (پیش‌فرض توصیه‌شده: ۰٪).
+                </span>
+              )}
             </div>
           </div>
 
@@ -2226,8 +2279,9 @@ export const AdvancedBomModuleView: React.FC<AdvancedBomModuleViewProps> = ({
               p.code.trim().toUpperCase() === String(c.componentPartCode || '').trim().toUpperCase(),
           );
           const compRouting = resolveComponentRouting(c);
-          const reqQty = Math.ceil(
+          const reqQty = roundQuantityByUom(
             (Number(plannedQty) || 0) * Number(c.quantityPerAssembly || 1) * (1 + (Number(c.scrapAllowancePercent) || 0) / 100),
+            c.unit || 'PCS',
           );
           const isReady = Boolean(matchedPart && compRouting && compRouting.operations.length > 0);
           return { comp: c, matchedPart, compRouting, reqQty, isReady };

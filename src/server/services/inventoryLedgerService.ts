@@ -37,6 +37,7 @@ import {
 import {
   getUomFullLabelFa,
   normalizeUomCode,
+  roundQuantityByUom,
   STANDARD_UOM_OPTIONS,
 } from '../../utils/uomConversion';
 
@@ -6005,7 +6006,7 @@ export async function autoReserveMoMaterialsInDbTransaction(
                     }
                   }
                 } else {
-                  requiredQty = round6(Number(mo.targetQty) * qtyPer * scrapFactor);
+                  requiredQty = roundQuantityByUom(Number(mo.targetQty) * qtyPer * scrapFactor, unitCode);
                 }
                 if (requiredQty > 0) {
                   requirements.push({ part: reqPart, requiredQty, unitCode });
@@ -6052,7 +6053,7 @@ export async function autoReserveMoMaterialsInDbTransaction(
                 const requiredQty =
                   unitCode === 'KG'
                     ? round6(demand.requiredWeightKg)
-                    : round6(demand.requiredQuantity);
+                    : roundQuantityByUom(demand.requiredQuantity, unitCode);
                 if (requiredQty > 0) {
                   requirements.push({
                     part: reqPart,

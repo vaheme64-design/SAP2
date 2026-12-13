@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { MultiPartScheduleItem, WORK_DAYS } from './ErpProductionWorkbenchView';
 import { formatNumber, toPersianDigits, exportToCsv } from '../../utils/formatters';
+import { roundQuantityByUom } from '../../utils/uomConversion';
 import { formatToJalali } from '../../utils/jalali';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { useErpRouter } from '../../context/RouterContext';
@@ -383,9 +384,11 @@ export const MaterialRequirementProjectionView: React.FC<MaterialRequirementProj
             const compType = String(item.componentType || '').toUpperCase();
             const rawUnit = normalizeUnit(item.unit);
             const partUnit = compPart?.unit ? normalizeUnit(compPart.unit) : null;
+            const isNonMassRaw =
+              compPart?.category === 'RAW_MATERIAL' && partUnit?.code !== 'KG' && rawUnit.code !== 'KG';
             const isSheetOrKgMaterial =
-              compType === 'RAW_SHEET' ||
-              compPart?.category === 'RAW_MATERIAL' ||
+              (compType === 'RAW_SHEET' && !isNonMassRaw) ||
+              (compPart?.category === 'RAW_MATERIAL' && partUnit?.code === 'KG') ||
               partUnit?.code === 'KG' ||
               rawUnit.code === 'KG';
 
@@ -417,13 +420,19 @@ export const MaterialRequirementProjectionView: React.FC<MaterialRequirementProj
                 } else {
                   unit = rawUnit;
                   effectivePerParent = rawQtyPerParent;
-                  grossQty = Math.round(parentMultiplierQty * rawQtyPerParent * (1 + scrapPct / 100) * 1000) / 1000;
+                  grossQty = roundQuantityByUom(
+                    parentMultiplierQty * rawQtyPerParent * (1 + scrapPct / 100),
+                    unit.code
+                  );
                 }
               }
             } else {
               unit = partUnit || rawUnit;
               effectivePerParent = rawQtyPerParent;
-              grossQty = Math.round(parentMultiplierQty * rawQtyPerParent * (1 + scrapPct / 100) * 1000) / 1000;
+              grossQty = roundQuantityByUom(
+                parentMultiplierQty * rawQtyPerParent * (1 + scrapPct / 100),
+                unit.code
+              );
             }
 
             if (grossQty <= 0) return;

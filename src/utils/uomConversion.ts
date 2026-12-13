@@ -100,6 +100,27 @@ export function isMassUnit(unit?: string | null): boolean {
   return code === 'KG' || code === 'G';
 }
 
+export function isDiscreteCountUnit(unit?: string | null): boolean {
+  const code = normalizeUomCode(unit);
+  return code === 'PCS' || code === 'SET';
+}
+
+/**
+ * Rounds calculated quantities according to unit of measure:
+ * - Discrete counting units (PCS, SET) are rounded UP to a whole integer
+ *   (with floating-point noise <= 1e-6 ignored) so allocations never show fractional pieces.
+ * - Continuous units (KG, G, M, CM, MM, ROLL, LITER, etc.) keep up to 3 decimal places.
+ */
+export function roundQuantityByUom(qty: number, unit?: string | null): number {
+  if (!Number.isFinite(qty) || qty <= 0) return 0;
+  const normalized = Math.round(qty * 1_000_000) / 1_000_000;
+  if (normalized <= 1e-6) return 0;
+  if (isDiscreteCountUnit(unit)) {
+    return Math.ceil(normalized - 1e-6);
+  }
+  return Math.round(normalized * 1000) / 1000;
+}
+
 const LENGTH_IN_METERS: Record<string, number> = {
   M: 1,
   CM: 0.01,

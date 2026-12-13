@@ -42,7 +42,12 @@ import {
   inferFactoryLineFromMachine,
   PRESS_PROCESS_TYPES,
 } from '../utils/factoryLineStandards';
-import { getUomFullLabelFa } from '../utils/uomConversion';
+import {
+  getUomFullLabelFa,
+  isDiscreteCountUnit,
+  normalizeUomCode,
+  roundQuantityByUom,
+} from '../utils/uomConversion';
 import {
   checkDatabaseConnection,
   getPrismaClient,
@@ -4676,9 +4681,12 @@ const handleMoPreflight = async (req: Request, res: Response) => {
     for (const comp of bom.components) {
       const requiredPerUnit = Number(comp.quantityPerAssembly || 0);
       const scrapAllowancePercent = Number(comp.scrapAllowancePercent || 0);
-      const isDiscrete = String(comp.unit || 'PCS').toUpperCase() === 'PCS';
+      const compUnitCode = normalizeUomCode(comp.unit || 'PCS');
+      const isDiscrete = isDiscreteCountUnit(compUnitCode);
       const rawBaseReq = targetQuantity * requiredPerUnit;
-      const baseRequiredQty = isDiscrete ? Math.ceil(rawBaseReq) : Number(rawBaseReq.toFixed(3));
+      const baseRequiredQty = isDiscrete
+        ? roundQuantityByUom(rawBaseReq, compUnitCode)
+        : Number(rawBaseReq.toFixed(3));
       const totalRequiredQty = baseRequiredQty;
 
       const compBalances = detailedBalances.filter(
@@ -5001,8 +5009,9 @@ apiRouter.post('/production/boms/generate-sub-mos', async (req: Request, res: Re
     if (isDatabaseUrlConfigured()) {
       try {
         const batchItems = resolvedPlans.map(({ component: c, matchedPart, routing }) => {
-          const reqQty = Math.ceil(
+          const reqQty = roundQuantityByUom(
             numericPlannedQty * Number(c.quantityPerAssembly || 1) * (1 + (Number(c.scrapAllowancePercent) || 0) / 100),
+            c.unit || 'PCS',
           );
           const explicitSourceId = typeof sourceStockBalanceIdsByPart[matchedPart!.id] === 'string'
             ? sourceStockBalanceIdsByPart[matchedPart!.id].trim()
@@ -5060,8 +5069,9 @@ apiRouter.post('/production/boms/generate-sub-mos', async (req: Request, res: Re
 
     for (const plan of resolvedPlans) {
       const { component: c, matchedPart, routing } = plan;
-      const reqQty = Math.ceil(
+      const reqQty = roundQuantityByUom(
         numericPlannedQty * Number(c.quantityPerAssembly || 1) * (1 + (Number(c.scrapAllowancePercent) || 0) / 100),
+        c.unit || 'PCS',
       );
 
       const moResult = createManufacturingOrder({

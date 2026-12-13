@@ -1,5 +1,6 @@
 import type { Part } from '../types/inventory';
 import type { AdvancedBomDefinition } from '../types/bomAndParallelFlow';
+import { roundQuantityByUom } from '../utils/uomConversion';
 
 export interface BomComponentDemandCalculation {
   requiredQuantity: number;
@@ -104,9 +105,11 @@ export function validateBomContract(
       });
     }
 
+    const isNonMassRawMaterial =
+      cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit !== 'KG' && cmp.unit !== 'KG';
     const isWeightBased =
       cmp.unit === 'KG' ||
-      cmp.componentType === 'RAW_SHEET' ||
+      (cmp.componentType === 'RAW_SHEET' && !isNonMassRawMaterial) ||
       (cmpPart?.category === 'RAW_MATERIAL' && cmpPart.unit === 'KG');
     if (isWeightBased && !calc.hasValidWeight) {
       issues.push({
@@ -168,7 +171,10 @@ export function calculateBomComponentDemand(
     };
   }
 
-  const componentPieceOrUnitQty = Math.round(safeAssemblyQty * qtyPerAssembly * 1000) / 1000;
+  const componentPieceOrUnitQty = roundQuantityByUom(
+    safeAssemblyQty * qtyPerAssembly,
+    cmp.unit || catalogPart?.unit || 'PCS'
+  );
 
   const explicitGross =
     typeof cmp.grossWeightKg === 'number' &&
@@ -250,9 +256,11 @@ export function calculateBomComponentDemand(
   const requiredWeightKg = hasValidWeight
     ? Math.round(safeAssemblyQty * perAssemblyGrossWeightKg * 1000) / 1000
     : 0;
+  const isNonMassRawMaterial =
+    catalogPart?.category === 'RAW_MATERIAL' && catalogPart.unit !== 'KG' && cmp.unit !== 'KG';
   const isWeightBased =
     cmp.unit === 'KG' ||
-    cmp.componentType === 'RAW_SHEET' ||
+    (cmp.componentType === 'RAW_SHEET' && !isNonMassRawMaterial) ||
     (catalogPart?.category === 'RAW_MATERIAL' && catalogPart.unit === 'KG');
   const requiredQuantity = isWeightBased ? requiredWeightKg : componentPieceOrUnitQty;
 

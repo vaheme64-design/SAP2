@@ -20,7 +20,9 @@ import {
   convertBomQuantityToStockQuantity,
   getUomFullLabelFa,
   getUomShortLabelFa,
+  isDiscreteCountUnit,
   normalizeUomCode,
+  roundQuantityByUom,
 } from '../../utils/uomConversion';
 import { SearchableOption, SearchableSelect } from '../common/SearchableSelect';
 import { FioriDialog, FioriMessageStrip, FioriObjectStatus } from '../fiori/ui';
@@ -358,7 +360,11 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     ) => {
       const stockUnit = getLiveStockUnit(comp, sourcesList, partsList);
       const bomUnit = normalizeUomCode(comp.unit || 'PCS');
-      const scrapMult = 1 + Math.max(0, Number(comp.scrapAllowancePercent || 0)) / 100;
+      const qtyPerAssembly = Number(comp.quantityPerAssembly || 0);
+      const explicitGrossKg = Number(comp.grossWeightKg || 0);
+      const explicitNetKg = Number(comp.netWeightKg || 0);
+      const scrapPct = Math.max(0, Number(comp.scrapAllowancePercent || 0));
+      const scrapMult = 1 + scrapPct / 100;
 
       // If warehouse is ROLL and BOM lacked pack size, use inline helper if user supplied cm/piece & roll length
       if (needsRollPackConverter(comp, stockUnit)) {
@@ -366,9 +372,9 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
           customCmPerPiece !== undefined && customCmPerPiece > 0
             ? customCmPerPiece
             : bomUnit === 'CM'
-            ? Number(comp.quantityPerAssembly || 0)
+            ? qtyPerAssembly
             : bomUnit === 'M'
-            ? Number(comp.quantityPerAssembly || 0) * 100
+            ? qtyPerAssembly * 100
             : 0;
         const packM = customPackMeters && customPackMeters > 0 ? customPackMeters : 50;
         if (cmPerPc > 0 && packM > 0) {
@@ -388,26 +394,60 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
           stockUnit,
           bomUnit,
           stockQty: 0,
-          bomQty: Math.round(qtyForBatch * Number(comp.quantityPerAssembly || 0) * scrapMult * 100) / 100,
+          bomQty: roundQuantityByUom(qtyForBatch * qtyPerAssembly * scrapMult, bomUnit),
           needsRollSetup: true,
           formulaFa: 'واحد انبار «حلقه» است؛ طول مصرفی و متراژ هر حلقه را وارد کنید',
           isReliable: false,
         };
       }
 
-      const rawBomQty = Math.max(0, qtyForBatch) * Number(comp.quantityPerAssembly || 0) * scrapMult;
+      // Guard for KG sheet BOM lines where quantityPerAssembly was left at 1 blank while grossWeightKg carries the real kg/assembly (e.g. BOM-623014: qty=1, gross=0.32, scrap=3.1%)
+      const isGrossAlreadyPerAssemblyKg =
+        bomUnit === 'KG' &&
+        stockUnit === 'KG' &&
+        explicitGrossKg > 0 &&
+        ((qtyPerAssembly === 1 && explicitGrossKg !== 1) ||
+          (Math.abs(qtyPerAssembly - explicitGrossKg) <= 1e-6 && explicitGrossKg > explicitNetKg));
+
+      // Guard for PCS->KG BOM lines where uomConversionFactor was left at 1 while grossWeightKg carries the kg weight
+      const isGrossConversionMissingFactor =
+        bomUnit === 'PCS' &&
+        stockUnit === 'KG' &&
+        (!comp.uomConversionFactor || Number(comp.uomConversionFactor) === 1) &&
+        explicitGrossKg > 0 &&
+        explicitGrossKg !== 1;
+
+      const grossAlreadyIncludesScrap =
+        explicitGrossKg > 0 && explicitNetKg > 0 && explicitGrossKg > explicitNetKg + 1e-6 && scrapPct > 0;
+
+      const effectiveScrapMult = isGrossAlreadyPerAssemblyKg || (isGrossConversionMissingFactor && grossAlreadyIncludesScrap)
+        ? 1
+        : scrapMult;
+
+      const effectiveExplicitFactor = isGrossConversionMissingFactor
+        ? explicitGrossKg / Math.max(1e-6, qtyPerAssembly)
+        : comp.uomConversionFactor;
+
+      const rawBomQty = isGrossAlreadyPerAssemblyKg
+        ? Math.max(0, qtyForBatch) * explicitGrossKg
+        : Math.max(0, qtyForBatch) * qtyPerAssembly * effectiveScrapMult;
+
       const converted = convertBomQuantityToStockQuantity(rawBomQty, {
         consumptionUnit: bomUnit,
         stockUnit,
         packSizeValue: comp.packSizeValue,
         packSizeUnit: comp.packSizeUnit,
-        explicitFactor: comp.uomConversionFactor,
+        explicitFactor: effectiveExplicitFactor,
       });
+
+      const roundedStockQty = roundQuantityByUom(converted.stockQty, converted.stockUnit);
+      const roundedBomQty = roundQuantityByUom(rawBomQty, bomUnit);
+
       return {
         stockUnit: converted.stockUnit,
         bomUnit,
-        stockQty: Math.round(converted.stockQty * 1000) / 1000,
-        bomQty: Math.round(rawBomQty * 1000) / 1000,
+        stockQty: roundedStockQty,
+        bomQty: roundedBomQty,
         needsRollSetup: false,
         formulaFa: converted.conversion.formulaFa,
         isReliable: true,
@@ -482,10 +522,16 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
         0;
 
       if (req.isReliable && req.stockQty > 0) {
-        const remainingNeed = Math.max(0, Math.round((req.stockQty - alreadyIssued) * 1000) / 1000);
+        const discreteStock = isDiscreteCountUnit(req.stockUnit);
+        const remainingNeed = discreteStock
+          ? Math.max(0, Math.ceil(req.stockQty - alreadyIssued - 1e-6))
+          : Math.max(0, Math.round((req.stockQty - alreadyIssued) * 1000) / 1000);
         const suggested = remainingNeed > 0 ? remainingNeed : req.stockQty;
         const capped = bestSource ? Math.min(suggested, bestSource.quantityAvailable) : suggested;
-        setSourceDeductQty(capped > 0 ? String(Math.round(capped * 1000) / 1000) : '');
+        const formatted = discreteStock
+          ? Math.max(0, Math.floor(capped + 1e-6))
+          : Math.round(capped * 1000) / 1000;
+        setSourceDeductQty(formatted > 0 ? String(formatted) : '');
       } else {
         setSourceDeductQty('');
       }
@@ -1130,7 +1176,9 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                                   واحد BOM: {formatNumber(comp.quantityPerAssembly)}{' '}
                                   {getUomShortLabelFa(comp.unit || 'PCS')}
                                   {comp.scrapAllowancePercent > 0
-                                    ? ` (+${toPersianDigits(comp.scrapAllowancePercent)}٪ پرت)`
+                                    ? isDiscreteCountUnit(req.stockUnit)
+                                      ? ` (+${toPersianDigits(comp.scrapAllowancePercent)}٪ پرت ← گرد به عدد صحیح)`
+                                      : ` (+${toPersianDigits(comp.scrapAllowancePercent)}٪ پرت)`
                                     : ''}
                                 </div>
                               </div>
@@ -1581,8 +1629,8 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                 <input
                   type="number"
                   required
-                  min="0.001"
-                  step="any"
+                  min={isDiscreteCountUnit(sourceUnitCode) ? 1 : 0.001}
+                  step={isDiscreteCountUnit(sourceUnitCode) ? 1 : 'any'}
                   value={sourceDeductQty}
                   onChange={e => {
                     setSourceDeductQty(e.target.value);

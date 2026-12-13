@@ -12,7 +12,9 @@ import {
   decodeBomUomMetaFromNotes,
   encodeBomUomMetaIntoNotes,
   getUomFullLabelFa,
+  isDiscreteCountUnit,
   normalizeUomCode,
+  roundQuantityByUom,
 } from '../../utils/uomConversion';
 
 export class EngineeringMasterDataError extends Error {
@@ -1939,10 +1941,13 @@ export async function evaluatePreMoPreflightFromDb(
   for (const comp of bom.components) {
     const requiredPerUnit = Number(comp.quantityPerAssembly || 0);
     const scrapAllowancePercent = Number(comp.scrapAllowancePercent || 0);
-    const isDiscrete = String(comp.unit || 'PCS').toUpperCase() === 'PCS';
+    const compUnitCode = normalizeUomCode(comp.unit || 'PCS');
+    const isDiscrete = isDiscreteCountUnit(compUnitCode);
 
     const rawBaseReq = targetQuantity * requiredPerUnit;
-    const baseRequiredQty = isDiscrete ? Math.ceil(rawBaseReq) : Number(rawBaseReq.toFixed(3));
+    const baseRequiredQty = isDiscrete
+      ? roundQuantityByUom(rawBaseReq, compUnitCode)
+      : Number(rawBaseReq.toFixed(3));
     const totalRequiredQty = baseRequiredQty;
 
     // Query real StockBalance rows for this component part from PostgreSQL

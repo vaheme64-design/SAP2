@@ -22,6 +22,7 @@ import {
   convertBomQuantityToStockQuantity,
   decodeBomUomMetaFromNotes,
   normalizeUomCode,
+  roundQuantityByUom,
 } from '../utils/uomConversion';
 
 const num = (v: unknown): number => {
@@ -531,21 +532,53 @@ export async function getRelationalShopFloorBoard(filters?: {
         item.componentPart?.unit?.code || uomMeta?.stockUnit || item.unit || 'PCS',
       );
       const qtyPerUnit = num(item.quantityPerAssembly);
+      const explicitGrossKg = num(item.grossWeightKg);
+      const explicitNetKg = num(item.netWeightKg);
       const scrapPct = Math.max(0, num(item.scrapAllowancePercent));
-      const bomTotalQty = Math.round(targetQtyForBom * qtyPerUnit * (1 + scrapPct / 100) * 1000) / 1000;
+
+      const isGrossAlreadyPerAssemblyKg =
+        bomUnit === 'KG' &&
+        stockUnit === 'KG' &&
+        explicitGrossKg > 0 &&
+        ((qtyPerUnit === 1 && explicitGrossKg !== 1) ||
+          (Math.abs(qtyPerUnit - explicitGrossKg) <= 1e-6 && explicitGrossKg > explicitNetKg));
+
+      const isGrossConversionMissingFactor =
+        bomUnit === 'PCS' &&
+        stockUnit === 'KG' &&
+        (!uomMeta?.uomConversionFactor || Number(uomMeta.uomConversionFactor) === 1) &&
+        explicitGrossKg > 0 &&
+        explicitGrossKg !== 1;
+
+      const grossAlreadyIncludesScrap =
+        explicitGrossKg > 0 && explicitNetKg > 0 && explicitGrossKg > explicitNetKg + 1e-6 && scrapPct > 0;
+
+      const effectiveScrapMult =
+        isGrossAlreadyPerAssemblyKg || (isGrossConversionMissingFactor && grossAlreadyIncludesScrap)
+          ? 1
+          : 1 + scrapPct / 100;
+
+      const effectiveExplicitFactor = isGrossConversionMissingFactor
+        ? explicitGrossKg / Math.max(1e-6, qtyPerUnit)
+        : uomMeta?.uomConversionFactor;
+
+      const rawBomTotalQty = isGrossAlreadyPerAssemblyKg
+        ? targetQtyForBom * explicitGrossKg
+        : targetQtyForBom * qtyPerUnit * effectiveScrapMult;
+      const bomTotalQty = roundQuantityByUom(rawBomTotalQty, bomUnit);
       const hasPack = Number(uomMeta?.packSizeValue || 0) > 0;
       const hasExplicitFactor =
-        Number(uomMeta?.uomConversionFactor || 0) > 0 && Number(uomMeta?.uomConversionFactor) !== 1;
+        Number(effectiveExplicitFactor || 0) > 0 && Number(effectiveExplicitFactor) !== 1;
       const isRollMissingPack = stockUnit === 'ROLL' && bomUnit !== 'ROLL' && !hasPack && !hasExplicitFactor;
 
-      const conv = convertBomQuantityToStockQuantity(bomTotalQty, {
+      const conv = convertBomQuantityToStockQuantity(rawBomTotalQty, {
         consumptionUnit: bomUnit,
         stockUnit,
         packSizeValue: uomMeta?.packSizeValue,
         packSizeUnit: uomMeta?.packSizeUnit,
-        explicitFactor: uomMeta?.uomConversionFactor,
+        explicitFactor: effectiveExplicitFactor,
       });
-      const requiredStockQty = isRollMissingPack ? 0 : Math.round(conv.stockQty * 1000) / 1000;
+      const requiredStockQty = isRollMissingPack ? 0 : roundQuantityByUom(conv.stockQty, conv.stockUnit);
       const isReliable = !isRollMissingPack && !conv.conversion.needsPackSize;
 
       const partCode = item.componentPart?.partNumber || '';
