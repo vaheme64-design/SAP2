@@ -62,6 +62,29 @@ export const FioriFilterBar: React.FC<FioriFilterBarProps> = ({
     onSearchChange?.('');
   };
 
+  const defaultSegmentId = segments && segments.length > 0 ? segments[0].id : undefined;
+  const hasNonDefaultSegment = Boolean(
+    defaultSegmentId !== undefined &&
+      activeSegment !== undefined &&
+      activeSegment !== defaultSegmentId
+  );
+  const effectiveHasActiveFilters = Boolean(
+    hasActiveFilters || localInput.trim().length > 0 || hasNonDefaultSegment
+  );
+  const canReset = Boolean(onReset || onSearchChange || onSegmentChange);
+
+  const handleResetAll = () => {
+    setLocalInput('');
+    if (onReset) {
+      onReset();
+    } else {
+      onSearchChange?.('');
+      if (defaultSegmentId !== undefined && onSegmentChange) {
+        onSegmentChange(defaultSegmentId);
+      }
+    }
+  };
+
   return (
     <div
       dir="rtl"
@@ -141,17 +164,15 @@ export const FioriFilterBar: React.FC<FioriFilterBarProps> = ({
           </div>
         )}
 
-        {hasActiveFilters && onReset && (
+        {effectiveHasActiveFilters && canReset && (
           <button
             type="button"
-            onClick={() => {
-              setLocalInput('');
-              onReset();
-            }}
-            className="sap-btn-standard px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            onClick={handleResetAll}
+            title="پاکسازی همه فیلترها و بازگشت سریع به حالت اولیه"
+            className="no-print inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold border border-[var(--fiori-critical-border)] bg-[var(--fiori-critical-bg)] text-[var(--fiori-critical)] hover:brightness-95 transition-all cursor-pointer whitespace-nowrap"
           >
             <FilterX className="w-3.5 h-3.5" />
-            <span>حذف فیلترها</span>
+            <span>پاکسازی فیلتر</span>
           </button>
         )}
       </div>

@@ -29,6 +29,7 @@ import {
   loadTableViewPrefs,
   saveTableViewPrefs,
 } from '../../../utils/tableViewPrefs';
+import { ZoomControlBar } from '../../common/ZoomControlBar';
 
 export interface FioriTableEditableConfig<T> {
   type?: 'text' | 'number';
@@ -119,6 +120,8 @@ export interface FioriDataTableProps<T> {
   bulkActionsBar?: (selectedRows: T[], clearSelection: () => void) => React.ReactNode;
   /** UX-7: Always show persistent total counter ("نمایش n از m") even without pagination */
   totalRecordCount?: number;
+  /** Enable per-table Zoom In / Zoom Out toolbar (defaults to true) */
+  enableZoom?: boolean;
 }
 
 const ALIGN_CLS: Record<'right' | 'center' | 'left', string> = {
@@ -187,6 +190,7 @@ export function FioriDataTable<T>({
   onSelectionChange,
   bulkActionsBar,
   totalRecordCount,
+  enableZoom = true,
 }: FioriDataTableProps<T>) {
   const showControls = Boolean(viewId || enableViewControls);
   const showDelayedSkeleton = useDelayedLoading(loading, 400);
@@ -253,6 +257,15 @@ export function FioriDataTable<T>({
       if (viewId) saveTableViewPrefs(viewId, next);
       return next;
     });
+  };
+
+  const tableZoom = viewPrefs.zoom ?? 100;
+  const setTableZoom = (nextZoom: number) => {
+    const clamped = Math.max(70, Math.min(140, Math.round(nextZoom)));
+    updatePrefs(prev => ({
+      ...prev,
+      zoom: clamped,
+    }));
   };
 
   useEffect(() => {
@@ -766,6 +779,7 @@ export function FioriDataTable<T>({
   return (
     <div
       dir="rtl"
+      data-kpims-table-zoom="managed"
       className={`bg-[var(--fiori-bg-surface)] overflow-hidden ${
         bordered
           ? 'border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)]'
@@ -931,6 +945,17 @@ export function FioriDataTable<T>({
             <span className="text-[11px] font-mono tabular-nums text-[var(--fiori-text-secondary)]">
               {toPersianDigits(displayedData.length)} از {toPersianDigits(effectiveTotalCount)}
             </span>
+            {enableZoom && (
+              <ZoomControlBar
+                zoom={tableZoom}
+                min={70}
+                max={140}
+                step={10}
+                size="xs"
+                label="بزرگ‌نمایی جدول"
+                onChange={setTableZoom}
+              />
+            )}
             <button
               type="button"
               onClick={handleExportVisible}
@@ -941,6 +966,24 @@ export function FioriDataTable<T>({
               <span>خروجی Excel</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Compact per-table zoom bar when full view controls are not enabled */}
+      {!showControls && enableZoom && (
+        <div className="no-print px-3 py-1 bg-[var(--fiori-bg-subtle)]/70 border-b border-[var(--fiori-border-subtle)] flex items-center justify-between gap-2 text-[11px]">
+          <span className="text-[10px] font-mono tabular-nums text-[var(--fiori-text-secondary)]">
+            {toPersianDigits(displayedData.length)} از {toPersianDigits(effectiveTotalCount)} ردیف
+          </span>
+          <ZoomControlBar
+            zoom={tableZoom}
+            min={70}
+            max={140}
+            step={10}
+            size="xs"
+            label="بزرگ‌نمایی جدول"
+            onChange={setTableZoom}
+          />
         </div>
       )}
 
@@ -990,6 +1033,11 @@ export function FioriDataTable<T>({
           className={`w-full text-right text-xs ${
             effectiveCompact ? 'sap-table-compact' : ''
           }`}
+          style={
+            tableZoom !== 100
+              ? ({ zoom: tableZoom / 100 } as React.CSSProperties)
+              : undefined
+          }
         >
           <thead
             className={

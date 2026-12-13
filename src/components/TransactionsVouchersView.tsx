@@ -40,6 +40,7 @@ import { MasterDataSkeleton } from './ui/Skeleton';
 import { DynamicSelect } from './common/DynamicSelect';
 import { InlinePageGuideButton } from './common/PageGuideSystem';
 import { ContractCreateModal } from './inventory/ContractCreateModal';
+import { ClearFiltersButton } from './common/ClearFiltersButton';
 
 interface TransactionsVouchersViewProps {
   parts: Part[];
@@ -589,6 +590,14 @@ export const TransactionsVouchersView: React.FC<TransactionsVouchersViewProps> =
                 ))}
               </select>
             )}
+
+            <ClearFiltersButton
+              visible={Boolean(partSearch.trim()) || carModelFilter !== 'ALL'}
+              onClick={() => {
+                setPartSearch('');
+                setCarModelFilter('ALL');
+              }}
+            />
           </div>
 
           <div className="space-y-1">

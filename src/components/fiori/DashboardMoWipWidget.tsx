@@ -18,6 +18,7 @@ import { ManufacturingOrder } from '../../types/productionWip';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { useErpRouter } from '../../context/RouterContext';
 import { usePersistedOpen } from '../../hooks/usePersistedCollapse';
+import { ClearFiltersButton } from '../common/ClearFiltersButton';
 
 interface DashboardMoWipWidgetProps {
   machines: Machine[];
@@ -409,6 +410,12 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
                 </button>
               ))}
             </div>
+
+            <ClearFiltersButton
+              size="xs"
+              visible={statusFilter !== 'ALL'}
+              onClick={() => setStatusFilter('ALL')}
+            />
 
             <button
               type="button"

@@ -14,6 +14,8 @@ import { FioriShellBar } from './FioriShellBar';
 import { FioriSideNavigation } from './FioriSideNavigation';
 import { FioriLeftActivityTrack } from './FioriLeftActivityTrack';
 import { ShellNavMetrics } from './navigationConfig';
+import { usePersistedZoom } from '../../common/ZoomControlBar';
+import { AutoTableZoomController } from '../../common/AutoTableZoomController';
 
 export interface FioriAppShellProps {
   currentUser: UserRoleProfile;
@@ -87,6 +89,8 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
     false
   );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [pageZoom, setPageZoom] = usePersistedZoom('kpims_page_zoom_v1', 100, 75, 135);
+  const mainContentRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     const handleToggleSidebar = () => setSidebarCollapsed(prev => !prev);
@@ -218,6 +222,8 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
         onCheckCloudUpdates={onCheckCloudUpdates}
         onCloudPull={onCloudPull}
         onCloudPush={onCloudPush}
+        pageZoom={pageZoom}
+        onPageZoomChange={setPageZoom}
       />
 
       {globalProgress.activeTask && (
@@ -318,8 +324,9 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
         />
 
         <main
+          ref={mainContentRef}
           id="kpims-main-content"
-          className={`flex-1 min-w-0 overflow-x-hidden transition-[padding] duration-200 ${
+          className={`relative flex-1 min-w-0 overflow-x-hidden transition-[padding] duration-200 ${
             activityTrackClosed
               ? 'md:pl-0'
               : activityTrackPinned
@@ -327,9 +334,21 @@ export const FioriAppShell: React.FC<FioriAppShellProps> = ({
               : 'md:pl-11'
           }`}
         >
-          <div className="max-w-[1440px] mx-auto w-full px-3 py-3 sm:px-5 sm:py-4 space-y-2.5">
+          <div
+            className={`${
+              pageZoom < 100 ? 'max-w-none' : 'max-w-[1440px]'
+            } mx-auto w-full px-3 py-3 sm:px-5 sm:py-4 space-y-2.5`}
+            style={
+              pageZoom !== 100 ? ({ zoom: pageZoom / 100 } as React.CSSProperties) : undefined
+            }
+          >
             {children}
           </div>
+          <AutoTableZoomController
+            containerRef={mainContentRef}
+            routeKey={activeScrollViewKey}
+            pageZoom={pageZoom}
+          />
         </main>
 
         <FioriLeftActivityTrack

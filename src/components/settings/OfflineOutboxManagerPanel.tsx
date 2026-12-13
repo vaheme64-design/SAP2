@@ -15,6 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { ClearFiltersButton } from '../common/ClearFiltersButton';
 import {
   useAllLocalTransactions,
   retryOfflineTransaction,
@@ -565,14 +566,24 @@ export const OfflineOutboxManagerPanel: React.FC = () => {
             ))}
           </div>
 
-          <div className="relative w-full sm:w-64">
-            <Search className="w-3.5 h-3.5 text-[#888888] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              placeholder="جستجو در عنوان، مرجع یا پیام خطا..."
-              className="w-full pr-8 pl-2.5 py-1.5 text-xs bg-[#f9f9f9] border border-[#cccccc] rounded-sm focus:outline-none focus:border-[#007cc0]"
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="relative flex-1 sm:w-64">
+              <Search className="w-3.5 h-3.5 text-[#888888] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                placeholder="جستجو در عنوان، مرجع یا پیام خطا..."
+                className="w-full pr-8 pl-2.5 py-1.5 text-xs bg-[#f9f9f9] border border-[#cccccc] rounded-sm focus:outline-none focus:border-[#007cc0]"
+              />
+            </div>
+            <ClearFiltersButton
+              size="xs"
+              visible={Boolean(searchQuery.trim()) || filter !== 'ALL'}
+              onClick={() => {
+                setSearchQuery('');
+                setFilter('ALL');
+              }}
             />
           </div>
         </div>

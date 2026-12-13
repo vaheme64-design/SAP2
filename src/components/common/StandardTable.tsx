@@ -1,24 +1,54 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { UNIFIED_COLOR_CONFIG } from '../../types/theme';
+import { ZoomControlBar } from './ZoomControlBar';
 
 interface StandardTableProps extends React.TableHTMLAttributes<HTMLTableElement> {
   children: React.ReactNode;
   containerClassName?: string;
+  enableZoom?: boolean;
 }
 
 export const StandardTable: React.FC<StandardTableProps> = ({
   children,
   className = '',
   containerClassName = '',
+  enableZoom = true,
+  style,
   ...props
 }) => {
+  const [tableZoom, setTableZoom] = useState(100);
+
   return (
     <div
-      className={`overflow-x-auto rounded-md border ${UNIFIED_COLOR_CONFIG.borderDefault} ${UNIFIED_COLOR_CONFIG.surface} ${containerClassName}`}
+      data-kpims-table-zoom="managed"
+      className={`rounded-md border ${UNIFIED_COLOR_CONFIG.borderDefault} ${UNIFIED_COLOR_CONFIG.surface} overflow-hidden ${containerClassName}`}
     >
-      <table className={`w-full text-right text-xs border-collapse sap-table-compact ${className}`} {...props}>
-        {children}
-      </table>
+      {enableZoom && (
+        <div className="no-print flex items-center justify-end px-2.5 py-1 bg-[var(--fiori-bg-subtle)]/75 border-b border-[var(--fiori-border-subtle)]">
+          <ZoomControlBar
+            zoom={tableZoom}
+            min={70}
+            max={140}
+            step={10}
+            size="xs"
+            label="بزرگ‌نمایی جدول"
+            onChange={setTableZoom}
+          />
+        </div>
+      )}
+      <div className="overflow-x-auto">
+        <table
+          className={`w-full text-right text-xs border-collapse sap-table-compact ${className}`}
+          style={
+            tableZoom !== 100
+              ? ({ ...style, zoom: tableZoom / 100 } as React.CSSProperties)
+              : style
+          }
+          {...props}
+        >
+          {children}
+        </table>
+      </div>
     </div>
   );
 };

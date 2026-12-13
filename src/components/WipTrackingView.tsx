@@ -15,6 +15,7 @@ import {
 import { StageInventorySummary, FACTORY_STAGES, Part } from '../types/inventory';
 import { formatNumber, formatWeightKg, toPersianDigits } from '../utils/formatters';
 import { useErpRouter } from '../context/RouterContext';
+import { ClearFiltersButton } from './common/ClearFiltersButton';
 
 interface WipTrackingViewProps {
   balances: StageInventorySummary[];
@@ -184,17 +185,20 @@ export const WipTrackingView: React.FC<WipTrackingViewProps> = ({
             <option value="OLDEST">قدیم به جدید</option>
           </select>
           {selectedStage !== 'ALL' && (
-            <>
-              <span className="text-xs text-[#007cc0] font-semibold">فیلتر فعال روی ایستگاه انتخابی</span>
-              <button
-                type="button"
-                onClick={() => setSelectedStage('ALL')}
-                className="sap-btn-standard px-2.5 py-1 text-xs"
-              >
-                نمایش همه ایستگاه‌ها
-              </button>
-            </>
+            <span className="text-xs text-[#007cc0] font-semibold">فیلتر فعال روی ایستگاه انتخابی</span>
           )}
+          <ClearFiltersButton
+            visible={
+              Boolean(searchTerm.trim()) ||
+              selectedStage !== 'ALL' ||
+              sortOrder !== 'NEWEST'
+            }
+            onClick={() => {
+              setSearchTerm('');
+              setSelectedStage('ALL');
+              setSortOrder('NEWEST');
+            }}
+          />
         </div>
       </div>
 

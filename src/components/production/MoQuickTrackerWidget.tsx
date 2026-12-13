@@ -23,6 +23,7 @@ import { CreateMoModal } from '../wip/CreateMoModal';
 import { OperationProductionModal } from '../wip/OperationProductionModal';
 import { MoRelationalGuideModal } from './MoRelationalGuideModal';
 import { usePersistedOpen } from '../../hooks/usePersistedCollapse';
+import { ClearFiltersButton } from '../common/ClearFiltersButton';
 
 interface MoQuickTrackerWidgetProps {
   parts: Part[];
@@ -336,14 +337,24 @@ export const MoQuickTrackerWidget: React.FC<MoQuickTrackerWidgetProps> = ({
               })}
             </div>
 
-            <div className="relative min-w-[200px] flex-1 sm:flex-initial">
-              <Search className="w-3.5 h-3.5 text-[#777777] absolute right-2.5 top-1.5" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                placeholder="جستجوی MO یا کد قطعه..."
-                className="w-full bg-white border border-[#d0d7de] rounded pr-8 pl-2.5 py-1 text-[11px] text-[#333333] focus:outline-none focus:border-[#007cc0]"
+            <div className="flex items-center gap-1.5 flex-1 sm:flex-initial">
+              <div className="relative min-w-[200px] flex-1 sm:flex-initial">
+                <Search className="w-3.5 h-3.5 text-[#777777] absolute right-2.5 top-1.5" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  placeholder="جستجوی MO یا کد قطعه..."
+                  className="w-full bg-white border border-[#d0d7de] rounded pr-8 pl-2.5 py-1 text-[11px] text-[#333333] focus:outline-none focus:border-[#007cc0]"
+                />
+              </div>
+              <ClearFiltersButton
+                size="xs"
+                visible={Boolean(searchQuery.trim()) || statusFilter !== 'ALL'}
+                onClick={() => {
+                  setSearchQuery('');
+                  setStatusFilter('ALL');
+                }}
               />
             </div>
           </div>

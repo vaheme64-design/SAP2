@@ -36,6 +36,7 @@ import {
   Check,
 } from 'lucide-react';
 import { formatToJalali } from '../../utils/jalali';
+import { ClearFiltersButton } from '../common/ClearFiltersButton';
 import {
   Part,
   Routing,
@@ -1998,6 +1999,19 @@ export const FactoryHighwayWorkbench: React.FC<FactoryHighwayWorkbenchProps> = (
                 {car}
               </button>
             ))}
+            <ClearFiltersButton
+              size="xs"
+              visible={
+                Boolean(searchQuery.trim()) ||
+                carFilter !== 'ALL' ||
+                scheduleTabFilter !== 'ALL'
+              }
+              onClick={() => {
+                setSearchQuery('');
+                setCarFilter('ALL');
+                setScheduleTabFilter('ALL');
+              }}
+            />
             <button
               type="button"
               onClick={() => {

@@ -43,6 +43,7 @@ import { MasterDataDifferenceGuideModal } from './common/MasterDataDifferenceGui
 import { TraceabilityTagModal } from './wip/TraceabilityTagModal';
 import { SearchableSelect } from './common/SearchableSelect';
 import { EmptyState } from './common/EmptyState';
+import { ClearFiltersButton } from './common/ClearFiltersButton';
 import {
   FioriDialog,
   FioriMessageStrip,
@@ -954,6 +955,16 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                 </button>
               ))}
             </div>
+
+            <ClearFiltersButton
+              size="xs"
+              visible={Boolean(searchQuery.trim()) || selectedCarModel !== 'ALL' || Boolean(route.docQuery)}
+              onClick={() => {
+                setSearchQuery('');
+                setSelectedCarModel('ALL');
+                if (route.docQuery) clearDocQuery();
+              }}
+            />
           </div>
 
           {/* Quick Routing Selector Dropdown */}

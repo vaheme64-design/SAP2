@@ -25,6 +25,7 @@ import {
   exportToCsv,
 } from '../utils/formatters';
 import { useErpRouter } from '../context/RouterContext';
+import { ClearFiltersButton } from './common/ClearFiltersButton';
 
 interface AuditLedgerViewProps {
   transactions: InventoryTransaction[];
@@ -240,6 +241,22 @@ export const AuditLedgerView: React.FC<AuditLedgerViewProps> = ({
               </option>
             ))}
           </select>
+
+          <ClearFiltersButton
+            visible={
+              Boolean(searchTerm.trim()) ||
+              typeFilter !== 'ALL' ||
+              statusFilter !== 'ALL' ||
+              stageFilter !== 'ALL'
+            }
+            onClick={() => {
+              setSearchTerm('');
+              setTypeFilter('ALL');
+              setStatusFilter('ALL');
+              setStageFilter('ALL');
+              setCurrentPage(1);
+            }}
+          />
         </div>
 
         <div className="text-xs text-[#666666]">

@@ -23,6 +23,7 @@ import { TabKey } from '../../Sidebar';
 import { GlobalSearchPaletteModal } from '../../common/GlobalSearchPaletteModal';
 import { SystemZeroPointModal } from '../../common/SystemZeroPointModal';
 import { SyncStatusWidget } from '../../common/SyncStatusWidget';
+import { ZoomControlBar } from '../../common/ZoomControlBar';
 import { PWAInstallButton } from '../../pwa/PWAInstallButton';
 import {
   CustomFactoryUser,
@@ -72,6 +73,8 @@ export interface FioriShellBarProps {
   onCheckCloudUpdates?: (force?: boolean) => Promise<void>;
   onCloudPull?: () => Promise<void>;
   onCloudPush?: () => Promise<void>;
+  pageZoom?: number;
+  onPageZoomChange?: (zoom: number) => void;
 }
 
 const APP_FINDER_QUICK_LINKS: Array<{
@@ -150,6 +153,8 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
   onCheckCloudUpdates,
   onCloudPull,
   onCloudPush,
+  pageZoom = 100,
+  onPageZoomChange,
 }) => {
   const router = useErpRouter();
   const shellBarRef = useRef<HTMLElement>(null);
@@ -483,6 +488,19 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
         </button>
 
         <PWAInstallButton />
+
+        {onPageZoomChange && (
+          <ZoomControlBar
+            zoom={pageZoom}
+            min={75}
+            max={135}
+            step={5}
+            size="xs"
+            label="بزرگ‌نمایی صفحه"
+            onChange={onPageZoomChange}
+            className="shrink-0"
+          />
+        )}
 
         {onOpenHelpModal && (
           <button

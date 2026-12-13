@@ -21,6 +21,7 @@ import {
 } from '../../utils/aiAnalysisArchiveStore';
 import { toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
+import { ClearFiltersButton } from '../common/ClearFiltersButton';
 
 interface AiAnalysisArchiveViewProps {
   embedded?: boolean;
@@ -219,6 +220,20 @@ export const AiAnalysisArchiveView: React.FC<AiAnalysisArchiveViewProps> = ({
               ))}
             </select>
           )}
+
+          <ClearFiltersButton
+            size="xs"
+            visible={
+              Boolean(search.trim()) ||
+              priorityFilter !== 'ALL' ||
+              categoryFilter !== 'ALL'
+            }
+            onClick={() => {
+              setSearch('');
+              setPriorityFilter('ALL');
+              setCategoryFilter('ALL');
+            }}
+          />
         </div>
       </div>
 

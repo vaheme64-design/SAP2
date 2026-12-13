@@ -8,6 +8,7 @@ export interface SavedTableView {
   hiddenColumns: string[];
   density: TableDensity;
   quickSearch?: string;
+  zoom?: number;
 }
 
 export interface TableViewPreferences {
@@ -16,6 +17,7 @@ export interface TableViewPreferences {
   quickSearch: string;
   activeViewId: string | null;
   savedViews: SavedTableView[];
+  zoom?: number;
 }
 
 const STORAGE_PREFIX = 'kpims_table_view_prefs_v1';
@@ -40,12 +42,17 @@ export function loadTableViewPrefs(
     quickSearch: '',
     activeViewId: null,
     savedViews: [],
+    zoom: 100,
   };
   if (typeof window === 'undefined' || !viewId) return fallback;
   try {
     const raw = localStorage.getItem(buildStorageKey(viewId));
     if (!raw) return fallback;
     const parsed = JSON.parse(raw);
+    const parsedZoom =
+      typeof parsed.zoom === 'number' && Number.isFinite(parsed.zoom)
+        ? Math.max(70, Math.min(140, Math.round(parsed.zoom)))
+        : 100;
     return {
       hiddenColumns: Array.isArray(parsed.hiddenColumns)
         ? parsed.hiddenColumns.map(String)
@@ -54,6 +61,7 @@ export function loadTableViewPrefs(
       quickSearch: typeof parsed.quickSearch === 'string' ? parsed.quickSearch : '',
       activeViewId: typeof parsed.activeViewId === 'string' ? parsed.activeViewId : null,
       savedViews: Array.isArray(parsed.savedViews) ? parsed.savedViews : [],
+      zoom: parsedZoom,
     };
   } catch {
     return fallback;

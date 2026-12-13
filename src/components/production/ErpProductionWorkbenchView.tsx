@@ -13,6 +13,7 @@ import {
   CompleteOperationModal,
   type CompleteOperationTarget,
 } from '../wip/CompleteOperationModal';
+import { ClearFiltersButton } from '../common/ClearFiltersButton';
 import {
   Factory,
   Layers,
@@ -3338,9 +3339,29 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           </div>
 
           <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--fiori-border-subtle)] flex-wrap">
-            <span className="text-[11px] text-[var(--fiori-text-secondary)]">
-              دسترسی سریع عملیات تولید و دستورات ساخت (MO)
-            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[11px] text-[var(--fiori-text-secondary)]">
+                دسترسی سریع عملیات تولید و دستورات ساخت (MO)
+              </span>
+              <ClearFiltersButton
+                size="xs"
+                visible={
+                  Boolean(searchQuery.trim()) ||
+                  selectedStatusScope !== 'ALL' ||
+                  selectedCarFilter !== 'ALL' ||
+                  selectedHallFilter !== 'ALL' ||
+                  filterOpBySelectedDate
+                }
+                onClick={() => {
+                  setSearchQuery('');
+                  setSelectedStatusScope('ALL');
+                  setSelectedCarFilter('ALL');
+                  setSelectedHallFilter('ALL');
+                  setFilterOpBySelectedDate(false);
+                  setCurrentPage(1);
+                }}
+              />
+            </div>
             <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"

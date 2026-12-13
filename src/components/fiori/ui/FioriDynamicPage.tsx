@@ -139,10 +139,11 @@ export const FioriDynamicPage: React.FC<FioriDynamicPageProps> = ({
                   <button
                     type="button"
                     onClick={onResetFilters}
-                    className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    title="پاکسازی همه فیلترها و بازگشت به حالت اولیه"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] text-xs font-semibold border border-[var(--fiori-critical-border)] bg-[var(--fiori-critical-bg)] text-[var(--fiori-critical)] hover:brightness-95 transition-all cursor-pointer whitespace-nowrap"
                   >
                     <FilterX className="w-3.5 h-3.5" />
-                    <span>پاکسازی فیلترها</span>
+                    <span>پاکسازی فیلتر</span>
                   </button>
                 )}
 

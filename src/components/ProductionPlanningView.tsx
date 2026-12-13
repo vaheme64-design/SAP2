@@ -17,6 +17,7 @@ import { formatNumber, toPersianDigits } from '../utils/formatters';
 import { formatToJalali } from '../utils/jalali';
 import { useErpRouter } from '../context/RouterContext';
 import { JalaliDatePicker } from './common/JalaliDatePicker';
+import { ClearFiltersButton } from './common/ClearFiltersButton';
 
 interface ProductionPlanningViewProps {
   plans: ProductionPlan[];
@@ -209,6 +210,14 @@ export const ProductionPlanningView: React.FC<ProductionPlanningViewProps> = ({
               {tab.label}
             </button>
           ))}
+          <ClearFiltersButton
+            size="xs"
+            visible={Boolean(searchTerm.trim()) || statusFilter !== 'ALL'}
+            onClick={() => {
+              setSearchTerm('');
+              setStatusFilter('ALL');
+            }}
+          />
         </div>
       </div>
 

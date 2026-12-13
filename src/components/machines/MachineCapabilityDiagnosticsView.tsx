@@ -14,6 +14,7 @@ import { Machine } from '../../types/inventory';
 import { toPersianDigits, formatNumber } from '../../utils/formatters';
 import { FioriMessageStrip } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import { ClearFiltersButton } from '../common/ClearFiltersButton';
 
 type DiagnosticStatus = 'COMPATIBLE' | 'SYNC_NEEDED' | 'CAPABILITY_ERROR';
 
@@ -316,6 +317,14 @@ export const MachineCapabilityDiagnosticsView: React.FC<MachineCapabilityDiagnos
               </button>
             ))}
           </div>
+
+          <ClearFiltersButton
+            visible={Boolean(searchQuery.trim()) || statusFilter !== 'ALL'}
+            onClick={() => {
+              setSearchQuery('');
+              setStatusFilter('ALL');
+            }}
+          />
         </div>
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap">

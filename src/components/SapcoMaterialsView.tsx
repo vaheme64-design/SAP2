@@ -32,6 +32,7 @@ import { SearchableSelect } from './common/SearchableSelect';
 import { formatToJalali } from '../utils/jalali';
 import { useErpRouter } from '../context/RouterContext';
 import { InlinePageGuideButton } from './common/PageGuideSystem';
+import { ClearFiltersButton } from './common/ClearFiltersButton';
 import {
   FioriDynamicPage,
   FioriKpiStrip,
@@ -1225,6 +1226,14 @@ export const SapcoMaterialsView: React.FC<SapcoMaterialsViewProps> = ({
                 {grade === 'ALL' ? 'همه گریدها' : `گرید ${grade}`}
               </button>
             ))}
+            <ClearFiltersButton
+              size="xs"
+              visible={Boolean(searchTerm.trim()) || gradeFilter !== 'ALL'}
+              onClick={() => {
+                setSearchTerm('');
+                setGradeFilter('ALL');
+              }}
+            />
           </div>
         </div>
       }

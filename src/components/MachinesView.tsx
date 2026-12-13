@@ -48,6 +48,7 @@ import { useErpRouter } from '../context/RouterContext';
 import { InlinePageGuideButton } from './common/PageGuideSystem';
 import { FioriDialog, FioriIconTabBar, FioriMessageStrip, FioriObjectStatus, FioriToolbar } from './fiori/ui';
 import { EmptyState } from './common/EmptyState';
+import { ClearFiltersButton } from './common/ClearFiltersButton';
 import {
   FACTORY_PRODUCTION_LINES,
   FactoryProductionLineCode,
@@ -920,14 +921,24 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
                   );
                 })}
               </div>
-              <div className="relative w-full sm:w-56">
-                <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-2.5" />
-                <input
-                  type="text"
-                  value={searchTerm}
-                  onChange={e => setSearchTerm(e.target.value)}
-                  placeholder="جستجوی کد یا نام دستگاه..."
-                  className="fiori-input w-full pr-8 pl-2.5 py-1.5 text-xs"
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                <div className="relative flex-1 sm:w-56">
+                  <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-2.5" />
+                  <input
+                    type="text"
+                    value={searchTerm}
+                    onChange={e => setSearchTerm(e.target.value)}
+                    placeholder="جستجوی کد یا نام دستگاه..."
+                    className="fiori-input w-full pr-8 pl-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <ClearFiltersButton
+                  size="xs"
+                  visible={Boolean(searchTerm.trim()) || selectedFactoryLineFilter !== 'ALL'}
+                  onClick={() => {
+                    setSearchTerm('');
+                    setSelectedFactoryLineFilter('ALL');
+                  }}
                 />
               </div>
             </div>
@@ -1345,14 +1356,21 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
           <div className="space-y-3">
             {/* Search bar and counter */}
             <div className="sap-card flex flex-col sm:flex-row items-center justify-between gap-3 p-3">
-              <div className="relative w-full sm:w-80">
-                <Search className="w-3.5 h-3.5 absolute right-3 top-1/2 -translate-y-1/2 text-[var(--fiori-text-muted)]" />
-                <input
-                  type="text"
-                  placeholder="جستجو در اپراتورها (نام، کد پرسنلی، مهارت)..."
-                  value={operatorSearch}
-                  onChange={e => setOperatorSearch(e.target.value)}
-                  className="fiori-input w-full pr-8 pl-3 py-1.5 text-xs"
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                <div className="relative flex-1 sm:w-80">
+                  <Search className="w-3.5 h-3.5 absolute right-3 top-1/2 -translate-y-1/2 text-[var(--fiori-text-muted)]" />
+                  <input
+                    type="text"
+                    placeholder="جستجو در اپراتورها (نام، کد پرسنلی، مهارت)..."
+                    value={operatorSearch}
+                    onChange={e => setOperatorSearch(e.target.value)}
+                    className="fiori-input w-full pr-8 pl-3 py-1.5 text-xs"
+                  />
+                </div>
+                <ClearFiltersButton
+                  size="xs"
+                  visible={Boolean(operatorSearch.trim())}
+                  onClick={() => setOperatorSearch('')}
                 />
               </div>
               <div className="flex items-center gap-2 text-xs text-[var(--fiori-text-secondary)] tabular-nums">

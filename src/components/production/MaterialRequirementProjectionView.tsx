@@ -29,6 +29,7 @@ import {
   FioriToolbar,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import { ClearFiltersButton } from '../common/ClearFiltersButton';
 import { ManufacturingOrder } from '../../types/productionWip';
 import { Part, PhysicalCoil, StageInventorySummary } from '../../types/inventory';
 
@@ -1092,7 +1093,7 @@ export const MaterialRequirementProjectionView: React.FC<MaterialRequirementProj
             </div>
           }
           endContent={
-            <div className="flex items-center gap-1.5 text-xs">
+            <div className="flex items-center gap-1.5 text-xs flex-wrap">
               <span className="text-[var(--fiori-text-secondary)]">واحد:</span>
               {(
                 [
@@ -1114,6 +1115,19 @@ export const MaterialRequirementProjectionView: React.FC<MaterialRequirementProj
                   {u.label}
                 </button>
               ))}
+              <ClearFiltersButton
+                size="xs"
+                visible={
+                  Boolean(searchTerm.trim()) ||
+                  selectedRiskFilter !== 'ALL' ||
+                  selectedUnitFilter !== 'ALL'
+                }
+                onClick={() => {
+                  setSearchTerm('');
+                  setSelectedRiskFilter('ALL');
+                  setSelectedUnitFilter('ALL');
+                }}
+              />
             </div>
           }
         />

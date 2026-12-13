@@ -31,6 +31,7 @@ import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter, useRouteSubView } from '../../context/RouterContext';
 import { InventoryExtensionsPanel } from './InventoryExtensionsPanel';
+import { ClearFiltersButton } from '../common/ClearFiltersButton';
 
 type ControlSubTab = 'qr_lot' | 'abc_xyz' | 'stock_status' | 'cycle_count' | 'costing_wip' | 'risk_fefo_health';
 
@@ -1126,6 +1127,15 @@ export const InventoryControlSuiteView: React.FC<{
                         />
                         <span>فقط پارامترهای منقضی</span>
                       </label>
+                      <ClearFiltersButton
+                        size="xs"
+                        visible={Boolean(searchQuery.trim()) || onlyBelowRop || onlyExpired}
+                        onClick={() => {
+                          setSearchQuery('');
+                          setOnlyBelowRop(false);
+                          setOnlyExpired(false);
+                        }}
+                      />
                     </div>
                   }
                 />
