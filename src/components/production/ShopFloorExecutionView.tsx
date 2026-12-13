@@ -854,6 +854,16 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
     }
   };
 
+  const isFinalShopFloorOp = (op: ShopFloorOperationDto | null): boolean => {
+    if (!op) return false;
+    const wo = (board?.workOrders || []).find(w => w.id === op.moId);
+    if (!wo || !wo.operations || wo.operations.length === 0) return false;
+    const sorted = [...wo.operations].sort(
+      (a, b) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
+    );
+    return sorted[sorted.length - 1]?.id === op.id;
+  };
+
   const submitComplete = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!completeTarget) return;
@@ -866,19 +876,21 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
           idempotencyKey: completeKey,
           notes: completeNotes.trim() || undefined,
           expectedVersion: completeTarget.version,
+          forceClose: true,
         }),
       });
       const json = await res.json();
       if (!res.ok || !json.success) {
-        throw new Error(json.error || 'خطا در تکمیل عملیات');
+        throw new Error(json.error || 'خطا در پایان عملیات');
       }
       setCompleteTarget(null);
-      setBanner({ type: 'success', message: json.message || 'عملیات تکمیل شد.' });
+      setBanner({ type: 'success', message: json.message || 'عملیات پایان یافت.' });
       await fetchBoard();
       window.dispatchEvent(new CustomEvent('kpims-wip-updated'));
+      window.dispatchEvent(new CustomEvent('kpims-master-data-updated'));
       onGlobalRefresh?.();
     } catch (err) {
-      setBanner({ type: 'error', message: err instanceof Error ? err.message : 'خطا در تکمیل عملیات' });
+      setBanner({ type: 'error', message: err instanceof Error ? err.message : 'خطا در پایان عملیات' });
     } finally {
       setSubmitting(false);
     }
@@ -1720,9 +1732,14 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
               type="button"
               onClick={() => openCompleteModal(op)}
               className="px-2.5 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-positive-border)] bg-[var(--fiori-positive-bg)] hover:bg-[#d8eedb] text-[var(--fiori-positive)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+              title={
+                isFinalShopFloorOp(op)
+                  ? 'پایان مرحله آخر، بستن تمامی مراحل دستور ساخت و رسید به انبار'
+                  : 'اعلام پایان عملیات این مرحله'
+              }
             >
               <CheckCircle2 className="w-3 h-3" />
-              <span>تکمیل</span>
+              <span>{isFinalShopFloorOp(op) ? 'پایان و رسید انبار' : 'پایان عملیات'}</span>
             </button>
           )}
           <button
@@ -2713,9 +2730,14 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
                             type="button"
                             onClick={() => openCompleteModal(op)}
                             className="px-2 py-1 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-positive-border)] bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            title={
+                              isFinalShopFloorOp(op)
+                                ? 'پایان مرحله آخر، بستن تمامی مراحل دستور ساخت و رسید به انبار'
+                                : 'اعلام پایان عملیات این مرحله'
+                            }
                           >
                             <CheckCircle2 className="w-3 h-3" />
-                            <span>تکمیل</span>
+                            <span>{isFinalShopFloorOp(op) ? 'پایان و رسید انبار' : 'پایان عملیات'}</span>
                           </button>
                         )}
                       </div>
@@ -3100,10 +3122,16 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
       <FioriDialog
         isOpen={Boolean(completeTarget)}
         onClose={() => setCompleteTarget(null)}
-        title={completeTarget ? `بستن و تکمیل عملیات ${completeTarget.stepCode} (${completeTarget.moNumber})` : ''}
+        title={
+          completeTarget
+            ? isFinalShopFloorOp(completeTarget)
+              ? `پایان مرحله آخر، بستن دستور ساخت و رسید انبار — ${completeTarget.stepCode} (${completeTarget.moNumber})`
+              : `پایان عملیات ${completeTarget.stepCode} (${completeTarget.moNumber})`
+            : ''
+        }
         icon={<CheckCircle2 className="w-4 h-4" />}
-        tone="brand"
-        size="sm"
+        tone={isFinalShopFloorOp(completeTarget) ? 'positive' : 'brand'}
+        size="md"
         disableClose={submitting}
         footer={
           <>
@@ -3121,7 +3149,11 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
               disabled={submitting}
               className="px-3.5 py-1.5 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-positive)] text-white text-xs font-semibold cursor-pointer"
             >
-              {submitting ? 'در حال ثبت...' : 'تایید تکمیل عملیات'}
+              {submitting
+                ? 'در حال ثبت...'
+                : isFinalShopFloorOp(completeTarget)
+                ? 'تأیید پایان مرحله آخر و رسید به انبار'
+                : 'تأیید پایان عملیات'}
             </button>
           </>
         }
@@ -3133,8 +3165,24 @@ export const ShopFloorExecutionView: React.FC<ShopFloorExecutionViewProps> = ({
               <span className="font-mono font-bold text-[var(--fiori-positive)]">
                 {formatNumber(completeTarget.outputGoodQty)}
               </span>{' '}
-              از <span className="font-mono">{formatNumber(completeTarget.plannedQty)}</span>. پس از تکمیل، این ایستگاه قفل می‌شود.
+              از <span className="font-mono">{formatNumber(completeTarget.plannedQty)}</span>.
+              {completeTarget.availableStationQty > 0 && (
+                <>
+                  {' '}مانده صف/پای دستگاه:{' '}
+                  <span className="font-mono font-bold text-[var(--fiori-critical)]">
+                    {formatNumber(completeTarget.availableStationQty)}
+                  </span>{' '}
+                  عدد (با بستن عملیات تسویه می‌شود).
+                </>
+              )}
             </p>
+            {isFinalShopFloorOp(completeTarget) && (
+              <FioriMessageStrip tone="success" compact>
+                این مرحله <strong>آخرین عملیات</strong> مسیر تولید است. با تأیید، تمامی مراحل دستور ساخت{' '}
+                <strong>{completeTarget.moNumber}</strong> بسته شده و مقدار{' '}
+                <strong>{formatNumber(completeTarget.outputGoodQty)} عدد</strong> قطعه سالم با سند رسمی رسید تولید به انبار رسید می‌شود.
+              </FioriMessageStrip>
+            )}
             <div>
               <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">توضیحات پایانی (اختیاری)</label>
               <input

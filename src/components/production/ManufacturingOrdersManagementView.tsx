@@ -21,6 +21,7 @@ import {
   Warehouse,
   SlidersHorizontal,
   Calculator,
+  Flag,
 } from 'lucide-react';
 import { Part, Routing } from '../../types/inventory';
 import {
@@ -34,6 +35,10 @@ import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { useErpRouter } from '../../context/RouterContext';
 import { CreateMoModal } from '../wip/CreateMoModal';
 import { OperationProductionModal } from '../wip/OperationProductionModal';
+import {
+  CompleteOperationModal,
+  type CompleteOperationTarget,
+} from '../wip/CompleteOperationModal';
 import { MoRelationalGuideModal } from './MoRelationalGuideModal';
 import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
 import { usePersistedOpen, usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
@@ -172,6 +177,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   }, [focusedMoOrder?.id, focusedMoOrder?.moNumber, setMoCardExpanded]);
 
   const [isVisualGuideOpen, setIsVisualGuideOpen] = useState(false);
+  const [completeOpTarget, setCompleteOpTarget] = useState<CompleteOperationTarget | null>(null);
   const [notice, setNotice] = useState<{
     type: 'success' | 'warning' | 'error';
     title: string;
@@ -1235,23 +1241,79 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         },
         {
           key: 'actions',
-          header: 'ثبت عملیات',
+          header: 'ثبت و پایان عملیات',
           align: 'left',
-          width: '9.5rem',
+          width: '15.5rem',
           nowrap: true,
           render: op => {
             const availableToProduce = (op.inProgressQty || 0) + (op.waitingInputQty || 0);
+            const isOpCompleted = op.status === 'COMPLETED';
+            const isFinalOp =
+              sortedOps.length > 0 && sortedOps[sortedOps.length - 1].id === op.id;
+            const canEndOp =
+              !isOpCompleted && mo.status !== 'COMPLETED' && mo.status !== 'CANCELLED';
+
             return (
-              <button
-                type="button"
-                onClick={() => setActiveProdOp(op)}
-                className={`px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                  availableToProduce > 0 ? 'fiori-btn-positive' : 'sap-btn-standard'
-                }`}
-              >
-                <Play className="w-3 h-3" />
-                <span>ثبت خروجی و QC</span>
-              </button>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {!isOpCompleted && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveProdOp(op)}
+                    className={`px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                      availableToProduce > 0 ? 'fiori-btn-positive' : 'sap-btn-standard'
+                    }`}
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>ثبت خروجی و QC</span>
+                  </button>
+                )}
+
+                {canEndOp && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCompleteOpTarget({
+                        operationId: op.id,
+                        moId: mo.id,
+                        moNumber: mo.moNumber,
+                        partCode: mo.partCode,
+                        partName: mo.partName,
+                        stepNumber: op.stepNumber,
+                        stepCode: op.stepCode,
+                        stepName: op.stepName,
+                        isFinalOp,
+                        plannedQty: op.plannedQty || mo.targetQuantity,
+                        goodOutputQty: op.goodOutputQty || 0,
+                        scrapQty: op.scrapQty || 0,
+                        waitingInputQty: op.waitingInputQty || 0,
+                        inProgressQty: op.inProgressQty || 0,
+                        readyForTransferQty: op.readyForTransferQty || 0,
+                        version: op.version,
+                      })
+                    }
+                    className={`px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap rounded-[var(--fiori-radius-sm)] border font-semibold ${
+                      isFinalOp
+                        ? 'bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] border-[var(--fiori-positive-border)] hover:brightness-95'
+                        : 'sap-btn-standard text-[var(--fiori-brand)] border-[var(--fiori-brand-border)]'
+                    }`}
+                    title={
+                      isFinalOp
+                        ? 'پایان مرحله آخر، بستن تمامی مراحل این تولید و صدور سند رسید به انبار'
+                        : `اعلام پایان عملیات مرحله ${op.stepName}`
+                    }
+                  >
+                    <Flag className="w-3 h-3" />
+                    <span>{isFinalOp ? 'پایان و رسید انبار' : 'پایان عملیات'}</span>
+                  </button>
+                )}
+
+                {isOpCompleted && (
+                  <span className="text-[11px] font-semibold text-[var(--fiori-positive)] inline-flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>پایان‌یافته</span>
+                  </span>
+                )}
+              </div>
             );
           },
         },
@@ -1871,6 +1933,25 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
             : undefined
         }
         onSubmit={handleRegisterOpProduction}
+      />
+
+      {/* MODAL 2B: COMPLETE / END OPERATION (AND FINAL STEP WAREHOUSE RECEIPT) */}
+      <CompleteOperationModal
+        isOpen={Boolean(completeOpTarget)}
+        onClose={() => setCompleteOpTarget(null)}
+        target={completeOpTarget}
+        onCompleted={async result => {
+          setNotice({
+            type: 'success',
+            title: result.isFinalOp
+              ? `پایان مرحله آخر و بستن دستور ساخت (${completeOpTarget?.moNumber || ''})`
+              : `پایان عملیات ${completeOpTarget?.stepCode || ''} ثبت شد`,
+            detail: result.message,
+          });
+          await fetchOrders();
+          onRefreshData?.();
+          onSyncWithMo?.();
+        }}
       />
 
       {/* MODAL 3: UNIFIED BOM-DRIVEN MULTI-STEP MATERIAL LOAD */}

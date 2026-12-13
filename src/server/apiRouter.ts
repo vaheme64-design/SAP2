@@ -20537,22 +20537,37 @@ apiRouter.post('/shop-floor/operations/:operationId/complete', async (req: Reque
         operatorName: typeof body.operatorName === 'string' ? body.operatorName : undefined,
         notes: typeof body.notes === 'string' ? body.notes : undefined,
         expectedVersion: body.expectedVersion != null ? Number(body.expectedVersion) : undefined,
+        forceClose: Boolean(body.forceClose),
       });
       if (!result.duplicate) {
         invalidateAllApiReadCache();
       }
+      const successMsg = result.duplicate
+        ? 'درخواست تکراری تکمیل عملیات.'
+        : result.isFinalOp
+        ? result.receiptDocumentNumber
+          ? `مرحله آخر پایان یافت، تمامی مراحل دستور ساخت بسته شد و ${result.receiptQuantity} عدد با سند ${result.receiptDocumentNumber} به ${result.receiptWarehouseName || 'انبار'} رسید گردید.`
+          : 'مرحله آخر پایان یافت و دستور ساخت به‌طور کامل بسته شد.'
+        : 'عملیات تولید پایان یافت و بسته شد.';
       return res.json({
         success: true,
         source: 'postgresql',
         duplicate: result.duplicate,
-        message: result.duplicate ? 'درخواست تکراری تکمیل عملیات.' : 'عملیات تولید تکمیل و بسته شد.',
+        message: successMsg,
         data: result.operation,
         executionState: result.executionState,
+        isFinalOp: result.isFinalOp,
+        moClosed: result.moClosed,
+        closedOperationsCount: result.closedOperationsCount,
+        receiptDocumentNumber: result.receiptDocumentNumber,
+        receiptQuantity: result.receiptQuantity,
+        receiptWarehouseName: result.receiptWarehouseName,
+        receiptLocationCode: result.receiptLocationCode,
       });
     }
 
-    const result = completeFallbackOperation(
-      { ...body, operationId },
+    const result: any = completeFallbackOperation(
+      { ...body, operationId, forceClose: Boolean(body.forceClose) },
       {
         parts: partsStore,
         inventoryDocs: inventoryDocsStore,
@@ -20565,17 +20580,31 @@ apiRouter.post('/shop-floor/operations/:operationId/complete', async (req: Reque
     if (!result.duplicate) {
       invalidateAllApiReadCache();
       await persistProductionWipState();
-      if ((result as any).autoReceiptPosted) {
+      if (result.autoReceiptPosted) {
         await persistInventoryAppState();
       }
     }
+    const fallbackMsg = result.duplicate
+      ? 'درخواست تکراری تکمیل عملیات.'
+      : result.isFinalOp
+      ? result.receiptDocumentNumber
+        ? `مرحله آخر پایان یافت، تمامی مراحل دستور ساخت بسته شد و ${result.receiptQuantity} عدد با سند ${result.receiptDocumentNumber} به ${result.receiptWarehouseName || 'انبار'} رسید گردید.`
+        : 'مرحله آخر پایان یافت و دستور ساخت به‌طور کامل بسته شد.'
+      : 'عملیات تولید پایان یافت و بسته شد.';
     return res.json({
       success: true,
       source: 'memory-fallback',
       duplicate: result.duplicate,
-      message: result.duplicate ? 'درخواست تکراری تکمیل عملیات.' : 'عملیات تولید تکمیل شد.',
+      message: fallbackMsg,
       data: result.operation,
       executionState: result.executionState,
+      isFinalOp: Boolean(result.isFinalOp),
+      moClosed: Boolean(result.moClosed),
+      closedOperationsCount: Number(result.closedOperationsCount || 1),
+      receiptDocumentNumber: result.receiptDocumentNumber || null,
+      receiptQuantity: Number(result.receiptQuantity || 0),
+      receiptWarehouseName: result.receiptWarehouseName || null,
+      receiptLocationCode: result.receiptLocationCode || null,
     });
   } catch (error: any) {
     const status = error instanceof WipServiceError ? error.statusCode : Number(error?.statusCode || 500);

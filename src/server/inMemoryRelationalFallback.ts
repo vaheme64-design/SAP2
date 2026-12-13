@@ -3575,11 +3575,9 @@ export function getFallbackShopFloorBoard(
           canReport: !isPaused && op.status !== 'COMPLETED' && ((op.waitingInputQty || 0) + (op.inProgressQty || 0) > 0) && mo.status !== 'COMPLETED',
           canComplete:
             !isPaused &&
-            op.status === 'IN_PROGRESS' &&
-            (op.waitingInputQty || 0) <= 0 &&
-            (op.inProgressQty || 0) <= 0 &&
-            (op.readyForTransferQty || 0) <= 0 &&
-            (op.goodOutputQty || 0) + (op.scrapQty || 0) + (op.reworkQty || 0) + (op.rejectedQty || 0) > 0,
+            op.status !== 'COMPLETED' &&
+            mo.status !== 'COMPLETED' &&
+            mo.status !== 'CANCELLED',
         };
         allOperationsQueue.push(opDto);
         return opDto;
@@ -4119,34 +4117,200 @@ export function completeFallbackOperation(
     throw Object.assign(new Error('این عملیات قبلاً تکمیل شده است.'), { statusCode: 409 });
   }
   if (fallbackOpPauseMap.get(op.id)?.paused) throw Object.assign(new Error('عملیات متوقف قابل تکمیل نیست.'), { statusCode: 409 });
-  if ((op.waitingInputQty || 0) > 0 || (op.inProgressQty || 0) > 0 || (op.readyForTransferQty || 0) > 0) {
+  if (!params.forceClose && ((op.waitingInputQty || 0) > 0 || (op.inProgressQty || 0) > 0 || (op.readyForTransferQty || 0) > 0)) {
     throw Object.assign(new Error('تا زمانی که موجودی در صف یا پای دستگاه است، تکمیل عملیات مجاز نیست.'), { statusCode: 409 });
   }
-  if ((op.goodOutputQty || 0) + (op.scrapQty || 0) + (op.reworkQty || 0) + (op.rejectedQty || 0) <= 0) {
+  if (!params.forceClose && (op.goodOutputQty || 0) + (op.scrapQty || 0) + (op.reworkQty || 0) + (op.rejectedQty || 0) <= 0) {
     throw Object.assign(new Error('بدون ثبت تولید نمی‌توان عملیات را تکمیل کرد.'), { statusCode: 409 });
   }
   const nowIso = new Date().toISOString();
+  const sortedOps = [...(mo.operations || [])].sort(
+    (a, b) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
+  );
+  const isFinalOp = sortedOps.length > 0 && sortedOps[sortedOps.length - 1].id === op.id;
+
   op.status = 'COMPLETED';
+  op.waitingInputQty = 0;
+  op.inProgressQty = 0;
+  op.readyForTransferQty = 0;
+  op.endDate = nowIso;
   op.lastActivityAt = nowIso;
+  let closedOperationsCount = 1;
+
+  const moOpIdSet = new Set(sortedOps.map(cand => cand.id));
   for (const a of fallbackMachineAssignmentsStore) {
-    if (a.productionOperationId === op.id && a.status !== 'CANCELLED') a.status = 'COMPLETED';
+    if (
+      (isFinalOp ? moOpIdSet.has(a.productionOperationId) : a.productionOperationId === op.id) &&
+      a.status !== 'CANCELLED'
+    ) {
+      a.status = 'COMPLETED';
+    }
   }
-  const allOpsDone = (mo.operations || []).every(
-    cand => cand.id === op.id || cand.status === 'COMPLETED',
-  );
-  const allOpsDrained = (mo.operations || []).every(
-    cand =>
-      (cand.waitingInputQty || 0) <= 0 &&
-      (cand.inProgressQty || 0) <= 0 &&
-      (cand.readyForTransferQty || 0) <= 0,
-  );
-  if (allOpsDone && allOpsDrained && (mo.completedQuantity || 0) >= (mo.targetQuantity || 0)) {
+
+  let moClosed = false;
+  let autoReceiptPosted = false;
+  let receiptDocumentNumber: string | null = null;
+  let receiptQuantity = 0;
+  let receiptWarehouseName: string | null = null;
+  let receiptLocationCode: string | null = null;
+
+  if (isFinalOp) {
+    for (const cand of sortedOps) {
+      if (cand.id === op.id) continue;
+      if (cand.status !== 'COMPLETED') {
+        cand.status = 'COMPLETED';
+        cand.endDate = cand.endDate || nowIso;
+        closedOperationsCount += 1;
+      }
+      cand.waitingInputQty = 0;
+      cand.inProgressQty = 0;
+      cand.readyForTransferQty = 0;
+      cand.lastActivityAt = nowIso;
+    }
+
+    const finalGoodQty = Math.max(Number(op.goodOutputQty || 0), Number(mo.completedQuantity || 0));
+    mo.completedQuantity = finalGoodQty;
     mo.status = 'COMPLETED';
+    mo.actualEndDate = nowIso;
     mo.closedAt = nowIso;
+    moClosed = true;
+
+    if (finalGoodQty > 0 && context?.parts?.length && context?.inventoryDocs && context?.transactions) {
+      const targetPart = context.parts.find(p => p.id === mo.partId || p.code === mo.partCode);
+      if (targetPart) {
+        const isFinished = targetPart.category === 'FINISHED_GOOD';
+        const warehouseId = isFinished ? 'WH-FINISHED' : 'WH-WIP-WELD';
+        receiptWarehouseName = isFinished
+          ? 'انبار محصولات نهایی آماده تحویل'
+          : 'انبار پای کار جوش و مونتاژ (WIP)';
+        receiptLocationCode = isFinished ? 'LOC-FIN-P1' : 'LOC-WIP-WELD-01';
+
+        const existingReceipts = context.inventoryDocs.filter(
+          d =>
+            d.documentType === 'RECEIPT_FINISHED_GOODS' &&
+            d.postingStatus === 'POSTED' &&
+            d.referenceNumber === mo.moNumber,
+        );
+        const alreadyReceiptedQty = existingReceipts.reduce(
+          (sum, d) =>
+            sum +
+            (d.lines || [])
+              .filter(it => it.partId === targetPart.id)
+              .reduce((ls, it) => ls + Number(it.quantity || 0), 0),
+          0,
+        );
+        const remainingToReceipt = Math.max(0, finalGoodQty - alreadyReceiptedQty);
+
+        if (remainingToReceipt > 0) {
+          const suffix = `${Date.now().toString().slice(-5)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+          const rcvDocNumber = `RCV-MO-${mo.moNumber}-${suffix}`;
+          const unitWeight = getGrossWeightKgForPart(
+            targetPart.code,
+            context.parts,
+            targetPart.weightPerUnitKg || 0,
+          );
+          const weightKg = Number((remainingToReceipt * unitWeight).toFixed(3));
+          const operatorUserId = params.operatorUserId || 'USR-PROD';
+          const operatorName = params.operatorName || 'اپراتور خط';
+
+          const newDoc: InventoryDocument = {
+            id: `DOC-${rcvDocNumber}`,
+            documentNumber: rcvDocNumber,
+            documentType: 'RECEIPT_FINISHED_GOODS',
+            movementType: '101',
+            movementLabel: '۱۰۱ - رسید قطعی پایان مرحله آخر دستور ساخت',
+            documentDate: nowIso,
+            documentStatus: 'DRAFT',
+            postingStatus: 'UNPOSTED',
+            warehouseId,
+            warehouseName: receiptWarehouseName,
+            ownership: 'COMPANY_OWNED',
+            referenceType: 'MANUFACTURING_ORDER',
+            referenceNumber: mo.moNumber,
+            auditNote: `رسید قطعی تولید به انبار هم‌زمان با پایان مرحله آخر (${op.stepName}) و بستن دستور ساخت ${mo.moNumber}`,
+            lines: [
+              {
+                id: `LN-${rcvDocNumber}`,
+                documentId: `DOC-${rcvDocNumber}`,
+                lineNumber: 1,
+                partId: targetPart.id,
+                partCode: targetPart.code,
+                partName: targetPart.name,
+                lotNumber: `LOT-${mo.moNumber}`,
+                heatNumber: 'HT-PROD',
+                ownership: 'COMPANY_OWNED',
+                locationCode: receiptLocationCode,
+                quantity: remainingToReceipt,
+                unit: targetPart.unit || 'PCS',
+                quantityKg: weightKg,
+                qualityStatus: 'AVAILABLE',
+                movementType: '101',
+                manufacturingOrderId: mo.id,
+                productionOperationId: op.id,
+                notes: `پایان مرحله آخر دستور ساخت ${mo.moNumber} — ${targetPart.name}`,
+              },
+            ],
+            totalQuantity: remainingToReceipt,
+            totalWeightKg: weightKg,
+            createdByUid: operatorUserId,
+            createdByName: operatorName,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+          const posted = atomicPostDocument(
+            newDoc,
+            context.inventoryDocs,
+            context.reservations || [],
+            context.parts,
+            { uid: operatorUserId, displayName: operatorName },
+          );
+          if (posted.success) {
+            context.inventoryDocs.unshift(newDoc);
+            context.onPostedDocument?.(newDoc);
+            context.transactions.unshift({
+              id: `TX-${rcvDocNumber}`,
+              voucherNumber: rcvDocNumber,
+              voucherType: 'PRODUCTION_OUTPUT',
+              partId: targetPart.id,
+              partCode: targetPart.code,
+              partName: targetPart.name,
+              stageId: isFinished ? 'STAGE_FINISHED_STORE' : 'STAGE_SPOT_WELD',
+              stageName: receiptWarehouseName,
+              quantity: remainingToReceipt,
+              unit: targetPart.unit || 'PCS',
+              quantityKg: weightKg,
+              referenceDoc: `${mo.moNumber} / ${op.stepCode || `OP-${op.stepNumber}`}`,
+              operatorName,
+              timestamp: nowIso,
+              notes: `رسید پایان مرحله آخر دستور ساخت ${mo.moNumber}`,
+            } as any);
+            autoReceiptPosted = true;
+            receiptDocumentNumber = rcvDocNumber;
+            receiptQuantity = finalGoodQty;
+          }
+        } else if (existingReceipts[0]) {
+          receiptDocumentNumber = existingReceipts[0].documentNumber;
+          receiptQuantity = finalGoodQty;
+        }
+      }
+    }
+  } else {
+    const allOpsDone = sortedOps.every(cand => cand.id === op.id || cand.status === 'COMPLETED');
+    const allOpsDrained = sortedOps.every(
+      cand =>
+        (cand.waitingInputQty || 0) <= 0 &&
+        (cand.inProgressQty || 0) <= 0 &&
+        (cand.readyForTransferQty || 0) <= 0,
+    );
+    if (allOpsDone && allOpsDrained && (mo.completedQuantity || 0) >= (mo.targetQuantity || 0)) {
+      mo.status = 'COMPLETED';
+      mo.closedAt = nowIso;
+      moClosed = true;
+    }
   }
   mo.updatedAt = nowIso;
 
-  let autoReceiptPosted = false;
   if (
     context?.routings?.length &&
     context?.parts?.length &&
@@ -4161,8 +4325,6 @@ export function completeFallbackOperation(
       s => Number(s.stepNumber) === Number(op.stepNumber) || (s.stepCode && s.stepCode === op.stepCode),
     );
     if (matchedStep?.autoReceiptEnabled && matchedStep.autoReceiptTrigger === 'ON_STEP_COMPLETE') {
-      const sortedOps = [...(mo.operations || [])].sort((a, b) => a.stepNumber - b.stepNumber);
-      const isFinalOp = sortedOps[sortedOps.length - 1]?.id === op.id;
       const targetPart =
         matchedStep.autoReceiptTargetType === 'CUSTOM_PART' &&
         (matchedStep.autoReceiptPartId || matchedStep.autoReceiptPartCode)
@@ -4175,8 +4337,10 @@ export function completeFallbackOperation(
             )
           : context.parts.find(p => p.id === mo.partId || p.code === mo.partCode);
 
-      if (targetPart) {
-        autoReceiptPosted = executeFallbackStepAutoReceipt({
+      const alreadyPostedSamePart =
+        isFinalOp && Boolean(receiptDocumentNumber) && matchedStep.autoReceiptTargetType !== 'CUSTOM_PART';
+      if (targetPart && !alreadyPostedSamePart) {
+        const stepPosted = executeFallbackStepAutoReceipt({
           mo,
           op,
           stepMeta: matchedStep,
@@ -4196,6 +4360,7 @@ export function completeFallbackOperation(
           reservations: context.reservations || [],
           onPostedDocument: context.onPostedDocument,
         });
+        autoReceiptPosted = autoReceiptPosted || stepPosted;
       }
     }
   }
@@ -4215,9 +4380,22 @@ export function completeFallbackOperation(
     operatorName: params.operatorName || 'اپراتور خط',
     machineId: op.machineId,
     timestamp: nowIso,
-    notes: params.notes || 'تکمیل و پایان عملیات ایستگاه',
+    notes:
+      (params.notes || (isFinalOp ? 'پایان مرحله آخر، بستن دستور ساخت و رسید به انبار' : 'پایان و بستن عملیات ایستگاه')) +
+      (receiptDocumentNumber ? ` | سند رسید: ${receiptDocumentNumber}` : ''),
   });
-  const response = { operation: op, executionState: 'COMPLETED', autoReceiptPosted };
+  const response = {
+    operation: op,
+    executionState: 'COMPLETED',
+    autoReceiptPosted,
+    isFinalOp,
+    moClosed,
+    closedOperationsCount,
+    receiptDocumentNumber,
+    receiptQuantity,
+    receiptWarehouseName,
+    receiptLocationCode,
+  };
   fallbackShopFloorLifecycleIdempotency.set(`COMPLETE:${key}`, { fingerprint: params.operationId, response });
   return { duplicate: false, ...response };
 }

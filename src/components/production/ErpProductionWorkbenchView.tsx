@@ -10,9 +10,14 @@ import {
 } from '../../utils/activityTrackBridge';
 import { WipStageBalanceRecoveryStrip } from '../wip/WipStageBalanceRecoveryStrip';
 import {
+  CompleteOperationModal,
+  type CompleteOperationTarget,
+} from '../wip/CompleteOperationModal';
+import {
   Factory,
   Layers,
   Calendar,
+  Flag,
   CheckCircle2,
   AlertTriangle,
   ArrowLeft,
@@ -947,6 +952,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     partItem: MultiPartScheduleItem;
     opStep?: ScheduledOpStep;
   } | null>(null);
+  const [completeOpTarget, setCompleteOpTarget] = useState<CompleteOperationTarget | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -4540,6 +4546,45 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
                                 {op.isFinalOp ? 'ثبت تولید + رسید انبار' : 'ثبت کارکرد این OP'}
                               </button>
                             </div>
+                            {item.sourceType === 'REAL_MO' &&
+                              item.moId &&
+                              op.status !== 'COMPLETED' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCompleteOpTarget({
+                                      operationId: op.opId,
+                                      moId: item.moId!,
+                                      moNumber: item.orderCode,
+                                      partCode: item.partCode,
+                                      partName: item.partName,
+                                      stepNumber: op.opNo,
+                                      stepCode: op.opCode,
+                                      stepName: op.opTitle,
+                                      isFinalOp: op.isFinalOp,
+                                      plannedQty: item.weeklyTargetQty,
+                                      goodOutputQty: op.completedGoodQty,
+                                      scrapQty: op.scrapQty || 0,
+                                      waitingInputQty: op.wipBufferBeforeOp,
+                                      inProgressQty: 0,
+                                      readyForTransferQty: 0,
+                                    })
+                                  }
+                                  className={`w-full mt-1 py-1 px-2 rounded text-[10px] font-sans font-semibold cursor-pointer inline-flex items-center justify-center gap-1 border ${
+                                    op.isFinalOp
+                                      ? 'bg-[#ebf5ec] hover:bg-[#d9eedc] text-[#107e3e] border-[#9fd4a8]'
+                                      : 'bg-white hover:bg-[#f2f6fa] text-[#0057b8] border-[#b3ddf2]'
+                                  }`}
+                                  title={
+                                    op.isFinalOp
+                                      ? 'پایان مرحله آخر، بستن تمامی مراحل این دستور ساخت و رسید به انبار'
+                                      : `پایان عملیات مرحله ${op.opTitle}`
+                                  }
+                                >
+                                  <Flag className="w-3 h-3" />
+                                  <span>{op.isFinalOp ? 'پایان مرحله آخر و رسید انبار' : 'پایان عملیات'}</span>
+                                </button>
+                              )}
                           </div>
                         </div>
                       ))}
@@ -6680,6 +6725,24 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           }}
         />
       )}
+
+      {/* End Operation / Final Step Close & Warehouse Receipt Modal */}
+      <CompleteOperationModal
+        isOpen={Boolean(completeOpTarget)}
+        onClose={() => setCompleteOpTarget(null)}
+        target={completeOpTarget}
+        onCompleted={async result => {
+          setToastNotice({
+            type: 'success',
+            title: result.isFinalOp
+              ? `پایان مرحله آخر و رسید به انبار (${completeOpTarget?.moNumber || ''})`
+              : `پایان عملیات ${completeOpTarget?.stepCode || ''} ثبت شد`,
+            detail: result.message,
+          });
+          await fetchRealManufacturingOrders();
+          onRefreshData?.();
+        }}
+      />
     </div>
   );
 };

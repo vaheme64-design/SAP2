@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import {
   __getProductionWipPrisma,
   WipServiceError,
+  adjustStockBalance,
   assertMachineEligibleForOpInTx,
   executeStepAutoReceiptInTx,
   isOperationPausedInTx,
   postWipProductionDb,
+  resolveOutputDestination,
   resolvePostingUser,
   syncWipReadCacheFromPostgres,
 } from './services/productionWipService';
@@ -791,11 +793,8 @@ export async function getRelationalShopFloorBoard(filters?: {
           mo.status !== 'COMPLETED',
         canComplete:
           !execMeta.isPaused &&
-          op.status === 'IN_PROGRESS' &&
-          waitingInputQty <= 1e-6 &&
-          inProgressQty <= 1e-6 &&
-          num(op.readyForTransferQty) <= 1e-6 &&
-          outputGoodQty + outputScrapQty + outputReworkQty + outputRejectedQty > 0,
+          !['COMPLETED', 'SKIPPED'].includes(op.status) &&
+          !['COMPLETED', 'CLOSED', 'CANCELLED'].includes(mo.status),
       };
       allOperationsQueue.push(opDto);
       return opDto;
@@ -1624,6 +1623,7 @@ export async function completeShopFloorOperation(params: {
   operatorName?: string;
   notes?: string;
   expectedVersion?: number;
+  forceClose?: boolean;
 }) {
   const prisma = __getProductionWipPrisma();
   const idempotencyKey = validateIdempotencyKey(params.idempotencyKey);
@@ -1637,7 +1637,18 @@ export async function completeShopFloorOperation(params: {
             throw new WipServiceError('کلید یکتای تکمیل عملیات قبلاً برای عملیات دیگری استفاده شده است.', 409, true);
           }
           const currentOp = await tx.productionOperation.findUnique({ where: { id: params.operationId } });
-          return { duplicate: true, operation: currentOp, executionState: 'COMPLETED' as const };
+          return {
+            duplicate: true,
+            operation: currentOp,
+            executionState: 'COMPLETED' as const,
+            isFinalOp: Boolean(existingAudit?.newValues?.isFinalOp),
+            moClosed: Boolean(existingAudit?.newValues?.moClosed),
+            closedOperationsCount: Number(existingAudit?.newValues?.closedOperationsCount || 0),
+            receiptDocumentNumber: existingAudit?.newValues?.receiptDocumentNumber || null,
+            receiptQuantity: Number(existingAudit?.newValues?.receiptQuantity || 0),
+            receiptWarehouseName: existingAudit?.newValues?.receiptWarehouseName || null,
+            receiptLocationCode: existingAudit?.newValues?.receiptLocationCode || null,
+          };
         }
 
         const op = await tx.productionOperation.findUnique({
@@ -1647,7 +1658,8 @@ export async function completeShopFloorOperation(params: {
             manufacturingOrder: {
               include: {
                 part: { include: { unit: true } },
-                operations: true,
+                operations: { include: { operation: true } },
+                planLine: true,
               },
             },
           },
@@ -1663,13 +1675,18 @@ export async function completeShopFloorOperation(params: {
           throw new WipServiceError('این عملیات قبلاً تکمیل یا رد شده است.', 409);
         }
         if (await isOperationPausedInTx(tx, op.id)) {
-          throw new WipServiceError('عملیات متوقف‌شده (PAUSED) قبل از تکمیل باید از سر گرفته شود.', 409);
+          throw new WipServiceError('عملیات متوقف‌شده (PAUSED) قبل از پایان عملیات باید از سر گرفته شود.', 409);
         }
-        if (
-          num(op.waitingInputQty) > 1e-6 ||
-          num(op.inProgressQty) > 1e-6 ||
-          num(op.readyForTransferQty) > 1e-6
-        ) {
+
+        const sortedOps = [...(mo.operations || [])].sort(
+          (a: any, b: any) => (a.sequence ?? a.stepNumber) - (b.sequence ?? b.stepNumber) || a.stepNumber - b.stepNumber,
+        );
+        const isFinalOp = sortedOps.length > 0 && sortedOps[sortedOps.length - 1].id === op.id;
+
+        const residualStationQty = round6(
+          num(op.waitingInputQty) + num(op.inProgressQty) + num(op.readyForTransferQty),
+        );
+        if (!params.forceClose && residualStationQty > 1e-6) {
           throw new WipServiceError(
             'تا زمانی که موجودی در صف، پای دستگاه یا آماده انتقال در این ایستگاه باقی مانده باشد، بستن عملیات مجاز نیست.',
             409,
@@ -1677,7 +1694,7 @@ export async function completeShopFloorOperation(params: {
         }
         const totalOut =
           num(op.outputGoodQty) + num(op.outputScrapQty) + num(op.outputReworkQty) + num(op.outputRejectedQty);
-        if (totalOut <= 0) {
+        if (!params.forceClose && totalOut <= 0) {
           throw new WipServiceError('بدون ثبت هیچ گزارش تولیدی نمی‌توان عملیات را تکمیل (Complete) کرد.', 409);
         }
 
@@ -1685,10 +1702,14 @@ export async function completeShopFloorOperation(params: {
         const operatorDisplayName = params.operatorName?.trim() || actorUser.fullName || 'اپراتور تولید';
         const now = new Date();
 
+        // 1. Mark current operation COMPLETED and clear any remaining station buffer if force-closed
         const opCas = await tx.productionOperation.updateMany({
           where: { id: op.id, version: op.version },
           data: {
             status: 'COMPLETED',
+            waitingInputQty: 0,
+            inProgressQty: 0,
+            readyForTransferQty: 0,
             endDate: now,
             lastActivityAt: now,
             version: { increment: 1 },
@@ -1698,9 +1719,14 @@ export async function completeShopFloorOperation(params: {
           throw new WipServiceError('تداخل هم‌زمانی در تکمیل عملیات رخ داد.', 409, true);
         }
 
+        let closedOperationsCount = 1;
+
         if (typeof tx.machineAssignment?.findMany === 'function') {
           const openAsgs = await tx.machineAssignment.findMany({
-            where: { productionOperationId: op.id, status: { in: ['SCHEDULED', 'ACTIVE'] } },
+            where: {
+              ...(isFinalOp ? { manufacturingOrderId: mo.id } : { productionOperationId: op.id }),
+              status: { in: ['SCHEDULED', 'ACTIVE'] },
+            },
           });
           for (const asg of openAsgs || []) {
             await tx.machineAssignment.update({
@@ -1710,35 +1736,221 @@ export async function completeShopFloorOperation(params: {
           }
         }
 
-        const otherOpsEmpty = (mo.operations || []).every((cand: any) =>
-          cand.id === op.id
-            ? true
-            : cand.status === 'COMPLETED' ||
-              cand.status === 'SKIPPED' ||
-              (num(cand.waitingInputQty) <= 1e-6 &&
-                num(cand.inProgressQty) <= 1e-6 &&
-                num(cand.readyForTransferQty) <= 1e-6 &&
-                num(cand.outputGoodQty) > 0),
-        );
-        const allOpsDone = (mo.operations || []).every((cand: any) =>
-          cand.id === op.id ? true : cand.status === 'COMPLETED' || cand.status === 'SKIPPED',
-        );
-        const pendingTransfersCount =
-          typeof tx.productionTransfer?.count === 'function'
-            ? await tx.productionTransfer.count({
-                where: { manufacturingOrderId: mo.id, status: 'DISPATCHED' },
-              })
-            : 0;
-        if (allOpsDone && otherOpsEmpty && pendingTransfersCount === 0 && num(mo.completedQty) >= num(mo.targetQty)) {
+        // 2. If this is the FINAL operation, close ALL remaining stages of this MO,
+        //    post/finalize the official Warehouse Receipt Voucher (without double-counting StockBalance),
+        //    and close the Manufacturing Order cleanly.
+        let moClosed = false;
+        let receiptDocumentNumber: string | null = null;
+        let receiptQuantity = 0;
+        let receiptWarehouseName: string | null = null;
+        let receiptLocationCode: string | null = null;
+
+        if (isFinalOp) {
+          for (const otherOp of sortedOps) {
+            if (otherOp.id === op.id) continue;
+            if (otherOp.status !== 'COMPLETED' && otherOp.status !== 'SKIPPED') {
+              await tx.productionOperation.update({
+                where: { id: otherOp.id },
+                data: {
+                  status: 'COMPLETED',
+                  waitingInputQty: 0,
+                  inProgressQty: 0,
+                  readyForTransferQty: 0,
+                  endDate: otherOp.endDate || now,
+                  lastActivityAt: now,
+                  version: { increment: 1 },
+                },
+              });
+              closedOperationsCount += 1;
+            } else if (
+              num(otherOp.waitingInputQty) > 1e-6 ||
+              num(otherOp.inProgressQty) > 1e-6 ||
+              num(otherOp.readyForTransferQty) > 1e-6
+            ) {
+              await tx.productionOperation.update({
+                where: { id: otherOp.id },
+                data: {
+                  waitingInputQty: 0,
+                  inProgressQty: 0,
+                  readyForTransferQty: 0,
+                  lastActivityAt: now,
+                  version: { increment: 1 },
+                },
+              });
+            }
+          }
+
+          const finalGoodQty = Math.max(num(op.outputGoodQty), num(mo.completedQty));
+          const part = mo.part;
+
+          if (finalGoodQty > 0 && part) {
+            const destLocation = await resolveOutputDestination(tx, mo, part);
+            if (destLocation) {
+              receiptWarehouseName =
+                destLocation.warehouse?.name ||
+                (part.category === 'FINISHED_GOOD' ? 'انبار محصول نهایی' : 'انبار نیمه‌ساخته');
+              receiptLocationCode = destLocation.code || null;
+
+              // Check how much of THIS MO's final part was already credited to StockBalance at dest warehouse
+              const existingInboundTxs = await tx.inventoryTransaction.findMany({
+                where: {
+                  manufacturingOrderId: mo.id,
+                  partId: part.id,
+                  warehouseId: destLocation.warehouseId,
+                  transactionType: 'INBOUND',
+                  qualityStatus: 'AVAILABLE',
+                  postingStatus: 'POSTED',
+                },
+                select: { id: true, quantity: true, documentId: true },
+              });
+              const alreadyStockCreditedQty = round6(
+                (existingInboundTxs || []).reduce((sum: number, row: any) => sum + num(row.quantity), 0),
+              );
+
+              // Check if a formal RECEIPT InventoryDocument already exists for this MO & part
+              const existingReceiptDocs =
+                typeof tx.inventoryDocument?.findMany === 'function'
+                  ? await tx.inventoryDocument.findMany({
+                      where: {
+                        documentType: 'RECEIPT',
+                        postingStatus: 'POSTED',
+                        isReversed: false,
+                        referenceNumber: mo.moNumber,
+                      },
+                      include: { lines: { where: { partId: part.id } } },
+                      orderBy: { createdAt: 'desc' },
+                    })
+                  : [];
+              const alreadyDocumentedReceiptQty = round6(
+                (existingReceiptDocs || []).reduce(
+                  (sum: number, doc: any) =>
+                    sum + (doc.lines || []).reduce((ls: number, l: any) => ls + num(l.quantity), 0),
+                  0,
+                ),
+              );
+
+              const uncreditedStockQty = Math.max(0, round6(finalGoodQty - alreadyStockCreditedQty));
+              const undocumentedReceiptQty = Math.max(0, round6(finalGoodQty - alreadyDocumentedReceiptQty));
+
+              if (undocumentedReceiptQty > 1e-6 || uncreditedStockQty > 1e-6) {
+                const docQty = Math.max(undocumentedReceiptQty, uncreditedStockQty);
+                const effectiveUnitWt =
+                  num(part.weightNetKg) > 0 ? num(part.weightNetKg) : num(part.weightGrossKg);
+                const docWeightKg = round6(docQty * (effectiveUnitWt > 0 ? effectiveUnitWt : 0));
+                const rcvNumber = `RCV-MO-${mo.moNumber}-${randomUUID().slice(0, 4).toUpperCase()}`;
+
+                const receiptDoc = await tx.inventoryDocument.create({
+                  data: {
+                    documentNumber: rcvNumber,
+                    documentType: 'RECEIPT',
+                    documentDate: now,
+                    documentStatus: 'CONFIRMED',
+                    postingStatus: 'POSTED',
+                    warehouseId: destLocation.warehouseId,
+                    referenceType: 'MANUFACTURING_ORDER',
+                    referenceNumber: mo.moNumber,
+                    createdByUserId: actorUser.id,
+                    postedByUserId: actorUser.id,
+                    postedAt: now,
+                    notes: `رسید قطعی تولید به انبار هم‌زمان با پایان مرحله آخر (${op.stepName || op.operation?.name || ''}) و بستن دستور ساخت ${mo.moNumber}`,
+                  },
+                });
+                const receiptLine = await tx.inventoryDocumentLine.create({
+                  data: {
+                    documentId: receiptDoc.id,
+                    lineNumber: 1,
+                    partId: part.id,
+                    productionOperationId: op.id,
+                    locationId: destLocation.id,
+                    targetLocationId: destLocation.id,
+                    quantity: docQty,
+                    unitId: part.unitId,
+                    weightKg: docWeightKg,
+                    ownership: 'COMPANY_OWNED',
+                    qualityStatus: 'AVAILABLE',
+                    notes: `پایان مرحله آخر دستور ساخت ${mo.moNumber} — ${part.name}`,
+                  },
+                });
+
+                // Attach any previously unlinked final-stage INBOUND ledger rows to this formal receipt voucher
+                const unlinkedTxIds = (existingInboundTxs || [])
+                  .filter((row: any) => !row.documentId)
+                  .map((row: any) => row.id);
+                if (unlinkedTxIds.length > 0) {
+                  await tx.inventoryTransaction.updateMany({
+                    where: { id: { in: unlinkedTxIds } },
+                    data: { documentId: receiptDoc.id, documentLineId: receiptLine.id },
+                  });
+                }
+
+                // Credit ONLY the uncredited stock shortfall (guarantees zero double-counting)
+                if (uncreditedStockQty > 1e-6) {
+                  const uncreditedWeightKg = round6(
+                    uncreditedStockQty * (effectiveUnitWt > 0 ? effectiveUnitWt : 0),
+                  );
+                  const balAfter = await adjustStockBalance(tx, {
+                    partId: part.id,
+                    warehouseId: destLocation.warehouseId,
+                    locationId: destLocation.id,
+                    materialLotId: null,
+                    physicalCoilId: null,
+                    ownership: 'COMPANY_OWNED',
+                    contractId: null,
+                    contractNumber: null,
+                    qualityStatus: 'AVAILABLE',
+                    quantity: uncreditedStockQty,
+                    weightKg: uncreditedWeightKg,
+                    direction: 1,
+                    now,
+                  });
+                  await tx.inventoryTransaction.create({
+                    data: {
+                      transactionNumber: `${rcvNumber}-IN`,
+                      documentId: receiptDoc.id,
+                      documentLineId: receiptLine.id,
+                      productionOperationId: op.id,
+                      transactionType: 'INBOUND',
+                      partId: part.id,
+                      warehouseId: destLocation.warehouseId,
+                      locationId: destLocation.id,
+                      quantity: uncreditedStockQty,
+                      quantitySigned: uncreditedStockQty,
+                      unitId: part.unitId,
+                      weightKg: uncreditedWeightKg,
+                      weightKgSigned: uncreditedWeightKg,
+                      ownership: 'COMPANY_OWNED',
+                      qualityStatus: 'AVAILABLE',
+                      balanceAfter: balAfter.quantityAfter,
+                      balanceKgAfter: balAfter.weightAfter,
+                      transactionDate: now,
+                      postingStatus: 'POSTED',
+                      createdByUserId: actorUser.id,
+                      manufacturingOrderId: mo.id,
+                    },
+                  });
+                }
+
+                receiptDocumentNumber = rcvNumber;
+                receiptQuantity = finalGoodQty;
+              } else if (existingReceiptDocs?.[0]) {
+                receiptDocumentNumber = existingReceiptDocs[0].documentNumber;
+                receiptQuantity = finalGoodQty;
+              }
+            }
+          }
+
+          // Close the Manufacturing Order and release any open reservations
           const moDoneRes = await tx.manufacturingOrder.updateMany({
             where: { id: mo.id, status: { notIn: ['CANCELLED', 'CLOSED', 'COMPLETED'] } },
             data: {
               status: 'COMPLETED',
+              completedQty: finalGoodQty,
               actualEndDate: now,
               closedAt: now,
               version: { increment: 1 },
             },
           });
+          moClosed = moDoneRes.count === 1 || mo.status === 'COMPLETED';
           if (moDoneRes.count === 1 && typeof tx.inventoryReservation?.findMany === 'function') {
             await releaseMoReservationsInTx(tx, mo.id, {
               reason: 'MO_COMPLETED',
@@ -1746,8 +1958,63 @@ export async function completeShopFloorOperation(params: {
               prismaUserId: actorUser.id,
             });
           }
+
+          if (mo.planLineId && mo.planLine && typeof tx.productionPlanLine?.update === 'function') {
+            const nextPlanProduced = Math.max(num(mo.planLine.producedQty), finalGoodQty);
+            const planDone = nextPlanProduced >= num(mo.planLine.plannedQty) && num(mo.planLine.plannedQty) > 0;
+            await tx.productionPlanLine
+              .update({
+                where: { id: mo.planLineId },
+                data: {
+                  producedQty: nextPlanProduced,
+                  ...(planDone ? { status: 'COMPLETED' } : {}),
+                },
+              })
+              .catch(() => {});
+          }
+        } else {
+          // Non-final op: keep existing auto-close check if all ops happen to be completed & target reached
+          const otherOpsEmpty = sortedOps.every((cand: any) =>
+            cand.id === op.id
+              ? true
+              : cand.status === 'COMPLETED' ||
+                cand.status === 'SKIPPED' ||
+                (num(cand.waitingInputQty) <= 1e-6 &&
+                  num(cand.inProgressQty) <= 1e-6 &&
+                  num(cand.readyForTransferQty) <= 1e-6 &&
+                  num(cand.outputGoodQty) > 0),
+          );
+          const allOpsDone = sortedOps.every((cand: any) =>
+            cand.id === op.id ? true : cand.status === 'COMPLETED' || cand.status === 'SKIPPED',
+          );
+          const pendingTransfersCount =
+            typeof tx.productionTransfer?.count === 'function'
+              ? await tx.productionTransfer.count({
+                  where: { manufacturingOrderId: mo.id, status: 'DISPATCHED' },
+                })
+              : 0;
+          if (allOpsDone && otherOpsEmpty && pendingTransfersCount === 0 && num(mo.completedQty) >= num(mo.targetQty)) {
+            const moDoneRes = await tx.manufacturingOrder.updateMany({
+              where: { id: mo.id, status: { notIn: ['CANCELLED', 'CLOSED', 'COMPLETED'] } },
+              data: {
+                status: 'COMPLETED',
+                actualEndDate: now,
+                closedAt: now,
+                version: { increment: 1 },
+              },
+            });
+            moClosed = moDoneRes.count === 1;
+            if (moDoneRes.count === 1 && typeof tx.inventoryReservation?.findMany === 'function') {
+              await releaseMoReservationsInTx(tx, mo.id, {
+                reason: 'MO_COMPLETED',
+                now,
+                prismaUserId: actorUser.id,
+              });
+            }
+          }
         }
 
+        // Routing-defined ON_STEP_COMPLETE auto-receipt (for intermediate steps or custom parts)
         if (num(op.outputGoodQty) > 0 && typeof tx.partRoute?.findUnique === 'function') {
           const routeLookupId = mo.routeId || null;
           const partRouteRecord = routeLookupId
@@ -1757,7 +2024,11 @@ export async function completeShopFloorOperation(params: {
                 .catch(() => null);
           const { stepMetaByNumber } = parseStepMetaFromRouteNotes(partRouteRecord?.notes);
           const stepMeta = stepMetaByNumber[Number(op.stepNumber)];
-          if (stepMeta?.autoReceiptEnabled && stepMeta.autoReceiptTrigger === 'ON_STEP_COMPLETE') {
+          const isSameFinalDefault =
+            isFinalOp &&
+            stepMeta?.autoReceiptTargetType !== 'CUSTOM_PART' &&
+            Boolean(receiptDocumentNumber);
+          if (stepMeta?.autoReceiptEnabled && stepMeta.autoReceiptTrigger === 'ON_STEP_COMPLETE' && !isSameFinalDefault) {
             await executeStepAutoReceiptInTx(tx, {
               mo,
               op,
@@ -1773,6 +2044,13 @@ export async function completeShopFloorOperation(params: {
           }
         }
 
+        const logNoteParts = [
+          params.notes?.trim() || (isFinalOp ? 'پایان مرحله آخر، بستن دستور ساخت و رسید به انبار' : 'پایان و بستن عملیات ایستگاه'),
+        ];
+        if (receiptDocumentNumber) {
+          logNoteParts.push(`سند رسید انبار: ${receiptDocumentNumber} (${receiptQuantity} عدد ← ${receiptWarehouseName || 'انبار'})`);
+        }
+
         await tx.productionActivityLog.create({
           data: {
             manufacturingOrderId: mo.id,
@@ -1786,7 +2064,7 @@ export async function completeShopFloorOperation(params: {
             operatorName: operatorDisplayName,
             machineId: op.plannedMachineId || null,
             timestamp: now,
-            notes: params.notes?.trim() || 'تکمیل و پایان عملیات ایستگاه',
+            notes: logNoteParts.join(' | '),
           },
         });
 
@@ -1797,10 +2075,25 @@ export async function completeShopFloorOperation(params: {
               action: 'SHOP_FLOOR_OP_COMPLETE',
               entityName: 'ProductionOperation',
               entityId: op.id,
-              oldValues: { status: op.status },
+              oldValues: {
+                status: op.status,
+                moNumber: mo.moNumber,
+                stepNumber: op.stepNumber,
+                stepName: op.stepName || op.operation?.name || '',
+              },
               newValues: {
                 status: 'COMPLETED',
+                moNumber: mo.moNumber,
+                partCode: mo.part?.partNumber || null,
+                partName: mo.part?.name || null,
                 outputGoodQty: num(op.outputGoodQty),
+                isFinalOp,
+                moClosed,
+                closedOperationsCount,
+                receiptDocumentNumber,
+                receiptQuantity,
+                receiptWarehouseName,
+                receiptLocationCode,
                 idempotencyKey,
               },
               timestamp: now,
@@ -1809,7 +2102,18 @@ export async function completeShopFloorOperation(params: {
         }
 
         const updatedOp = await tx.productionOperation.findUnique({ where: { id: op.id } });
-        return { duplicate: false, operation: updatedOp, executionState: 'COMPLETED' as const };
+        return {
+          duplicate: false,
+          operation: updatedOp,
+          executionState: 'COMPLETED' as const,
+          isFinalOp,
+          moClosed,
+          closedOperationsCount,
+          receiptDocumentNumber,
+          receiptQuantity,
+          receiptWarehouseName,
+          receiptLocationCode,
+        };
       },
       { isolationLevel: 'Serializable', maxWait: 10000, timeout: 30000 },
     );

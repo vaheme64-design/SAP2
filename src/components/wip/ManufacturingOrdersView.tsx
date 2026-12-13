@@ -13,6 +13,7 @@ import {
   Cpu,
   Hammer,
   PackagePlus,
+  Flag,
 } from 'lucide-react';
 import {
   ManufacturingOrder,
@@ -30,10 +31,15 @@ import { usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 import {
   FioriDynamicPage,
   FioriFilterBar,
+  FioriMessageStrip,
   FioriObjectStatus,
   FioriToolbar,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import {
+  CompleteOperationModal,
+  type CompleteOperationTarget,
+} from './CompleteOperationModal';
 
 interface ManufacturingOrdersViewProps {
   orders: ManufacturingOrder[];
@@ -53,6 +59,7 @@ interface ManufacturingOrdersViewProps {
 export const ManufacturingOrdersView: React.FC<ManufacturingOrdersViewProps> = ({
   orders,
   loading,
+  onRefresh,
   onOpenCreateMo,
   onOpenProduction,
   onOpenTransfer,
@@ -67,6 +74,8 @@ export const ManufacturingOrdersView: React.FC<ManufacturingOrdersViewProps> = (
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [hideCompleted, setHideCompleted] = useState<boolean>(false);
   const [sortOrder, setSortOrder] = useState<'NEWEST' | 'OLDEST'>('NEWEST');
+  const [completeOpTarget, setCompleteOpTarget] = useState<CompleteOperationTarget | null>(null);
+  const [completeBanner, setCompleteBanner] = useState<string | null>(null);
   const {
     isExpanded: isMoExpanded,
     setExpanded: setMoExpanded,
@@ -701,6 +710,49 @@ export const ManufacturingOrdersView: React.FC<ManufacturingOrdersViewProps> = (
                               </button>
                             )}
 
+                            {!isOpDone &&
+                              mo.status !== 'COMPLETED' &&
+                              mo.status !== 'CANCELLED' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCompleteOpTarget({
+                                      operationId: op.id,
+                                      moId: mo.id,
+                                      moNumber: mo.moNumber,
+                                      partCode: mo.partCode,
+                                      partName: mo.partName,
+                                      stepNumber: op.stepNumber,
+                                      stepCode: op.stepCode,
+                                      stepName: op.stepName,
+                                      isFinalOp: idx === mo.operations.length - 1,
+                                      plannedQty: opPlannedQty,
+                                      goodOutputQty: opProducedGood,
+                                      scrapQty: op.scrapQty || 0,
+                                      waitingInputQty: op.waitingInputQty || 0,
+                                      inProgressQty: op.inProgressQty || 0,
+                                      readyForTransferQty: op.readyForTransferQty || 0,
+                                      version: op.version,
+                                    })
+                                  }
+                                  className={`inline-flex items-center justify-center gap-1 px-2 py-1 text-[11px] cursor-pointer rounded-[var(--fiori-radius-sm)] border font-semibold ${
+                                    idx === mo.operations.length - 1
+                                      ? 'bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] border-[var(--fiori-positive-border)] hover:brightness-95'
+                                      : 'sap-btn-standard text-[var(--fiori-brand)] border-[var(--fiori-brand-border)]'
+                                  }`}
+                                  title={
+                                    idx === mo.operations.length - 1
+                                      ? 'پایان مرحله آخر، بستن دستور ساخت و رسید به انبار'
+                                      : `اعلام پایان عملیات ${op.stepName}`
+                                  }
+                                >
+                                  <Flag className="w-3 h-3" />
+                                  <span>
+                                    {idx === mo.operations.length - 1 ? 'پایان و رسید انبار' : 'پایان عملیات'}
+                                  </span>
+                                </button>
+                              )}
+
                             {isOpDone && !hasReadyToTransfer && (
                               <span className="w-full text-center text-[10px] text-[var(--fiori-positive)] font-semibold py-1">
                                 تکمیل‌شده ({formatNumber(opProducedGood)} عدد سالم)
@@ -708,7 +760,7 @@ export const ManufacturingOrdersView: React.FC<ManufacturingOrdersViewProps> = (
                             )}
 
                             {!isOpDone && !canReportProduction && !hasReadyToTransfer && idx > 0 && (
-                              <span className="w-full text-center text-[10px] text-[var(--fiori-text-muted)] py-1">
+                              <span className="w-full text-center text-[10px] text-[var(--fiori-text-muted)] py-0.5">
                                 منتظر انتقال قطعات از مرحله قبل
                               </span>
                             )}
@@ -723,6 +775,22 @@ export const ManufacturingOrdersView: React.FC<ManufacturingOrdersViewProps> = (
           );
         })
       )}
+
+      {completeBanner && (
+        <FioriMessageStrip tone="success" compact onClose={() => setCompleteBanner(null)}>
+          {completeBanner}
+        </FioriMessageStrip>
+      )}
+
+      <CompleteOperationModal
+        isOpen={Boolean(completeOpTarget)}
+        onClose={() => setCompleteOpTarget(null)}
+        target={completeOpTarget}
+        onCompleted={async result => {
+          setCompleteBanner(result.message);
+          await onRefresh();
+        }}
+      />
     </div>
   );
 

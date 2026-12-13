@@ -2351,7 +2351,7 @@ async function decrementInTransitBalance(
   return { quantityAfter: safeNextQty, weightAfter: safeNextWeight };
 }
 
-async function adjustStockBalance(
+export async function adjustStockBalance(
   tx: any,
   args: {
     partId: string;
