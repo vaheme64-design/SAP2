@@ -1413,27 +1413,174 @@ export async function syncContractsToPostgres(contractsToSync: SapcoContract[]):
           update: {},
         }));
 
-      await prisma.materialContract.upsert({
-        where: { contractNumber },
-        create: {
-          id: c.id || `CNT-${contractNumber}`,
-          contractNumber,
-          title: c.title || `قرارداد ${contractNumber}`,
-          supplierCustomerId: custRecord.id,
-          materialId: matRecord.id,
-          totalAllocatedWeightKg: Math.max(0, Number(c.allocatedWeightKg) || 0),
-          receivedWeightKg: Math.max(0, Number(c.totalReceivedKg) || 0),
-          startDate: c.startDate ? new Date(c.startDate) : new Date(),
-          endDate: c.endDate ? new Date(c.endDate) : new Date(Date.now() + 180 * 86400000),
-          status: (c.status as any) || 'ACTIVE',
-        },
-        update: {
-          title: c.title || `قرارداد ${contractNumber}`,
-          totalAllocatedWeightKg: Math.max(0, Number(c.allocatedWeightKg) || 0),
-          receivedWeightKg: Math.max(0, Number(c.totalReceivedKg) || 0),
-          status: (c.status as any) || 'ACTIVE',
-        },
+      const rawStatus = String(c.status || 'ACTIVE').trim().toUpperCase();
+      const dbStatus =
+        rawStatus === 'SUSPENDED'
+          ? 'DRAFT'
+          : rawStatus === 'FULFILLED' || rawStatus === 'EXPIRED' || rawStatus === 'TERMINATED' || rawStatus === 'DRAFT'
+          ? rawStatus
+          : rawStatus === 'CANCELLED'
+          ? 'TERMINATED'
+          : 'ACTIVE';
+      const cleanedNotes = String(c.notes || '').replace(/\s*\[STATUS:SUSPENDED\]\s*/g, '').trim();
+      const dbNotes =
+        rawStatus === 'SUSPENDED'
+          ? cleanedNotes
+            ? `${cleanedNotes}\n[STATUS:SUSPENDED]`
+            : '[STATUS:SUSPENDED]'
+          : cleanedNotes || null;
+
+      const startDateVal = c.startDate && !Number.isNaN(Date.parse(c.startDate)) ? new Date(c.startDate) : new Date();
+      const endDateVal =
+        c.endDate && !Number.isNaN(Date.parse(c.endDate))
+          ? new Date(c.endDate)
+          : new Date(Date.now() + 180 * 86400000);
+
+      const existingByIdOrNum = await prisma.materialContract.findFirst({
+        where: { OR: [{ id: c.id || '' }, { contractNumber }] },
       });
+
+      const dbContract = existingByIdOrNum
+        ? await prisma.materialContract.update({
+            where: { id: existingByIdOrNum.id },
+            data: {
+              contractNumber,
+              title: c.title || `قرارداد ${contractNumber}`,
+              supplierCustomerId: custRecord.id,
+              materialId: matRecord.id,
+              thicknessMm:
+                c.thicknessMm !== undefined && c.thicknessMm !== null && Number.isFinite(Number(c.thicknessMm))
+                  ? Number(c.thicknessMm)
+                  : existingByIdOrNum.thicknessMm,
+              totalAllocatedWeightKg: Math.max(0, Number(c.allocatedWeightKg) || 0),
+              receivedWeightKg: Math.max(0, Number(c.totalReceivedKg) || 0),
+              startDate: startDateVal,
+              endDate: endDateVal,
+              status: dbStatus as any,
+              notes: dbNotes,
+            },
+          })
+        : await prisma.materialContract.create({
+            data: {
+              id: c.id || `CNT-${contractNumber}`,
+              contractNumber,
+              title: c.title || `قرارداد ${contractNumber}`,
+              supplierCustomerId: custRecord.id,
+              materialId: matRecord.id,
+              thicknessMm:
+                c.thicknessMm !== undefined && c.thicknessMm !== null && Number.isFinite(Number(c.thicknessMm))
+                  ? Number(c.thicknessMm)
+                  : null,
+              totalAllocatedWeightKg: Math.max(0, Number(c.allocatedWeightKg) || 0),
+              receivedWeightKg: Math.max(0, Number(c.totalReceivedKg) || 0),
+              startDate: startDateVal,
+              endDate: endDateVal,
+              status: dbStatus as any,
+              notes: dbNotes,
+            },
+          });
+
+      if (Array.isArray(c.commercialLines)) {
+        const existingDbLines = await prisma.contractCommercialLine.findMany({
+          where: { contractId: dbContract.id },
+        });
+        const existingById = new Map(existingDbLines.map(l => [l.id, l]));
+        const keptIds: string[] = [];
+
+        for (let idx = 0; idx < c.commercialLines.length; idx++) {
+          const cl = c.commercialLines[idx];
+          const clId = String(cl.id || `${dbContract.id}-LN-${idx + 1}`);
+          const prevLine = existingById.get(clId);
+          const partRef = String(cl.partId || cl.partCode || '').trim();
+          const dbPart = partRef
+            ? await prisma.part.findFirst({
+                where: { OR: [{ id: partRef }, { partNumber: partRef }] },
+              })
+            : null;
+          const memPart = partsStore.find(p => p.id === partRef || p.code === partRef);
+          const resolvedPartId = dbPart?.id || cl.partId || memPart?.id || null;
+          const resolvedPartCode = dbPart?.partNumber || String(cl.partCode || memPart?.code || '').trim();
+          const resolvedPartName = String(cl.partName || dbPart?.name || memPart?.name || resolvedPartCode || 'کالا');
+          if (!resolvedPartCode) continue;
+
+          if (prevLine && (Number(prevLine.deliveredOrReceivedQty || 0) > 0 || Number(prevLine.deliveredOrReceivedKg || 0) > 0)) {
+            if (prevLine.partCode !== resolvedPartCode) {
+              throw new Error(
+                `ردیف کالای «${prevLine.partName} (${prevLine.partCode})» دارای سابقه تحویل/دریافت است و تغییر قطعه آن مجاز نیست.`
+              );
+            }
+          }
+
+          const deliveredQty = Math.max(
+            0,
+            Number(prevLine ? prevLine.deliveredOrReceivedQty : cl.deliveredOrReceivedQty) || 0
+          );
+          const deliveredKg = Math.max(
+            0,
+            Number(prevLine ? prevLine.deliveredOrReceivedKg : cl.deliveredOrReceivedKg) || 0
+          );
+          const contractQty = Math.max(0, Number(cl.contractQty) || 0);
+          if (deliveredQty > 0 && contractQty < deliveredQty) {
+            throw new Error(
+              `مقدار جدید ردیف «${resolvedPartName}» (${contractQty}) نمی‌تواند کمتر از مقدار تحویل/دریافت‌شده (${deliveredQty}) باشد.`
+            );
+          }
+
+          const contractWeightKg = Math.max(0, Number(cl.contractWeightKg ?? cl.contractQty) || 0);
+          const remainingQty = Math.max(0, contractQty - deliveredQty);
+          const remainingKg = Math.max(0, contractWeightKg - deliveredKg);
+
+          keptIds.push(clId);
+          await prisma.contractCommercialLine.upsert({
+            where: { id: clId },
+            create: {
+              id: clId,
+              contractId: dbContract.id,
+              lineType: String(cl.lineType || 'CUSTOMER_SUPPLIED_MATERIAL'),
+              partId: resolvedPartId,
+              partCode: resolvedPartCode,
+              partName: resolvedPartName,
+              contractQty,
+              contractWeightKg,
+              deliveredOrReceivedQty: deliveredQty,
+              deliveredOrReceivedKg: deliveredKg,
+              remainingQty,
+              remainingKg,
+              unit: String(cl.unit || 'KG'),
+              notes: cl.notes ? String(cl.notes) : null,
+            },
+            update: {
+              lineType: String(cl.lineType || 'CUSTOMER_SUPPLIED_MATERIAL'),
+              partId: resolvedPartId,
+              partCode: resolvedPartCode,
+              partName: resolvedPartName,
+              contractQty,
+              contractWeightKg,
+              deliveredOrReceivedQty: deliveredQty,
+              deliveredOrReceivedKg: deliveredKg,
+              remainingQty,
+              remainingKg,
+              unit: String(cl.unit || 'KG'),
+              notes: cl.notes ? String(cl.notes) : null,
+            },
+          });
+        }
+
+        const removedLines = existingDbLines.filter(l => !keptIds.includes(l.id));
+        const protectedRemoved = removedLines.find(
+          l => Number(l.deliveredOrReceivedQty || 0) > 0 || Number(l.deliveredOrReceivedKg || 0) > 0
+        );
+        if (protectedRemoved) {
+          throw new Error(
+            `ردیف «${protectedRemoved.partName} (${protectedRemoved.partCode})» دارای سابقه تحویل/دریافت است و حذف آن مجاز نیست.`
+          );
+        }
+        if (removedLines.length > 0) {
+          await prisma.contractCommercialLine.deleteMany({
+            where: { id: { in: removedLines.map(l => l.id) } },
+          });
+        }
+      }
       syncedCount++;
     }
     return { attempted: true, syncedCount };
@@ -13783,7 +13930,15 @@ apiRouter.get('/inventory/contracts', async (req: Request, res: Response) => {
     let list: SapcoContract[];
     if (isDatabaseUrlConfigured()) {
       const { contracts } = await queryContractsAndSapcoAccountFromDb(getPrismaClient());
-      list = contracts;
+      list = contracts.map(c => {
+        const memMatch = contractsStore.find(m => m.id === c.id || m.contractNumber === c.contractNumber);
+        return {
+          ...c,
+          contractType: memMatch?.contractType || c.contractType,
+          ownership: memMatch?.ownership || c.ownership,
+          revisions: c.revisions?.length ? c.revisions : memMatch?.revisions,
+        };
+      });
     } else {
       const { contractsWithBalances } = calculateSapcoContractLedger(contractsStore, inventoryDocsStore);
       list = contractsWithBalances.map(c => {
@@ -13964,66 +14119,593 @@ apiRouter.post('/inventory/contracts', async (req: Request, res: Response) => {
   }
 });
 
+async function inspectContractDependencies(contractRef: string) {
+  const ref = String(contractRef || '').trim();
+  if (isDatabaseUrlConfigured()) {
+    const prisma = getPrismaClient();
+    const dbContract = await prisma.materialContract.findFirst({
+      where: { OR: [{ id: ref }, { contractNumber: ref }] },
+      include: {
+        commercialLines: true,
+        contractCoilAllocations: { include: { coil: true } },
+      },
+    });
+    if (!dbContract) return null;
+
+    const [
+      invDocs,
+      invTxsCount,
+      contractTxCount,
+      materialLots,
+      coilIssueReturns,
+      customerOrders,
+      activeReservationsCount,
+      qiCount,
+      ncrCount,
+      reworkCount,
+      prLinesCount,
+    ] = await Promise.all([
+      prisma.inventoryDocument.findMany({
+        where: {
+          OR: [
+            { lines: { some: { OR: [{ contractId: dbContract.id }, { contractNumber: dbContract.contractNumber }] } } },
+            { transactions: { some: { OR: [{ contractId: dbContract.id }, { contractNumber: dbContract.contractNumber }] } } },
+          ],
+        },
+        select: { id: true, documentNumber: true, documentStatus: true, postingStatus: true },
+        take: 25,
+      }),
+      prisma.inventoryTransaction.count({
+        where: { OR: [{ contractId: dbContract.id }, { contractNumber: dbContract.contractNumber }] },
+      }),
+      prisma.materialContractTransaction.count({
+        where: { contractId: dbContract.id },
+      }),
+      prisma.materialLot.findMany({
+        where: { supplierContractId: dbContract.id },
+        select: { id: true, lotNumber: true },
+        take: 15,
+      }),
+      prisma.coilIssueReturnRecord.findMany({
+        where: { contractId: dbContract.id },
+        select: { id: true, coilId: true, documentNumber: true },
+        take: 15,
+      }),
+      prisma.customerOrder.findMany({
+        where: { customerContractNumber: dbContract.contractNumber },
+        select: { id: true, orderNumber: true, documentStatus: true },
+        take: 25,
+      }),
+      prisma.inventoryReservation.count({
+        where: { contractId: dbContract.id, status: 'ACTIVE' },
+      }),
+      prisma.qualityInspection.count({ where: { materialContractId: dbContract.id } }),
+      prisma.qualityNonconformance.count({ where: { materialContractId: dbContract.id } }),
+      prisma.qualityReworkOrder.count({ where: { materialContractId: dbContract.id } }),
+      prisma.purchaseRequisitionLine.count({ where: { materialContractId: dbContract.id } }),
+    ]);
+
+    const postedDocs = invDocs.filter(d => d.postingStatus === 'POSTED');
+    const deliveredLines = (dbContract.commercialLines || []).filter(
+      l => Number(l.deliveredOrReceivedQty || 0) > 0 || Number(l.deliveredOrReceivedKg || 0) > 0
+    );
+    const activeOrders = customerOrders.filter(o => o.documentStatus !== 'CANCELLED');
+    const qualityRecordsCount = qiCount + ncrCount + reworkCount;
+    const receivedWeightPositive = Number(dbContract.receivedWeightKg || 0) > 0;
+
+    const coilIssueSet = new Set(coilIssueReturns.map(r => r.coilId));
+    const coilAllocations = (dbContract.contractCoilAllocations || []).map(a => {
+      const hasIssues = coilIssueSet.has(a.coilId);
+      const hasLedgerLock = hasIssues || postedDocs.length > 0 || contractTxCount > 0;
+      return {
+        coilId: a.coil?.coilId || a.coilId,
+        coilPackNumber: a.coil?.coilPackNumber || a.coil?.coilId || a.coilId,
+        allocatedWeightKg: Number(a.allocatedWeightKg || 0),
+        canSafelyUnlink: !hasLedgerLock,
+        blockReason: hasLedgerLock
+          ? 'تخصیص این کلاف در اسناد قطعی/کاردکس ثبت شده است.'
+          : undefined,
+      };
+    });
+
+    const reasons: string[] = [];
+    if (postedDocs.length > 0) {
+      reasons.push(
+        `${postedDocs.length} سند قطعی انبار/کاردکس (${postedDocs.slice(0, 3).map(d => d.documentNumber).join('، ')}) به این قرارداد متصل است.`
+      );
+    } else if (invDocs.length > 0) {
+      reasons.push(
+        `${invDocs.length} سند انبار (${invDocs.slice(0, 3).map(d => d.documentNumber).join('، ')}) به این قرارداد اشاره دارد.`
+      );
+    }
+    if (invTxsCount > 0 && postedDocs.length === 0) {
+      reasons.push(`${invTxsCount} تراکنش دفتر کل انبار (InventoryTransaction) برای این قرارداد ثبت شده است.`);
+    }
+    if (contractTxCount > 0) {
+      reasons.push(`${contractTxCount} ردیف گردش کاردکس قرارداد (MaterialContractTransaction) ثبت شده است.`);
+    }
+    if (materialLots.length > 0) {
+      reasons.push(`${materialLots.length} رول/بچ متریال (MaterialLot) به این قرارداد متصل است.`);
+    }
+    if (coilIssueReturns.length > 0) {
+      reasons.push(`${coilIssueReturns.length} سابقه خروج/برگشت کلاف به خط تولید روی این قرارداد ثبت شده است.`);
+    }
+    if (deliveredLines.length > 0) {
+      reasons.push(`${deliveredLines.length} ردیف کالا/قطعه دارای مقدار تحویل یا دریافت‌شده است.`);
+    }
+    if (customerOrders.length > 0) {
+      reasons.push(
+        `${customerOrders.length} سفارش مشتری (${customerOrders.slice(0, 3).map(o => o.orderNumber).join('، ')}) به این قرارداد ارجاع دارد.`
+      );
+    }
+    if (activeReservationsCount > 0) {
+      reasons.push(`${activeReservationsCount} رزرو موجودی فعال به این قرارداد متصل است.`);
+    }
+    if (qualityRecordsCount > 0) {
+      reasons.push(`${qualityRecordsCount} پرونده کنترل کیفیت/عدم انطباق/دوباره‌کاری به این قرارداد متصل است.`);
+    }
+    if (prLinesCount > 0) {
+      reasons.push(`${prLinesCount} ردیف درخواست خرید MRP به این قرارداد ارجاع دارد.`);
+    }
+    if (receivedWeightPositive && contractTxCount === 0 && postedDocs.length === 0) {
+      reasons.push(`وزن دریافتی ثبت‌شده قرارداد (${Number(dbContract.receivedWeightKg)} کیلوگرم) غیرصفر است.`);
+    }
+
+    const hardBlockingTotal =
+      invDocs.length +
+      (invDocs.length === 0 && invTxsCount > 0 ? invTxsCount : 0) +
+      contractTxCount +
+      materialLots.length +
+      coilIssueReturns.length +
+      deliveredLines.length +
+      customerOrders.length +
+      activeReservationsCount +
+      qualityRecordsCount +
+      prLinesCount +
+      (receivedWeightPositive && contractTxCount === 0 && invDocs.length === 0 ? 1 : 0);
+
+    const reversibleCoilsCount = coilAllocations.filter(a => a.canSafelyUnlink).length;
+    const nonReversibleCoilsCount = coilAllocations.filter(a => !a.canSafelyUnlink).length;
+    const canHardDeleteDirectly = hardBlockingTotal === 0 && coilAllocations.length === 0;
+    const canHardDeleteWithCoilUnlink =
+      hardBlockingTotal === 0 && coilAllocations.length > 0 && nonReversibleCoilsCount === 0;
+
+    return {
+      dbId: dbContract.id,
+      report: {
+        contract: {
+          id: dbContract.id,
+          contractNumber: dbContract.contractNumber,
+          title: dbContract.title,
+          status:
+            dbContract.status === 'DRAFT' && String(dbContract.notes || '').includes('[STATUS:SUSPENDED]')
+              ? 'SUSPENDED'
+              : dbContract.status,
+          allocatedWeightKg: Number(dbContract.totalAllocatedWeightKg || 0),
+          receivedWeightKg: Number(dbContract.receivedWeightKg || 0),
+        },
+        hardBlocking: {
+          postedInventoryDocs: { count: postedDocs.length, samples: postedDocs.slice(0, 5).map(d => d.documentNumber) },
+          allInventoryDocs: { count: invDocs.length, samples: invDocs.slice(0, 5).map(d => d.documentNumber) },
+          contractTransactions: { count: contractTxCount },
+          materialLots: { count: materialLots.length, samples: materialLots.slice(0, 5).map(l => l.lotNumber) },
+          coilIssueReturns: {
+            count: coilIssueReturns.length,
+            samples: coilIssueReturns.slice(0, 5).map(r => r.documentNumber),
+          },
+          deliveredCommercialLines: {
+            count: deliveredLines.length,
+            samples: deliveredLines.slice(0, 5).map(l => `${l.partName} (${l.partCode})`),
+          },
+          customerOrders: {
+            count: customerOrders.length,
+            activeCount: activeOrders.length,
+            samples: customerOrders.slice(0, 5).map(o => o.orderNumber),
+          },
+          inventoryReservations: { count: activeReservationsCount },
+          qualityRecords: { count: qualityRecordsCount },
+          purchaseRequisitionLines: { count: prLinesCount },
+          receivedWeightPositive,
+        },
+        softReversibleLinks: { coilAllocations },
+        summary: {
+          hardBlockingTotal,
+          reversibleCoilsCount,
+          nonReversibleCoilsCount,
+          canHardDeleteDirectly,
+          canHardDeleteWithCoilUnlink,
+          mustVoidInstead: hardBlockingTotal > 0 || nonReversibleCoilsCount > 0,
+          reasons,
+        },
+      },
+    };
+  }
+
+  const memContract = contractsStore.find(c => c.id === ref || c.contractNumber === ref);
+  if (!memContract) return null;
+
+  const docs = inventoryDocsStore.filter(
+    d =>
+      d.contractId === memContract.id ||
+      d.contractNumber === memContract.contractNumber ||
+      (d.lines || []).some(
+        (ln: any) => ln.contractId === memContract.id || ln.contractNumber === memContract.contractNumber
+      )
+  );
+  const postedDocs = docs.filter(d => d.postingStatus === 'POSTED');
+  const linkedOrders = customerOrdersStore.filter(o => o.contractNumber === memContract.contractNumber);
+  const activeOrders = linkedOrders.filter(o => o.status !== 'CANCELLED');
+  const deliveredLines = (memContract.commercialLines || []).filter(
+    l => Number(l.deliveredOrReceivedQty || 0) > 0 || Number(l.deliveredOrReceivedKg || 0) > 0
+  );
+  const linkedIssues = coilIssueRecordsStore.filter((r: any) =>
+    physicalCoilsStore.some(
+      coil =>
+        (coil.id === r.coilId || coil.coilId === r.coilId) &&
+        (coil.allocations || []).some(a => a.contractId === memContract.id || a.contractNumber === memContract.contractNumber)
+    )
+  );
+  const receivedWeightPositive = Number(memContract.totalReceivedKg || 0) > 0;
+
+  const coilAllocations = physicalCoilsStore
+    .filter(coil =>
+      (coil.allocations || []).some(a => a.contractId === memContract.id || a.contractNumber === memContract.contractNumber)
+    )
+    .map(coil => {
+      const alloc = (coil.allocations || []).find(
+        a => a.contractId === memContract.id || a.contractNumber === memContract.contractNumber
+      );
+      const hasCoilIssues = coilIssueRecordsStore.some((r: any) => r.coilId === coil.id || r.coilId === coil.coilId);
+      const canSafelyUnlink = !hasCoilIssues && postedDocs.length === 0;
+      return {
+        coilId: coil.coilId,
+        coilPackNumber: coil.coilPackNumber || coil.coilId,
+        allocatedWeightKg: Number(alloc?.allocatedWeightKg || 0),
+        canSafelyUnlink,
+        blockReason: canSafelyUnlink ? undefined : 'کلاف دارای سابقه صدور یا سند قطعی کاردکس است.',
+      };
+    });
+
+  const reasons: string[] = [];
+  if (postedDocs.length > 0) {
+    reasons.push(
+      `${postedDocs.length} سند قطعی انبار (${postedDocs.slice(0, 3).map(d => d.documentNumber).join('، ')}) به این قرارداد متصل است.`
+    );
+  } else if (docs.length > 0) {
+    reasons.push(`${docs.length} سند انبار (${docs.slice(0, 3).map(d => d.documentNumber).join('، ')}) به این قرارداد متصل است.`);
+  }
+  if (deliveredLines.length > 0) {
+    reasons.push(`${deliveredLines.length} ردیف کالا/قطعه دارای سابقه تحویل یا دریافت است.`);
+  }
+  if (linkedOrders.length > 0) {
+    reasons.push(
+      `${linkedOrders.length} سفارش مشتری (${linkedOrders.slice(0, 3).map(o => o.orderNumber).join('، ')}) به این قرارداد متصل است.`
+    );
+  }
+  if (receivedWeightPositive && docs.length === 0) {
+    reasons.push(`مقدار دریافتی ثبت‌شده قرارداد (${memContract.totalReceivedKg} کیلوگرم) غیرصفر است.`);
+  }
+
+  const hardBlockingTotal =
+    docs.length +
+    deliveredLines.length +
+    linkedOrders.length +
+    (receivedWeightPositive && docs.length === 0 ? 1 : 0);
+  const reversibleCoilsCount = coilAllocations.filter(a => a.canSafelyUnlink).length;
+  const nonReversibleCoilsCount = coilAllocations.filter(a => !a.canSafelyUnlink).length;
+
+  return {
+    dbId: memContract.id,
+    report: {
+      contract: {
+        id: memContract.id,
+        contractNumber: memContract.contractNumber,
+        title: memContract.title,
+        status: memContract.status,
+        allocatedWeightKg: Number(memContract.allocatedWeightKg || 0),
+        receivedWeightKg: Number(memContract.totalReceivedKg || 0),
+      },
+      hardBlocking: {
+        postedInventoryDocs: { count: postedDocs.length, samples: postedDocs.slice(0, 5).map(d => d.documentNumber) },
+        allInventoryDocs: { count: docs.length, samples: docs.slice(0, 5).map(d => d.documentNumber) },
+        contractTransactions: { count: 0 },
+        materialLots: { count: 0, samples: [] },
+        coilIssueReturns: { count: linkedIssues.length, samples: linkedIssues.slice(0, 5).map((r: any) => r.documentNumber) },
+        deliveredCommercialLines: {
+          count: deliveredLines.length,
+          samples: deliveredLines.slice(0, 5).map(l => `${l.partName} (${l.partCode})`),
+        },
+        customerOrders: {
+          count: linkedOrders.length,
+          activeCount: activeOrders.length,
+          samples: linkedOrders.slice(0, 5).map(o => o.orderNumber),
+        },
+        inventoryReservations: { count: 0 },
+        qualityRecords: { count: 0 },
+        purchaseRequisitionLines: { count: 0 },
+        receivedWeightPositive,
+      },
+      softReversibleLinks: { coilAllocations },
+      summary: {
+        hardBlockingTotal,
+        reversibleCoilsCount,
+        nonReversibleCoilsCount,
+        canHardDeleteDirectly: hardBlockingTotal === 0 && coilAllocations.length === 0,
+        canHardDeleteWithCoilUnlink:
+          hardBlockingTotal === 0 && coilAllocations.length > 0 && nonReversibleCoilsCount === 0,
+        mustVoidInstead: hardBlockingTotal > 0 || nonReversibleCoilsCount > 0,
+        reasons,
+      },
+    },
+  };
+}
+
+apiRouter.get('/inventory/contracts/:id/dependencies', async (req: Request, res: Response) => {
+  try {
+    const result = await inspectContractDependencies(req.params.id);
+    if (!result) {
+      return res.status(404).json({ success: false, error: 'قرارداد مورد نظر یافت نشد.' });
+    }
+    return res.json({ success: true, data: result.report });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در بررسی وابستگی‌های قرارداد',
+    });
+  }
+});
+
 apiRouter.put('/inventory/contracts/:id', async (req: Request, res: Response) => {
   try {
+    if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER', 'WAREHOUSE_KEEPER'], 'ویرایش قرارداد')) {
+      return;
+    }
     const { id } = req.params;
-    const payload = req.body;
+    const payload = req.body || {};
 
     let contractIndex = contractsStore.findIndex(c => c.id === id || c.contractNumber === id);
     let current = contractIndex >= 0 ? contractsStore[contractIndex] : null;
 
-    if (!current && isDatabaseUrlConfigured()) {
+    if (isDatabaseUrlConfigured()) {
       const { contracts } = await queryContractsAndSapcoAccountFromDb(getPrismaClient());
-      current = contracts.find(c => c.id === id || c.contractNumber === id) || null;
+      const dbMatched = contracts.find(c => c.id === id || c.contractNumber === id);
+      if (dbMatched) {
+        current = {
+          ...(current || {}),
+          ...dbMatched,
+          revisions: current?.revisions?.length ? current.revisions : dbMatched.revisions,
+        };
+      }
     }
 
     if (!current) {
       return res.status(404).json({ success: false, error: 'قرارداد مورد نظر یافت نشد.' });
     }
 
-    const existingRevisions = Array.isArray(current.revisions) ? [...current.revisions] : [];
+    const requestedContractNumber =
+      payload.contractNumber !== undefined ? String(payload.contractNumber).trim() : current.contractNumber;
+    if (!requestedContractNumber) {
+      return res.status(400).json({ success: false, error: 'شماره قرارداد نمی‌تواند خالی باشد.' });
+    }
+
+    if (requestedContractNumber !== current.contractNumber) {
+      const depCheck = await inspectContractDependencies(current.id);
+      if (depCheck && depCheck.report.summary.hardBlockingTotal > 0) {
+        return res.status(409).json({
+          success: false,
+          error: `تغییر شماره قرارداد «${current.contractNumber}» به دلیل داشتن اسناد کاردکس یا سفارش‌های متصل مجاز نیست.`,
+        });
+      }
+      if (isDatabaseUrlConfigured()) {
+        const dupDb = await getPrismaClient().materialContract.findFirst({
+          where: { contractNumber: requestedContractNumber, id: { not: current.id } },
+        });
+        if (dupDb) {
+          return res.status(409).json({
+            success: false,
+            error: `شماره قرارداد «${requestedContractNumber}» قبلاً در سیستم ثبت شده است.`,
+          });
+        }
+      } else {
+        const dupMem = contractsStore.find(
+          c => c.id !== current!.id && c.contractNumber.trim().toLowerCase() === requestedContractNumber.toLowerCase()
+        );
+        if (dupMem) {
+          return res.status(409).json({
+            success: false,
+            error: `شماره قرارداد «${requestedContractNumber}» قبلاً در سیستم ثبت شده است.`,
+          });
+        }
+      }
+    }
+
     const newAllocatedKg =
       payload.allocatedWeightKg !== undefined ? Number(payload.allocatedWeightKg) : current.allocatedWeightKg;
-    const newStatus = payload.status || current.status;
+    if (!Number.isFinite(newAllocatedKg) || newAllocatedKg < 0) {
+      return res.status(400).json({ success: false, error: 'سهمیه وزنی قرارداد نمی‌تواند منفی باشد.' });
+    }
 
-    if (newAllocatedKg !== current.allocatedWeightKg || newStatus !== current.status || payload.revisionReasonFa) {
-      existingRevisions.unshift({
-        id: `REV-CNT-${Date.now()}`,
-        revisionNumber: existingRevisions.length + 1,
-        timestamp: new Date().toLocaleString('fa-IR'),
-        actor: payload.actor || 'مدیر بازرگانی و قراردادها',
-        fieldLabelFa:
-          newAllocatedKg !== current.allocatedWeightKg
-            ? 'سهمیه وزنی قرارداد (کیلوگرم)'
-            : 'وضعیت اجرایی قرارداد',
-        oldQty: current.allocatedWeightKg,
-        newQty: newAllocatedKg,
-        unit: 'کیلوگرم',
-        oldStatus: current.status,
-        newStatus,
-        reasonFa: payload.revisionReasonFa || payload.notes || 'اصلاحیه و بازنگری تیراژ/وضعیت قرارداد',
-      });
+    const allowedStatuses = ['ACTIVE', 'SUSPENDED', 'TERMINATED', 'FULFILLED', 'EXPIRED'];
+    const newStatus = allowedStatuses.includes(String(payload.status || current.status).toUpperCase())
+      ? (String(payload.status || current.status).toUpperCase() as SapcoContract['status'])
+      : current.status;
+
+    let normalizedCommercialLines: ContractCommercialLine[] = Array.isArray(current.commercialLines)
+      ? [...current.commercialLines]
+      : [];
+
+    if (Array.isArray(payload.commercialLines)) {
+      const prevById = new Map((current.commercialLines || []).map(l => [l.id, l]));
+      const nextLines: ContractCommercialLine[] = [];
+
+      for (let i = 0; i < payload.commercialLines.length; i++) {
+        const rawLine = payload.commercialLines[i] || {};
+        const prevLine = rawLine.id ? prevById.get(rawLine.id) : undefined;
+        const partRef = String(rawLine.partId || rawLine.partCode || '').trim();
+        let resolvedPart = partsStore.find(p => p.id === partRef || p.code === partRef);
+        if (!resolvedPart && isDatabaseUrlConfigured() && partRef) {
+          const dbPart = await getPrismaClient().part.findFirst({
+            where: { OR: [{ id: partRef }, { partNumber: partRef }] },
+            include: { unit: true },
+          });
+          if (dbPart) {
+            resolvedPart = {
+              id: dbPart.id,
+              code: dbPart.partNumber,
+              name: dbPart.name,
+              unit: dbPart.unit?.code === 'PCS' ? 'PCS' : 'KG',
+            } as any;
+          }
+        }
+        const resolvedPartCode = resolvedPart?.code || String(rawLine.partCode || '').trim();
+        const resolvedPartName = resolvedPart?.name || String(rawLine.partName || '').trim();
+        if (!resolvedPartCode) {
+          return res.status(400).json({
+            success: false,
+            error: `در ردیف ${i + 1} بخش قطعات قرارداد، هیچ قطعه‌ای انتخاب نشده است.`,
+          });
+        }
+
+        const deliveredQty = Math.max(
+          0,
+          Number(prevLine ? prevLine.deliveredOrReceivedQty : rawLine.deliveredOrReceivedQty) || 0
+        );
+        const deliveredKg = Math.max(
+          0,
+          Number(prevLine ? prevLine.deliveredOrReceivedKg : rawLine.deliveredOrReceivedKg) || 0
+        );
+
+        if (prevLine && (deliveredQty > 0 || deliveredKg > 0) && prevLine.partCode !== resolvedPartCode) {
+          return res.status(422).json({
+            success: false,
+            error: `ردیف «${prevLine.partName} (${prevLine.partCode})» دارای سابقه تحویل/دریافت قطعی است و امکان تغییر قطعه آن وجود ندارد.`,
+          });
+        }
+
+        const contractQty = Math.max(0, Number(rawLine.contractQty) || 0);
+        if (deliveredQty > 0 && contractQty < deliveredQty) {
+          return res.status(422).json({
+            success: false,
+            error: `مقدار جدید برای «${resolvedPartName}» (${contractQty}) نمی‌تواند از مقدار تحویل/دریافت‌شده (${deliveredQty}) کمتر باشد.`,
+          });
+        }
+
+        const unit: 'KG' | 'PCS' = String(rawLine.unit || resolvedPart?.unit || 'KG').toUpperCase() === 'PCS' ? 'PCS' : 'KG';
+        const lineType: ContractCommercialLine['lineType'] =
+          rawLine.lineType === 'FINISHED_PRODUCT_DELIVERY'
+            ? 'FINISHED_PRODUCT_DELIVERY'
+            : rawLine.lineType === 'SUPPLIER_PURCHASE'
+            ? 'SUPPLIER_PURCHASE'
+            : 'CUSTOMER_SUPPLIED_MATERIAL';
+        const contractWeightKg = Math.max(
+          0,
+          Number(rawLine.contractWeightKg ?? (unit === 'KG' ? contractQty : 0)) || 0
+        );
+
+        nextLines.push({
+          id: rawLine.id || `CL-${current.id}-${Date.now()}-${i + 1}`,
+          contractId: current.id,
+          lineType,
+          partId: resolvedPart?.id || rawLine.partId,
+          partCode: resolvedPartCode,
+          partName: resolvedPartName || resolvedPartCode,
+          contractQty,
+          contractWeightKg,
+          deliveredOrReceivedQty: deliveredQty,
+          deliveredOrReceivedKg: deliveredKg,
+          remainingQty: Math.max(0, contractQty - deliveredQty),
+          remainingKg: Math.max(0, contractWeightKg - deliveredKg),
+          unit,
+          notes: rawLine.notes ? String(rawLine.notes) : undefined,
+        });
+      }
+
+      const nextIds = new Set(nextLines.map(l => l.id));
+      const protectedDeleted = (current.commercialLines || []).find(
+        oldLine =>
+          !nextIds.has(oldLine.id) &&
+          (Number(oldLine.deliveredOrReceivedQty || 0) > 0 || Number(oldLine.deliveredOrReceivedKg || 0) > 0)
+      );
+      if (protectedDeleted) {
+        return res.status(422).json({
+          success: false,
+          error: `ردیف «${protectedDeleted.partName} (${protectedDeleted.partCode})» دارای سابقه تحویل/دریافت است و حذف آن مجاز نیست.`,
+        });
+      }
+
+      normalizedCommercialLines = nextLines;
+    }
+
+    const associatedCodesSet = new Set<string>();
+    for (const ln of normalizedCommercialLines) {
+      if (ln.partCode) associatedCodesSet.add(ln.partCode);
+    }
+    for (const coil of current.coils || []) {
+      if (coil.partCode) associatedCodesSet.add(coil.partCode);
+    }
+
+    const existingRevisions = Array.isArray(current.revisions) ? [...current.revisions] : [];
+    const oldPartsSig = (current.commercialLines || []).map(l => `${l.partCode}:${l.contractQty}`).join(',');
+    const newPartsSig = normalizedCommercialLines.map(l => `${l.partCode}:${l.contractQty}`).join(',');
+    const partsChanged = oldPartsSig !== newPartsSig;
+
+    if (newAllocatedKg !== current.allocatedWeightKg || newStatus !== current.status || partsChanged || payload.revisionReasonFa) {
+      if (!Array.isArray(payload.revisions)) {
+        existingRevisions.unshift({
+          id: `REV-CNT-${Date.now()}`,
+          revisionNumber: existingRevisions.length + 1,
+          timestamp: new Date().toLocaleString('fa-IR'),
+          actor: payload.actor || 'مدیر بازرگانی و قراردادها',
+          fieldLabelFa:
+            newAllocatedKg !== current.allocatedWeightKg
+              ? 'سهمیه وزنی قرارداد (کیلوگرم)'
+              : partsChanged
+              ? 'ویرایش اقلام و قطعات قرارداد'
+              : 'وضعیت اجرایی قرارداد',
+          oldQty: current.allocatedWeightKg,
+          newQty: newAllocatedKg,
+          unit: 'کیلوگرم',
+          oldStatus: current.status,
+          newStatus,
+          reasonFa: payload.revisionReasonFa || payload.notes || 'اصلاحیه و بازنگری مشخصات/اقلام قرارداد',
+        });
+      }
     }
 
     const updated: SapcoContract = {
       ...current,
       ...payload,
       id: current.id,
-      contractNumber: current.contractNumber, // Prevent altering unique number
+      contractNumber: requestedContractNumber,
+      title: String(payload.title ?? current.title).trim() || current.title,
+      customerName: String(payload.customerName ?? current.customerName ?? 'شرکت ساپکو').trim(),
+      materialGrade: String(payload.materialGrade ?? current.materialGrade ?? 'DC04').trim() || 'DC04',
       allocatedWeightKg: newAllocatedKg,
+      closingBalanceKg: Math.max(0, newAllocatedKg - (current.totalConsumedKg || 0)),
       status: newStatus,
-      commercialLines: payload.commercialLines || current.commercialLines,
-      associatedPartCodes: payload.associatedPartCodes || current.associatedPartCodes,
-      revisions: payload.revisions || existingRevisions,
+      commercialLines: normalizedCommercialLines,
+      associatedPartCodes: Array.from(associatedCodesSet),
+      revisions: Array.isArray(payload.revisions) ? payload.revisions : existingRevisions,
     };
 
     if (isDatabaseUrlConfigured()) {
       const syncRes = await syncContractsToPostgres([updated]);
       if (syncRes.error) {
-        return res.status(500).json({
+        const statusCode = /مجاز نیست|کمتر/.test(syncRes.error) ? 422 : 500;
+        return res.status(statusCode).json({
           success: false,
-          error: `به‌روزرسانی قرارداد در PostgreSQL ناموفق بود: ${syncRes.error}`,
+          error: syncRes.error,
         });
+      }
+    }
+
+    if (requestedContractNumber !== current.contractNumber) {
+      for (const coil of physicalCoilsStore) {
+        for (const alloc of coil.allocations || []) {
+          if (alloc.contractId === current.id || alloc.contractNumber === current.contractNumber) {
+            alloc.contractNumber = requestedContractNumber;
+          }
+        }
       }
     }
 
@@ -14032,6 +14714,19 @@ apiRouter.put('/inventory/contracts/:id', async (req: Request, res: Response) =>
     } else {
       contractsStore.unshift(updated);
     }
+
+    auditLogsStore.unshift({
+      id: `AUD-CNT-UPD-${Date.now()}`,
+      action: 'CONTRACT_UPDATE',
+      entityName: 'MaterialContract',
+      entityId: updated.contractNumber,
+      user: {
+        uid: payload.user?.uid || 'USR-OP',
+        displayName: payload.actor || payload.user?.displayName || 'کارشناس بازرگانی و قراردادها',
+      },
+      details: `ویرایش قرارداد «${updated.contractNumber}» — وضعیت: ${updated.status}، ردیف‌های کالا: ${normalizedCommercialLines.length}`,
+      timestamp: new Date().toISOString(),
+    });
 
     await persistInventoryAppState().catch(err => {
       console.warn('Inventory app-state snapshot warning after contract update:', err?.message || err);
@@ -14049,87 +14744,311 @@ apiRouter.put('/inventory/contracts/:id', async (req: Request, res: Response) =>
   }
 });
 
-apiRouter.delete('/inventory/contracts/:id', async (req: Request, res: Response) => {
+apiRouter.delete('/inventory/contracts/:id/coils/:coilId', async (req: Request, res: Response) => {
   try {
-    if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER'], 'حذف یا تعلیق قرارداد')) {
+    if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER', 'WAREHOUSE_KEEPER'], 'لغو تخصیص کلاف از قرارداد')) {
       return;
     }
-    const { id } = req.params;
+    const { id, coilId } = req.params;
+    const actorName = String(req.body?.actor || 'کاربر انبار و قراردادها');
 
     if (isDatabaseUrlConfigured()) {
       const prisma = getPrismaClient();
       const dbContract = await prisma.materialContract.findFirst({
         where: { OR: [{ id }, { contractNumber: id }] },
-        include: {
-          transactions: { take: 1 },
-          contractCoilAllocations: { take: 1 },
-        },
       });
       if (!dbContract) {
-        return res.status(404).json({ success: false, error: 'قرارداد در پایگاه داده یافت نشد.' });
+        return res.status(404).json({ success: false, error: 'قرارداد مورد نظر یافت نشد.' });
       }
-      const hasLedgerTx =
-        dbContract.transactions.length > 0 ||
-        dbContract.contractCoilAllocations.length > 0 ||
-        Number(dbContract.receivedWeightKg || 0) > 0;
-
-      if (hasLedgerTx) {
-        await prisma.materialContract.update({
-          where: { id: dbContract.id },
-          data: { status: 'SUSPENDED' as any },
-        });
-        const memContract = contractsStore.find(
-          c => c.id === dbContract.id || c.contractNumber === dbContract.contractNumber
-        );
-        if (memContract) memContract.status = 'SUSPENDED';
-        await persistInventoryAppState().catch(() => {});
-        return res.json({
-          success: true,
-          message: `قرارداد «${dbContract.contractNumber}» به دلیل داشتن گردش کاردکس قطعی، به وضعیت «تعلیق» تغییر یافت و سوابق آن حفظ شد.`,
-          contract: memContract || { id: dbContract.id, contractNumber: dbContract.contractNumber, status: 'SUSPENDED' },
+      const dbCoil = await prisma.physicalCoil.findFirst({
+        where: { OR: [{ id: coilId }, { coilId }, { coilPackNumber: coilId }] },
+        include: { contractAllocations: { include: { contract: true } } },
+      });
+      if (!dbCoil) {
+        return res.status(404).json({ success: false, error: 'کلاف مورد نظر یافت نشد.' });
+      }
+      const contractIssueCount = await prisma.coilIssueReturnRecord.count({
+        where: { coilId: dbCoil.id, contractId: dbContract.id, issuedWeightKg: { gt: 0 } },
+      });
+      if (contractIssueCount > 0) {
+        return res.status(409).json({
+          success: false,
+          error: 'این کلاف روی قرارداد انتخابی سابقه صدور یا مصرف به خط تولید دارد و لغو تخصیص آن مجاز نیست.',
         });
       }
 
-      await prisma.materialContract.delete({ where: { id: dbContract.id } });
-      contractsStore = contractsStore.filter(
-        c => c.id !== dbContract.id && c.contractNumber !== dbContract.contractNumber
+      const remainingAllocs = (dbCoil.contractAllocations || [])
+        .filter(a => a.contractId !== dbContract.id)
+        .map(a => ({
+          contractId: a.contractId,
+          contractNumber: a.contract?.contractNumber || a.contractId,
+          allocatedWeightKg: Number(a.allocatedWeightKg || 0),
+          notes: a.notes || undefined,
+        }));
+
+      const dbRes = await reallocatePhysicalCoilContractsInDbTransaction(prisma, {
+        coilIdOrCode: dbCoil.coilId,
+        mode: 'REPLACE_ALL',
+        allocations: remainingAllocs,
+        user: { uid: 'USR-INV', displayName: actorName },
+      });
+
+      if (!dbRes.success) {
+        return res.status(dbRes.statusCode || 409).json({
+          success: false,
+          error: dbRes.error || 'خطا در لغو تخصیص کلاف در پایگاه داده',
+        });
+      }
+
+      const memCoil = physicalCoilsStore.find(c => c.id === dbCoil.id || c.coilId === dbCoil.coilId);
+      if (memCoil && dbRes.normalizedAllocations) {
+        memCoil.allocations = dbRes.normalizedAllocations.map(a => ({
+          id: a.id,
+          contractId: a.contractId,
+          contractNumber: a.contractNumber,
+          coilId: memCoil.id,
+          allocatedWeightKg: a.allocatedWeightKg,
+          ownership: memCoil.ownership,
+          notes: a.notes,
+        }));
+      }
+    } else {
+      const memContract = contractsStore.find(c => c.id === id || c.contractNumber === id);
+      if (!memContract) {
+        return res.status(404).json({ success: false, error: 'قرارداد مورد نظر یافت نشد.' });
+      }
+      const memCoil = physicalCoilsStore.find(c => c.id === coilId || c.coilId === coilId);
+      if (!memCoil) {
+        return res.status(404).json({ success: false, error: 'کلاف مورد نظر یافت نشد.' });
+      }
+      const hasIssues = coilIssueRecordsStore.some(
+        (r: any) => (r.coilId === memCoil.id || r.coilId === memCoil.coilId) && Number(r.issuedWeightKg || 0) > 0
       );
-      await persistInventoryAppState().catch(() => {});
-      return res.json({
-        success: true,
-        message: `قرارداد «${dbContract.contractNumber}» با موفقیت حذف گردید.`,
-      });
+      if (hasIssues) {
+        return res.status(409).json({
+          success: false,
+          error: 'کلاف دارای سابقه صدور یا مصرف در خط تولید است و لغو تخصیص آن مجاز نیست.',
+        });
+      }
+      memCoil.allocations = (memCoil.allocations || []).filter(
+        a => a.contractId !== memContract.id && a.contractNumber !== memContract.contractNumber
+      );
     }
 
-    const contract = contractsStore.find(c => c.id === id || c.contractNumber === id);
-    if (!contract) {
-      return res.status(404).json({ success: false, error: 'قرارداد یافت نشد.' });
-    }
+    auditLogsStore.unshift({
+      id: `AUD-CNT-UNLINK-${Date.now()}`,
+      action: 'CONTRACT_COIL_UNLINK',
+      entityName: 'ContractCoilAllocation',
+      entityId: `${id}:${coilId}`,
+      user: { uid: 'USR-INV', displayName: actorName },
+      details: `لغو تخصیص کلاف «${coilId}» از قرارداد «${id}»`,
+      timestamp: new Date().toISOString(),
+    });
+    await persistInventoryAppState().catch(() => {});
 
-    // Check if posted documents reference this contract
-    const hasMovements = inventoryDocsStore.some(
-      d => d.postingStatus === 'POSTED' && (d.contractId === contract.id || d.contractNumber === contract.contractNumber)
-    );
-
-    if (hasMovements) {
-      // Soft-cancel instead of hard delete to preserve Kardex integrity
-      contract.status = 'SUSPENDED';
-      await persistInventoryAppState();
-      return res.json({
-        success: true,
-        message: `قرارداد «${contract.contractNumber}» به دلیل داشتن گردش کاردکس قطعی، به وضعیت «تعلیق» تغییر یافت و سوابق آن حفظ شد.`,
-        contract,
-      });
-    }
-
-    contractsStore = contractsStore.filter(c => c.id !== contract.id);
-    await persistInventoryAppState();
-    res.json({
+    return res.json({
       success: true,
-      message: `قرارداد «${contract.contractNumber}» با موفقیت حذف گردید.`,
+      message: `اتصال کلاف «${coilId}» از قرارداد با موفقیت لغو شد.`,
     });
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در لغو تخصیص کلاف',
+    });
+  }
+});
+
+apiRouter.post('/inventory/contracts/:id/void', async (req: Request, res: Response) => {
+  try {
+    if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER', 'WAREHOUSE_KEEPER'], 'تعلیق یا ابطال رسمی قرارداد')) {
+      return;
+    }
+    const { id } = req.params;
+    const targetStatus: 'SUSPENDED' | 'TERMINATED' =
+      String(req.body?.targetStatus || 'TERMINATED').toUpperCase() === 'SUSPENDED' ? 'SUSPENDED' : 'TERMINATED';
+    const reason = String(req.body?.reason || '').trim();
+    const closeRemainingCommitments = Boolean(req.body?.closeRemainingCommitments);
+    const actorName = String(req.body?.actor || 'مدیر بازرگانی و قراردادها');
+
+    if (!reason) {
+      return res.status(400).json({
+        success: false,
+        error: 'ذکر علت ممیزی برای تعلیق یا ابطال رسمی قرارداد الزامی است.',
+      });
+    }
+
+    let current = contractsStore.find(c => c.id === id || c.contractNumber === id) || null;
+    if (isDatabaseUrlConfigured()) {
+      const { contracts } = await queryContractsAndSapcoAccountFromDb(getPrismaClient());
+      const dbMatch = contracts.find(c => c.id === id || c.contractNumber === id);
+      if (dbMatch) {
+        current = {
+          ...(current || {}),
+          ...dbMatch,
+          revisions: current?.revisions?.length ? current.revisions : dbMatch.revisions,
+        };
+      }
+    }
+
+    if (!current) {
+      return res.status(404).json({ success: false, error: 'قرارداد مورد نظر یافت نشد.' });
+    }
+
+    const updatedLines = closeRemainingCommitments
+      ? (current.commercialLines || []).map(l => ({
+          ...l,
+          contractQty: Number(l.deliveredOrReceivedQty || 0),
+          contractWeightKg: Number(l.deliveredOrReceivedKg || 0),
+          remainingQty: 0,
+          remainingKg: 0,
+        }))
+      : current.commercialLines;
+
+    const existingRevisions = Array.isArray(current.revisions) ? [...current.revisions] : [];
+    existingRevisions.unshift({
+      id: `REV-VOID-${Date.now()}`,
+      revisionNumber: existingRevisions.length + 1,
+      timestamp: new Date().toLocaleString('fa-IR'),
+      actor: actorName,
+      fieldLabelFa: targetStatus === 'SUSPENDED' ? 'تعلیق موقت قرارداد' : 'خاتمه و ابطال رسمی قرارداد (Void)',
+      oldQty: current.allocatedWeightKg,
+      newQty: closeRemainingCommitments ? current.totalReceivedKg || 0 : current.allocatedWeightKg,
+      unit: 'کیلوگرم',
+      oldStatus: current.status,
+      newStatus: targetStatus,
+      reasonFa: reason,
+    });
+
+    const updated: SapcoContract = {
+      ...current,
+      status: targetStatus,
+      commercialLines: updatedLines,
+      notes: `${current.notes ? current.notes + ' | ' : ''}[${targetStatus === 'SUSPENDED' ? 'تعلیق' : 'ابطال'}]: ${reason}`,
+      revisions: existingRevisions,
+    };
+
+    if (isDatabaseUrlConfigured()) {
+      const syncRes = await syncContractsToPostgres([updated]);
+      if (syncRes.error) {
+        return res.status(500).json({ success: false, error: syncRes.error });
+      }
+    }
+
+    const idx = contractsStore.findIndex(c => c.id === current!.id || c.contractNumber === current!.contractNumber);
+    if (idx >= 0) contractsStore[idx] = updated;
+    else contractsStore.unshift(updated);
+
+    auditLogsStore.unshift({
+      id: `AUD-CNT-VOID-${Date.now()}`,
+      action: targetStatus === 'SUSPENDED' ? 'CONTRACT_SUSPEND' : 'CONTRACT_TERMINATE',
+      entityName: 'MaterialContract',
+      entityId: updated.contractNumber,
+      user: { uid: req.body?.user?.uid || 'USR-ADMIN', displayName: actorName },
+      details: `${targetStatus === 'SUSPENDED' ? 'تعلیق' : 'ابطال رسمی'} قرارداد «${updated.contractNumber}» با حفظ کامل سوابق کاردکس. علت: ${reason}`,
+      timestamp: new Date().toISOString(),
+    });
+
+    await persistInventoryAppState().catch(() => {});
+
+    return res.json({
+      success: true,
+      message:
+        targetStatus === 'SUSPENDED'
+          ? `قرارداد «${updated.contractNumber}» با حفظ تمام سوابق به وضعیت «تعلیق» منتقل شد.`
+          : `قرارداد «${updated.contractNumber}» با حفظ کامل سوابق کاردکس و اسناد، به صورت رسمی ابطال/خاتمه یافت.`,
+      contract: updated,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در تعلیق یا ابطال قرارداد',
+    });
+  }
+});
+
+apiRouter.delete('/inventory/contracts/:id', async (req: Request, res: Response) => {
+  try {
+    if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER', 'WAREHOUSE_KEEPER'], 'حذف قرارداد')) {
+      return;
+    }
+    const { id } = req.params;
+    const unlinkCoils = String(req.query.unlinkCoils || '').toLowerCase() === 'true';
+
+    const depCheck = await inspectContractDependencies(id);
+    if (!depCheck) {
+      return res.status(404).json({ success: false, error: 'قرارداد مورد نظر یافت نشد.' });
+    }
+
+    const { report, dbId } = depCheck;
+    if (report.summary.hardBlockingTotal > 0 || report.summary.nonReversibleCoilsCount > 0) {
+      return res.status(409).json({
+        success: false,
+        code: 'CONTRACT_HAS_DEPENDENCIES',
+        error: `قرارداد «${report.contract.contractNumber}» دارای سوابق و وابستگی‌های ثبت‌شده است و طبق استانداردهای ERP امکان حذف مستقیم آن وجود ندارد؛ می‌توانید از «تعلیق / ابطال رسمی قرارداد» استفاده کنید.`,
+        dependencies: report,
+      });
+    }
+
+    if (report.softReversibleLinks.coilAllocations.length > 0 && !unlinkCoils) {
+      return res.status(409).json({
+        success: false,
+        code: 'CONTRACT_HAS_COIL_ALLOCATIONS',
+        error: `به قرارداد «${report.contract.contractNumber}» تعداد ${report.softReversibleLinks.coilAllocations.length} کلاف متصل است که سابقه مصرف ندارند. ابتدا یا هم‌زمان اتصال کلاف‌ها را آزاد کنید.`,
+        dependencies: report,
+      });
+    }
+
+    if (isDatabaseUrlConfigured()) {
+      const prisma = getPrismaClient();
+      await prisma.$transaction(async tx => {
+        if (unlinkCoils) {
+          await tx.contractCoilAllocation.deleteMany({ where: { contractId: dbId } });
+        }
+        // Detach any non-active/released historical reservations if zero active reservations exist
+        await tx.inventoryReservation.updateMany({
+          where: { contractId: dbId, status: { not: 'ACTIVE' } },
+          data: { contractId: null },
+        });
+        await tx.materialContract.delete({ where: { id: dbId } });
+      });
+    }
+
+    // Remove coil allocation links in memory store if unlinkCoils requested
+    if (unlinkCoils) {
+      for (const coil of physicalCoilsStore) {
+        if (Array.isArray(coil.allocations)) {
+          coil.allocations = coil.allocations.filter(
+            a => a.contractId !== dbId && a.contractNumber !== report.contract.contractNumber
+          );
+        }
+      }
+    }
+
+    contractsStore = contractsStore.filter(
+      c => c.id !== dbId && c.contractNumber !== report.contract.contractNumber
+    );
+
+    auditLogsStore.unshift({
+      id: `AUD-CNT-DEL-${Date.now()}`,
+      action: 'CONTRACT_DELETE',
+      entityName: 'MaterialContract',
+      entityId: report.contract.contractNumber,
+      user: {
+        uid: 'USR-ADMIN',
+        displayName: String(req.header('x-kpims-user') || 'کاربر سیستم'),
+      },
+      details: `حذف کامل قرارداد بدون گردش «${report.contract.contractNumber}» (${report.contract.title})${unlinkCoils && report.softReversibleLinks.coilAllocations.length > 0 ? ' به همراه آزادسازی کلاف‌های بدون مصرف' : ''}`,
+      timestamp: new Date().toISOString(),
+    });
+
+    await persistInventoryAppState().catch(() => {});
+    return res.json({
+      success: true,
+      deleted: true,
+      message: `قرارداد «${report.contract.contractNumber}» با موفقیت و بدون بر جای گذاشتن داده سرگردان حذف شد.`,
+    });
+  } catch (error) {
+    return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در حذف قرارداد',
     });
@@ -21171,6 +22090,37 @@ apiRouter.post('/planning/customer-orders/:id/reverse', async (req: Request, res
     const reason = String(req.body?.reason || '').trim();
     if (!reason) {
       return res.status(400).json({ success: false, error: 'ذکر دلیل ممیزی برای ابطال سفارش مشتری الزامی است.' });
+    }
+
+    if (isDatabaseUrlConfigured()) {
+      try {
+        const prisma = getPrismaClient();
+        const dbOrder = await prisma.customerOrder.findFirst({
+          where: { OR: [{ id }, { orderNumber: id }] },
+          include: { orderLines: true },
+        });
+        if (dbOrder) {
+          if (dbOrder.documentStatus === 'CANCELLED') {
+            return res.status(409).json({ success: false, error: `سفارش «${dbOrder.orderNumber}» قبلاً ابطال شده است.` });
+          }
+          const hasDbDelivered = (dbOrder.orderLines || []).some((l: any) => Number(l.deliveredQuantity || 0) > 0);
+          if (hasDbDelivered) {
+            return res.status(409).json({
+              success: false,
+              error: `سفارش «${dbOrder.orderNumber}» دارای حواله خروج ۶۰۱ و تحویل ثبت‌شده است؛ ابتدا اسناد خروج انبار را ابطال (۶۰۲) کنید.`,
+            });
+          }
+          await prisma.customerOrder.update({
+            where: { id: dbOrder.id },
+            data: {
+              documentStatus: 'CANCELLED',
+              notes: `${dbOrder.notes ? dbOrder.notes + ' | ' : ''}[سند ابطال‌شده]: ${reason}`,
+            },
+          });
+        }
+      } catch (dbErr) {
+        console.warn('[KPIMS] Customer order PostgreSQL cancel warning:', dbErr);
+      }
     }
 
     const idx = customerOrdersStore.findIndex(o => o.id === id || o.orderNumber === id);

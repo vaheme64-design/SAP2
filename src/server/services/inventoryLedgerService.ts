@@ -7697,6 +7697,10 @@ export async function queryContractsAndSapcoAccountFromDb(prisma: any): Promise<
         ? c.material.grade.trim()
         : '';
     const createdAtIso = toValidIsoDateString(c.createdAt);
+    const rawNotesStr = typeof c.notes === 'string' ? c.notes : '';
+    const isMarkedSuspended = c.status === 'DRAFT' && rawNotesStr.includes('[STATUS:SUSPENDED]');
+    const cleanedNotes = rawNotesStr.replace(/\s*\[STATUS:SUSPENDED\]\s*/g, '').trim();
+    const resolvedStatus = isMarkedSuspended ? 'SUSPENDED' : (c.status || 'ACTIVE');
 
     return {
       id: c.id,
@@ -7712,13 +7716,13 @@ export async function queryContractsAndSapcoAccountFromDb(prisma: any): Promise<
       totalConsumedKg: Number(totalConsumedKg.toFixed(3)),
       closingBalanceKg,
       associatedPartCodes: Array.from(associatedPartsSet),
-      status: c.status || 'ACTIVE',
+      status: resolvedStatus,
       startDate: toValidIsoDateString(c.startDate),
       endDate: toValidIsoDateString(c.endDate),
       createdAt: createdAtIso || undefined,
       thicknessMm: parsePositiveNumberOrNull(c.thicknessMm),
       widthMm: parsePositiveNumberOrNull((c as any).widthMm),
-      notes: c.notes || undefined,
+      notes: cleanedNotes || undefined,
       commercialLines,
       coils,
     };

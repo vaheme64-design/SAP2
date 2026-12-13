@@ -801,6 +801,48 @@ export interface ContractRevisionEntry {
   reasonFa: string;
 }
 
+export interface ContractDependencyReport {
+  contract: {
+    id: string;
+    contractNumber: string;
+    title: string;
+    status: string;
+    allocatedWeightKg: number;
+    receivedWeightKg: number;
+  };
+  hardBlocking: {
+    postedInventoryDocs: { count: number; samples: string[] };
+    allInventoryDocs: { count: number; samples: string[] };
+    contractTransactions: { count: number };
+    materialLots: { count: number; samples: string[] };
+    coilIssueReturns: { count: number; samples: string[] };
+    deliveredCommercialLines: { count: number; samples: string[] };
+    customerOrders: { count: number; activeCount: number; samples: string[] };
+    inventoryReservations: { count: number };
+    qualityRecords: { count: number };
+    purchaseRequisitionLines: { count: number };
+    receivedWeightPositive: boolean;
+  };
+  softReversibleLinks: {
+    coilAllocations: Array<{
+      coilId: string;
+      coilPackNumber: string;
+      allocatedWeightKg: number;
+      canSafelyUnlink: boolean;
+      blockReason?: string;
+    }>;
+  };
+  summary: {
+    hardBlockingTotal: number;
+    reversibleCoilsCount: number;
+    nonReversibleCoilsCount: number;
+    canHardDeleteDirectly: boolean;
+    canHardDeleteWithCoilUnlink: boolean;
+    mustVoidInstead: boolean;
+    reasons: string[];
+  };
+}
+
 export interface SapcoContractLedgerEntry {
   id: string;
   contractId: string;

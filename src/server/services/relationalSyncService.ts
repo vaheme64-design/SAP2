@@ -117,6 +117,7 @@ function mapDieStatus(raw: unknown): DieStatus {
 function mapContractStatus(raw: unknown): ContractStatus {
   const s = String(raw || '').trim().toUpperCase();
   if (Object.values(ContractStatus).includes(s as ContractStatus)) return s as ContractStatus;
+  if (s === 'SUSPENDED') return ContractStatus.DRAFT;
   if (s === 'CLOSED' || s === 'COMPLETED') return ContractStatus.FULFILLED;
   if (s === 'CANCELLED') return ContractStatus.TERMINATED;
   return ContractStatus.ACTIVE;
@@ -1037,13 +1038,27 @@ export async function syncSnapshotBundleToRelationalPostgres(
         contractById.set(dbContract.id, dbContract);
       }
 
-      // Sync commercial lines if present (create or update so modified quantities/weights always propagate)
+      const rawStatusStr = String(c.status || '').trim().toUpperCase();
+      const baseNotes = c.notes !== undefined ? (c.notes ? String(c.notes).replace(/\s*\[STATUS:SUSPENDED\]\s*/g, '').trim() : '') : (dbContract?.notes || '').replace(/\s*\[STATUS:SUSPENDED\]\s*/g, '').trim();
+      const encodedNotes = rawStatusStr === 'SUSPENDED' ? (baseNotes ? `${baseNotes}\n[STATUS:SUSPENDED]` : '[STATUS:SUSPENDED]') : (baseNotes || null);
+      if (dbContract && encodedNotes !== dbContract.notes) {
+        dbContract = await prisma.materialContract.update({
+          where: { id: dbContract.id },
+          data: { notes: encodedNotes },
+        });
+        contractByNumber.set(contractNumber, dbContract);
+        contractById.set(dbContract.id, dbContract);
+      }
+
+      // Sync commercial lines (create, update, and prune removed lines with zero delivered/received qty)
       const commercialLines: any[] = Array.isArray(c.commercialLines) ? c.commercialLines : [];
+      const keptLineIds: string[] = [];
       for (let idx = 0; idx < commercialLines.length; idx++) {
         const cl = commercialLines[idx];
         const clPart = resolveExistingDbPart(cl.partId, cl.partCode);
         if (!clPart) continue;
         const clId = String(cl.id || `${dbContract.id}-${clPart.partNumber}-${idx}`);
+        keptLineIds.push(clId);
         const existingLine = await prisma.contractCommercialLine.findFirst({ where: { id: clId } });
         const lineData = {
           lineType: String(cl.lineType || 'CUSTOMER_SUPPLIED_MATERIAL'),
@@ -1074,6 +1089,14 @@ export async function syncSnapshotBundleToRelationalPostgres(
           });
         }
       }
+      await prisma.contractCommercialLine.deleteMany({
+        where: {
+          contractId: dbContract.id,
+          ...(keptLineIds.length > 0 ? { id: { notIn: keptLineIds } } : {}),
+          deliveredOrReceivedQty: { lte: 0 },
+          deliveredOrReceivedKg: { lte: 0 },
+        },
+      });
 
       summary.contractsSynced += 1;
     } catch (err) {

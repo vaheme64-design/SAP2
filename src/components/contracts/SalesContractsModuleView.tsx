@@ -16,6 +16,7 @@ import {
   Save,
   PauseCircle,
   Ban,
+  Trash2,
 } from 'lucide-react';
 import {
   Part,
@@ -31,6 +32,7 @@ import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter } from '../../context/RouterContext';
 import { InlinePageGuideButton } from '../common/PageGuideSystem';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { SearchableSelect } from '../common/SearchableSelect';
 
 export type ContractsSubTab = 'CONTRACTS_QUOTAS' | 'CUSTOMER_ORDERS';
 
@@ -107,6 +109,9 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
   const [editOrderLines, setEditOrderLines] = useState<CustomerOrder['lines']>([]);
   const [editOrderNotes, setEditOrderNotes] = useState('');
   const [editOrderRevReason, setEditOrderRevReason] = useState('');
+  const [showCancelOrderBox, setShowCancelOrderBox] = useState(false);
+  const [cancelOrderReason, setCancelOrderReason] = useState('');
+  const [cancellingOrder, setCancellingOrder] = useState(false);
 
   const handleChangeContractsTab = useCallback(
     (nextTab: ContractsSubTab) => {
@@ -204,6 +209,9 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
   const openOrderEditDrawer = (order: CustomerOrder, tab: 'EDIT' | 'REVISIONS' = 'EDIT') => {
     setEditingOrderId(order.id);
     setOrderDrawerTab(tab);
+    setOrderErrorMsg(null);
+    setShowCancelOrderBox(false);
+    setCancelOrderReason('');
     setEditOrderCustomer(order.customerName);
     setEditOrderContractNo(order.contractNumber);
     setEditOrderDueDate(order.dueDate);
@@ -215,9 +223,65 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
         ? 'TERMINATED'
         : 'ACTIVE';
     setEditOrderStatus(normStatus);
-    setEditOrderLines(JSON.parse(JSON.stringify(order.lines || [])));
+    const clonedOrderLines = (order.lines || []).map(l => {
+      const matchedPart = parts.find(
+        p => (l.partId && p.id === l.partId) || (l.partCode && p.code === l.partCode)
+      );
+      return {
+        ...l,
+        partId: matchedPart?.id || l.partId,
+        partCode: matchedPart?.code || l.partCode,
+        partName: matchedPart?.name || l.partName,
+      };
+    });
+    setEditOrderLines(clonedOrderLines);
     setEditOrderNotes(order.notes || '');
     setEditOrderRevReason('');
+  };
+
+  const handleCancelCustomerOrder = async () => {
+    if (!activeDrawerOrder) return;
+    if (!cancelOrderReason.trim()) {
+      setOrderErrorMsg('لطفاً علت ممیزی ابطال سفارش مشتری را وارد نمایید.');
+      return;
+    }
+    setCancellingOrder(true);
+    setOrderErrorMsg(null);
+    try {
+      const res = await fetch(`/api/planning/customer-orders/${encodeURIComponent(activeDrawerOrder.id)}/reverse`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reason: cancelOrderReason.trim(),
+          user: currentUser,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        setOrderErrorMsg(json.error || 'ابطال سفارش با خطا مواجه شد.');
+        return;
+      }
+      recordAudit({
+        actionType: 'UPDATE',
+        module: 'سفارشات فروش (CustomerOrders)',
+        entityId: activeDrawerOrder.id,
+        entityCode: activeDrawerOrder.orderNumber,
+        summaryFa: `ابطال رسمی سفارش مشتری «${activeDrawerOrder.orderNumber}» — علت: ${cancelOrderReason.trim()}`,
+        beforeSnapshot: { status: activeDrawerOrder.status },
+        afterSnapshot: { status: 'CANCELLED', reason: cancelOrderReason.trim() },
+      });
+      showUndoToast({
+        title: `سفارش «${activeDrawerOrder.orderNumber}» ابطال شد`,
+        description: json.message || 'سفارش با ثبت در تاریخچه ممیزی ابطال گردید.',
+      });
+      setEditingOrderId(null);
+      await fetchAllData();
+      if (onGlobalRefresh) await onGlobalRefresh();
+    } catch (err: any) {
+      setOrderErrorMsg(err?.message || 'خطا در ارتباط با سرور هنگام ابطال سفارش');
+    } finally {
+      setCancellingOrder(false);
+    }
   };
 
   const handleSaveOrderEdit = () => {
@@ -816,6 +880,13 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
             </div>
 
             <div className="flex-1 overflow-y-auto p-6 space-y-4 text-xs">
+              {orderErrorMsg && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{orderErrorMsg}</span>
+                </div>
+              )}
+
               {orderDrawerTab === 'EDIT' ? (
                 <>
                   <div className="space-y-2">
@@ -880,34 +951,107 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
                     </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <label className="block font-bold text-slate-900">ویرایش تیراژ اقلام سفارش:</label>
-                    {editOrderLines.map((line, idx) => (
-                      <div
-                        key={line.id || idx}
-                        className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3"
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block font-bold text-slate-900">اقلام و تیراژ سفارش:</label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const fallbackPart = parts.find(p => p.category === 'FINISHED_GOOD') || parts[0];
+                          setEditOrderLines(prev => [
+                            ...prev,
+                            {
+                              id: `ORDL-${activeDrawerOrder.id}-${Date.now()}-${prev.length + 1}`,
+                              orderId: activeDrawerOrder.id,
+                              partId: fallbackPart?.id || '',
+                              partCode: fallbackPart?.code || '',
+                              partName: fallbackPart?.name || '',
+                              orderedQuantity: 500,
+                              deliveredQuantity: 0,
+                              remainingQuantity: 500,
+                              dueDate: editOrderDueDate || activeDrawerOrder.dueDate,
+                            },
+                          ]);
+                        }}
+                        className="sap-btn-standard px-2.5 py-1 text-[11px] flex items-center gap-1 cursor-pointer"
                       >
-                        <div>
-                          <div className="font-bold text-slate-900">{line.partName}</div>
-                          <div className="text-[10px] font-mono text-slate-500">{line.partCode}</div>
+                        <Plus className="w-3.5 h-3.5 text-[#007cc0]" />
+                        <span>+ افزودن قطعه</span>
+                      </button>
+                    </div>
+                    {editOrderLines.map((line, idx) => {
+                      const hasDelivered = Number(line.deliveredQuantity || 0) > 0;
+                      const matchedPartId =
+                        parts.find(p => p.id === line.partId || p.code === line.partCode)?.id || line.partId || '';
+                      return (
+                        <div
+                          key={line.id || idx}
+                          className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-slate-600">
+                              ردیف #{toPersianDigits(idx + 1)}
+                              {hasDelivered && ` · تحویل‌شده: ${formatNumber(line.deliveredQuantity)} عدد`}
+                            </span>
+                            {!hasDelivered && editOrderLines.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => setEditOrderLines(prev => prev.filter((_, i) => i !== idx))}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-rose-700 hover:bg-rose-50 border border-rose-200 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>حذف ردیف</span>
+                              </button>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                            <div className="sm:col-span-8">
+                              {hasDelivered ? (
+                                <div>
+                                  <div className="font-bold text-slate-900">{line.partName}</div>
+                                  <div className="text-[10px] font-mono text-slate-500">{line.partCode}</div>
+                                </div>
+                              ) : (
+                                <SearchableSelect
+                                  value={matchedPartId}
+                                  onChange={val => {
+                                    const p = parts.find(item => item.id === val || item.code === val);
+                                    if (!p) return;
+                                    setEditOrderLines(prev =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, partId: p.id, partCode: p.code, partName: p.name } : item
+                                      )
+                                    );
+                                  }}
+                                  placeholder="انتخاب قطعه..."
+                                  searchPlaceholder="جستجوی کد یا نام قطعه..."
+                                  options={parts.map(p => ({
+                                    value: p.id,
+                                    label: `[${p.code}] ${p.name}`,
+                                    badge: p.code,
+                                  }))}
+                                />
+                              )}
+                            </div>
+                            <div className="sm:col-span-4 flex items-center gap-1.5">
+                              <span className="text-slate-600 shrink-0">تیراژ:</span>
+                              <input
+                                type="number"
+                                min={Math.max(1, Number(line.deliveredQuantity || 0))}
+                                value={line.orderedQuantity}
+                                onChange={e => {
+                                  const val = Number(e.target.value) || 0;
+                                  setEditOrderLines(prev =>
+                                    prev.map((l, i) => (i === idx ? { ...l, orderedQuantity: val } : l))
+                                  );
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded border border-[#007cc0] bg-white font-mono font-semibold text-[#333333]"
+                              />
+                            </div>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-slate-600">تیراژ:</span>
-                          <input
-                            type="number"
-                            min={1}
-                            value={line.orderedQuantity}
-                            onChange={e => {
-                              const val = Number(e.target.value) || 0;
-                              setEditOrderLines(prev =>
-                                prev.map((l, i) => (i === idx ? { ...l, orderedQuantity: val } : l))
-                              );
-                            }}
-                            className="w-28 px-2.5 py-1.5 rounded border border-[#007cc0] bg-white font-mono font-semibold text-[#333333]"
-                          />
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   <div>
@@ -920,6 +1064,38 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
                       className="w-full px-3 py-2 rounded border border-[#d9d9d9] bg-[#fffcf5] focus:outline-none focus:border-[#007cc0]"
                     />
                   </div>
+
+                  {showCancelOrderBox && activeDrawerOrder.status !== 'CANCELLED' && (
+                    <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 space-y-2">
+                      <div className="font-bold text-rose-800">
+                        ابطال رسمی سفارش (SAP Reversal — بدون حذف فیزیکی سوابق):
+                      </div>
+                      <input
+                        type="text"
+                        value={cancelOrderReason}
+                        onChange={e => setCancelOrderReason(e.target.value)}
+                        placeholder="علت ممیزی ابطال سفارش را وارد کنید (الزامی)..."
+                        className="w-full px-3 py-1.5 rounded border border-rose-300 bg-white text-xs"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowCancelOrderBox(false)}
+                          className="sap-btn-standard px-3 py-1 text-[11px] cursor-pointer"
+                        >
+                          انصراف
+                        </button>
+                        <button
+                          type="button"
+                          disabled={cancellingOrder}
+                          onClick={handleCancelCustomerOrder}
+                          className="px-3 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px] cursor-pointer disabled:opacity-50"
+                        >
+                          {cancellingOrder ? 'در حال ابطال...' : 'تأیید و ابطال رسمی سفارش'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="space-y-3">
@@ -951,14 +1127,26 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
               )}
             </div>
 
-            <div className="bg-[#f5f5f5] border-t border-[#d9d9d9] px-5 py-3 flex items-center justify-between">
-              <button
-                type="button"
-                onClick={() => setEditingOrderId(null)}
-                className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
-              >
-                بستن
-              </button>
+            <div className="bg-[#f5f5f5] border-t border-[#d9d9d9] px-5 py-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingOrderId(null)}
+                  className="sap-btn-standard px-4 py-1.5 text-xs cursor-pointer"
+                >
+                  بستن
+                </button>
+                {orderDrawerTab === 'EDIT' && activeDrawerOrder.status !== 'CANCELLED' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCancelOrderBox(prev => !prev)}
+                    className="sap-btn-standard px-3 py-1.5 text-xs text-rose-700 border-rose-300 hover:bg-rose-50 flex items-center gap-1 cursor-pointer"
+                  >
+                    <Ban className="w-3.5 h-3.5" />
+                    <span>ابطال سفارش</span>
+                  </button>
+                )}
+              </div>
               {orderDrawerTab === 'EDIT' && (
                 <button
                   type="button"
