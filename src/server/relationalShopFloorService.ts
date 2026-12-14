@@ -1755,9 +1755,12 @@ export async function completeShopFloorOperation(params: {
         let closedOperationsCount = 1;
 
         if (typeof tx.machineAssignment?.findMany === 'function') {
+          const moOpIds = Array.from(
+            new Set([op.id, ...sortedOps.map((o: any) => o.id)].filter(Boolean)),
+          );
           const openAsgs = await tx.machineAssignment.findMany({
             where: {
-              ...(isFinalOp ? { manufacturingOrderId: mo.id } : { productionOperationId: op.id }),
+              ...(isFinalOp ? { productionOperationId: { in: moOpIds } } : { productionOperationId: op.id }),
               status: { in: ['SCHEDULED', 'ACTIVE'] },
             },
           });
