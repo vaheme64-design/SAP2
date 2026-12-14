@@ -333,6 +333,7 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
   const postCycleCountAdjustment = async (payload: {
     rowKey: string;
     partId: string;
+    partCode?: string;
     warehouseId: string;
     locationCode?: string;
     lotNumber?: string;
@@ -352,6 +353,7 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
       },
       body: JSON.stringify({
         partId: payload.partId,
+        partCode: payload.partCode,
         warehouseId: payload.warehouseId,
         locationCode: payload.locationCode,
         lotNumber: payload.lotNumber,
@@ -404,6 +406,7 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
       const json = await postCycleCountAdjustment({
         rowKey: bal.id,
         partId: bal.partId,
+        partCode: bal.partCode,
         warehouseId: bal.warehouseId,
         locationCode: bal.locationCode,
         lotNumber: bal.lotNumber,

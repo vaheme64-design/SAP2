@@ -958,7 +958,7 @@ export function buildCycleCountAdjustmentPlan(input: CycleCountPlanInput): Cycle
         partId: part.id,
         partCode: part.code,
         partName: part.name,
-        physicalCoilId: matchedCoil?.id,
+        physicalCoilId: matchedCoil?.id || primaryBalance?.physicalCoilId,
         coilId: matchedCoil?.coilId,
         coilPackNumber: matchedCoil?.coilPackNumber,
         lotNumber: resolvedLotNumber,

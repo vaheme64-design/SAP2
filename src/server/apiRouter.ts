@@ -13565,13 +13565,127 @@ apiRouter.post('/inventory/reconciliation/count', async (req: Request, res: Resp
       });
     }
 
-    const currentStock = isDatabaseUrlConfigured()
-      ? await queryDetailedStockBalancesFromDb(getPrismaClient(), partsStore)
-      : calculateDetailedStockBalances(inventoryDocsStore, reservationsStore, partsStore, serverQcHoldStore);
+    const prisma = isDatabaseUrlConfigured() ? getPrismaClient() : null;
+    let effectiveParts: Part[] = partsStore;
+    let effectiveWarehouses: WarehouseDefinition[] = warehousesStore;
+    let currentStock: { balances: ReturnType<typeof calculateDetailedStockBalances>['balances'] };
+    let resolvedPartId = String(payload.partId);
+    let resolvedWarehouseId = String(payload.warehouseId);
+
+    if (prisma) {
+      const [stockRes, dbParts, dbWarehouses] = await Promise.all([
+        queryDetailedStockBalancesFromDb(prisma, partsStore),
+        typeof prisma.part?.findMany === 'function'
+          ? prisma.part.findMany({
+              where: { active: true },
+              include: { unit: true, material: true },
+            })
+          : Promise.resolve([]),
+        typeof prisma.warehouse?.findMany === 'function'
+          ? prisma.warehouse.findMany({
+              where: { active: true },
+              include: { locations: { where: { active: true }, select: { code: true } } },
+            })
+          : Promise.resolve([]),
+      ]);
+      currentStock = stockRes;
+
+      if (Array.isArray(dbParts) && dbParts.length > 0) {
+        const mappedDbParts: Part[] = dbParts.map((dbPart: any) => {
+          const existing = partsStore.find(
+            p => p.id === dbPart.id || p.code.toUpperCase() === String(dbPart.partNumber || '').toUpperCase()
+          );
+          const category = normalizePartCategory(dbPart.category, dbPart.partNumber);
+          return {
+            ...(existing || {}),
+            id: dbPart.id,
+            code: dbPart.partNumber,
+            name: dbPart.name,
+            category,
+            unit: normalizePartUnit(dbPart.unit?.code, category),
+            weightPerUnitKg: Number(dbPart.weightNetKg) || existing?.weightPerUnitKg || 1,
+            sapcoCode: dbPart.supplierPartNumber || existing?.sapcoCode,
+            carModel: dbPart.carModel || existing?.carModel,
+            thicknessMm: dbPart.thicknessMm == null ? existing?.thicknessMm : Number(dbPart.thicknessMm),
+            materialGrade: dbPart.material?.grade || existing?.materialGrade,
+            minStock: Number(dbPart.minSafetyStock) || existing?.minStock || 0,
+            maxStock: dbPart.maxStock == null ? existing?.maxStock : Number(dbPart.maxStock),
+            leadTimeDays: dbPart.leadTimeDays ?? existing?.leadTimeDays,
+          } as Part;
+        });
+        const dbPartIds = new Set(mappedDbParts.map(p => p.id));
+        const dbPartCodes = new Set(mappedDbParts.map(p => p.code.toUpperCase()));
+        effectiveParts = [
+          ...mappedDbParts,
+          ...partsStore.filter(p => !dbPartIds.has(p.id) && !dbPartCodes.has(p.code.toUpperCase())),
+        ];
+      }
+
+      if (Array.isArray(dbWarehouses) && dbWarehouses.length > 0) {
+        const mappedDbWarehouses: WarehouseDefinition[] = dbWarehouses.map((w: any) => {
+          const existing = warehousesStore.find(
+            ws => ws.id === w.id || ws.code.toUpperCase() === String(w.code || '').toUpperCase()
+          );
+          return {
+            ...(existing || {}),
+            id: w.id,
+            code: w.code,
+            name: w.name,
+            type: w.type || existing?.type || 'WIP',
+            managerName: w.managerName || existing?.managerName,
+            locations:
+              Array.isArray(w.locations) && w.locations.length > 0
+                ? w.locations.map((l: any) => l.code).filter(Boolean)
+                : existing?.locations || ['LOC-DEFAULT'],
+          };
+        });
+        const dbWhIds = new Set(mappedDbWarehouses.map(w => w.id));
+        const dbWhCodes = new Set(mappedDbWarehouses.map(w => w.code.toUpperCase()));
+        effectiveWarehouses = [
+          ...mappedDbWarehouses,
+          ...warehousesStore.filter(w => !dbWhIds.has(w.id) && !dbWhCodes.has(w.code.toUpperCase())),
+        ];
+      }
+
+      const rawPartCode = payload.partCode ? String(payload.partCode).trim() : '';
+      const storePartMatch = partsStore.find(
+        p => p.id === resolvedPartId || p.code === resolvedPartId || (rawPartCode && p.code === rawPartCode)
+      );
+      const dbPartMatch = effectiveParts.find(
+        p =>
+          p.id === resolvedPartId ||
+          p.code === resolvedPartId ||
+          (rawPartCode && p.code.toUpperCase() === rawPartCode.toUpperCase()) ||
+          (storePartMatch && p.code.toUpperCase() === storePartMatch.code.toUpperCase())
+      );
+      if (dbPartMatch) {
+        resolvedPartId = dbPartMatch.id;
+      }
+
+      const storeWhMatch = warehousesStore.find(
+        w => w.id === resolvedWarehouseId || w.code === resolvedWarehouseId
+      );
+      const dbWhMatch = effectiveWarehouses.find(
+        w =>
+          w.id === resolvedWarehouseId ||
+          w.code === resolvedWarehouseId ||
+          (storeWhMatch && w.code.toUpperCase() === storeWhMatch.code.toUpperCase())
+      );
+      if (dbWhMatch) {
+        resolvedWarehouseId = dbWhMatch.id;
+      }
+    } else {
+      currentStock = calculateDetailedStockBalances(
+        inventoryDocsStore,
+        reservationsStore,
+        partsStore,
+        serverQcHoldStore
+      );
+    }
 
     const plan = buildCycleCountAdjustmentPlan({
-      partId: String(payload.partId),
-      warehouseId: String(payload.warehouseId),
+      partId: resolvedPartId,
+      warehouseId: resolvedWarehouseId,
       locationCode: payload.locationCode ? String(payload.locationCode) : undefined,
       lotNumber: payload.lotNumber ? String(payload.lotNumber) : undefined,
       ownership: payload.ownership,
@@ -13585,8 +13699,8 @@ apiRouter.post('/inventory/reconciliation/count', async (req: Request, res: Resp
       idempotencyKey,
       user,
       balances: currentStock.balances,
-      parts: partsStore,
-      warehouses: warehousesStore,
+      parts: effectiveParts,
+      warehouses: effectiveWarehouses,
       coils: physicalCoilsStore,
     });
 
