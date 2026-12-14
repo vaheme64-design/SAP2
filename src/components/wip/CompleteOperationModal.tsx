@@ -249,7 +249,17 @@ export const CompleteOperationModal: React.FC<CompleteOperationModalProps> = ({
           <div className="p-2.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-critical-border)] bg-[var(--fiori-critical-bg)] text-[var(--fiori-critical)] flex items-start gap-2 text-[11px]">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <div>
-              <strong>توجه:</strong> هنوز <strong>{formatNumber(residualQty)} عدد</strong> در صف یا پای دستگاه این مرحله باقی مانده است. در صورت تأیید پایان عملیات، این مانده تسویه (صفر) شده و مرحله با تولید ثبت‌شده فعلی بسته می‌شود. اگر قصد ثبت تولید این قطعات را دارید، ابتدا «ثبت تولید» را انجام دهید.
+              <strong>توجه:</strong>{' '}
+              {plannedQty > 0 && goodQty >= plannedQty ? (
+                <>
+                  هدف تولید ({formatNumber(plannedQty)} عدد) قبلاً تکمیل شده است، اما هنوز{' '}
+                  <strong>{formatNumber(residualQty)} عدد</strong> در صف یا پای دستگاه این مرحله باقی مانده است. با تأیید این دکمه، صف باقی‌مانده تسویه (صفر) شده و مرحله بدون صدور رسید تکراری بسته می‌شود.
+                </>
+              ) : (
+                <>
+                  هنوز <strong>{formatNumber(residualQty)} عدد</strong> در صف یا پای دستگاه این مرحله باقی مانده است. در صورت تأیید پایان عملیات، این مانده تسویه (صفر) شده و مرحله با تولید ثبت‌شده فعلی بسته می‌شود. اگر قصد ثبت تولید این قطعات را دارید، ابتدا «ثبت تولید» را انجام دهید.
+                </>
+              )}
             </div>
           </div>
         )}

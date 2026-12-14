@@ -1847,92 +1847,126 @@ export async function postFallbackWipOperationProduction(
       }
     }
 
-    if (isFinalOp) {
-      const matchedPart = parts.find(p => p.code === mo.partCode || p.id === mo.partId);
-      const isWip = matchedPart?.category === 'WIP_PART';
-      const targetWhId = isWip ? 'WH-WIP-WELD' : 'WH-FINISHED';
-      const targetWhName = isWip ? 'انبار پای کار جوش و مونتاژ (WIP)' : 'انبار محصولات نهایی آماده تحویل';
-      const unitWeightForReceipt = getGrossWeightKgForPart(mo.partCode, parts, 0);
-      const recWeight = Number((goodQty * unitWeightForReceipt).toFixed(3));
-      const rcvDocNumber = isWip ? `RCV-WIP-${suffix}` : `RCV-FG-${suffix}`;
-      const rcvDoc: InventoryDocument = {
-        id: `DOC-WIP-RCV-${suffix}`,
-        documentNumber: rcvDocNumber,
-        documentType: 'RECEIPT_FINISHED_GOODS',
-        documentDate: nowIso,
-        documentStatus: 'DRAFT',
-        postingStatus: 'UNPOSTED',
-        warehouseId: targetWhId,
-        warehouseName: targetWhName,
-        ownership: 'COMPANY_OWNED',
-        referenceType: 'MANUFACTURING_ORDER',
-        referenceNumber: mo.moNumber,
-        auditNote: `رسید خودکار اتمام مرحله نهایی ${mo.moNumber} با رهگیری ذوب ${heatNumber}`,
-        lines: [
-          {
-            id: `LN-WIP-RCV-${suffix}`,
-            documentId: `DOC-WIP-RCV-${suffix}`,
-            lineNumber: 1,
-            partId: matchedPart?.id || mo.partId,
-            partCode: mo.partCode,
-            partName: mo.partName,
-            lotNumber: isWip
-              ? ((mo.partCode === 'WIP-ECU-MAIN-BRK' || mo.partId === 'PRT-WIP-ECU-MAIN' || mo.partCode === '700014') ? 'LOT-ECU-MAIN-W1' : 'LOT-ECU-COMP-W1')
-              : `LOT-FG-${suffix}`,
-            heatNumber,
-            ownership: 'COMPANY_OWNED',
-            locationCode: isWip ? 'LOC-WIP-WELD-01' : 'LOC-FIN-P1',
-            quantity: goodQty,
-            unit: 'PCS',
-            quantityKg: recWeight,
-            qualityStatus: 'AVAILABLE',
-            notes: `رسید تولید از ${mo.moNumber}`,
-          },
-        ],
-        totalQuantity: goodQty,
-        totalWeightKg: recWeight,
-        createdByUid: body.createdByUserId || 'USR-PROD',
-        createdByName: body.operatorName || 'اپراتور تولید',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-      const rcvPostRes = atomicPostDocument(rcvDoc, inventoryDocs, reservations, parts, {
-        uid: body.createdByUserId || 'USR-PROD',
-        displayName: body.operatorName || 'اپراتور تولید',
-      });
-      if (rcvPostRes.success) {
-        postedTxCount += 1;
-        inventoryDocs.unshift(rcvDoc);
-        onPostedDocument?.(rcvDoc);
-      }
-      transactions.unshift({
-        id: `TX-WIP-RCV-${suffix}`,
-        voucherNumber: rcvDocNumber,
-        voucherType: 'PRODUCTION_OUTPUT',
-        partId: matchedPart?.id || mo.partId,
-        partCode: mo.partCode,
-        partName: mo.partName,
-        stageId: isWip ? 'STAGE_SPOT_WELD' : 'STAGE_FINISHED_STORE',
-        stageName: targetWhName,
-        quantity: goodQty,
-        unit: 'PCS',
-        quantityKg: recWeight,
-        referenceDoc: `${mo.moNumber} / ${heatNumber}`,
-        operatorName: body.operatorName || 'اپراتور تولید',
-        shift: 'MORNING',
-        status: 'CONFIRMED',
-        notes: `رسید خودکار تکمیل مرحله نهایی`,
-        createdAt: nowIso,
-      });
-    }
-
-    // Automatic Co-Product Goods Receipt (MvT 101) for Shared / 2-Cavity Symmetric Die Operations
+    // Resolve routing metadata early so final-op & shared co-product receipts honor step warehouse overrides without double-posting
     const matchedRouting =
       (mo.routingId ? routings.find(r => r.id === mo.routingId) : undefined) ||
       routings.find(r => r.partId === mo.partId || r.partCode === mo.partCode);
     const matchedRouteStep = matchedRouting?.operations?.find(
       s => Number(s.stepNumber) === Number(op.stepNumber) || (s.stepCode && s.stepCode === op.stepCode),
     );
+    const moMainPart = parts.find(p => p.code === mo.partCode || p.id === mo.partId);
+    const moMainPartId = moMainPart?.id || mo.partId;
+    const isReceiptDocType = (docType?: string) =>
+      docType === 'RECEIPT_FINISHED_GOODS' || docType === 'RECEIPT_RAW_MATERIAL';
+
+    if (isFinalOp) {
+      const autoOverridesMainWarehouse =
+        Boolean(matchedRouteStep?.autoReceiptEnabled) &&
+        matchedRouteStep?.autoReceiptTargetType !== 'CUSTOM_PART' &&
+        (matchedRouteStep?.autoReceiptCategory === 'FINISHED_GOOD' ||
+          matchedRouteStep?.autoReceiptCategory === 'WIP_PART');
+      const isWip = autoOverridesMainWarehouse
+        ? matchedRouteStep?.autoReceiptCategory === 'WIP_PART'
+        : moMainPart?.category === 'WIP_PART';
+      const targetWhId = isWip ? 'WH-WIP-WELD' : 'WH-FINISHED';
+      const targetWhName = isWip ? 'انبار پای کار جوش و مونتاژ (WIP)' : 'انبار محصولات نهایی آماده تحویل';
+
+      const alreadyReceiptedMainQty = inventoryDocs
+        .filter(d => d.postingStatus === 'POSTED' && d.referenceNumber === mo.moNumber && isReceiptDocType(d.documentType))
+        .reduce(
+          (sum, d) =>
+            sum +
+            (d.lines || [])
+              .filter(ln => ln.partId === moMainPartId || ln.partCode === mo.partCode)
+              .reduce((ls, ln) => ls + Number(ln.quantity || 0), 0),
+          0,
+        );
+      const totalFinalGoodNow = Number(op.goodOutputQty || goodQty);
+      const finalReceiptQty = Math.max(
+        0,
+        Math.min(goodQty, Number((totalFinalGoodNow - alreadyReceiptedMainQty).toFixed(4))),
+      );
+
+      if (finalReceiptQty > 1e-6) {
+        const unitWeightForReceipt = getGrossWeightKgForPart(mo.partCode, parts, 0);
+        const recWeight = Number((finalReceiptQty * unitWeightForReceipt).toFixed(3));
+        const rcvDocNumber = isWip ? `RCV-WIP-${suffix}` : `RCV-FG-${suffix}`;
+        const rcvDoc: InventoryDocument = {
+          id: `DOC-WIP-RCV-${suffix}`,
+          documentNumber: rcvDocNumber,
+          documentType: 'RECEIPT_FINISHED_GOODS',
+          documentDate: nowIso,
+          documentStatus: 'DRAFT',
+          postingStatus: 'UNPOSTED',
+          warehouseId: targetWhId,
+          warehouseName: targetWhName,
+          ownership: 'COMPANY_OWNED',
+          referenceType: 'MANUFACTURING_ORDER',
+          referenceNumber: mo.moNumber,
+          auditNote: `رسید خودکار اتمام مرحله نهایی ${mo.moNumber} با رهگیری ذوب ${heatNumber}`,
+          lines: [
+            {
+              id: `LN-WIP-RCV-${suffix}`,
+              documentId: `DOC-WIP-RCV-${suffix}`,
+              lineNumber: 1,
+              partId: moMainPartId,
+              partCode: mo.partCode,
+              partName: mo.partName,
+              lotNumber: isWip
+                ? ((mo.partCode === 'WIP-ECU-MAIN-BRK' || mo.partId === 'PRT-WIP-ECU-MAIN' || mo.partCode === '700014') ? 'LOT-ECU-MAIN-W1' : 'LOT-ECU-COMP-W1')
+                : `LOT-FG-${suffix}`,
+              heatNumber,
+              ownership: 'COMPANY_OWNED',
+              locationCode: isWip ? 'LOC-WIP-WELD-01' : 'LOC-FIN-P1',
+              quantity: finalReceiptQty,
+              unit: 'PCS',
+              quantityKg: recWeight,
+              qualityStatus: 'AVAILABLE',
+              manufacturingOrderId: mo.id,
+              productionOperationId: op.id,
+              notes: `رسید تولید از ${mo.moNumber}`,
+            },
+          ],
+          totalQuantity: finalReceiptQty,
+          totalWeightKg: recWeight,
+          createdByUid: body.createdByUserId || 'USR-PROD',
+          createdByName: body.operatorName || 'اپراتور تولید',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        const rcvPostRes = atomicPostDocument(rcvDoc, inventoryDocs, reservations, parts, {
+          uid: body.createdByUserId || 'USR-PROD',
+          displayName: body.operatorName || 'اپراتور تولید',
+        });
+        if (rcvPostRes.success) {
+          postedTxCount += 1;
+          inventoryDocs.unshift(rcvDoc);
+          onPostedDocument?.(rcvDoc);
+        }
+        transactions.unshift({
+          id: `TX-WIP-RCV-${suffix}`,
+          voucherNumber: rcvDocNumber,
+          voucherType: 'PRODUCTION_OUTPUT',
+          partId: moMainPartId,
+          partCode: mo.partCode,
+          partName: mo.partName,
+          stageId: isWip ? 'STAGE_SPOT_WELD' : 'STAGE_FINISHED_STORE',
+          stageName: targetWhName,
+          quantity: finalReceiptQty,
+          unit: 'PCS',
+          quantityKg: recWeight,
+          referenceDoc: `${mo.moNumber} / ${heatNumber}`,
+          operatorName: body.operatorName || 'اپراتور تولید',
+          shift: 'MORNING',
+          status: 'CONFIRMED',
+          notes: `رسید خودکار تکمیل مرحله نهایی`,
+          createdAt: nowIso,
+        });
+      }
+    }
+
+    // Automatic Co-Product Goods Receipt (MvT 101) for Shared / 2-Cavity Symmetric Die Operations
+    let creditedCoPartId: string | null = null;
     if (
       matchedRouteStep?.isSharedOperation &&
       (matchedRouteStep.sharedPartId || matchedRouteStep.sharedPartCode)
@@ -1949,7 +1983,19 @@ export async function postFallbackWipOperationProduction(
             : 1;
         const coQty = Math.round(goodQty * yieldRatio * 1000) / 1000;
         if (coQty > 0) {
-          const coIsFinished = coPart.category === 'FINISHED_GOOD';
+          const autoMatchesCoPart =
+            Boolean(matchedRouteStep.autoReceiptEnabled) &&
+            matchedRouteStep.autoReceiptTargetType === 'CUSTOM_PART' &&
+            ((matchedRouteStep.autoReceiptPartId &&
+              (matchedRouteStep.autoReceiptPartId === coPart.id || matchedRouteStep.autoReceiptPartId === coPart.code)) ||
+              (matchedRouteStep.autoReceiptPartCode &&
+                matchedRouteStep.autoReceiptPartCode.toLowerCase() === coPart.code.toLowerCase()));
+          const coIsFinished =
+            autoMatchesCoPart && matchedRouteStep.autoReceiptCategory === 'FINISHED_GOOD'
+              ? true
+              : autoMatchesCoPart && matchedRouteStep.autoReceiptCategory === 'WIP_PART'
+                ? false
+                : coPart.category === 'FINISHED_GOOD';
           const coWhId = coIsFinished ? 'WH-FINISHED' : 'WH-WIP-WELD';
           const coWhName = coIsFinished
             ? 'انبار محصولات نهایی آماده تحویل'
@@ -2007,6 +2053,7 @@ export async function postFallbackWipOperationProduction(
             displayName: body.operatorName || 'اپراتور تولید',
           });
           if (coPostRes.success) {
+            creditedCoPartId = coPart.id;
             postedTxCount += 1;
             inventoryDocs.unshift(coDoc);
             onPostedDocument?.(coDoc);
@@ -2022,7 +2069,7 @@ export async function postFallbackWipOperationProduction(
               quantity: coQty,
               unit: coPart.unit || 'PCS',
               quantityKg: coRecWeight,
-              referenceDoc: `${mo.moNumber} / OP-${op.stepNumber}`,
+              referenceDoc: `${mo.moNumber} / ${op.stepCode || `OP-${op.stepNumber}`}`,
               operatorName: body.operatorName || 'اپراتور تولید',
               shift: 'MORNING',
               status: 'CONFIRMED',
@@ -2048,6 +2095,9 @@ export async function postFallbackWipOperationProduction(
           : parts.find(p => p.id === mo.partId || p.code === mo.partCode);
 
       if (targetPart) {
+        const alreadyCreditedInReport =
+          targetPart.id === creditedCoPartId ||
+          (Boolean(isFinalOp) && targetPart.id === moMainPartId);
         const autoPosted = executeFallbackStepAutoReceipt({
           mo,
           op,
@@ -2058,11 +2108,7 @@ export async function postFallbackWipOperationProduction(
           operatorUserId: body.createdByUserId || 'USR-PROD',
           operatorName: body.operatorName || 'اپراتور تولید',
           trigger: 'ON_PRODUCTION_REPORT',
-          isFinalDefaultAlreadyPosted: Boolean(
-            isFinalOp &&
-              targetPart.id === (parts.find(p => p.id === mo.partId || p.code === mo.partCode)?.id || mo.partId) &&
-              (!matchedRouteStep.autoReceiptCategory || matchedRouteStep.autoReceiptCategory === 'AUTO'),
-          ),
+          isFinalDefaultAlreadyPosted: alreadyCreditedInReport,
           parts,
           inventoryDocs,
           transactions,
@@ -3576,7 +3622,6 @@ export function getFallbackShopFloorBoard(
           canComplete:
             !isPaused &&
             op.status !== 'COMPLETED' &&
-            mo.status !== 'COMPLETED' &&
             mo.status !== 'CANCELLED',
         };
         allOperationsQueue.push(opDto);
@@ -3993,8 +4038,35 @@ function executeFallbackStepAutoReceipt(args: {
     Number.isFinite(Number(stepMeta.autoReceiptYieldRatio)) && Number(stepMeta.autoReceiptYieldRatio) > 0
       ? Number(stepMeta.autoReceiptYieldRatio)
       : 1;
-  const qty = Math.round(goodQty * ratio * 1000) / 1000;
-  if (qty <= 0) return false;
+  const rawQty = Math.round(goodQty * ratio * 1000) / 1000;
+  if (rawQty <= 0) return false;
+
+  // On ON_STEP_COMPLETE, deduct any already-posted receipts for this MO + op + part (e.g. from ON_PRODUCTION_REPORT or co-product)
+  let qty = rawQty;
+  if (trigger === 'ON_STEP_COMPLETE') {
+    const alreadyOnOp = inventoryDocs
+      .filter(
+        d =>
+          d.postingStatus === 'POSTED' &&
+          d.referenceNumber === mo.moNumber &&
+          (d.documentType === 'RECEIPT_FINISHED_GOODS' ||
+            d.documentType === 'RECEIPT_RAW_MATERIAL'),
+      )
+      .reduce(
+        (sum, d) =>
+          sum +
+          (d.lines || [])
+            .filter(
+              ln =>
+                (ln.partId === targetPart.id || ln.partCode === targetPart.code) &&
+                (!ln.productionOperationId || ln.productionOperationId === op.id),
+            )
+            .reduce((ls, ln) => ls + Number(ln.quantity || 0), 0),
+        0,
+      );
+    qty = Math.round(Math.max(0, rawQty - alreadyOnOp) * 1000) / 1000;
+    if (qty <= 1e-6) return false;
+  }
 
   const isFinished =
     stepMeta.autoReceiptCategory === 'FINISHED_GOOD'
@@ -4337,8 +4409,21 @@ export function completeFallbackOperation(
             )
           : context.parts.find(p => p.id === mo.partId || p.code === mo.partCode);
 
+      const moMainPart = context.parts.find(p => p.id === mo.partId || p.code === mo.partCode);
+      const sharedCoPart =
+        matchedStep.isSharedOperation && (matchedStep.sharedPartId || matchedStep.sharedPartCode)
+          ? context.parts.find(
+              p =>
+                (matchedStep.sharedPartId &&
+                  (p.id === matchedStep.sharedPartId || p.code === matchedStep.sharedPartId)) ||
+                (matchedStep.sharedPartCode &&
+                  p.code.toLowerCase() === matchedStep.sharedPartCode.toLowerCase()),
+            )
+          : undefined;
+
       const alreadyPostedSamePart =
-        isFinalOp && Boolean(receiptDocumentNumber) && matchedStep.autoReceiptTargetType !== 'CUSTOM_PART';
+        Boolean(isFinalOp && moMainPart && targetPart?.id === moMainPart.id && matchedStep.autoReceiptTargetType !== 'CUSTOM_PART') ||
+        Boolean(sharedCoPart && targetPart && sharedCoPart.id === targetPart.id);
       if (targetPart && !alreadyPostedSamePart) {
         const stepPosted = executeFallbackStepAutoReceipt({
           mo,
@@ -4349,11 +4434,7 @@ export function completeFallbackOperation(
           operatorUserId: params.operatorUserId || 'USR-PROD',
           operatorName: params.operatorName || 'اپراتور خط',
           trigger: 'ON_STEP_COMPLETE',
-          isFinalDefaultAlreadyPosted: Boolean(
-            isFinalOp &&
-              targetPart.id === (context.parts.find(p => p.id === mo.partId || p.code === mo.partCode)?.id || mo.partId) &&
-              (!matchedStep.autoReceiptCategory || matchedStep.autoReceiptCategory === 'AUTO'),
-          ),
+          isFinalDefaultAlreadyPosted: Boolean(isFinalOp && moMainPart && targetPart.id === moMainPart.id),
           parts: context.parts,
           inventoryDocs: context.inventoryDocs,
           transactions: context.transactions,

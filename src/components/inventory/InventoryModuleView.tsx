@@ -1164,6 +1164,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
           warehouses={warehouses}
           balances={balances}
           coils={coils}
+          documents={documents}
           currentUser={currentUser}
           onRefresh={async () => {
             await loadInventoryData(true);

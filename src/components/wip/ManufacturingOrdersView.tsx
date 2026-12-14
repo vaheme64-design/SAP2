@@ -711,7 +711,6 @@ export const ManufacturingOrdersView: React.FC<ManufacturingOrdersViewProps> = (
                             )}
 
                             {!isOpDone &&
-                              mo.status !== 'COMPLETED' &&
                               mo.status !== 'CANCELLED' && (
                                 <button
                                   type="button"

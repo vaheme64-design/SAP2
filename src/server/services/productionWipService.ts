@@ -1360,6 +1360,7 @@ export async function executeStepAutoReceiptInTx(
     reportDate: Date;
     alreadyCreditedWarehouseId?: string | null;
     alreadyCreditedPartId?: string | null;
+    alreadyCreditedPartIds?: string[];
   },
 ): Promise<{ documentNumber: string; partCode: string; quantity: number; creditedStock: boolean } | null> {
   const {
@@ -1375,6 +1376,7 @@ export async function executeStepAutoReceiptInTx(
     reportDate,
     alreadyCreditedWarehouseId,
     alreadyCreditedPartId,
+    alreadyCreditedPartIds,
   } = args;
 
   if (!stepMeta?.autoReceiptEnabled || !Number.isFinite(goodQty) || goodQty <= 0) {
@@ -1385,7 +1387,7 @@ export async function executeStepAutoReceiptInTx(
     Number.isFinite(Number(stepMeta.autoReceiptYieldRatio)) && Number(stepMeta.autoReceiptYieldRatio) > 0
       ? Number(stepMeta.autoReceiptYieldRatio)
       : 1;
-  const receiptQty = round6(goodQty * ratio);
+  let receiptQty = round6(goodQty * ratio);
   if (receiptQty <= 0) return null;
 
   const isCustomPart =
@@ -1407,6 +1409,15 @@ export async function executeStepAutoReceiptInTx(
       : await tx.part.findUnique({ where: { id: mo.partId }, include: { unit: true } });
 
   if (!receiptPart) return null;
+
+  // Hard guard: if this part was ALREADY credited in the same report (e.g., by 2-cavity co-product or final-op transfer),
+  // NEVER create a second stock balance increment or a duplicate RECEIPT InventoryDocument.
+  const creditedPartIdSet = new Set<string>(
+    [alreadyCreditedPartId, ...(alreadyCreditedPartIds || [])].filter(Boolean) as string[],
+  );
+  if (creditedPartIdSet.has(receiptPart.id)) {
+    return null;
+  }
 
   let destLoc: any = null;
   if (stepMeta.autoReceiptCategory === 'FINISHED_GOOD' || stepMeta.autoReceiptCategory === 'WIP_PART') {
@@ -1446,27 +1457,71 @@ export async function executeStepAutoReceiptInTx(
     };
   }
 
-  let skipStockIncrement = Boolean(
-    alreadyCreditedPartId &&
-      alreadyCreditedWarehouseId &&
-      receiptPart.id === alreadyCreditedPartId &&
-      destLoc.warehouseId === alreadyCreditedWarehouseId,
-  );
-  if (!skipStockIncrement && trigger === 'ON_STEP_COMPLETE') {
-    const existingInbound = await tx.inventoryTransaction.findFirst({
+  if (productionReportId) {
+    const existingReportTx = await tx.inventoryTransaction.findFirst({
+      where: {
+        manufacturingOrderId: mo.id,
+        productionOperationId: op.id,
+        productionReportId,
+        partId: receiptPart.id,
+        transactionType: 'INBOUND',
+        qualityStatus: 'AVAILABLE',
+        postingStatus: 'POSTED',
+      },
+      select: { id: true },
+    });
+    if (existingReportTx) {
+      return null;
+    }
+  }
+
+  if (trigger === 'ON_STEP_COMPLETE') {
+    const existingOpReceipts = await tx.inventoryDocumentLine.findMany({
+      where: {
+        partId: receiptPart.id,
+        productionOperationId: op.id,
+        document: {
+          referenceNumber: mo.moNumber,
+          documentType: 'RECEIPT',
+          postingStatus: 'POSTED',
+          isReversed: false,
+        },
+      },
+      select: { quantity: true },
+    });
+    const alreadyReceiptedOnOp = round6(
+      (existingOpReceipts || []).reduce((sum: number, l: any) => sum + num(l.quantity), 0),
+    );
+    const existingOpInbounds = await tx.inventoryTransaction.findMany({
       where: {
         manufacturingOrderId: mo.id,
         productionOperationId: op.id,
         partId: receiptPart.id,
         warehouseId: destLoc.warehouseId,
         transactionType: 'INBOUND',
+        qualityStatus: 'AVAILABLE',
         postingStatus: 'POSTED',
+        documentId: null,
       },
-      select: { id: true },
+      select: { quantity: true },
     });
-    if (existingInbound) {
-      skipStockIncrement = true;
+    const alreadyDirectInbound = round6(
+      (existingOpInbounds || []).reduce((sum: number, row: any) => sum + num(row.quantity), 0),
+    );
+    receiptQty = Math.max(0, round6(receiptQty - Math.max(alreadyReceiptedOnOp, alreadyDirectInbound)));
+    if (receiptQty <= 1e-6) {
+      return null;
     }
+  }
+
+  const skipStockIncrement = Boolean(
+    alreadyCreditedPartId &&
+      alreadyCreditedWarehouseId &&
+      receiptPart.id === alreadyCreditedPartId &&
+      destLoc.warehouseId === alreadyCreditedWarehouseId,
+  );
+  if (skipStockIncrement) {
+    return null;
   }
 
   const unitWeightKg =
@@ -4494,6 +4549,27 @@ export async function postWipProductionDb(input: {
           { coilId: string; contractId: string | null; consumedKg: number; varianceKg: number }
         >();
 
+        let priorFinalAutoReceiptRemainingCredit = 0;
+        if (!nextOp && goodQty > 1e-9 && typeof tx.inventoryTransaction?.findMany === 'function') {
+          const priorInbounds = await tx.inventoryTransaction.findMany({
+            where: {
+              manufacturingOrderId: mo.id,
+              partId: part.id,
+              transactionType: 'INBOUND',
+              qualityStatus: 'AVAILABLE',
+              postingStatus: 'POSTED',
+              OR: [{ productionOperationId: op.id }, { documentId: { not: null } }],
+            },
+            select: { quantity: true },
+          });
+          const alreadyInWarehouseQty = round6(
+            (priorInbounds || []).reduce((sum: number, row: any) => sum + num(row.quantity), 0),
+          );
+          const targetCumWarehouseQty = round6(num(op.outputGoodQty) + goodQty);
+          const neededWarehouseCredit = Math.max(0, round6(targetCumWarehouseQty - alreadyInWarehouseQty));
+          priorFinalAutoReceiptRemainingCredit = Math.max(0, round6(goodQty - neededWarehouseCredit));
+        }
+
         let remainingToProcess = totalReported;
         let remainingGood = goodQty;
         let remainingScrap = scrapQty;
@@ -4554,15 +4630,23 @@ export async function postWipProductionDb(input: {
           }
 
           if (!isSameLocationGoodTransfer && goodSlice > 1e-9) {
-            await postTxMovement({
-              base: source,
-              warehouseId: targetLocation.warehouseId,
-              locationId: targetLocation.id,
-              quantity: goodSlice,
-              direction: 1,
-              qualityStatus: 'AVAILABLE',
-              transactionType: 'INBOUND',
-            });
+            let inboundSliceQty = goodSlice;
+            if (!nextOp && priorFinalAutoReceiptRemainingCredit > 1e-9) {
+              const deduct = Math.min(inboundSliceQty, priorFinalAutoReceiptRemainingCredit);
+              inboundSliceQty = round6(inboundSliceQty - deduct);
+              priorFinalAutoReceiptRemainingCredit = round6(priorFinalAutoReceiptRemainingCredit - deduct);
+            }
+            if (inboundSliceQty > 1e-9) {
+              await postTxMovement({
+                base: source,
+                warehouseId: targetLocation.warehouseId,
+                locationId: targetLocation.id,
+                quantity: inboundSliceQty,
+                direction: 1,
+                qualityStatus: 'AVAILABLE',
+                transactionType: 'INBOUND',
+              });
+            }
           }
           if (scrapSlice > 1e-9 && scrapLocation) {
             await postTxMovement({
@@ -4830,6 +4914,8 @@ export async function postWipProductionDb(input: {
                 .catch(() => null);
           const { stepMetaByNumber } = parseStepMetaFromRouteNotes(partRouteRecord?.notes);
           const stepSharedMeta = stepMetaByNumber[Number(op.stepNumber)];
+          const creditedPartIdsInReport: string[] = !nextOp ? [part.id] : [];
+
           if (stepSharedMeta?.isSharedOperation && (stepSharedMeta.sharedPartId || stepSharedMeta.sharedPartCode)) {
             const coPart = await tx.part.findFirst({
               where: {
@@ -4846,8 +4932,46 @@ export async function postWipProductionDb(input: {
                   ? Number(stepSharedMeta.sharedYieldRatio)
                   : 1;
               const coQty = round6(goodQty * coRatio);
-              if (coQty > 0) {
-                const coDestLoc = await resolveOutputDestination(tx, null, coPart);
+              const coIdempotencyKey = `COPROD-RCPT-${mo.id}-${op.id}-${report.id}`;
+              const existingCoDoc = await tx.inventoryDocument.findUnique({
+                where: { idempotencyKey: coIdempotencyKey },
+              });
+              if (coQty > 0 && !existingCoDoc) {
+                const autoTargetsSameCoPart = Boolean(
+                  stepSharedMeta.autoReceiptEnabled &&
+                    stepSharedMeta.autoReceiptTargetType === 'CUSTOM_PART' &&
+                    ((stepSharedMeta.autoReceiptPartId && stepSharedMeta.autoReceiptPartId === coPart.id) ||
+                      (stepSharedMeta.autoReceiptPartCode &&
+                        stepSharedMeta.autoReceiptPartCode.toLowerCase() === coPart.partNumber.toLowerCase())),
+                );
+                let coDestLoc: any = null;
+                if (
+                  autoTargetsSameCoPart &&
+                  (stepSharedMeta.autoReceiptCategory === 'FINISHED_GOOD' ||
+                    stepSharedMeta.autoReceiptCategory === 'WIP_PART')
+                ) {
+                  const desiredWhType =
+                    stepSharedMeta.autoReceiptCategory === 'FINISHED_GOOD' ? 'FINISHED_GOODS' : 'WIP';
+                  const warehouses = await tx.warehouse.findMany({
+                    where: { type: desiredWhType, active: true },
+                    include: {
+                      locations: {
+                        where: { active: true },
+                        orderBy: { code: 'asc' },
+                      },
+                    },
+                    orderBy: { code: 'asc' },
+                  });
+                  for (const wh of warehouses || []) {
+                    if (wh.locations?.length) {
+                      coDestLoc = { ...wh.locations[0], warehouse: wh };
+                      break;
+                    }
+                  }
+                }
+                if (!coDestLoc) {
+                  coDestLoc = await resolveOutputDestination(tx, null, coPart);
+                }
                 if (coDestLoc) {
                   const coUnitWeightKg = num(coPart.weightNetKg) > 0 ? num(coPart.weightNetKg) : num(coPart.weightGrossKg);
                   const coWeightKg = round6(coQty * coUnitWeightKg);
@@ -4877,6 +5001,7 @@ export async function postWipProductionDb(input: {
                       warehouseId: coDestLoc.warehouseId,
                       referenceType: 'MANUFACTURING_ORDER',
                       referenceNumber: mo.moNumber,
+                      idempotencyKey: coIdempotencyKey,
                       createdByUserId: postingUser.id,
                       postedByUserId: postingUser.id,
                       postedAt: reportDate,
@@ -4942,7 +5067,10 @@ export async function postWipProductionDb(input: {
                       notes: `رسید خودکار هم‌تولید ${coQty} عدد از «${coPart.name}» (${coPart.partNumber}) به انبار (${coDestLoc.code}) — سند ${coDocNumber}`,
                     },
                   });
+                  creditedPartIdsInReport.push(coPart.id);
                 }
+              } else if (existingCoDoc) {
+                creditedPartIdsInReport.push(coPart.id);
               }
             }
           }
@@ -4961,6 +5089,7 @@ export async function postWipProductionDb(input: {
               reportDate,
               alreadyCreditedWarehouseId: !nextOp ? targetLocation.warehouseId : null,
               alreadyCreditedPartId: !nextOp ? part.id : null,
+              alreadyCreditedPartIds: creditedPartIdsInReport,
             });
           }
         }

@@ -827,7 +827,7 @@ export async function getRelationalShopFloorBoard(filters?: {
         canComplete:
           !execMeta.isPaused &&
           !['COMPLETED', 'SKIPPED'].includes(op.status) &&
-          !['COMPLETED', 'CLOSED', 'CANCELLED'].includes(mo.status),
+          !['CLOSED', 'CANCELLED'].includes(mo.status),
       };
       allOperationsQueue.push(opDto);
       return opDto;
@@ -1862,7 +1862,8 @@ export async function completeShopFloorOperation(params: {
                 ),
               );
 
-              const uncreditedStockQty = Math.max(0, round6(finalGoodQty - alreadyStockCreditedQty));
+              const alreadyCreditedAnywhere = Math.max(alreadyStockCreditedQty, alreadyDocumentedReceiptQty);
+              const uncreditedStockQty = Math.max(0, round6(finalGoodQty - alreadyCreditedAnywhere));
               const undocumentedReceiptQty = Math.max(0, round6(finalGoodQty - alreadyDocumentedReceiptQty));
 
               if (undocumentedReceiptQty > 1e-6 || uncreditedStockQty > 1e-6) {
@@ -1984,7 +1985,7 @@ export async function completeShopFloorOperation(params: {
             },
           });
           moClosed = moDoneRes.count === 1 || mo.status === 'COMPLETED';
-          if (moDoneRes.count === 1 && typeof tx.inventoryReservation?.findMany === 'function') {
+          if (moClosed && typeof tx.inventoryReservation?.findMany === 'function') {
             await releaseMoReservationsInTx(tx, mo.id, {
               reason: 'MO_COMPLETED',
               now,
@@ -2058,10 +2059,21 @@ export async function completeShopFloorOperation(params: {
           const { stepMetaByNumber } = parseStepMetaFromRouteNotes(partRouteRecord?.notes);
           const stepMeta = stepMetaByNumber[Number(op.stepNumber)];
           const isSameFinalDefault =
-            isFinalOp &&
-            stepMeta?.autoReceiptTargetType !== 'CUSTOM_PART' &&
-            Boolean(receiptDocumentNumber);
-          if (stepMeta?.autoReceiptEnabled && stepMeta.autoReceiptTrigger === 'ON_STEP_COMPLETE' && !isSameFinalDefault) {
+            isFinalOp && stepMeta?.autoReceiptTargetType !== 'CUSTOM_PART';
+          const isSameSharedCoProduct = Boolean(
+            stepMeta?.isSharedOperation &&
+              stepMeta?.autoReceiptTargetType === 'CUSTOM_PART' &&
+              ((stepMeta.sharedPartId && stepMeta.autoReceiptPartId && stepMeta.sharedPartId === stepMeta.autoReceiptPartId) ||
+                (stepMeta.sharedPartCode &&
+                  stepMeta.autoReceiptPartCode &&
+                  stepMeta.sharedPartCode.trim().toLowerCase() === stepMeta.autoReceiptPartCode.trim().toLowerCase())),
+          );
+          if (
+            stepMeta?.autoReceiptEnabled &&
+            stepMeta.autoReceiptTrigger === 'ON_STEP_COMPLETE' &&
+            !isSameFinalDefault &&
+            !isSameSharedCoProduct
+          ) {
             await executeStepAutoReceiptInTx(tx, {
               mo,
               op,
@@ -2073,6 +2085,7 @@ export async function completeShopFloorOperation(params: {
               productionReportId: null,
               trigger: 'ON_STEP_COMPLETE',
               reportDate: now,
+              alreadyCreditedPartId: isFinalOp ? mo.partId : null,
             });
           }
         }

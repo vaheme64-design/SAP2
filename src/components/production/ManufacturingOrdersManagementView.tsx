@@ -1251,7 +1251,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
             const isFinalOp =
               sortedOps.length > 0 && sortedOps[sortedOps.length - 1].id === op.id;
             const canEndOp =
-              !isOpCompleted && mo.status !== 'COMPLETED' && mo.status !== 'CANCELLED';
+              !isOpCompleted && mo.status !== 'CANCELLED';
 
             return (
               <div className="flex items-center gap-1.5 flex-wrap">

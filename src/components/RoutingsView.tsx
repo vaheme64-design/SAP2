@@ -652,6 +652,24 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
         return;
       }
 
+      const sharedId = resolvedSharedPart?.id || stepData.sharedPartId || '';
+      const sharedCode = (resolvedSharedPart?.code || stepData.sharedPartCode || '').trim().toLowerCase();
+      const autoId = resolvedAutoReceiptPart?.id || stepData.autoReceiptPartId || '';
+      const autoCode = (resolvedAutoReceiptPart?.code || stepData.autoReceiptPartCode || '').trim().toLowerCase();
+      const duplicatesSharedCoProduct =
+        Boolean(stepData.isSharedOperation) &&
+        isAutoReceiptCustom &&
+        ((Boolean(sharedId) && Boolean(autoId) && sharedId === autoId) ||
+          (Boolean(sharedCode) && Boolean(autoCode) && sharedCode === autoCode));
+
+      if (duplicatesSharedCoProduct) {
+        setFormError(
+          'قطعه هم‌تولید انتخاب‌شده در «عملیات مشترک» به‌صورت خودکار با حواله رسید (MvT 101) وارد انبار می‌شود؛ برای جلوگیری از رسید تکراری (دوباره‌رسید) نباید همان کالا را دوباره در «قانون رسید خودکار» انتخاب کنید.',
+        );
+        setLoading(false);
+        return;
+      }
+
       const normalizedStep: OperationStep = {
         stepNumber: Number(stepData.stepNumber) || 10,
         stepCode: stepData.stepCode || `OP${stepData.stepNumber}`,
@@ -2121,7 +2139,7 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                 </div>
 
                 <p className="text-[11px] text-[var(--fiori-text-secondary)] leading-relaxed bg-[var(--fiori-bg-surface)]/80 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)]">
-                  با ثبت تولید (تعداد سالم) در این مرحله، قطعه دوم انتخاب‌شده به‌صورت خودکار به نسبت خروجی تولید شده و بر اساس دسته‌بندی خود در انبار محصول نهایی یا انبار نیمه‌ساخته (WIP) با حواله رسید تولید (MvT 101) رسید می‌شود.
+                  با ثبت تولید (تعداد سالم) در این مرحله، قطعه دوم انتخاب‌شده به‌صورت خودکار به نسبت خروجی تولید شده و بر اساس دسته‌بندی خود در انبار محصول نهایی یا انبار نیمه‌ساخته (WIP) با حواله رسید تولید (MvT 101) رسید می‌شود — <strong>نیازی به فعال‌سازی «قانون رسید خودکار» برای این قطعه دوم نیست</strong>.
                 </p>
               </div>
             )}
@@ -2144,6 +2162,34 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
 
             {stepData.autoReceiptEnabled && (
               <div className="space-y-3 pt-1 text-xs">
+                {(() => {
+                  const isCustom = stepData.autoReceiptTargetType === 'CUSTOM_PART';
+                  const sharedId = (stepData.sharedPartId || '').trim();
+                  const sharedCode = (stepData.sharedPartCode || '').trim().toLowerCase();
+                  const autoId = (stepData.autoReceiptPartId || '').trim();
+                  const autoCode = (stepData.autoReceiptPartCode || '').trim().toLowerCase();
+                  const overlapsShared =
+                    Boolean(stepData.isSharedOperation) &&
+                    isCustom &&
+                    ((Boolean(sharedId) && Boolean(autoId) && sharedId === autoId) ||
+                      (Boolean(sharedCode) && Boolean(autoCode) && sharedCode === autoCode));
+
+                  if (overlapsShared) {
+                    return (
+                      <FioriMessageStrip tone="warning" compact>
+                        این کالا در بخش «عملیات مشترک (قالب ۲ کویته)» هم انتخاب شده و به‌صورت خودکار رسید می‌شود. انتخاب مجدد آن در اینجا باعث تداخل و ممنوع است؛ فقط یکی از دو بخش را برای قطعه دوم استفاده کنید.
+                      </FioriMessageStrip>
+                    );
+                  }
+                  if (!isCustom) {
+                    return (
+                      <FioriMessageStrip tone="info" compact>
+                        توجه: برای قطعه اصلی دستور ساخت، اتمام مرحله آخر مسیر به‌صورت خودکار سند رسید می‌زند. از این گزینه زمانی استفاده کنید که بخواهید خروجی همین مرحله میانی پیش از پایان مسیر وارد انبار شود (سیستم از رسید تکراری در پایان مسیر جلوگیری می‌کند).
+                      </FioriMessageStrip>
+                    );
+                  }
+                  return null;
+                })()}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
