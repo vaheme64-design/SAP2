@@ -24,6 +24,7 @@ import {
   ListTree,
   Plus,
   RotateCcw,
+  Scissors,
   ScrollText,
   ShieldAlert,
   ShieldCheck,
@@ -46,6 +47,7 @@ import { InventorySubTab } from '../inventory/InventoryModuleView';
 import { DashboardView } from '../DashboardView';
 import { FioriDocumentFlowPanel } from './FioriDocumentFlowPanel';
 import { DashboardMoWipWidget } from './DashboardMoWipWidget';
+import { MachineOeeRechartsWidget } from './MachineOeeRechartsWidget';
 import { FioriErrorBoundary } from './ui';
 import { toPersianDigits } from '../../utils/formatters';
 import {
@@ -303,6 +305,22 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
           onNavigateSubModule('production', {
             productionViewMode: 'ERP_WORKBENCH',
             productionModuleTab: 'SHOP_FLOOR_EXECUTION',
+          }),
+      },
+      {
+        id: 'tile-coil-cutting',
+        category: 'تولید و کارگاه (PP)',
+        title: 'برنامه برشکاری ورق رول',
+        subtitle: 'فرم FR-023، وزن برش و صدور MO',
+        kpiValue: 'FR-023',
+        kpiUnit: 'برش رول',
+        kpiTone: 'positive',
+        footerMeta: 'ابعاد برش قطعه و اتصال به تولید',
+        icon: Scissors,
+        onClick: () =>
+          onNavigateSubModule('production', {
+            productionViewMode: 'ERP_WORKBENCH',
+            productionModuleTab: 'COIL_CUTTING_PROGRAM',
           }),
       },
       {
@@ -979,6 +997,15 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
               />
             </FioriErrorBoundary>
           )}
+
+          {/* 2. Live Recharts Press & Welding Machine OEE & Efficiency Analytics */}
+          <FioriErrorBoundary
+            scope="widget"
+            moduleName="نمودار تحلیلی راندمان و OEE ماشین‌آلات پرس و جوشکاری"
+            resetKey={`launchpad-oee-recharts-${viewMode}`}
+          >
+            <MachineOeeRechartsWidget machines={machines} compact />
+          </FioriErrorBoundary>
 
           {/* 2. Customizable Launchpad Sections */}
           {sections.map((section, secIdx) => {

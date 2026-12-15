@@ -37,6 +37,7 @@ import {
   BarChart3,
   BookOpen,
   Gauge,
+  Scissors,
 } from 'lucide-react';
 import { UserRoleProfile } from '../../../types/inventory';
 import { TabKey } from '../../Sidebar';
@@ -462,6 +463,22 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
               route.tab === 'production' &&
               route.productionViewMode === 'ERP_WORKBENCH' &&
               route.productionModuleTab === 'MANUFACTURING_ORDERS_LIST',
+          },
+          {
+            id: 'prod-coil-cutting',
+            label: 'برنامه برشکاری ورق رول (FR-023)',
+            keywords: 'برش برشکاری ورق رول کویل ابعاد برش وزن برگ fr-023',
+            icon: Scissors,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'COIL_CUTTING_PROGRAM',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'COIL_CUTTING_PROGRAM',
           },
           {
             id: 'prod-matrix',

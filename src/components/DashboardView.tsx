@@ -36,6 +36,7 @@ import { MetricTooltip } from './common/MetricTooltip';
 import { FormulaTooltip } from './common/FormulaTooltip';
 import { MachineOverlapAlertWidget } from './planning/MachineOverlapAlertWidget';
 import { D3MaterialFlowDiagram } from './production/D3MaterialFlowDiagram';
+import { MachineOeeRechartsWidget } from './fiori/MachineOeeRechartsWidget';
 import { useErpRouter, useRouteSubView } from '../context/RouterContext';
 
 interface DashboardViewProps {
@@ -788,10 +789,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
-      {/* WORKSPACE 3: VIP Inventory Turnover Ratio (ITR) + Machine Capacity Overlap Check */}
+      {/* WORKSPACE 3: VIP Inventory Turnover Ratio (ITR) + Live Recharts OEE & Machine Capacity */}
       {activeWorkspace === 'ANALYTICS_ITR' && (
         <div className="space-y-4">
-          <div className="sap-card overflow-hidden">
+          <MachineOeeRechartsWidget machines={machines} />
+
+          <div className="sap-card fiori-horizon-card overflow-hidden">
             <div className="px-4 py-2.5 border-b border-[#d9d9d9] bg-[#ffffff] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="flex items-center gap-2 flex-wrap">
                 <TrendingUp className="w-4 h-4 text-[#007cc0]" />

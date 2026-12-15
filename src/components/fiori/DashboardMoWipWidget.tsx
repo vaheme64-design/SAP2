@@ -172,7 +172,7 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
 
   return (
     <section
-      className="bg-white border border-[#d9dfe5] rounded-md overflow-hidden"
+      className="fiori-horizon-card fiori-enter bg-white border border-[#d9dfe5] rounded-md overflow-hidden"
       dir="rtl"
       aria-label="خلاصه فشرده وضعیت دستورات ساخت و WIP"
     >

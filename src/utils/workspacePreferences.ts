@@ -43,6 +43,7 @@ export const DEFAULT_LAUNCHPAD_SECTIONS: LaunchpadSectionConfig[] = [
     tileIds: [
       'tile-shop-floor',
       'tile-mo-list',
+      'tile-coil-cutting',
       'tile-wip-flow',
       'tile-stock-inquiry',
       'tile-coils',

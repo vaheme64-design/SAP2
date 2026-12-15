@@ -43,6 +43,13 @@ import {
   PRESS_PROCESS_TYPES,
 } from '../utils/factoryLineStandards';
 import {
+  CuttingProgramDocument,
+  CuttingProgramRow,
+  PartCuttingSpec,
+  calculateExactCuttingWeightKg,
+  roundCuttingWeightKg,
+} from '../types/cuttingProgram';
+import {
   getUomFullLabelFa,
   isDiscreteCountUnit,
   normalizeUomCode,
@@ -1740,6 +1747,9 @@ let wipExtrasSnapshot: {
   workOrderLogs?: any[];
 } = {};
 
+let cuttingProgramsStore: CuttingProgramDocument[] = [];
+let partCuttingSpecsStore: Record<string, PartCuttingSpec> = {};
+
 function applyHydratedInventoryPayload(payload: any): void {
   if (!payload || typeof payload !== 'object') return;
   if (Array.isArray(payload.parts)) {
@@ -1908,6 +1918,12 @@ function applyHydratedInventoryPayload(payload: any): void {
       }
     }
   }
+  if (Array.isArray(payload.cuttingPrograms)) {
+    cuttingProgramsStore = uniqueById(payload.cuttingPrograms);
+  }
+  if (payload.partCuttingSpecs && typeof payload.partCuttingSpecs === 'object' && !Array.isArray(payload.partCuttingSpecs)) {
+    partCuttingSpecsStore = { ...payload.partCuttingSpecs };
+  }
 }
 
 export function buildInventoryAppStatePayload(): any {
@@ -1978,6 +1994,8 @@ export function buildInventoryAppStatePayload(): any {
         masterCategoriesSnapshotStore.length > 0
           ? masterCategoriesSnapshotStore
           : DEFAULT_MASTER_CATEGORIES,
+      cuttingPrograms: cuttingProgramsStore,
+      partCuttingSpecs: partCuttingSpecsStore,
     })
   );
 }
@@ -30196,6 +30214,580 @@ apiRouter.use(
     },
   })
 );
+
+// ============================================================================
+// COIL CUTTING PROGRAM (برنامه برشکاری ورق رول — FR-023-01-1398/03/02)
+// ============================================================================
+
+function normalizeCuttingProgramRows(
+  rawRows: unknown,
+  saveDefaultSpecs: boolean,
+): { rows: CuttingProgramRow[]; totalWeightKg: number } {
+  const inputList = Array.isArray(rawRows) ? rawRows : [];
+  let exactTotalKg = 0;
+  const rows: CuttingProgramRow[] = [];
+
+  inputList.forEach((raw: any, idx: number) => {
+    const thicknessMm = Number(raw?.thicknessMm) || 0;
+    const coilWidthMm = Number(raw?.coilWidthMm) || 0;
+    const cutDimensionMm = Number(raw?.cutDimensionMm) || 0;
+    const sheetCount = Math.max(0, Math.round(Number(raw?.sheetCount) || 0));
+    const exactRowKg = calculateExactCuttingWeightKg(
+      thicknessMm,
+      coilWidthMm,
+      cutDimensionMm,
+      sheetCount,
+    );
+    exactTotalKg += exactRowKg;
+
+    const piecesPerStripRaw =
+      raw?.piecesPerStrip != null && raw?.piecesPerStrip !== ''
+        ? Number(raw.piecesPerStrip)
+        : null;
+    const piecesPerStrip =
+      piecesPerStripRaw !== null && Number.isFinite(piecesPerStripRaw) && piecesPerStripRaw > 0
+        ? piecesPerStripRaw
+        : null;
+    const estimatedPartsQty =
+      piecesPerStrip !== null && sheetCount > 0 ? Math.round(piecesPerStrip * sheetCount) : null;
+
+    const partId = String(raw?.partId || '').trim();
+    const matchedPart = partsStore.find(p => p.id === partId || p.code === raw?.partCode);
+    const resolvedPartId = matchedPart?.id || partId;
+    const resolvedPartCode = String(raw?.partCode || matchedPart?.code || '').trim();
+    const resolvedPartName = String(raw?.partName || matchedPart?.name || '').trim();
+    const sideCutRaw =
+      raw?.sideCutMm != null && raw?.sideCutMm !== '' ? Number(raw.sideCutMm) : null;
+    const sideCutMm =
+      sideCutRaw !== null && Number.isFinite(sideCutRaw) && sideCutRaw >= 0 ? sideCutRaw : null;
+
+    const qcRaw = String(raw?.qcStatus || 'PENDING').toUpperCase();
+    const qcStatus =
+      qcRaw === 'APPROVED' || qcRaw === 'REJECTED' ? qcRaw : 'PENDING';
+
+    const actualCutRaw =
+      raw?.actualCutSheets != null && raw?.actualCutSheets !== ''
+        ? Number(raw.actualCutSheets)
+        : null;
+    const actualCutSheets =
+      actualCutRaw !== null && Number.isFinite(actualCutRaw) && actualCutRaw >= 0
+        ? Math.round(actualCutRaw)
+        : null;
+
+    const row: CuttingProgramRow = {
+      id: String(raw?.id || `CUT-ROW-${Date.now()}-${idx + 1}`),
+      rowNo: idx + 1,
+      coilId: raw?.coilId ? String(raw.coilId).trim() : null,
+      thicknessMm,
+      coilWidthMm,
+      coilPackSerial: String(raw?.coilPackSerial || '').trim(),
+      materialGrade: String(raw?.materialGrade || '').trim(),
+      rawMaterialCode: String(raw?.rawMaterialCode || '').trim(),
+      rawMaterialPartId: raw?.rawMaterialPartId ? String(raw.rawMaterialPartId).trim() : null,
+      partId: resolvedPartId,
+      partCode: resolvedPartCode,
+      partName: resolvedPartName,
+      cutDimensionMm,
+      sideCutMm,
+      sheetCount,
+      cutWeightKg: roundCuttingWeightKg(exactRowKg),
+      piecesPerStrip,
+      estimatedPartsQty,
+      qcStatus,
+      actualCutSheets,
+      manufacturingOrderId: raw?.manufacturingOrderId ? String(raw.manufacturingOrderId).trim() : null,
+      manufacturingOrderNumber: raw?.manufacturingOrderNumber
+        ? String(raw.manufacturingOrderNumber).trim()
+        : null,
+      manufacturingOrderStatus: raw?.manufacturingOrderStatus
+        ? String(raw.manufacturingOrderStatus).trim()
+        : null,
+    };
+
+    rows.push(row);
+
+    // Save reusable per-part default cutting spec if requested OR if part has none yet
+    if (
+      resolvedPartId &&
+      cutDimensionMm > 0 &&
+      (saveDefaultSpecs || raw?.saveAsDefaultSpec || !partCuttingSpecsStore[resolvedPartId])
+    ) {
+      partCuttingSpecsStore[resolvedPartId] = {
+        partId: resolvedPartId,
+        partCode: resolvedPartCode,
+        partName: resolvedPartName,
+        defaultCutDimensionMm: cutDimensionMm,
+        defaultSideCutMm: sideCutMm,
+        piecesPerStrip:
+          piecesPerStrip ?? partCuttingSpecsStore[resolvedPartId]?.piecesPerStrip ?? null,
+        defaultRawMaterialCode:
+          row.rawMaterialCode || partCuttingSpecsStore[resolvedPartId]?.defaultRawMaterialCode || null,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  });
+
+  return {
+    rows,
+    totalWeightKg: Math.round(exactTotalKg * 100) / 100,
+  };
+}
+
+function generateNextCuttingNumber(): string {
+  let maxNum = 405191;
+  for (const p of cuttingProgramsStore) {
+    const parsed = Number(String(p.cuttingNumber || '').replace(/[^\d]/g, ''));
+    if (Number.isFinite(parsed) && parsed > maxNum) {
+      maxNum = parsed;
+    }
+  }
+  return String(maxNum + 1);
+}
+
+apiRouter.get('/cutting-programs', async (_req: Request, res: Response) => {
+  try {
+    // Enrich rows with live Manufacturing Order status if connected
+    const moStatusById = new Map<string, { moNumber: string; status: string }>();
+    for (const mo of manufacturingOrdersStore) {
+      moStatusById.set(mo.id, { moNumber: mo.moNumber, status: mo.status });
+      moStatusById.set(mo.moNumber, { moNumber: mo.moNumber, status: mo.status });
+    }
+    if (isDatabaseUrlConfigured()) {
+      try {
+        const dbMos = await getPrismaClient().manufacturingOrder.findMany({
+          select: { id: true, moNumber: true, status: true },
+          take: 500,
+          orderBy: { createdAt: 'desc' },
+        });
+        for (const m of dbMos) {
+          moStatusById.set(m.id, { moNumber: m.moNumber, status: String(m.status) });
+          moStatusById.set(m.moNumber, { moNumber: m.moNumber, status: String(m.status) });
+        }
+      } catch {
+        // fallback to memory store
+      }
+    }
+
+    const enriched = cuttingProgramsStore
+      .map(doc => ({
+        ...doc,
+        rows: doc.rows.map(row => {
+          const liveMo =
+            (row.manufacturingOrderId && moStatusById.get(row.manufacturingOrderId)) ||
+            (row.manufacturingOrderNumber && moStatusById.get(row.manufacturingOrderNumber));
+          return liveMo
+            ? {
+                ...row,
+                manufacturingOrderNumber: liveMo.moNumber,
+                manufacturingOrderStatus: liveMo.status,
+              }
+            : row;
+        }),
+      }))
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    return res.json({
+      success: true,
+      data: {
+        programs: enriched,
+        partSpecs: partCuttingSpecsStore,
+        nextCuttingNumber: generateNextCuttingNumber(),
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در دریافت لیست برنامه‌های برشکاری',
+    });
+  }
+});
+
+apiRouter.post('/cutting-programs', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const saveDefaultSpecs = Boolean(body.saveDefaultSpecs);
+    const { rows, totalWeightKg } = normalizeCuttingProgramRows(body.rows, saveDefaultSpecs);
+
+    if (rows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'حداقل یک ردیف قطعه باید در برنامه برشکاری ثبت شود.',
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const cuttingNumber = String(body.cuttingNumber || '').trim() || generateNextCuttingNumber();
+    const newDoc: CuttingProgramDocument = {
+      id: `CUT-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+      cuttingNumber,
+      programDateJalali: String(body.programDateJalali || '').trim() || nowIso.slice(0, 10),
+      programDateIso: String(body.programDateIso || nowIso.slice(0, 10)).trim(),
+      dayOfWeekFa: String(body.dayOfWeekFa || '').trim(),
+      operatorCode: String(body.operatorCode || '').trim(),
+      operatorName: body.operatorName ? String(body.operatorName).trim() : undefined,
+      formCode: String(body.formCode || 'FR-023-01-1398/03/02').trim(),
+      status:
+        body.status === 'DRAFT' ||
+        body.status === 'IN_CUTTING' ||
+        body.status === 'COMPLETED' ||
+        body.status === 'CANCELLED'
+          ? body.status
+          : 'ISSUED',
+      rows,
+      totalWeightKg,
+      notes: String(body.notes || '').trim(),
+      createdBy: body.createdBy ? String(body.createdBy).trim() : 'کاربر سیستم',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    cuttingProgramsStore.unshift(newDoc);
+    invalidateAllApiReadCache();
+    await persistInventoryAppState();
+
+    return res.status(201).json({
+      success: true,
+      message: `برنامه برشکاری شماره ${newDoc.cuttingNumber} با وزن کل ${Math.round(totalWeightKg)} کیلوگرم ثبت شد.`,
+      data: newDoc,
+      partSpecs: partCuttingSpecsStore,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در ثبت برنامه برشکاری',
+    });
+  }
+});
+
+apiRouter.put('/cutting-programs/:id', async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const idx = cuttingProgramsStore.findIndex(p => p.id === id);
+    if (idx < 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'برنامه برشکاری مورد نظر یافت نشد.',
+      });
+    }
+
+    const existing = cuttingProgramsStore[idx];
+    const body = req.body || {};
+    const saveDefaultSpecs = Boolean(body.saveDefaultSpecs);
+    const { rows, totalWeightKg } = Array.isArray(body.rows)
+      ? normalizeCuttingProgramRows(body.rows, saveDefaultSpecs)
+      : { rows: existing.rows, totalWeightKg: existing.totalWeightKg };
+
+    const updated: CuttingProgramDocument = {
+      ...existing,
+      cuttingNumber:
+        typeof body.cuttingNumber === 'string' && body.cuttingNumber.trim()
+          ? body.cuttingNumber.trim()
+          : existing.cuttingNumber,
+      programDateJalali:
+        typeof body.programDateJalali === 'string' && body.programDateJalali.trim()
+          ? body.programDateJalali.trim()
+          : existing.programDateJalali,
+      programDateIso:
+        typeof body.programDateIso === 'string' && body.programDateIso.trim()
+          ? body.programDateIso.trim()
+          : existing.programDateIso,
+      dayOfWeekFa:
+        typeof body.dayOfWeekFa === 'string' ? body.dayOfWeekFa.trim() : existing.dayOfWeekFa,
+      operatorCode:
+        typeof body.operatorCode === 'string' ? body.operatorCode.trim() : existing.operatorCode,
+      operatorName:
+        typeof body.operatorName === 'string' ? body.operatorName.trim() : existing.operatorName,
+      status:
+        body.status === 'DRAFT' ||
+        body.status === 'ISSUED' ||
+        body.status === 'IN_CUTTING' ||
+        body.status === 'COMPLETED' ||
+        body.status === 'CANCELLED'
+          ? body.status
+          : existing.status,
+      rows,
+      totalWeightKg,
+      notes: typeof body.notes === 'string' ? body.notes.trim() : existing.notes,
+      updatedAt: new Date().toISOString(),
+    };
+
+    cuttingProgramsStore[idx] = updated;
+    invalidateAllApiReadCache();
+    await persistInventoryAppState();
+
+    return res.json({
+      success: true,
+      message: `برنامه برشکاری شماره ${updated.cuttingNumber} به‌روزرسانی شد.`,
+      data: updated,
+      partSpecs: partCuttingSpecsStore,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در ویرایش برنامه برشکاری',
+    });
+  }
+});
+
+apiRouter.delete('/cutting-programs/:id', async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const idx = cuttingProgramsStore.findIndex(p => p.id === id);
+    if (idx < 0) {
+      return res.status(404).json({ success: false, message: 'برنامه برشکاری یافت نشد.' });
+    }
+    cuttingProgramsStore.splice(idx, 1);
+    invalidateAllApiReadCache();
+    await persistInventoryAppState();
+    return res.json({ success: true, message: 'برنامه برشکاری حذف شد.' });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در حذف برنامه برشکاری',
+    });
+  }
+});
+
+apiRouter.get('/cutting-specs', (_req: Request, res: Response) => {
+  return res.json({
+    success: true,
+    data: Object.values(partCuttingSpecsStore).sort((a, b) =>
+      a.partCode.localeCompare(b.partCode, 'fa'),
+    ),
+    map: partCuttingSpecsStore,
+  });
+});
+
+apiRouter.put('/cutting-specs/:partId', async (req: Request, res: Response) => {
+  try {
+    const partId = String(req.params.partId || '').trim();
+    const cutDim = Number(req.body?.defaultCutDimensionMm);
+    if (!partId || !Number.isFinite(cutDim) || cutDim <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'شناسه قطعه و ابعاد برش معتبر (بزرگ‌تر از صفر) الزامی است.',
+      });
+    }
+    const matchedPart = partsStore.find(p => p.id === partId || p.code === partId);
+    const resolvedId = matchedPart?.id || partId;
+    const piecesPerStripRaw =
+      req.body?.piecesPerStrip != null && req.body?.piecesPerStrip !== ''
+        ? Number(req.body.piecesPerStrip)
+        : null;
+    const sideCutRaw =
+      req.body?.defaultSideCutMm != null && req.body?.defaultSideCutMm !== ''
+        ? Number(req.body.defaultSideCutMm)
+        : null;
+
+    const spec: PartCuttingSpec = {
+      partId: resolvedId,
+      partCode: String(req.body?.partCode || matchedPart?.code || resolvedId).trim(),
+      partName: String(req.body?.partName || matchedPart?.name || '').trim(),
+      defaultCutDimensionMm: cutDim,
+      defaultSideCutMm:
+        sideCutRaw !== null && Number.isFinite(sideCutRaw) && sideCutRaw >= 0 ? sideCutRaw : null,
+      piecesPerStrip:
+        piecesPerStripRaw !== null && Number.isFinite(piecesPerStripRaw) && piecesPerStripRaw > 0
+          ? piecesPerStripRaw
+          : null,
+      defaultRawMaterialCode: req.body?.defaultRawMaterialCode
+        ? String(req.body.defaultRawMaterialCode).trim()
+        : partCuttingSpecsStore[resolvedId]?.defaultRawMaterialCode || null,
+      notes: typeof req.body?.notes === 'string' ? req.body.notes.trim() : undefined,
+      updatedAt: new Date().toISOString(),
+    };
+
+    partCuttingSpecsStore[resolvedId] = spec;
+    invalidateAllApiReadCache();
+    await persistInventoryAppState();
+
+    return res.json({
+      success: true,
+      message: `ابعاد برش پیش‌فرض برای قطعه «${spec.partName || spec.partCode}» ذخیره شد.`,
+      data: spec,
+      map: partCuttingSpecsStore,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در ذخیره ابعاد برش پیش‌فرض',
+    });
+  }
+});
+
+apiRouter.delete('/cutting-specs/:partId', async (req: Request, res: Response) => {
+  try {
+    const partId = String(req.params.partId || '').trim();
+    delete partCuttingSpecsStore[partId];
+    invalidateAllApiReadCache();
+    await persistInventoryAppState();
+    return res.json({ success: true, message: 'ابعاد برش پیش‌فرض حذف شد.' });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در حذف ابعاد برش پیش‌فرض',
+    });
+  }
+});
+
+/**
+ * Create real Manufacturing Order(s) directly from Cutting Program rows
+ * (اتصال مستقیم ردیف‌های برنامه برشکاری به شروع تولید هر قطعه / صدور MO)
+ */
+apiRouter.post('/cutting-programs/:id/start-production', async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const docIdx = cuttingProgramsStore.findIndex(p => p.id === id);
+    if (docIdx < 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'برنامه برشکاری مورد نظر یافت نشد.',
+      });
+    }
+
+    const doc = cuttingProgramsStore[docIdx];
+    const requestedRowIds: string[] | null = Array.isArray(req.body?.rowIds)
+      ? req.body.rowIds.map((x: any) => String(x))
+      : req.body?.rowId
+        ? [String(req.body.rowId)]
+        : null;
+    const qtyOverrides: Record<string, number> =
+      req.body?.targetQtyByRow && typeof req.body.targetQtyByRow === 'object'
+        ? req.body.targetQtyByRow
+        : {};
+
+    const targetRows = doc.rows.filter(
+      r =>
+        (!requestedRowIds || requestedRowIds.includes(r.id)) &&
+        !r.manufacturingOrderId &&
+        Boolean(r.partId || r.partCode),
+    );
+
+    if (targetRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'ردیف بدون دستور تولیدی برای شروع تولید انتخاب نشده است.',
+      });
+    }
+
+    const createdOrders: Array<{ rowId: string; moId: string; moNumber: string; partName: string }> = [];
+    const errors: Array<{ rowId: string; partName: string; error: string }> = [];
+
+    for (const row of targetRows) {
+      const overrideQty = Number(qtyOverrides[row.id]);
+      const targetQuantity =
+        Number.isFinite(overrideQty) && overrideQty > 0
+          ? Math.round(overrideQty)
+          : row.estimatedPartsQty && row.estimatedPartsQty > 0
+            ? Math.round(row.estimatedPartsQty)
+            : Math.max(1, Math.round(row.sheetCount || 1));
+
+      const catalogPart = partsStore.find(
+        p => p.id === row.partId || (row.partCode && p.code === row.partCode),
+      );
+      const catalogRoute = routingsStore.find(
+        r =>
+          (row.partId && (r.partId === row.partId || r.partCode === row.partId)) ||
+          (row.partCode && (r.partCode === row.partCode || r.partId === row.partCode)),
+      );
+
+      const moNotes = [
+        `صادرشده از برنامه برشکاری شماره ${doc.cuttingNumber} (${doc.programDateJalali})`,
+        row.coilPackSerial ? `رول ورق: ${row.coilPackSerial}` : null,
+        `ضخامت ${row.thicknessMm}×عرض ${row.coilWidthMm}×برش ${row.cutDimensionMm}mm`,
+        `${row.sheetCount} برگ (${row.cutWeightKg} kg)`,
+      ]
+        .filter(Boolean)
+        .join(' | ');
+
+      try {
+        if (isDatabaseUrlConfigured()) {
+          const created = await createManufacturingOrderDb({
+            partId: catalogPart?.id || row.partId,
+            partCode: catalogPart?.code || row.partCode,
+            partName: catalogPart?.name || row.partName,
+            routingId: catalogRoute?.id,
+            targetQuantity,
+            initialInputQuantity: 0,
+            sourceWeightKg: row.cutWeightKg > 0 ? row.cutWeightKg : undefined,
+            startDate: doc.programDateIso || new Date().toISOString().slice(0, 10),
+            notes: moNotes,
+            createdBy: req.body?.createdBy || doc.createdBy || 'برنامه‌ریزی برشکاری',
+            allowCompatibilityWarnings: true,
+            fallbackParts: partsStore,
+            fallbackMachines: machinesStore,
+          });
+          row.manufacturingOrderId = created.id;
+          row.manufacturingOrderNumber = created.moNumber;
+          row.manufacturingOrderStatus = created.status;
+          createdOrders.push({
+            rowId: row.id,
+            moId: created.id,
+            moNumber: created.moNumber,
+            partName: row.partName || row.partCode,
+          });
+        } else {
+          const result = await executePersistentWipMutation(() =>
+            createManufacturingOrder({
+              partId: catalogPart?.id || row.partId,
+              partCode: catalogPart?.code || row.partCode,
+              routingId: catalogRoute?.id,
+              targetQuantity,
+              initialInputQuantity: 0,
+              startDate: doc.programDateIso || new Date().toISOString().slice(0, 10),
+              notes: moNotes,
+              createdBy: req.body?.createdBy || doc.createdBy || 'برنامه‌ریزی برشکاری',
+            }),
+          );
+          if (!result.success || !result.data) {
+            throw new Error(result.error || 'ایجاد دستور تولید ناموفق بود');
+          }
+          row.manufacturingOrderId = result.data.id;
+          row.manufacturingOrderNumber = result.data.moNumber;
+          row.manufacturingOrderStatus = result.data.status;
+          createdOrders.push({
+            rowId: row.id,
+            moId: result.data.id,
+            moNumber: result.data.moNumber,
+            partName: row.partName || row.partCode,
+          });
+        }
+      } catch (rowErr) {
+        errors.push({
+          rowId: row.id,
+          partName: row.partName || row.partCode,
+          error: rowErr instanceof Error ? rowErr.message : String(rowErr),
+        });
+      }
+    }
+
+    if (createdOrders.length > 0 && doc.status === 'DRAFT') {
+      doc.status = 'ISSUED';
+    }
+    doc.updatedAt = new Date().toISOString();
+    cuttingProgramsStore[docIdx] = doc;
+    invalidateAllApiReadCache();
+    await persistInventoryAppState();
+
+    return res.status(createdOrders.length > 0 ? 201 : 400).json({
+      success: createdOrders.length > 0,
+      message:
+        createdOrders.length > 0
+          ? `${createdOrders.length} دستور تولید با موفقیت از برنامه برشکاری ${doc.cuttingNumber} صادر شد.${
+              errors.length > 0 ? ` (${errors.length} ردیف دارای خطا)` : ''
+            }`
+          : errors[0]?.error || 'صدور دستور تولید ناموفق بود.',
+      data: doc,
+      createdOrders,
+      errors,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در اتصال برنامه برشکاری به دستور تولید',
+    });
+  }
+});
 
 
 

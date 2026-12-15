@@ -47,6 +47,7 @@ import {
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { MachineOeeRechartsWidget } from '../fiori/MachineOeeRechartsWidget';
 
 export interface OeeModuleViewProps {
   machines?: any[];
@@ -170,7 +171,7 @@ function getOeeBarColor(value: number | null): string {
   return 'bg-[var(--fiori-negative)]';
 }
 
-export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
+export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ machines, embedded }) => {
   const router = useErpRouter();
   const [data, setData] = useState<OeeAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -1759,12 +1760,18 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
 
           {/* TAB 1: BY MACHINE */}
           {activeTab === 'machines' && (
-            <FioriDataTable
-              columns={machineColumns}
-              data={data.machines}
-              rowKey={m => m.machineId}
-              onRowClick={m => setDrilldown({ kind: 'MACHINE', row: m })}
-              bordered={false}
+            <div className="space-y-3 p-3">
+              <MachineOeeRechartsWidget
+                externalData={data}
+                machines={machines}
+                compact
+              />
+              <FioriDataTable
+                columns={machineColumns}
+                data={data.machines}
+                rowKey={m => m.machineId}
+                onRowClick={m => setDrilldown({ kind: 'MACHINE', row: m })}
+                bordered={false}
               emptyState={
                 <div className="p-4">
                   <EmptyState
@@ -1778,6 +1785,7 @@ export const OeeModuleView: React.FC<OeeModuleViewProps> = ({ embedded }) => {
                 </div>
               }
             />
+            </div>
           )}
 
           {/* TAB 2: BY SHIFT */}

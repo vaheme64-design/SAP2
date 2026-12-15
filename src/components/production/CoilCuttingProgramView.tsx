@@ -1,0 +1,2098 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  Scissors,
+  Plus,
+  Trash2,
+  Copy,
+  Save,
+  Printer,
+  Play,
+  CheckCircle2,
+  AlertTriangle,
+  BookmarkCheck,
+  Search,
+  RefreshCw,
+  FileText,
+  SlidersHorizontal,
+  ExternalLink,
+  Sparkles,
+  X,
+  Edit3,
+  Layers,
+} from 'lucide-react';
+import type { Part } from '../../types/inventory';
+import {
+  type CuttingProgramDocument,
+  type CuttingProgramRow,
+  type CuttingProgramStatus,
+  type CuttingQcStatus,
+  type PartCuttingSpec,
+  calculateExactCuttingWeightKg,
+  roundCuttingWeightKg,
+} from '../../types/cuttingProgram';
+import { formatNumber, toPersianDigits } from '../../utils/formatters';
+import { formatToJalali } from '../../utils/jalali';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { SearchableSelect, type SearchableOption } from '../common/SearchableSelect';
+import { FioriMessageStrip } from '../fiori/ui';
+import { useErpRouter } from '../../context/RouterContext';
+import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
+
+export interface CoilCuttingProgramViewProps {
+  parts: Part[];
+  onRefreshData?: () => void;
+}
+
+interface WarehouseCoilOption {
+  id: string;
+  coilNumber: string;
+  heatNumber?: string;
+  partId?: string;
+  partCode?: string;
+  partName?: string;
+  materialGrade?: string;
+  thicknessMm?: number;
+  widthMm?: number;
+  remainingWeightKg?: number;
+  initialWeightKg?: number;
+  status?: string;
+}
+
+interface OpenMoOption {
+  id: string;
+  moNumber: string;
+  partId: string;
+  partCode: string;
+  partName: string;
+  targetQuantity: number;
+  status: string;
+}
+
+type CuttingSubView = 'EDITOR' | 'ARCHIVE' | 'SPECS';
+
+const WEEKDAY_FA_BY_JS_DAY: Record<number, string> = {
+  0: 'یک‌شنبه',
+  1: 'دوشنبه',
+  2: 'سه‌شنبه',
+  3: 'چهارشنبه',
+  4: 'پنج‌شنبه',
+  5: 'جمعه',
+  6: 'شنبه',
+};
+
+function getPersianWeekdayFromIso(isoDate: string): string {
+  if (!isoDate) return '';
+  const dt = new Date(`${isoDate.slice(0, 10)}T12:00:00`);
+  if (Number.isNaN(dt.getTime())) return '';
+  return WEEKDAY_FA_BY_JS_DAY[dt.getDay()] || '';
+}
+
+const STATUS_META: Record<CuttingProgramStatus, { label: string; cls: string }> = {
+  DRAFT: {
+    label: 'پیش‌نویس',
+    cls: 'bg-[var(--fiori-neutral-bg)] text-[var(--fiori-text-secondary)] border-[var(--fiori-border-default)]',
+  },
+  ISSUED: {
+    label: 'صادرشده به برشکاری',
+    cls: 'bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] border-[var(--fiori-brand-border)]',
+  },
+  IN_CUTTING: {
+    label: 'در حال برشکاری',
+    cls: 'bg-[var(--fiori-critical-bg)] text-[var(--fiori-critical)] border-[var(--fiori-critical-border)]',
+  },
+  COMPLETED: {
+    label: 'تکمیل‌شده',
+    cls: 'bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] border-[var(--fiori-positive-border)]',
+  },
+  CANCELLED: {
+    label: 'لغوشده',
+    cls: 'bg-[var(--fiori-negative-bg)] text-[var(--fiori-negative)] border-[var(--fiori-negative-border)]',
+  },
+};
+
+const QC_META: Record<CuttingQcStatus, { label: string; cls: string }> = {
+  PENDING: { label: 'در انتظار QC', cls: 'text-[var(--fiori-text-muted)]' },
+  APPROVED: { label: 'تایید QC', cls: 'text-[var(--fiori-positive)] font-semibold' },
+  REJECTED: { label: 'رد QC', cls: 'text-[var(--fiori-negative)] font-semibold' },
+};
+
+function createEmptyRow(rowNo: number, seedFrom?: Partial<CuttingProgramRow>): CuttingProgramRow {
+  return {
+    id: `CUT-ROW-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    rowNo,
+    coilId: seedFrom?.coilId ?? null,
+    thicknessMm: seedFrom?.thicknessMm ?? 0,
+    coilWidthMm: seedFrom?.coilWidthMm ?? 1000,
+    coilPackSerial: seedFrom?.coilPackSerial ?? '',
+    materialGrade: seedFrom?.materialGrade ?? '',
+    rawMaterialCode: seedFrom?.rawMaterialCode ?? '',
+    rawMaterialPartId: seedFrom?.rawMaterialPartId ?? null,
+    partId: '',
+    partCode: '',
+    partName: '',
+    cutDimensionMm: 0,
+    sideCutMm: null,
+    sheetCount: 0,
+    cutWeightKg: 0,
+    piecesPerStrip: null,
+    estimatedPartsQty: null,
+    qcStatus: 'PENDING',
+    actualCutSheets: null,
+    manufacturingOrderId: null,
+    manufacturingOrderNumber: null,
+    manufacturingOrderStatus: null,
+  };
+}
+
+export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
+  parts,
+  onRefreshData,
+}) => {
+  const router = useErpRouter();
+  const [subView, setSubView] = useState<CuttingSubView>('EDITOR');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [startingMo, setStartingMo] = useState(false);
+
+  const [programs, setPrograms] = useState<CuttingProgramDocument[]>([]);
+  const [partSpecs, setPartSpecs] = useState<Record<string, PartCuttingSpec>>({});
+  const [coils, setCoils] = useState<WarehouseCoilOption[]>([]);
+  const [openMos, setOpenMos] = useState<OpenMoOption[]>([]);
+  const [operators, setOperators] = useState<Array<{ id: string; code?: string; name: string }>>([]);
+
+  // Editor state
+  const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [cuttingNumber, setCuttingNumber] = useState<string>('405192');
+  const [programDateIso, setProgramDateIso] = useState<string>(todayIso);
+  const [dayOfWeekFa, setDayOfWeekFa] = useState<string>(() => getPersianWeekdayFromIso(todayIso));
+  const [operatorCode, setOperatorCode] = useState<string>('');
+  const [status, setStatus] = useState<CuttingProgramStatus>('ISSUED');
+  const [rows, setRows] = useState<CuttingProgramRow[]>(() => [createEmptyRow(1)]);
+  const [notes, setNotes] = useState<string>('');
+  const [saveDefaultSpecsOnSubmit, setSaveDefaultSpecsOnSubmit] = useState<boolean>(true);
+
+  // Archive search/filter
+  const [archiveQuery, setArchiveQuery] = useState('');
+  const [archiveStatusFilter, setArchiveStatusFilter] = useState<string>('ALL');
+
+  // Specs catalog editor
+  const [specPartId, setSpecPartId] = useState('');
+  const [specCutDim, setSpecCutDim] = useState('');
+  const [specSideCut, setSpecSideCut] = useState('');
+  const [specPiecesPerStrip, setSpecPiecesPerStrip] = useState('');
+  const [specRawCode, setSpecRawCode] = useState('');
+
+  // Print preview modal
+  const [printDoc, setPrintDoc] = useState<CuttingProgramDocument | null>(null);
+
+  // Banner message
+  const [notice, setNotice] = useState<{
+    tone: 'success' | 'warning' | 'error' | 'info';
+    title: string;
+    detail?: string;
+  } | null>(null);
+
+  const loadAllData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [progRes, coilsRes, mosRes, opsRes] = await Promise.all([
+        fetch('/api/cutting-programs'),
+        fetch('/api/inventory/coils').catch(() => null),
+        fetch('/api/wip/manufacturing-orders').catch(() => null),
+        fetch('/api/operators').catch(() => null),
+      ]);
+
+      if (progRes.ok) {
+        const json = await progRes.json();
+        const payload = json?.data || {};
+        setPrograms(Array.isArray(payload.programs) ? payload.programs : []);
+        setPartSpecs(payload.partSpecs && typeof payload.partSpecs === 'object' ? payload.partSpecs : {});
+        if (!editingId && payload.nextCuttingNumber) {
+          setCuttingNumber(String(payload.nextCuttingNumber));
+        }
+      }
+
+      if (coilsRes && coilsRes.ok) {
+        const cJson = await coilsRes.json();
+        const rawCoils = Array.isArray(cJson) ? cJson : Array.isArray(cJson?.data) ? cJson.data : [];
+        setCoils(
+          rawCoils.map((c: any) => ({
+            id: c.id,
+            coilNumber: c.coilNumber || c.serialNumber || c.packNumber || c.code || '',
+            heatNumber: c.heatNumber,
+            partId: c.partId,
+            partCode: c.partCode || c.materialCode,
+            partName: c.partName,
+            materialGrade: c.materialGrade || c.grade || c.alloy || '',
+            thicknessMm: Number(c.thicknessMm ?? c.thickness ?? 0) || 0,
+            widthMm: Number(c.widthMm ?? c.width ?? 0) || 0,
+            remainingWeightKg: Number(c.remainingWeightKg ?? c.currentWeightKg ?? c.weightKg ?? 0) || 0,
+            initialWeightKg: Number(c.initialWeightKg ?? c.weightKg ?? 0) || 0,
+            status: c.status,
+          })),
+        );
+      }
+
+      if (mosRes && mosRes.ok) {
+        const mJson = await mosRes.json();
+        const rawMos = Array.isArray(mJson) ? mJson : Array.isArray(mJson?.data) ? mJson.data : [];
+        setOpenMos(
+          rawMos
+            .filter((m: any) => m.status !== 'CANCELLED')
+            .map((m: any) => ({
+              id: m.id,
+              moNumber: m.moNumber,
+              partId: m.partId,
+              partCode: m.partCode || '',
+              partName: m.partName || '',
+              targetQuantity: Number(m.targetQuantity ?? m.targetQty ?? 0),
+              status: m.status,
+            })),
+        );
+      }
+
+      if (opsRes && opsRes.ok) {
+        const oJson = await opsRes.json();
+        const rawOps = Array.isArray(oJson) ? oJson : Array.isArray(oJson?.data) ? oJson.data : [];
+        setOperators(
+          rawOps.map((o: any) => ({
+            id: o.id,
+            code: o.code || o.personnelCode || o.employeeCode || '',
+            name: o.name || o.fullName || '',
+          })),
+        );
+      }
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'خطا در بارگذاری اطلاعات برنامه برشکاری',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, [editingId]);
+
+  useEffect(() => {
+    loadAllData();
+  }, [loadAllData]);
+
+  // Separate manufactured parts vs raw sheet materials from warehouse catalog
+  const manufacturedPartOptions = useMemo<SearchableOption[]>(() => {
+    return parts
+      .filter(p => p.category !== 'RAW_MATERIAL')
+      .map(p => {
+        const spec = partSpecs[p.id];
+        return {
+          value: p.id,
+          label: `${p.name} (${p.code})`,
+          sublabel: spec
+            ? `ابعاد برش پیش‌فرض: ${toPersianDigits(spec.defaultCutDimensionMm)}mm${
+                spec.piecesPerStrip ? ` · ${toPersianDigits(spec.piecesPerStrip)} قطعه/برگ` : ''
+              }`
+            : p.category || undefined,
+        };
+      });
+  }, [parts, partSpecs]);
+
+  const rawMaterialParts = useMemo(
+    () =>
+      parts.filter(
+        p =>
+          p.category === 'RAW_MATERIAL' ||
+          String(p.name || '').includes('ورق') ||
+          String(p.name || '').includes('رول') ||
+          String(p.code || '').toUpperCase().startsWith('RM-'),
+      ),
+    [parts],
+  );
+
+  // Unified Coil/Sheet options (physical warehouse coils + raw material catalog sheets)
+  const coilSelectOptions = useMemo<SearchableOption[]>(() => {
+    const opts: SearchableOption[] = [];
+    for (const c of coils) {
+      if (!c.coilNumber) continue;
+      opts.push({
+        value: `COIL:${c.id}`,
+        label: `${c.coilNumber} · ${c.materialGrade || 'ورق'} (${toPersianDigits(c.thicknessMm || 0)}×${toPersianDigits(c.widthMm || 0)})`,
+        sublabel: `کد: ${c.partCode || '—'} · باقیمانده: ${formatNumber(Math.round(c.remainingWeightKg || 0))} kg`,
+      });
+    }
+    for (const rm of rawMaterialParts) {
+      opts.push({
+        value: `PART:${rm.id}`,
+        label: `[کاتالوگ انبار] ${rm.name} (${rm.code})`,
+        sublabel: `${(rm as any).materialGrade || ''} ${
+          (rm as any).thicknessMm ? `ضخامت ${toPersianDigits((rm as any).thicknessMm)}mm` : ''
+        } ${(rm as any).widthMm ? `عرض ${toPersianDigits((rm as any).widthMm)}mm` : ''}`.trim(),
+      });
+    }
+    return opts;
+  }, [coils, rawMaterialParts]);
+
+  // Live exact total weight calculation (matches photo exact unrounded sum!)
+  const liveWeightSummary = useMemo(() => {
+    let exactSum = 0;
+    const weightByCoil = new Map<string, number>();
+
+    for (const r of rows) {
+      const exactRow = calculateExactCuttingWeightKg(
+        r.thicknessMm,
+        r.coilWidthMm,
+        r.cutDimensionMm,
+        r.sheetCount,
+      );
+      exactSum += exactRow;
+      if (r.coilId) {
+        weightByCoil.set(r.coilId, (weightByCoil.get(r.coilId) || 0) + exactRow);
+      }
+    }
+
+    const coilAlerts: Array<{ coilNumber: string; requestedKg: number; availableKg: number }> = [];
+    for (const [coilId, reqKg] of weightByCoil.entries()) {
+      const coil = coils.find(c => c.id === coilId);
+      if (coil && coil.remainingWeightKg && coil.remainingWeightKg > 0 && reqKg > coil.remainingWeightKg) {
+        coilAlerts.push({
+          coilNumber: coil.coilNumber,
+          requestedKg: Math.round(reqKg),
+          availableKg: Math.round(coil.remainingWeightKg),
+        });
+      }
+    }
+
+    return {
+      exactTotalKg: Math.round(exactSum * 100) / 100,
+      roundedTotalKg: Math.round(exactSum),
+      totalSheets: rows.reduce((s, r) => s + (Number(r.sheetCount) || 0), 0),
+      coilAlerts,
+    };
+  }, [rows, coils]);
+
+  const updateRowField = useCallback(
+    (rowId: string, updater: (prev: CuttingProgramRow) => CuttingProgramRow) => {
+      setRows(prev =>
+        prev.map((row, idx) => {
+          if (row.id !== rowId) return row;
+          const next = updater(row);
+          const exactKg = calculateExactCuttingWeightKg(
+            next.thicknessMm,
+            next.coilWidthMm,
+            next.cutDimensionMm,
+            next.sheetCount,
+          );
+          const estimatedPartsQty =
+            next.piecesPerStrip && next.piecesPerStrip > 0 && next.sheetCount > 0
+              ? Math.round(next.piecesPerStrip * next.sheetCount)
+              : null;
+          return {
+            ...next,
+            rowNo: idx + 1,
+            cutWeightKg: roundCuttingWeightKg(exactKg),
+            estimatedPartsQty,
+          };
+        }),
+      );
+    },
+    [],
+  );
+
+  const handleSelectCoilOrSheet = (rowId: string, selectedVal: string) => {
+    if (!selectedVal) return;
+    if (selectedVal.startsWith('COIL:')) {
+      const coilId = selectedVal.slice(5);
+      const coil = coils.find(c => c.id === coilId);
+      if (!coil) return;
+      updateRowField(rowId, prev => ({
+        ...prev,
+        coilId: coil.id,
+        coilPackSerial: coil.coilNumber,
+        thicknessMm: coil.thicknessMm || prev.thicknessMm,
+        coilWidthMm: coil.widthMm || prev.coilWidthMm || 1000,
+        materialGrade: coil.materialGrade || prev.materialGrade,
+        rawMaterialCode: coil.partCode || prev.rawMaterialCode,
+        rawMaterialPartId: coil.partId || prev.rawMaterialPartId,
+      }));
+    } else if (selectedVal.startsWith('PART:')) {
+      const rmId = selectedVal.slice(5);
+      const rm = rawMaterialParts.find(p => p.id === rmId);
+      if (!rm) return;
+      updateRowField(rowId, prev => ({
+        ...prev,
+        coilId: null,
+        rawMaterialPartId: rm.id,
+        rawMaterialCode: rm.code,
+        materialGrade: (rm as any).materialGrade || (rm as any).alloy || prev.materialGrade || '',
+        thicknessMm: Number((rm as any).thicknessMm || (rm as any).thickness) || prev.thicknessMm,
+        coilWidthMm: Number((rm as any).widthMm || (rm as any).width) || prev.coilWidthMm || 1000,
+      }));
+    }
+  };
+
+  const handleSelectPart = (rowId: string, partId: string) => {
+    const part = parts.find(p => p.id === partId);
+    if (!part) return;
+    const savedSpec = partSpecs[part.id];
+
+    updateRowField(rowId, prev => ({
+      ...prev,
+      partId: part.id,
+      partCode: part.code,
+      partName: part.name,
+      cutDimensionMm: savedSpec?.defaultCutDimensionMm ?? prev.cutDimensionMm,
+      sideCutMm: savedSpec?.defaultSideCutMm ?? prev.sideCutMm,
+      piecesPerStrip: savedSpec?.piecesPerStrip ?? prev.piecesPerStrip,
+      rawMaterialCode:
+        prev.rawMaterialCode || savedSpec?.defaultRawMaterialCode || (part as any).rawMaterialCode || '',
+    }));
+  };
+
+  const handleAddRow = (copyLastCoil = false) => {
+    setRows(prev => {
+      const last = prev[prev.length - 1];
+      const seed =
+        copyLastCoil && last
+          ? {
+              coilId: last.coilId,
+              thicknessMm: last.thicknessMm,
+              coilWidthMm: last.coilWidthMm,
+              coilPackSerial: last.coilPackSerial,
+              materialGrade: last.materialGrade,
+              rawMaterialCode: last.rawMaterialCode,
+              rawMaterialPartId: last.rawMaterialPartId,
+            }
+          : undefined;
+      return [...prev, createEmptyRow(prev.length + 1, seed)];
+    });
+  };
+
+  const handleRemoveRow = (rowId: string) => {
+    setRows(prev => {
+      const filtered = prev.filter(r => r.id !== rowId);
+      if (filtered.length === 0) return [createEmptyRow(1)];
+      return filtered.map((r, i) => ({ ...r, rowNo: i + 1 }));
+    });
+  };
+
+  const handleResetNewForm = () => {
+    setEditingId(null);
+    const maxNum = programs.reduce((acc, p) => {
+      const n = Number(String(p.cuttingNumber || '').replace(/[^\d]/g, ''));
+      return Number.isFinite(n) && n > acc ? n : acc;
+    }, 405191);
+    setCuttingNumber(String(maxNum + 1));
+    setProgramDateIso(todayIso);
+    setDayOfWeekFa(getPersianWeekdayFromIso(todayIso));
+    setOperatorCode('');
+    setStatus('ISSUED');
+    setRows([createEmptyRow(1)]);
+    setNotes('');
+    setNotice(null);
+    setSubView('EDITOR');
+  };
+
+  const handleLoadProgramToEditor = (doc: CuttingProgramDocument) => {
+    setEditingId(doc.id);
+    setCuttingNumber(doc.cuttingNumber);
+    setProgramDateIso(doc.programDateIso || todayIso);
+    setDayOfWeekFa(doc.dayOfWeekFa || getPersianWeekdayFromIso(doc.programDateIso || todayIso));
+    setOperatorCode(doc.operatorCode || '');
+    setStatus(doc.status);
+    setRows(doc.rows.length > 0 ? doc.rows.map((r, i) => ({ ...r, rowNo: i + 1 })) : [createEmptyRow(1)]);
+    setNotes(doc.notes || '');
+    setNotice(null);
+    setSubView('EDITOR');
+  };
+
+  const handleSaveSinglePartSpec = async (row: CuttingProgramRow) => {
+    if (!row.partId || !(row.cutDimensionMm > 0)) {
+      setNotice({
+        tone: 'warning',
+        title: 'ابتدا قطعه و ابعاد برش معتبر را وارد کنید',
+      });
+      return;
+    }
+    try {
+      const res = await fetch(`/api/cutting-specs/${encodeURIComponent(row.partId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          partCode: row.partCode,
+          partName: row.partName,
+          defaultCutDimensionMm: row.cutDimensionMm,
+          defaultSideCutMm: row.sideCutMm,
+          piecesPerStrip: row.piecesPerStrip,
+          defaultRawMaterialCode: row.rawMaterialCode,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json?.message || 'ذخیره ابعاد پیش‌فرض ناموفق بود');
+      }
+      if (json.map) setPartSpecs(json.map);
+      setNotice({
+        tone: 'success',
+        title: `ابعاد برش پیش‌فرض (${toPersianDigits(row.cutDimensionMm)} mm) برای «${row.partName}» ذخیره شد`,
+        detail: 'از این پس با انتخاب این قطعه در برنامه‌های برشکاری، ابعاد برش به‌طور خودکار بارگذاری می‌شود.',
+      });
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'خطا در ذخیره ابعاد پیش‌فرض',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
+  const handleGenerateNotesFromRows = () => {
+    const lines: string[] = [];
+    for (const r of rows) {
+      if (!r.partName && !r.partCode) continue;
+      if (r.piecesPerStrip && r.piecesPerStrip > 0 && r.sheetCount > 0) {
+        const totalPcs = Math.round(r.piecesPerStrip * r.sheetCount);
+        lines.push(
+          `هر باند ${r.partName || r.partCode} ${toPersianDigits(r.piecesPerStrip)} قطعه — جمعاً ${formatNumber(totalPcs)} قطعه (${formatNumber(r.sheetCount)} برگ)`,
+        );
+      } else if (r.sheetCount > 0) {
+        lines.push(
+          `${r.partName || r.partCode}: ${formatNumber(r.sheetCount)} برگ برش (${formatNumber(Math.round(r.cutWeightKg))} کیلوگرم)`,
+        );
+      }
+    }
+    if (lines.length === 0) return;
+    setNotes(prev => (prev.trim() ? `${prev.trim()}\n${lines.join('\n')}` : lines.join('\n')));
+  };
+
+  const buildCurrentDraftDoc = (): CuttingProgramDocument => ({
+    id: editingId || 'PREVIEW',
+    cuttingNumber: cuttingNumber.trim() || '405192',
+    programDateJalali: formatToJalali(programDateIso),
+    programDateIso,
+    dayOfWeekFa: dayOfWeekFa || getPersianWeekdayFromIso(programDateIso),
+    operatorCode: operatorCode.trim(),
+    formCode: 'FR-023-01-1398/03/02',
+    status,
+    rows,
+    totalWeightKg: liveWeightSummary.exactTotalKg,
+    notes,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
+  const handleSaveProgram = async (): Promise<CuttingProgramDocument | null> => {
+    const validRows = rows.filter(r => r.partId || r.partName || r.coilPackSerial || r.sheetCount > 0);
+    if (validRows.length === 0) {
+      setNotice({
+        tone: 'warning',
+        title: 'حداقل یک ردیف معتبر در جدول برشکاری وارد کنید',
+      });
+      return null;
+    }
+
+    setSaving(true);
+    setNotice(null);
+    try {
+      const user = getActiveFactoryUser();
+      const payload = {
+        cuttingNumber: cuttingNumber.trim(),
+        programDateIso,
+        programDateJalali: formatToJalali(programDateIso),
+        dayOfWeekFa: dayOfWeekFa || getPersianWeekdayFromIso(programDateIso),
+        operatorCode: operatorCode.trim(),
+        status,
+        rows: validRows,
+        notes,
+        saveDefaultSpecs: saveDefaultSpecsOnSubmit,
+        createdBy: user?.displayName || 'برنامه‌ریزی تولید',
+      };
+
+      const url = editingId
+        ? `/api/cutting-programs/${encodeURIComponent(editingId)}`
+        : '/api/cutting-programs';
+      const method = editingId ? 'PUT' : 'POST';
+
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json?.message || 'ذخیره برنامه برشکاری ناموفق بود');
+      }
+
+      const savedDoc = json.data as CuttingProgramDocument;
+      setEditingId(savedDoc.id);
+      setCuttingNumber(savedDoc.cuttingNumber);
+      setRows(savedDoc.rows);
+      if (json.partSpecs) setPartSpecs(json.partSpecs);
+      setPrograms(prev => {
+        const exists = prev.some(p => p.id === savedDoc.id);
+        return exists ? prev.map(p => (p.id === savedDoc.id ? savedDoc : p)) : [savedDoc, ...prev];
+      });
+      setNotice({
+        tone: 'success',
+        title: json.message || `برنامه برشکاری شماره ${savedDoc.cuttingNumber} ثبت شد`,
+        detail: 'در دیتابیس و همگام‌سازی ابری ذخیره شد. اکنون می‌توانید فرم را چاپ کنید یا برای ردیف‌ها دستور تولید (MO) صادر نمایید.',
+      });
+      return savedDoc;
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'خطا در ثبت برنامه برشکاری',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleStartProductionForRows = async (targetRowIds?: string[]) => {
+    setStartingMo(true);
+    setNotice(null);
+    try {
+      // Save first so latest edits & row IDs exist on server
+      const savedDoc = await handleSaveProgram();
+      if (!savedDoc) {
+        setStartingMo(false);
+        return;
+      }
+
+      const unlinkedIds = targetRowIds
+        ? targetRowIds
+        : savedDoc.rows
+            .filter(r => !r.manufacturingOrderId && (r.partId || r.partCode))
+            .map(r => r.id);
+
+      if (unlinkedIds.length === 0) {
+        setNotice({
+          tone: 'info',
+          title: 'برای تمام ردیف‌های دارای قطعه قبلاً دستور تولید (MO) ثبت شده است',
+        });
+        setStartingMo(false);
+        return;
+      }
+
+      const user = getActiveFactoryUser();
+      const res = await fetch(
+        `/api/cutting-programs/${encodeURIComponent(savedDoc.id)}/start-production`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rowIds: unlinkedIds,
+            createdBy: user?.displayName || 'برنامه‌ریزی برشکاری',
+          }),
+        },
+      );
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json?.message || 'صدور دستور تولید برای ردیف‌های برش ناموفق بود');
+      }
+
+      const updatedDoc = json.data as CuttingProgramDocument;
+      setRows(updatedDoc.rows);
+      setPrograms(prev => prev.map(p => (p.id === updatedDoc.id ? updatedDoc : p)));
+      setNotice({
+        tone: 'success',
+        title: json.message,
+        detail:
+          Array.isArray(json.createdOrders) && json.createdOrders.length > 0
+            ? `دستورات صادرشده: ${json.createdOrders.map((o: any) => `${o.moNumber} (${o.partName})`).join(' ، ')}`
+            : undefined,
+      });
+      onRefreshData?.();
+      loadAllData();
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'خطا در شروع تولید / صدور MO',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setStartingMo(false);
+    }
+  };
+
+  const handleDeleteProgram = async (doc: CuttingProgramDocument) => {
+    try {
+      const res = await fetch(`/api/cutting-programs/${encodeURIComponent(doc.id)}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) throw new Error(json?.message || 'حذف ناموفق بود');
+      setPrograms(prev => prev.filter(p => p.id !== doc.id));
+      if (editingId === doc.id) handleResetNewForm();
+      setNotice({ tone: 'success', title: `برنامه برشکاری ${doc.cuttingNumber} حذف شد.` });
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'خطا در حذف برنامه برشکاری',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
+  const handleSaveSpecCatalogEntry = async () => {
+    const cutVal = Number(specCutDim);
+    if (!specPartId || !Number.isFinite(cutVal) || cutVal <= 0) {
+      setNotice({
+        tone: 'warning',
+        title: 'لطفاً قطعه و ابعاد برش (میلی‌متر) معتبر وارد کنید',
+      });
+      return;
+    }
+    const part = parts.find(p => p.id === specPartId);
+    try {
+      const res = await fetch(`/api/cutting-specs/${encodeURIComponent(specPartId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          partCode: part?.code,
+          partName: part?.name,
+          defaultCutDimensionMm: cutVal,
+          defaultSideCutMm: specSideCut !== '' ? Number(specSideCut) : null,
+          piecesPerStrip: specPiecesPerStrip !== '' ? Number(specPiecesPerStrip) : null,
+          defaultRawMaterialCode: specRawCode.trim() || null,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) throw new Error(json?.message || 'ذخیره ناموفق بود');
+      if (json.map) setPartSpecs(json.map);
+      setSpecPartId('');
+      setSpecCutDim('');
+      setSpecSideCut('');
+      setSpecPiecesPerStrip('');
+      setSpecRawCode('');
+      setNotice({ tone: 'success', title: json.message });
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'خطا در ذخیره ابعاد پیش‌فرض قطعه',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
+  const handleDeleteSpec = async (partId: string) => {
+    try {
+      const res = await fetch(`/api/cutting-specs/${encodeURIComponent(partId)}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        setPartSpecs(prev => {
+          const copy = { ...prev };
+          delete copy[partId];
+          return copy;
+        });
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const filteredPrograms = useMemo(() => {
+    const q = archiveQuery.trim().toLowerCase();
+    return programs.filter(p => {
+      if (archiveStatusFilter !== 'ALL' && p.status !== archiveStatusFilter) return false;
+      if (!q) return true;
+      const hay = [
+        p.cuttingNumber,
+        p.programDateJalali,
+        p.operatorCode,
+        p.notes,
+        ...p.rows.map(
+          r =>
+            `${r.partName} ${r.partCode} ${r.coilPackSerial} ${r.materialGrade} ${r.rawMaterialCode} ${r.manufacturingOrderNumber || ''}`,
+        ),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [programs, archiveQuery, archiveStatusFilter]);
+
+  const unlinkedRowsCount = useMemo(
+    () => rows.filter(r => !r.manufacturingOrderId && Boolean(r.partId || r.partCode)).length,
+    [rows],
+  );
+
+  return (
+    <div dir="rtl" className="space-y-3 text-right">
+      {/* Top SAP Fiori Horizon Header & Sub-Navigation */}
+      <div className="no-print fiori-horizon-card bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] flex items-center justify-center shrink-0">
+            <Scissors className="w-4 h-4 text-[var(--fiori-brand)]" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-sm font-bold text-[var(--fiori-text-primary)]">
+                برنامه برشکاری ورق رول و اتصال به دستور تولید (FR-023)
+              </h2>
+              <span className="fiori-ltr-code text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)] text-[var(--fiori-text-secondary)]">
+                FR-023-01-1398/03/02
+              </span>
+            </div>
+            <p className="text-[11px] text-[var(--fiori-text-secondary)] truncate">
+              محاسبه خودکار وزن برش: (ضخامت × عرض رول × ابعاد برش × ۷٫۸۵ × تعداد برگ) ÷ ۱٬۰۰۰٬۰۰۰ · ذخیره ابعاد پیش‌فرض قطعه · صدور مستقیم MO
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+          <div className="inline-flex items-center bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)] rounded-[var(--fiori-radius-sm)] p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setSubView('EDITOR')}
+              className={`px-2.5 py-1 rounded-[var(--fiori-radius-xs)] inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                subView === 'EDITOR'
+                  ? 'bg-white text-[var(--fiori-brand)] font-semibold shadow-xs'
+                  : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>{editingId ? `ویرایش فرم #${toPersianDigits(cuttingNumber)}` : 'صدور فرم برشکاری'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('ARCHIVE')}
+              className={`px-2.5 py-1 rounded-[var(--fiori-radius-xs)] inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                subView === 'ARCHIVE'
+                  ? 'bg-white text-[var(--fiori-brand)] font-semibold shadow-xs'
+                  : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>بایگانی ({toPersianDigits(programs.length)})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('SPECS')}
+              className={`px-2.5 py-1 rounded-[var(--fiori-radius-xs)] inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                subView === 'SPECS'
+                  ? 'bg-white text-[var(--fiori-brand)] font-semibold shadow-xs'
+                  : 'text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)]'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>ابعاد برش پیش‌فرض ({toPersianDigits(Object.keys(partSpecs).length)})</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleResetNewForm}
+            className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+            <span>برگه جدید</span>
+          </button>
+        </div>
+      </div>
+
+      {notice && (
+        <div className="no-print">
+          <FioriMessageStrip
+            tone={notice.tone}
+            title={notice.title}
+            onClose={() => setNotice(null)}
+          >
+            {notice.detail}
+          </FioriMessageStrip>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 1: CUTTING PROGRAM EDITOR (FR-023)                        */}
+      {/* ================================================================== */}
+      {subView === 'EDITOR' && (
+        <div className="no-print space-y-3">
+          {/* Header Fields Card (mirrors FR-023 top bar: روز، تاریخ، کد اپراتور، شماره برش) */}
+          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 shadow-[var(--fiori-shadow-card)]">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                  شماره برش
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={cuttingNumber}
+                  onChange={e => setCuttingNumber(e.target.value)}
+                  placeholder="405192"
+                  className="fiori-input w-full font-mono font-bold text-center"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                  تاریخ برنامه
+                </label>
+                <JalaliDatePicker
+                  value={programDateIso}
+                  onChange={iso => {
+                    setProgramDateIso(iso);
+                    setDayOfWeekFa(getPersianWeekdayFromIso(iso));
+                  }}
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                  روز هفته
+                </label>
+                <input
+                  type="text"
+                  value={dayOfWeekFa}
+                  onChange={e => setDayOfWeekFa(e.target.value)}
+                  placeholder="سه‌شنبه"
+                  className="fiori-input w-full"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                  کد اپراتور برشکاری
+                </label>
+                <input
+                  type="text"
+                  list="cutting-operators-datalist"
+                  value={operatorCode}
+                  onChange={e => setOperatorCode(e.target.value)}
+                  placeholder="مثلاً ۱۰۲۰"
+                  className="fiori-input w-full font-mono"
+                />
+                <datalist id="cutting-operators-datalist">
+                  {operators.map(op => (
+                    <option key={op.id} value={op.code || op.name}>
+                      {op.name}
+                    </option>
+                  ))}
+                </datalist>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                  وضعیت برنامه
+                </label>
+                <select
+                  value={status}
+                  onChange={e => setStatus(e.target.value as CuttingProgramStatus)}
+                  className="fiori-input w-full cursor-pointer"
+                >
+                  <option value="DRAFT">پیش‌نویس</option>
+                  <option value="ISSUED">صادرشده به برشکاری</option>
+                  <option value="IN_CUTTING">در حال برشکاری</option>
+                  <option value="COMPLETED">تکمیل‌شده</option>
+                  <option value="CANCELLED">لغوشده</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Coil Over-Allocation Warning */}
+          {liveWeightSummary.coilAlerts.length > 0 && (
+            <FioriMessageStrip
+              tone="warning"
+              title="هشدار وزن مصرفی بیش از موجودی باقیمانده رول در انبار"
+            >
+              {liveWeightSummary.coilAlerts
+                .map(
+                  a =>
+                    `رول ${a.coilNumber}: مجموع وزن برش ${formatNumber(a.requestedKg)} kg بیشتر از باقیمانده ثبت‌شده (${formatNumber(a.availableKg)} kg) است.`,
+                )
+                .join(' | ')}
+            </FioriMessageStrip>
+          )}
+
+          {/* Multi-Part Cutting Rows Table */}
+          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
+            <div className="px-3.5 py-2 border-b border-[var(--fiori-border-subtle)] bg-[#fafbfc] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-[var(--fiori-text-primary)]">
+                <span>ردیف‌های برشکاری رول و قطعات مرتبط</span>
+                <span className="text-[11px] font-normal text-[var(--fiori-text-muted)] tabular-nums">
+                  ({toPersianDigits(rows.length)} ردیف)
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => handleAddRow(true)}
+                  className="sap-btn-standard px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                  title="افزودن ردیف جدید با کپی خودکار مشخصات رول ورق ردیف قبلی"
+                >
+                  <Copy className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                  <span>افزودن قطعه از همین رول</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAddRow(false)}
+                  className="sap-btn-emphasized px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>ردیف جدید (رول جدید)</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-right text-xs border-collapse min-w-[1180px]">
+                <thead>
+                  <tr className="bg-[#f3f6f9] border-b border-[var(--fiori-border-default)] text-[11px] text-[var(--fiori-text-secondary)]">
+                    <th rowSpan={2} className="px-2 py-2 text-center border-l border-[var(--fiori-border-subtle)] w-10">
+                      ردیف
+                    </th>
+                    <th
+                      colSpan={5}
+                      className="px-2 py-1.5 text-center border-l border-b border-[var(--fiori-border-subtle)] bg-[#eef5fd] text-[#0057b8] font-bold"
+                    >
+                      مشخصات رول ورق (از انبار)
+                    </th>
+                    <th
+                      rowSpan={2}
+                      className="px-2 py-2 text-center border-l border-[var(--fiori-border-subtle)] min-w-[205px] bg-[#f8fafc] font-bold text-[var(--fiori-text-primary)]"
+                    >
+                      قطعه مرتبط (کاتالوگ انبار)
+                    </th>
+                    <th
+                      colSpan={4}
+                      className="px-2 py-1.5 text-center border-l border-b border-[var(--fiori-border-subtle)] bg-[#eef8f1] text-[#1c6b36] font-bold"
+                    >
+                      مشخصات برنامه برش
+                    </th>
+                    <th
+                      rowSpan={2}
+                      className="px-2 py-2 text-center border-l border-[var(--fiori-border-subtle)] w-28"
+                    >
+                      تایید QC / برش‌شده
+                    </th>
+                    <th
+                      rowSpan={2}
+                      className="px-2 py-2 text-center border-l border-[var(--fiori-border-subtle)] min-w-[145px]"
+                    >
+                      اتصال به تولید (MO)
+                    </th>
+                    <th rowSpan={2} className="px-2 py-2 text-center w-10">
+                      حذف
+                    </th>
+                  </tr>
+                  <tr className="bg-[#f7f9fb] border-b border-[var(--fiori-border-default)] text-[10px] font-semibold text-[var(--fiori-text-secondary)]">
+                    <th className="px-2 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] min-w-[175px]">
+                      انتخاب رول / شماره سریال (coil pack)
+                    </th>
+                    <th className="px-1.5 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] w-16">
+                      ضخامت (mm)
+                    </th>
+                    <th className="px-1.5 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] w-20">
+                      عرض رول (mm)
+                    </th>
+                    <th className="px-1.5 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] w-24">
+                      جنس ورق
+                    </th>
+                    <th className="px-1.5 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] w-24">
+                      کد مواد اولیه
+                    </th>
+                    <th className="px-1.5 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] w-28">
+                      ابعاد برش (mm)
+                    </th>
+                    <th className="px-1.5 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] w-20">
+                      برش از کنار
+                    </th>
+                    <th className="px-1.5 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] w-24">
+                      تعداد برگ / قطعه
+                    </th>
+                    <th className="px-2 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] w-24">
+                      وزن برش (kg)
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--fiori-border-subtle)] tabular-nums">
+                  {rows.map((row, idx) => {
+                    const savedSpec = row.partId ? partSpecs[row.partId] : undefined;
+                    const isOverriddenFromDefault =
+                      savedSpec &&
+                      row.cutDimensionMm > 0 &&
+                      Math.abs(savedSpec.defaultCutDimensionMm - row.cutDimensionMm) > 0.001;
+                    const matchingMos = openMos.filter(
+                      m => m.partId === row.partId || (row.partCode && m.partCode === row.partCode),
+                    );
+                    const selectedCoilKey = row.coilId
+                      ? `COIL:${row.coilId}`
+                      : row.rawMaterialPartId
+                        ? `PART:${row.rawMaterialPartId}`
+                        : '';
+
+                    return (
+                      <tr key={row.id} className="hover:bg-[#f8fbff]/70 align-top">
+                        {/* Row Number */}
+                        <td className="px-2 py-2.5 text-center font-mono font-bold text-[var(--fiori-text-secondary)] border-l border-[var(--fiori-border-subtle)]">
+                          {toPersianDigits(idx + 1)}
+                        </td>
+
+                        {/* Coil / Sheet Picker + Coil Pack Serial */}
+                        <td className="px-2 py-2 border-l border-[var(--fiori-border-subtle)] space-y-1">
+                          <SearchableSelect
+                            options={coilSelectOptions}
+                            value={selectedCoilKey}
+                            onChange={val => handleSelectCoilOrSheet(row.id, val)}
+                            placeholder="انتخاب رول از انبار..."
+                            allowClear
+                          />
+                          <input
+                            type="text"
+                            dir="ltr"
+                            value={row.coilPackSerial}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                coilPackSerial: e.target.value,
+                              }))
+                            }
+                            placeholder="شماره سریال coil pack"
+                            className="fiori-input w-full font-mono text-[11px] py-1 text-center"
+                          />
+                        </td>
+
+                        {/* Thickness */}
+                        <td className="px-1.5 py-2 border-l border-[var(--fiori-border-subtle)]">
+                          <input
+                            type="number"
+                            step="0.05"
+                            min="0"
+                            dir="ltr"
+                            value={row.thicknessMm || ''}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                thicknessMm: Number(e.target.value) || 0,
+                              }))
+                            }
+                            placeholder="2"
+                            className="fiori-input w-full font-mono text-center py-1"
+                          />
+                        </td>
+
+                        {/* Coil Width */}
+                        <td className="px-1.5 py-2 border-l border-[var(--fiori-border-subtle)]">
+                          <input
+                            type="number"
+                            step="1"
+                            min="0"
+                            dir="ltr"
+                            value={row.coilWidthMm || ''}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                coilWidthMm: Number(e.target.value) || 0,
+                              }))
+                            }
+                            placeholder="1000"
+                            className="fiori-input w-full font-mono text-center py-1"
+                          />
+                        </td>
+
+                        {/* Material Grade */}
+                        <td className="px-1.5 py-2 border-l border-[var(--fiori-border-subtle)]">
+                          <input
+                            type="text"
+                            dir="ltr"
+                            value={row.materialGrade}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                materialGrade: e.target.value,
+                              }))
+                            }
+                            placeholder="DC01A"
+                            className="fiori-input w-full font-mono text-center py-1"
+                          />
+                        </td>
+
+                        {/* Raw Material Code */}
+                        <td className="px-1.5 py-2 border-l border-[var(--fiori-border-subtle)]">
+                          <input
+                            type="text"
+                            dir="ltr"
+                            value={row.rawMaterialCode}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                rawMaterialCode: e.target.value,
+                              }))
+                            }
+                            placeholder="4041209"
+                            className="fiori-input w-full font-mono text-center py-1"
+                          />
+                        </td>
+
+                        {/* Related Part */}
+                        <td className="px-2 py-2 border-l border-[var(--fiori-border-subtle)] space-y-1">
+                          <SearchableSelect
+                            options={manufacturedPartOptions}
+                            value={row.partId}
+                            onChange={val => handleSelectPart(row.id, val)}
+                            placeholder="انتخاب قطعه از انبار..."
+                            allowClear
+                          />
+                          {row.partCode && (
+                            <div className="flex items-center justify-between text-[10px] text-[var(--fiori-text-muted)] px-0.5">
+                              <span className="fiori-ltr-code font-mono">{row.partCode}</span>
+                              {savedSpec && (
+                                <span className="text-[var(--fiori-positive)] inline-flex items-center gap-0.5">
+                                  <BookmarkCheck className="w-3 h-3" />
+                                  پیش‌فرض: {toPersianDigits(savedSpec.defaultCutDimensionMm)}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+
+                        {/* Cut Dimension (mm) */}
+                        <td className="px-1.5 py-2 border-l border-[var(--fiori-border-subtle)] space-y-1">
+                          <input
+                            type="number"
+                            step="0.5"
+                            min="0"
+                            dir="ltr"
+                            value={row.cutDimensionMm || ''}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                cutDimensionMm: Number(e.target.value) || 0,
+                              }))
+                            }
+                            placeholder="333"
+                            className={`fiori-input w-full font-mono text-center font-bold py-1 ${
+                              isOverriddenFromDefault ? 'border-[var(--fiori-critical)] bg-[#fffbf2]' : ''
+                            }`}
+                          />
+                          {row.partId && row.cutDimensionMm > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleSaveSinglePartSpec(row)}
+                              className="w-full text-[10px] px-1 py-0.5 rounded border border-[var(--fiori-border-subtle)] hover:border-[var(--fiori-brand)] hover:text-[var(--fiori-brand)] text-[var(--fiori-text-secondary)] cursor-pointer transition-colors"
+                              title="ذخیره این ابعاد برش به‌عنوان پیش‌فرض دائمی این قطعه"
+                            >
+                              {isOverriddenFromDefault ? 'بروزرسانی پیش‌فرض' : 'ثبت پیش‌فرض'}
+                            </button>
+                          )}
+                        </td>
+
+                        {/* Side Cut */}
+                        <td className="px-1.5 py-2 border-l border-[var(--fiori-border-subtle)]">
+                          <input
+                            type="number"
+                            step="0.5"
+                            min="0"
+                            dir="ltr"
+                            value={row.sideCutMm ?? ''}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                sideCutMm: e.target.value === '' ? null : Number(e.target.value),
+                              }))
+                            }
+                            placeholder="—"
+                            className="fiori-input w-full font-mono text-center py-1"
+                          />
+                        </td>
+
+                        {/* Sheet Count + Optional Pieces/Strip */}
+                        <td className="px-1.5 py-2 border-l border-[var(--fiori-border-subtle)] space-y-1">
+                          <input
+                            type="number"
+                            step="1"
+                            min="0"
+                            dir="ltr"
+                            value={row.sheetCount || ''}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                sheetCount: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                              }))
+                            }
+                            placeholder="تعداد برگ"
+                            className="fiori-input w-full font-mono text-center font-bold py-1"
+                          />
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              dir="ltr"
+                              value={row.piecesPerStrip ?? ''}
+                              onChange={e =>
+                                updateRowField(row.id, prev => ({
+                                  ...prev,
+                                  piecesPerStrip:
+                                    e.target.value === '' ? null : Math.max(0, Number(e.target.value)),
+                                }))
+                              }
+                              placeholder="قطعه/برگ"
+                              title="اختیاری: هر برگ/باند چند قطعه می‌دهد؟"
+                              className="fiori-input w-full font-mono text-center text-[10px] py-0.5"
+                            />
+                          </div>
+                          {row.estimatedPartsQty ? (
+                            <div className="text-[10px] text-center text-[var(--fiori-brand)] font-semibold">
+                              = {formatNumber(row.estimatedPartsQty)} قطعه
+                            </div>
+                          ) : null}
+                        </td>
+
+                        {/* Calculated Cut Weight (kg) */}
+                        <td
+                          className="px-2 py-2.5 text-center border-l border-[var(--fiori-border-subtle)] bg-[#f4faf6]"
+                          title={`فرمول: (${row.thicknessMm} × ${row.coilWidthMm} × ${row.cutDimensionMm} × 7.85 × ${row.sheetCount}) ÷ 1,000,000 = ${row.cutWeightKg} kg`}
+                        >
+                          <div className="text-sm font-bold font-mono text-[#1c6b36]">
+                            {formatNumber(Math.round(row.cutWeightKg))}
+                          </div>
+                          <div className="text-[10px] text-[var(--fiori-text-muted)] font-mono">
+                            {row.cutWeightKg > 0 ? `${toPersianDigits(row.cutWeightKg.toFixed(1))} kg` : '۰ kg'}
+                          </div>
+                        </td>
+
+                        {/* QC Status & Actual Cut */}
+                        <td className="px-1.5 py-2 border-l border-[var(--fiori-border-subtle)] space-y-1">
+                          <select
+                            value={row.qcStatus}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                qcStatus: e.target.value as CuttingQcStatus,
+                              }))
+                            }
+                            className="fiori-input w-full text-[10px] py-1 cursor-pointer"
+                          >
+                            <option value="PENDING">در انتظار QC</option>
+                            <option value="APPROVED">تایید QC</option>
+                            <option value="REJECTED">رد QC</option>
+                          </select>
+                          <input
+                            type="number"
+                            min="0"
+                            dir="ltr"
+                            value={row.actualCutSheets ?? ''}
+                            onChange={e =>
+                              updateRowField(row.id, prev => ({
+                                ...prev,
+                                actualCutSheets:
+                                  e.target.value === ''
+                                    ? null
+                                    : Math.max(0, Math.round(Number(e.target.value) || 0)),
+                              }))
+                            }
+                            placeholder="برش‌شده"
+                            className="fiori-input w-full font-mono text-center text-[10px] py-0.5"
+                          />
+                        </td>
+
+                        {/* Production Start / MO Link */}
+                        <td className="px-2 py-2 border-l border-[var(--fiori-border-subtle)] space-y-1">
+                          {row.manufacturingOrderNumber ? (
+                            <div className="space-y-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  router.navigate({
+                                    tab: 'production',
+                                    productionViewMode: 'ERP_WORKBENCH',
+                                    productionModuleTab: 'MANUFACTURING_ORDERS_LIST',
+                                    moId: row.manufacturingOrderId || null,
+                                  })
+                                }
+                                className="w-full px-2 py-1 rounded bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] text-[11px] font-mono font-bold inline-flex items-center justify-center gap-1 hover:bg-[#dceeff] cursor-pointer"
+                              >
+                                <span>{row.manufacturingOrderNumber}</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateRowField(row.id, prev => ({
+                                    ...prev,
+                                    manufacturingOrderId: null,
+                                    manufacturingOrderNumber: null,
+                                    manufacturingOrderStatus: null,
+                                  }))
+                                }
+                                className="w-full text-[10px] text-[var(--fiori-text-muted)] hover:text-[var(--fiori-negative)] cursor-pointer"
+                              >
+                                قطع اتصال MO
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="space-y-1">
+                              {matchingMos.length > 0 && (
+                                <select
+                                  value=""
+                                  onChange={e => {
+                                    const chosen = matchingMos.find(m => m.id === e.target.value);
+                                    if (!chosen) return;
+                                    updateRowField(row.id, prev => ({
+                                      ...prev,
+                                      manufacturingOrderId: chosen.id,
+                                      manufacturingOrderNumber: chosen.moNumber,
+                                      manufacturingOrderStatus: chosen.status,
+                                    }));
+                                  }}
+                                  className="fiori-input w-full text-[10px] py-1 cursor-pointer"
+                                >
+                                  <option value="">اتصال به MO موجود...</option>
+                                  {matchingMos.map(m => (
+                                    <option key={m.id} value={m.id}>
+                                      {m.moNumber} ({formatNumber(m.targetQuantity)})
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              <button
+                                type="button"
+                                disabled={!row.partId || startingMo}
+                                onClick={() => handleStartProductionForRows([row.id])}
+                                className="w-full px-2 py-1 rounded border border-[var(--fiori-positive-border)] bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] hover:bg-[#ddf3e4] disabled:opacity-45 text-[10px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                                title="صدور دستور تولید (MO) جدید برای این قطعه با مشخصات همین ردیف برش"
+                              >
+                                <Play className="w-3 h-3" />
+                                <span>شروع تولید (MO)</span>
+                              </button>
+                            </div>
+                          )}
+                        </td>
+
+                        {/* Delete Row */}
+                        <td className="px-2 py-2.5 text-center">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveRow(row.id)}
+                            className="p-1 rounded text-[var(--fiori-text-muted)] hover:text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] cursor-pointer transition-colors"
+                            title="حذف ردیف"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-[#eef2f6] border-t-2 border-[var(--fiori-border-default)] font-bold text-xs">
+                    <td colSpan={9} className="px-3 py-2.5 text-center text-[var(--fiori-text-primary)]">
+                      وزن کل رول مصرفه (کیلوگرم) — جمع کل برگ‌ها: {formatNumber(liveWeightSummary.totalSheets)} برگ
+                    </td>
+                    <td className="px-2 py-2.5 text-center font-mono text-base text-[#1c6b36] bg-[#e2f4e8] border-x border-[var(--fiori-border-default)]">
+                      {formatNumber(liveWeightSummary.roundedTotalKg)}
+                    </td>
+                    <td colSpan={4} className="px-3 py-2.5 text-[11px] font-normal text-[var(--fiori-text-secondary)]">
+                      وزن دقیق محاسبه‌شده: <span className="font-mono font-semibold">{toPersianDigits(liveWeightSummary.exactTotalKg.toFixed(2))} kg</span>
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+
+          {/* Notes + Action Bar */}
+          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3.5 shadow-[var(--fiori-shadow-card)] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-bold text-[var(--fiori-text-primary)]">
+                توضیحات برگه برشکاری (تعداد قطعه در هر باند و نکات خط تولید)
+              </label>
+              <button
+                type="button"
+                onClick={handleGenerateNotesFromRows}
+                className="sap-btn-standard px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                <span>درج خودکار محاسبه قطعات در توضیحات</span>
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={notes}
+              onChange={e => setNotes(e.target.value)}
+              placeholder="مثال: هر باند قلکی ۷ قطعه — ۶۸۶۰ قطعه | هر باند مکمل آن ۱۰ قطعه — ۳۹۴۰ قطعه..."
+              className="fiori-input w-full text-xs leading-relaxed"
+            />
+
+            <div className="pt-2 border-t border-[var(--fiori-border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <label className="inline-flex items-center gap-2 text-xs text-[var(--fiori-text-secondary)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={saveDefaultSpecsOnSubmit}
+                  onChange={e => setSaveDefaultSpecsOnSubmit(e.target.checked)}
+                  className="rounded border-[var(--fiori-border-input)]"
+                />
+                <span>ابعاد برش هر قطعه در صورت جدید بودن به‌عنوان پیش‌فرض ذخیره شود</span>
+              </label>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setPrintDoc(buildCurrentDraftDoc())}
+                  className="sap-btn-standard px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                  <span>پیش‌نمایش و چاپ فرم (FR-023)</span>
+                </button>
+
+                {unlinkedRowsCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={startingMo || saving}
+                    onClick={() => handleStartProductionForRows()}
+                    className="fiori-btn-positive px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>
+                      {startingMo
+                        ? 'در حال صدور MO...'
+                        : `ذخیره و شروع تولید همه ردیف‌ها (${toPersianDigits(unlinkedRowsCount)} MO)`}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => handleSaveProgram()}
+                  className="sap-btn-emphasized px-4 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{saving ? 'در حال ذخیره...' : editingId ? 'بروزرسانی برنامه برش' : 'ثبت برنامه برشکاری'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 2: ARCHIVE OF SAVED CUTTING PROGRAMS                      */}
+      {/* ================================================================== */}
+      {subView === 'ARCHIVE' && (
+        <div className="no-print bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
+          <div className="p-3 border-b border-[var(--fiori-border-subtle)] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 flex-wrap flex-1 min-w-[240px]">
+              <div className="relative flex-1 max-w-sm">
+                <Search className="w-3.5 h-3.5 text-[var(--fiori-text-muted)] absolute right-2.5 top-2" />
+                <input
+                  type="text"
+                  value={archiveQuery}
+                  onChange={e => setArchiveQuery(e.target.value)}
+                  placeholder="جستجوی شماره برش، شماره رول، قطعه یا MO..."
+                  className="fiori-input w-full pr-8"
+                />
+              </div>
+              <select
+                value={archiveStatusFilter}
+                onChange={e => setArchiveStatusFilter(e.target.value)}
+                className="fiori-input cursor-pointer"
+              >
+                <option value="ALL">همه وضعیت‌ها</option>
+                <option value="DRAFT">پیش‌نویس</option>
+                <option value="ISSUED">صادرشده</option>
+                <option value="IN_CUTTING">در حال برش</option>
+                <option value="COMPLETED">تکمیل‌شده</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              onClick={loadAllData}
+              className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>بروزرسانی</span>
+            </button>
+          </div>
+
+          {filteredPrograms.length === 0 ? (
+            <div className="p-8 text-center text-xs text-[var(--fiori-text-muted)] space-y-2">
+              <div>هنوز برنامه برشکاری ثبت نشده است.</div>
+              <button
+                type="button"
+                onClick={handleResetNewForm}
+                className="sap-btn-emphasized px-3 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>ثبت اولین برنامه برشکاری ورق رول</span>
+              </button>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="sap-table-compact w-full text-right text-xs">
+                <thead className="bg-[#f5f7fa] border-b border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)]">
+                  <tr>
+                    <th className="px-3 py-2">شماره برش</th>
+                    <th className="px-3 py-2">تاریخ / روز</th>
+                    <th className="px-3 py-2">اپراتور</th>
+                    <th className="px-3 py-2">قطعات و رول‌ها</th>
+                    <th className="px-3 py-2 text-center">وزن کل (kg)</th>
+                    <th className="px-3 py-2">دستورات ساخت متصل</th>
+                    <th className="px-3 py-2 text-center">وضعیت</th>
+                    <th className="px-3 py-2 text-center">عملیات</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--fiori-border-subtle)] tabular-nums">
+                  {filteredPrograms.map(doc => {
+                    const st = STATUS_META[doc.status] || STATUS_META.ISSUED;
+                    const linkedMos = doc.rows.filter(r => r.manufacturingOrderNumber);
+                    return (
+                      <tr key={doc.id} className="hover:bg-[#f7fbff]">
+                        <td className="px-3 py-2 font-mono font-bold text-[var(--fiori-brand)]">
+                          {toPersianDigits(doc.cuttingNumber)}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <div className="font-mono">{toPersianDigits(doc.programDateJalali)}</div>
+                          <div className="text-[10px] text-[var(--fiori-text-muted)]">{doc.dayOfWeekFa}</div>
+                        </td>
+                        <td className="px-3 py-2 font-mono">{toPersianDigits(doc.operatorCode || '—')}</td>
+                        <td className="px-3 py-2">
+                          <div className="space-y-0.5">
+                            {doc.rows.slice(0, 3).map(r => (
+                              <div key={r.id} className="text-[11px] flex items-center gap-1.5">
+                                <span className="font-semibold text-[var(--fiori-text-primary)]">
+                                  {r.partName || r.partCode || '—'}
+                                </span>
+                                <span className="text-[10px] text-[var(--fiori-text-muted)] font-mono">
+                                  ({toPersianDigits(r.thicknessMm)}×{toPersianDigits(r.coilWidthMm)}×{toPersianDigits(r.cutDimensionMm)} · {formatNumber(r.sheetCount)} برگ)
+                                </span>
+                              </div>
+                            ))}
+                            {doc.rows.length > 3 && (
+                              <div className="text-[10px] text-[var(--fiori-brand)]">
+                                + {toPersianDigits(doc.rows.length - 3)} ردیف دیگر
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono font-bold text-[#1c6b36]">
+                          {formatNumber(Math.round(doc.totalWeightKg))}
+                        </td>
+                        <td className="px-3 py-2">
+                          {linkedMos.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {linkedMos.map(r => (
+                                <button
+                                  key={r.id}
+                                  type="button"
+                                  onClick={() =>
+                                    router.navigate({
+                                      tab: 'production',
+                                      productionViewMode: 'ERP_WORKBENCH',
+                                      productionModuleTab: 'MANUFACTURING_ORDERS_LIST',
+                                      moId: r.manufacturingOrderId || null,
+                                    })
+                                  }
+                                  className="px-1.5 py-0.5 rounded bg-[var(--fiori-brand-bg)] border border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] font-mono text-[10px] font-semibold cursor-pointer hover:underline"
+                                >
+                                  {r.manufacturingOrderNumber}
+                                </button>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-[var(--fiori-text-muted)]">بدون MO</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-center">
+                          <span className={`inline-block px-2 py-0.5 rounded border text-[10px] font-semibold ${st.cls}`}>
+                            {st.label}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="flex items-center justify-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleLoadProgramToEditor(doc)}
+                              className="sap-btn-standard px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              title="ویرایش و مدیریت ردیف‌ها"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              <span>ویرایش</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPrintDoc(doc)}
+                              className="sap-btn-standard px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              title="چاپ فرم FR-023"
+                            >
+                              <Printer className="w-3 h-3 text-[var(--fiori-brand)]" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteProgram(doc)}
+                              className="p-1 rounded text-[var(--fiori-text-muted)] hover:text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] cursor-pointer"
+                              title="حذف"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 3: SAVED PER-PART DEFAULT CUTTING SPECS CATALOG           */}
+      {/* ================================================================== */}
+      {subView === 'SPECS' && (
+        <div className="no-print space-y-3">
+          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3.5 shadow-[var(--fiori-shadow-card)] space-y-3">
+            <div>
+              <h3 className="text-xs font-bold text-[var(--fiori-text-primary)]">
+                تعریف یک‌باره ابعاد برش پیش‌فرض هر قطعه
+              </h3>
+              <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5">
+                با ثبت ابعاد برش هر قطعه در این جدول، هر زمان در فرم برشکاری آن قطعه را انتخاب کنید، ابعاد برش و تعداد قطعه در هر برگ به‌طور خودکار پر می‌شود (و همچنان در هر فرم قابل کم یا زیاد کردن است).
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end text-xs">
+              <div className="lg:col-span-2">
+                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                  قطعه (از کاتالوگ انبار)
+                </label>
+                <SearchableSelect
+                  options={manufacturedPartOptions}
+                  value={specPartId}
+                  onChange={setSpecPartId}
+                  placeholder="انتخاب قطعه..."
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                  ابعاد برش (mm) *
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  dir="ltr"
+                  value={specCutDim}
+                  onChange={e => setSpecCutDim(e.target.value)}
+                  placeholder="333"
+                  className="fiori-input w-full font-mono text-center"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                  برش از کنار (mm)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  dir="ltr"
+                  value={specSideCut}
+                  onChange={e => setSpecSideCut(e.target.value)}
+                  placeholder="اختیاری"
+                  className="fiori-input w-full font-mono text-center"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
+                  تعداد قطعه در هر برگ
+                </label>
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  dir="ltr"
+                  value={specPiecesPerStrip}
+                  onChange={e => setSpecPiecesPerStrip(e.target.value)}
+                  placeholder="مثلاً 7"
+                  className="fiori-input w-full font-mono text-center"
+                />
+              </div>
+              <div>
+                <button
+                  type="button"
+                  onClick={handleSaveSpecCatalogEntry}
+                  className="sap-btn-emphasized w-full px-3 py-1.5 text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <BookmarkCheck className="w-3.5 h-3.5" />
+                  <span>ذخیره ابعاد پیش‌فرض</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="sap-table-compact w-full text-right text-xs">
+                <thead className="bg-[#f5f7fa] border-b border-[var(--fiori-border-default)] text-[var(--fiori-text-secondary)]">
+                  <tr>
+                    <th className="px-3 py-2">کد قطعه</th>
+                    <th className="px-3 py-2">نام قطعه</th>
+                    <th className="px-3 py-2 text-center">ابعاد برش پیش‌فرض (mm)</th>
+                    <th className="px-3 py-2 text-center">برش از کنار (mm)</th>
+                    <th className="px-3 py-2 text-center">تعداد قطعه در هر برگ</th>
+                    <th className="px-3 py-2 text-center">کد ورق پیش‌فرض</th>
+                    <th className="px-3 py-2 text-center">حذف</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--fiori-border-subtle)] tabular-nums">
+                  {Object.values(partSpecs).length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-6 text-center text-[var(--fiori-text-muted)]">
+                        هنوز ابعاد برش پیش‌فرضی ذخیره نشده است. از فرم بالا یا مستقیماً از جدول برشکاری ثبت کنید.
+                      </td>
+                    </tr>
+                  ) : (
+                    Object.values(partSpecs).map(sp => (
+                      <tr key={sp.partId} className="hover:bg-[#f7fbff]">
+                        <td className="px-3 py-2 font-mono font-semibold text-[var(--fiori-brand)]">
+                          {sp.partCode}
+                        </td>
+                        <td className="px-3 py-2 font-semibold text-[var(--fiori-text-primary)]">
+                          {sp.partName}
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono font-bold text-[#1c6b36]">
+                          {toPersianDigits(sp.defaultCutDimensionMm)}
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono">
+                          {sp.defaultSideCutMm != null ? toPersianDigits(sp.defaultSideCutMm) : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono">
+                          {sp.piecesPerStrip != null ? toPersianDigits(sp.piecesPerStrip) : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono">
+                          {sp.defaultRawMaterialCode || '—'}
+                        </td>
+                        <td className="px-3 py-2 text-center">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSpec(sp.partId)}
+                            className="p-1 text-[var(--fiori-text-muted)] hover:text-[var(--fiori-negative)] cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* EXACT A4 PRINTABLE FACTORY SHEET MODAL (FR-023-01-1398/03/02)      */}
+      {/* ================================================================== */}
+      {printDoc && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3 overflow-y-auto"
+          onClick={() => setPrintDoc(null)}
+        >
+          <div
+            className="bg-white rounded-[var(--fiori-radius-md)] shadow-2xl max-w-[1120px] w-full max-h-[92vh] overflow-y-auto p-4"
+            onClick={e => e.stopPropagation()}
+          >
+            {/* Modal Screen-only controls */}
+            <div className="no-print flex items-center justify-between gap-2 pb-3 mb-3 border-b border-[var(--fiori-border-subtle)]">
+              <div className="text-xs font-bold text-[var(--fiori-text-primary)]">
+                پیش‌نمایش رسمی چاپ فرم برنامه برشکاری ورق رول ({printDoc.formCode})
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="sap-btn-emphasized px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>چاپ فرم (A4 افقی)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintDoc(null)}
+                  className="sap-btn-standard p-1.5 cursor-pointer"
+                  title="بستن"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Official Printable FR-023 Factory Form Layout */}
+            <div dir="rtl" className="printable-area bg-white text-black border-2 border-black text-xs">
+              {/* Row 1: Title & Company Mark */}
+              <div className="grid grid-cols-12 border-b border-black bg-[#e8eaed]">
+                <div className="col-span-3 border-l border-black p-2.5 flex items-center justify-center">
+                  <div className="text-center leading-tight">
+                    <div className="font-extrabold text-sm tracking-tight">کوثر صنعت ابرار</div>
+                    <div className="text-[9px] font-mono text-gray-700">KOSAR SANAT ABRAR</div>
+                  </div>
+                </div>
+                <div className="col-span-9 p-2.5 flex items-center justify-center">
+                  <h1 className="text-lg font-extrabold">برنامه برشکاری ورق رول</h1>
+                </div>
+              </div>
+
+              {/* Row 2: Metadata Bar */}
+              <div className="grid grid-cols-12 border-b border-black text-center font-bold">
+                <div className="col-span-1 border-l border-black py-2 px-1 bg-[#f5f5f5]">روز</div>
+                <div className="col-span-2 border-l border-black py-2 px-1">
+                  {printDoc.dayOfWeekFa || '—'}
+                </div>
+                <div className="col-span-1 border-l border-black py-2 px-1 bg-[#f5f5f5]">تاریخ</div>
+                <div className="col-span-2 border-l border-black py-2 px-1 font-mono">
+                  {toPersianDigits(printDoc.programDateJalali)}
+                </div>
+                <div className="col-span-1 border-l border-black py-2 px-1 bg-[#f5f5f5]">کد اپراتور</div>
+                <div className="col-span-2 border-l border-black py-2 px-1 font-mono">
+                  {toPersianDigits(printDoc.operatorCode || '—')}
+                </div>
+                <div className="col-span-1 border-l border-black py-2 px-1 bg-[#f5f5f5]">شماره برش</div>
+                <div className="col-span-2 py-2 px-1 font-mono text-sm">
+                  {toPersianDigits(printDoc.cuttingNumber)}
+                </div>
+              </div>
+
+              {/* Main 12-Column Cutting Table */}
+              <table className="w-full border-collapse text-center tabular-nums">
+                <thead>
+                  <tr className="bg-[#f5f5f5] border-b border-black text-[11px] font-bold">
+                    <th rowSpan={2} className="border-l border-black py-1.5 px-1 w-10">
+                      ردیف
+                    </th>
+                    <th colSpan={5} className="border-l border-b border-black py-1 px-1">
+                      مشخصات رول ورق
+                    </th>
+                    <th rowSpan={2} className="border-l border-black py-1.5 px-2 min-w-[140px]">
+                      قطعه مرتبط
+                    </th>
+                    <th colSpan={4} className="border-l border-b border-black py-1 px-1">
+                      مشخصات برنامه برش
+                    </th>
+                    <th rowSpan={2} className="border-l border-black py-1.5 px-1 w-20">
+                      وضعیت تایید QC
+                    </th>
+                    <th rowSpan={2} className="py-1.5 px-1 w-20">
+                      تعداد برش شده
+                    </th>
+                  </tr>
+                  <tr className="bg-[#f5f5f5] border-b border-black text-[10px] font-bold">
+                    <th className="border-l border-black py-1 px-1">ضخامت</th>
+                    <th className="border-l border-black py-1 px-1">عرض رول</th>
+                    <th className="border-l border-black py-1 px-1">شماره سریال (coil pack)</th>
+                    <th className="border-l border-black py-1 px-1">جنس ورق</th>
+                    <th className="border-l border-black py-1 px-1">کد مواد اولیه</th>
+                    <th className="border-l border-black py-1 px-1">ابعاد برش</th>
+                    <th className="border-l border-black py-1 px-1">برش از کنار</th>
+                    <th className="border-l border-black py-1 px-1">تعداد برگ برش</th>
+                    <th className="border-l border-black py-1 px-1">وزن برش</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Array.from({ length: Math.max(5, printDoc.rows.length) }).map((_, i) => {
+                    const r = printDoc.rows[i];
+                    return (
+                      <tr key={r?.id || `empty-${i}`} className="border-b border-black h-9">
+                        <td className="border-l border-black font-bold font-mono">
+                          {r ? toPersianDigits(i + 1) : ''}
+                        </td>
+                        <td className="border-l border-black font-bold font-mono">
+                          {r ? toPersianDigits(r.thicknessMm) : ''}
+                        </td>
+                        <td className="border-l border-black font-bold font-mono">
+                          {r ? toPersianDigits(r.coilWidthMm) : ''}
+                        </td>
+                        <td className="border-l border-black font-bold font-mono" dir="ltr">
+                          {r?.coilPackSerial || ''}
+                        </td>
+                        <td className="border-l border-black font-bold font-mono" dir="ltr">
+                          {r?.materialGrade || ''}
+                        </td>
+                        <td className="border-l border-black font-mono">
+                          {r?.rawMaterialCode ? toPersianDigits(r.rawMaterialCode) : ''}
+                        </td>
+                        <td className="border-l border-black font-bold px-1.5">
+                          <div>{r?.partName || r?.partCode || ''}</div>
+                          {r?.manufacturingOrderNumber && (
+                            <div className="text-[9px] font-mono text-gray-600">
+                              {r.manufacturingOrderNumber}
+                            </div>
+                          )}
+                        </td>
+                        <td className="border-l border-black font-bold font-mono">
+                          {r ? toPersianDigits(r.cutDimensionMm) : ''}
+                        </td>
+                        <td className="border-l border-black font-mono">
+                          {r?.sideCutMm != null ? toPersianDigits(r.sideCutMm) : ''}
+                        </td>
+                        <td className="border-l border-black font-bold font-mono">
+                          {r ? toPersianDigits(r.sheetCount) : ''}
+                        </td>
+                        <td className="border-l border-black font-bold font-mono">
+                          {r ? toPersianDigits(Math.round(r.cutWeightKg)) : '۰'}
+                        </td>
+                        <td className="border-l border-black text-[10px]">
+                          {r && r.qcStatus !== 'PENDING' ? QC_META[r.qcStatus].label : ''}
+                        </td>
+                        <td className="font-mono">
+                          {r?.actualCutSheets != null ? toPersianDigits(r.actualCutSheets) : ''}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {/* Total Row */}
+                  <tr className="border-b border-black font-extrabold text-sm">
+                    <td colSpan={10} className="border-l border-black py-2 px-3 bg-[#d5d8dc] text-center">
+                      وزن کل رول مصرفه {toPersianDigits(Math.round(printDoc.totalWeightKg))} (کیلوگرم)
+                    </td>
+                    <td className="border-l border-black py-2 px-2 font-mono">
+                      {toPersianDigits(Math.round(printDoc.totalWeightKg))}
+                    </td>
+                    <td className="border-l border-black" />
+                    <td />
+                  </tr>
+                </tbody>
+              </table>
+
+              {/* Notes Box */}
+              <div className="border-b border-black p-3 min-h-[82px] text-right">
+                <div className="font-bold mb-1">توضیحات:</div>
+                <div className="whitespace-pre-line text-xs leading-6 font-semibold">
+                  {printDoc.notes || '—'}
+                </div>
+              </div>
+
+              {/* 4 Signatures Row */}
+              <div className="grid grid-cols-4 border-b border-black text-center font-bold min-h-[78px]">
+                <div className="border-l border-black p-2.5 flex items-center justify-center">
+                  امضا مدیر برنامه ریزی
+                </div>
+                <div className="border-l border-black p-2.5 flex items-center justify-center">
+                  امضا مدیر انبار
+                </div>
+                <div className="border-l border-black p-2.5 flex items-center justify-center">
+                  امضا مدیر تولید
+                </div>
+                <div className="p-2.5 flex items-center justify-center">
+                  امضا اپراتور تولید
+                </div>
+              </div>
+
+              {/* Form Footer Code */}
+              <div className="px-3 py-1 flex items-center justify-between text-[10px] font-mono bg-white">
+                <span />
+                <span className="font-bold">{printDoc.formCode || 'FR-023-01-1398/03/02'}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

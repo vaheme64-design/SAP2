@@ -90,6 +90,7 @@ import { MoRelationalGuideModal } from './MoRelationalGuideModal';
 import { CreateMoModal } from '../wip/CreateMoModal';
 import { ShopFloorExecutionView } from './ShopFloorExecutionView';
 import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
+import { CoilCuttingProgramView } from './CoilCuttingProgramView';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 
@@ -165,6 +166,7 @@ export interface MultiPartScheduleItem {
 export type ProductionWorkbenchSubTab =
   | 'SHOP_FLOOR_EXECUTION'
   | 'MANUFACTURING_ORDERS_LIST'
+  | 'COIL_CUTTING_PROGRAM'
   | 'MULTI_PART_SCHEDULER'
   | 'DAILY_DISPATCH_SHEET'
   | 'LIVE_WIP_OP_TRACKER'
@@ -3203,7 +3205,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   }, [fetchRealManufacturingOrders, requestConfirm]);
 
   const showCompactActionFilterBar =
-    activeModuleTab !== 'SHOP_FLOOR_EXECUTION' && activeModuleTab !== 'MANUFACTURING_ORDERS_LIST';
+    activeModuleTab !== 'SHOP_FLOOR_EXECUTION' &&
+    activeModuleTab !== 'MANUFACTURING_ORDERS_LIST' &&
+    activeModuleTab !== 'COIL_CUTTING_PROGRAM';
 
   return (
     <div className="space-y-3 text-right font-sans" dir="rtl">
@@ -3421,6 +3425,16 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           routings={routings}
           onRefreshData={handleUnifiedRefresh}
           onSyncWithMo={handleSyncWithMo}
+        />
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB 0.5: COIL CUTTING PROGRAM (برنامه برشکاری ورق رول FR-023)       */}
+      {/* ==================================================================== */}
+      {activeModuleTab === 'COIL_CUTTING_PROGRAM' && (
+        <CoilCuttingProgramView
+          parts={parts}
+          onRefreshData={handleUnifiedRefresh}
         />
       )}
 

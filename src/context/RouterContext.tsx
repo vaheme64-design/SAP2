@@ -139,6 +139,8 @@ const PROD_SLUG_TO_SUBTAB: Record<string, ProductionWorkbenchSubTab> = {
   orders: 'MANUFACTURING_ORDERS_LIST',
   mo: 'MANUFACTURING_ORDERS_LIST',
   mos: 'MANUFACTURING_ORDERS_LIST',
+  cutting: 'COIL_CUTTING_PROGRAM',
+  coil_cutting: 'COIL_CUTTING_PROGRAM',
   matrix: 'MULTI_PART_SCHEDULER',
   scheduler: 'MULTI_PART_SCHEDULER',
   ops: 'MULTI_PART_SCHEDULER',
@@ -159,6 +161,7 @@ const PROD_SLUG_TO_SUBTAB: Record<string, ProductionWorkbenchSubTab> = {
 const PROD_SUBTAB_TO_SLUG: Record<ProductionWorkbenchSubTab, string> = {
   SHOP_FLOOR_EXECUTION: 'shop_floor',
   MANUFACTURING_ORDERS_LIST: 'orders',
+  COIL_CUTTING_PROGRAM: 'cutting',
   MULTI_PART_SCHEDULER: 'matrix',
   DAILY_DISPATCH_SHEET: 'dispatch',
   LIVE_WIP_OP_TRACKER: 'wip',
@@ -679,6 +682,7 @@ const INV_SUB_LABELS: Record<string, string> = {
 const PROD_SUB_LABELS: Record<string, string> = {
   SHOP_FLOOR_EXECUTION: 'اجرای کارگاه و کنترل تولید (Shop Floor)',
   MANUFACTURING_ORDERS_LIST: 'فهرست و مدیریت دستورات ساخت (MO) و سرکلاف',
+  COIL_CUTTING_PROGRAM: 'برنامه برشکاری ورق رول (FR-023)',
   MULTI_PART_SCHEDULER: 'برنامه‌ریزی و زمان‌بندی چندقطعه',
   DAILY_DISPATCH_SHEET: 'برگه اعزام روزانه خط تولید',
   LIVE_WIP_OP_TRACKER: 'ردیابی زنده عملیات WIP',
