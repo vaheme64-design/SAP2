@@ -762,6 +762,7 @@ export async function getRelationalInventoryReconciliation(
 }
 
 export interface CycleCountPlanInput {
+  balanceId?: string;
   partId: string;
   warehouseId: string;
   locationCode?: string;
@@ -852,17 +853,38 @@ export function buildCycleCountAdjustmentPlan(input: CycleCountPlanInput): Cycle
     };
   }
 
-  const matchingBalances = input.balances.filter(
-    b =>
-      (b.partId === part.id || b.partCode === part.code) &&
-      (b.warehouseId === warehouse.id || b.warehouseId === warehouse.code) &&
-      (!input.lotNumber || b.lotNumber === input.lotNumber) &&
-      (!input.physicalCoilId || b.physicalCoilId === input.physicalCoilId) &&
-      (!input.qualityStatus || (b.qualityStatus || 'AVAILABLE') === input.qualityStatus) &&
-      (!input.locationCode || b.locationCode === input.locationCode) &&
-      (!input.ownership || b.ownership === input.ownership) &&
-      (!input.contractId || b.contractId === input.contractId)
-  );
+  const normUpper = (v?: string | null) => String(v || '').trim().toUpperCase();
+  const normExact = (v?: string | null) => String(v || '').trim();
+  const requestedBalanceId = normExact(input.balanceId);
+  const directBalanceMatch = requestedBalanceId
+    ? input.balances.find(
+        b =>
+          b.id === requestedBalanceId &&
+          (b.partId === part.id || b.partCode === part.code) &&
+          (b.warehouseId === warehouse.id || b.warehouseId === warehouse.code)
+      )
+    : undefined;
+
+  const targetQualityStatus = input.qualityStatus || 'AVAILABLE';
+  const targetOwnership = normUpper(input.ownership || 'COMPANY_OWNED');
+  const targetLocationCode = normUpper(input.locationCode);
+  const targetLotNumber = normUpper(input.lotNumber);
+  const targetCoilId = normExact(input.physicalCoilId);
+  const targetContractId = normExact(input.contractId);
+
+  const matchingBalances = directBalanceMatch
+    ? [directBalanceMatch]
+    : input.balances.filter(
+        b =>
+          (b.partId === part.id || b.partCode === part.code) &&
+          (b.warehouseId === warehouse.id || b.warehouseId === warehouse.code) &&
+          normUpper(b.locationCode) === targetLocationCode &&
+          normUpper(b.lotNumber) === targetLotNumber &&
+          normExact(b.physicalCoilId) === targetCoilId &&
+          (b.qualityStatus || 'AVAILABLE') === targetQualityStatus &&
+          normUpper(b.ownership || 'COMPANY_OWNED') === targetOwnership &&
+          normExact(b.contractId) === targetContractId
+      );
 
   const primaryBalance = matchingBalances[0];
   const bookPhysicalQty = round3(

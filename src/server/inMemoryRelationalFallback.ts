@@ -2188,6 +2188,15 @@ export function getFallbackSavedReportConfigs(): SavedReportConfig[] {
   return [...fallbackSavedReportConfigsStore];
 }
 
+export function exportFallbackReportConfigsSnapshot(): SavedReportConfig[] {
+  return JSON.parse(JSON.stringify(fallbackSavedReportConfigsStore));
+}
+
+export function hydrateFallbackReportConfigsSnapshot(configs: SavedReportConfig[]): void {
+  if (!Array.isArray(configs)) return;
+  fallbackSavedReportConfigsStore.splice(0, fallbackSavedReportConfigsStore.length, ...configs);
+}
+
 export function saveFallbackReportConfig(payload: any): SavedReportConfig {
   const id = typeof payload.id === 'string' && payload.id.trim() ? payload.id.trim() : `REP-CFG-${Date.now()}`;
   const config: SavedReportConfig = {

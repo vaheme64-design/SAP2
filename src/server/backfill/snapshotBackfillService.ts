@@ -215,7 +215,6 @@ export const UNSUPPORTED_SNAPSHOT_REASONS: Record<string, string> = {
   pmPlans: 'No preventive maintenance (PM) plan table exists in current Prisma schema.',
   maintenanceRequests: 'No maintenance work-request table exists in current Prisma schema.',
   spareParts: 'No spare-parts catalog table exists in current Prisma schema.',
-  purchaseRequisitions: 'No purchase requisition table exists in current Prisma schema.',
   vipParts: 'UI-specific bookmark map with no relational table.',
   qcHolds: 'Empty UI map (0 keys); QM holds are represented relationally via StockBalance.qualityStatus and posted InventoryDocuments.',
   oeeConsumablesState: 'Dashboard OEE consumables widget state with no relational table.',
@@ -572,7 +571,7 @@ export async function runSnapshotToRelationalBackfill(
   if (mode === 'apply') {
     return prisma.$transaction(
       async (tx) => executeBackfillCore(tx as unknown as PrismaClient, bundle, inv, wip, mode, reconcileCoilWeights),
-      { isolationLevel: 'Serializable', maxWait: 30000, timeout: 300000 },
+      { isolationLevel: 'ReadCommitted', maxWait: 30000, timeout: 300000 },
     );
   }
 
@@ -2953,6 +2952,7 @@ async function executeBackfillCore(
   // Initialize in-memory balance ledger from any existing relational StockBalance rows
   const balanceBuckets = new Map<string, BalanceBucket>();
   const existingBalanceDbIds = new Map<string, string>();
+  const existingBalanceByKey = new Map<string, (typeof existingBalances)[number]>();
   for (const b of existingBalances) {
     const part = partById.get(b.partId);
     const wh = warehouseById.get(b.warehouseId);
@@ -2994,6 +2994,7 @@ async function executeBackfillCore(
       lastTransactionAt: b.lastTransactionAt,
     });
     existingBalanceDbIds.set(key, b.id);
+    existingBalanceByKey.set(key, b);
   }
 
   // Chronological deterministic replay order: earliest postedAt/documentDate first,
@@ -3056,6 +3057,7 @@ async function executeBackfillCore(
   const modifiedBalanceKeys = new Set<string>();
 
   let docInserts = 0;
+  let docUpdates = 0;
   let docSkips = 0;
   let docLineInserts = 0;
   let docLineSkips = 0;
@@ -3261,7 +3263,47 @@ async function executeBackfillCore(
       docByNumber.set(docNumber, dbDoc);
       docById.set(dbDoc.id, dbDoc);
     } else {
-      docSkips += 1;
+      const nextNotes = [doc.auditNote, doc.adjustmentReason, doc.movementLabel].filter(Boolean).join(' | ') || null;
+      const nextIsReversed = postingStatus === PostingStatus.REVERSED;
+      const needsDocUpdate =
+        dbDoc.documentStatus !== documentStatus ||
+        dbDoc.postingStatus !== postingStatus ||
+        Boolean(dbDoc.isReversed) !== nextIsReversed ||
+        (nextNotes !== null && dbDoc.notes !== nextNotes) ||
+        (postedAt !== null && dbDoc.postedAt === null);
+
+      if (needsDocUpdate) {
+        docUpdates += 1;
+        if (isApply) {
+          dbDoc = await db.inventoryDocument.update({
+            where: { id: dbDoc.id },
+            data: {
+              documentStatus,
+              postingStatus,
+              postedByUserId: postedByUserId ?? dbDoc.postedByUserId,
+              postedAt: postedAt ?? dbDoc.postedAt,
+              isReversed: nextIsReversed,
+              reversalOfId: reversalOfId ?? dbDoc.reversalOfId,
+              notes: nextNotes ?? dbDoc.notes,
+            },
+          });
+        } else {
+          dbDoc = {
+            ...dbDoc,
+            documentStatus,
+            postingStatus,
+            postedByUserId: postedByUserId ?? dbDoc.postedByUserId,
+            postedAt: postedAt ?? dbDoc.postedAt,
+            isReversed: nextIsReversed,
+            reversalOfId: reversalOfId ?? dbDoc.reversalOfId,
+            notes: nextNotes ?? dbDoc.notes,
+          };
+        }
+        docByNumber.set(docNumber, dbDoc);
+        docById.set(dbDoc.id, dbDoc);
+      } else {
+        docSkips += 1;
+      }
     }
 
     const lines: any[] = Array.isArray(doc.lines) ? doc.lines : [];
@@ -3899,7 +3941,7 @@ async function executeBackfillCore(
     sourceCount: snapshotDocs.length,
     existingCount: existingDocs.length,
     plannedInserts: docInserts,
-    plannedUpdates: 0,
+    plannedUpdates: docUpdates,
     plannedSkips: docSkips,
   });
   recordStat({
@@ -3926,13 +3968,22 @@ async function executeBackfillCore(
   // 18. INVENTORY RESERVATIONS (and reserved qty/weight on StockBalance)
   // =========================================================================
   let resInserts = 0;
+  let resUpdates = 0;
   let resSkips = 0;
+
+  // Deterministically recompute reserved quantities from active snapshot reservations
+  // when reservations exist in the snapshot so cancelled/fulfilled/updated reservations reconcile cleanly.
+  if (snapshotReservations.length > 0) {
+    for (const bucket of balanceBuckets.values()) {
+      bucket.quantityReserved = DECIMAL_ZERO;
+      bucket.weightKgReserved = DECIMAL_ZERO;
+      recomputeAvailable(bucket);
+    }
+  }
+
   for (const res of snapshotReservations) {
     const resNum = String(res.reservationNumber || res.id).trim();
-    if (reservationByNumber.has(resNum)) {
-      resSkips += 1;
-      continue;
-    }
+    const existingRes = reservationByNumber.get(resNum);
     const part = resolvePart(res.partCode, res.partId, 'InventoryReservation', resNum);
     const wh = warehouseById.get(String(res.warehouseId || '')) || warehouseByCode.get(String(res.warehouseId || '').toUpperCase());
     if (!wh) throw new Error(`Warehouse "${res.warehouseId}" missing for InventoryReservation "${resNum}".`);
@@ -3951,22 +4002,49 @@ async function executeBackfillCore(
       });
     }
 
-    resInserts += 1;
-    if (isApply) {
-      await db.inventoryReservation.create({
-        data: {
-          id: res.id ? String(res.id) : undefined,
-          reservationNumber: resNum,
-          partId: part.id,
-          warehouseId: wh.id,
-          materialLotId: lot?.id ?? null,
-          quantity: qty,
-          weightKg: kg,
-          status,
-          validUntil,
-          createdByUserId: resolveActorUserId(res.createdByUid),
-        },
-      });
+    if (!existingRes) {
+      resInserts += 1;
+      if (isApply) {
+        await db.inventoryReservation.create({
+          data: {
+            id: res.id ? String(res.id) : undefined,
+            reservationNumber: resNum,
+            partId: part.id,
+            warehouseId: wh.id,
+            materialLotId: lot?.id ?? null,
+            quantity: qty,
+            weightKg: kg,
+            status,
+            validUntil,
+            createdByUserId: resolveActorUserId(res.createdByUid),
+          },
+        });
+      }
+    } else {
+      const existingValidMs = existingRes.validUntil ? existingRes.validUntil.getTime() : null;
+      const nextValidMs = validUntil ? validUntil.getTime() : null;
+      const needsResUpdate =
+        existingRes.status !== status ||
+        !decimalEq(toDecimal(existingRes.quantity), qty) ||
+        !decimalEq(toDecimal(existingRes.weightKg), kg) ||
+        existingValidMs !== nextValidMs;
+      if (needsResUpdate) {
+        resUpdates += 1;
+        if (isApply) {
+          await db.inventoryReservation.update({
+            where: { id: existingRes.id },
+            data: {
+              materialLotId: lot?.id ?? existingRes.materialLotId,
+              quantity: qty,
+              weightKg: kg,
+              status,
+              validUntil,
+            },
+          });
+        }
+      } else {
+        resSkips += 1;
+      }
     }
 
     if (status === ReservationStatus.ACTIVE) {
@@ -4017,22 +4095,35 @@ async function executeBackfillCore(
     sourceCount: snapshotReservations.length,
     existingCount: existingReservations.length,
     plannedInserts: resInserts,
-    plannedUpdates: 0,
+    plannedUpdates: resUpdates,
     plannedSkips: resSkips,
   });
 
-  // Persist / count StockBalance rows (using findFirst matching nullable composite columns!)
+  // Persist / reconcile ALL StockBalance rows whose calculated values differ from existing DB rows
   let balanceInserts = 0;
   let balanceUpdates = 0;
   let balanceSkips = 0;
   for (const bucket of balanceBuckets.values()) {
+    const existingRow = existingBalanceByKey.get(bucket.key);
+    const existingId = existingBalanceDbIds.get(bucket.key) || existingRow?.id;
     const isModified = modifiedBalanceKeys.has(bucket.key);
-    const existingId = existingBalanceDbIds.get(bucket.key);
-    if (!isModified) {
-      balanceSkips += 1;
-      continue;
-    }
+
     if (existingId) {
+      const differsFromExisting =
+        existingRow
+          ? !decimalEq(toDecimal(existingRow.quantityOnHand), bucket.quantityOnHand) ||
+            !decimalEq(toDecimal(existingRow.quantityReserved), bucket.quantityReserved) ||
+            !decimalEq(toDecimal(existingRow.quantityAvailable), bucket.quantityAvailable) ||
+            !decimalEq(toDecimal(existingRow.weightKgOnHand), bucket.weightKgOnHand) ||
+            !decimalEq(toDecimal(existingRow.weightKgReserved), bucket.weightKgReserved) ||
+            !decimalEq(toDecimal(existingRow.weightKgAvailable), bucket.weightKgAvailable)
+          : isModified;
+
+      if (!differsFromExisting && !isModified) {
+        balanceSkips += 1;
+        continue;
+      }
+
       balanceUpdates += 1;
       if (isApply) {
         await db.stockBalance.update({

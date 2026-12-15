@@ -7,6 +7,10 @@ import { formatToJalali } from '../../utils/jalali';
 
 const memoryKvStore = new Map<string, unknown>();
 
+export function clearAdvancedPlanningControlCache(): void {
+  memoryKvStore.clear();
+}
+
 async function loadSettingJson<T>(key: string, fallback: T): Promise<T> {
   if (memoryKvStore.has(key)) {
     return memoryKvStore.get(key) as T;

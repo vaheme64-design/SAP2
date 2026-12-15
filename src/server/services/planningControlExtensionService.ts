@@ -11,6 +11,10 @@ import { releaseReservationInDbTransaction } from './inventoryLedgerService';
 
 const kvCache = new Map<string, unknown>();
 
+export function clearPlanningControlExtensionCache(): void {
+  kvCache.clear();
+}
+
 async function loadJsonSetting<T>(key: string, fallback: T): Promise<T> {
   if (kvCache.has(key)) return kvCache.get(key) as T;
   if (isDatabaseUrlConfigured()) {

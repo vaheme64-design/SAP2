@@ -136,6 +136,7 @@ import {
   createPurchaseOrderRecord,
   recordThreeWayMatch,
   applySupplierLeadTimeToMrp,
+  clearAdvancedPlanningControlCache,
   type ServiceLevelPct,
   type LotSizingMethod,
   type ForecastMethod,
@@ -196,6 +197,7 @@ import {
   buildQualityReportCsv,
   type QualityInventoryBridge,
 } from './qualityManagementService';
+import { dbLoadAllQualityRecords } from './relationalQualityService';
 
 import {
   calculateDetailedStockBalances,
@@ -246,6 +248,7 @@ import {
   runStockBalanceReconciliation,
 } from './services/stockBalanceReconciliationScheduler';
 import { createPlanningControlExtensionRouter } from './routes/planningControlExtensionRoutes';
+import { clearPlanningControlExtensionCache } from './services/planningControlExtensionService';
 import { PrismaClient } from '@prisma/client';
 import {
   syncSnapshotBundleToRelationalPostgres,
@@ -490,6 +493,8 @@ import {
   getFallbackWipPostingContext,
   postFallbackWipOperationProduction,
   getFallbackSavedReportConfigs,
+  exportFallbackReportConfigsSnapshot,
+  hydrateFallbackReportConfigsSnapshot,
   saveFallbackReportConfig,
   deleteFallbackReportConfig,
   getFallbackDashboardSummary,
@@ -1705,6 +1710,36 @@ function readInventoryDiskSnapshot(): any | null {
   }
 }
 
+let savedReportConfigsSnapshotStore: SavedReportConfig[] = [];
+let systemSettingsSnapshotStore: Array<{
+  key: string;
+  value: string;
+  category: string;
+  description?: string | null;
+}> = [];
+let masterCategoriesSnapshotStore: Array<{
+  id?: string;
+  code: string;
+  name: string;
+  description?: string | null;
+  isSystem?: boolean;
+  isDeleted?: boolean;
+  items: Array<{
+    id?: string;
+    code: string;
+    value: string;
+    orderIndex?: number;
+    isActive?: boolean;
+    metadata?: unknown;
+    isDeleted?: boolean;
+  }>;
+}> = [];
+let wipExtrasSnapshot: {
+  machineAssignments?: any[];
+  productionReports?: any[];
+  workOrderLogs?: any[];
+} = {};
+
 function applyHydratedInventoryPayload(payload: any): void {
   if (!payload || typeof payload !== 'object') return;
   if (Array.isArray(payload.parts)) {
@@ -1830,9 +1865,69 @@ function applyHydratedInventoryPayload(payload: any): void {
   if (payload.qualityManagementState) {
     hydrateQualityStateSnapshot(payload.qualityManagementState);
   }
+  if (Array.isArray(payload.savedReportConfigs)) {
+    savedReportConfigsSnapshotStore = payload.savedReportConfigs;
+    hydrateFallbackReportConfigsSnapshot(payload.savedReportConfigs);
+  }
+  if (Array.isArray(payload.systemSettings)) {
+    systemSettingsSnapshotStore = payload.systemSettings;
+    for (const s of payload.systemSettings) {
+      if (s?.key && typeof s.value === 'string' && String(s.key).startsWith('WORKSPACE_PREFS:')) {
+        try {
+          const parsed = JSON.parse(s.value);
+          if (parsed && typeof parsed === 'object') {
+            workspacePreferencesMemoryStore.set(String(s.key), parsed as Record<string, unknown>);
+          }
+        } catch {
+          // ignore malformed preference JSON
+        }
+      }
+    }
+    clearAdvancedPlanningControlCache();
+    clearPlanningControlExtensionCache();
+  }
+  if (Array.isArray(payload.masterCategories)) {
+    masterCategoriesSnapshotStore = payload.masterCategories;
+    for (const cat of payload.masterCategories) {
+      const catCode = String(cat?.code || '').trim().toUpperCase();
+      if (!catCode || !Array.isArray(cat.items)) continue;
+      const target = DEFAULT_MASTER_CATEGORIES.find(c => c.code === catCode);
+      if (target) {
+        for (const it of cat.items) {
+          if (!it?.code || !it?.value || it.isDeleted) continue;
+          const itemCode = String(it.code).trim().toUpperCase();
+          const idx = target.items.findIndex(x => x.code === itemCode);
+          const mergedItem = {
+            code: itemCode,
+            value: String(it.value).trim(),
+            orderIndex: Number.isFinite(Number(it.orderIndex)) ? Number(it.orderIndex) : target.items.length + 1,
+          };
+          if (idx >= 0) target.items[idx] = mergedItem;
+          else target.items.push(mergedItem);
+        }
+      }
+    }
+  }
 }
 
 export function buildInventoryAppStatePayload(): any {
+  const mergedSettings = new Map<string, { key: string; value: string; category: string; description?: string | null }>();
+  for (const s of systemSettingsSnapshotStore) {
+    if (s?.key && typeof s.value === 'string') {
+      mergedSettings.set(s.key, s);
+    }
+  }
+  for (const [key, val] of workspacePreferencesMemoryStore.entries()) {
+    if (!mergedSettings.has(key)) {
+      mergedSettings.set(key, {
+        key,
+        value: JSON.stringify(val),
+        category: 'WORKSPACE_PREFS',
+        description: null,
+      });
+    }
+  }
+
   return JSON.parse(
     JSON.stringify({
       parts: partsStore,
@@ -1874,18 +1969,43 @@ export function buildInventoryAppStatePayload(): any {
       productStructures: productStructuresStore,
       fallbackPlanProposals: exportFallbackProposalsSnapshot(),
       qualityManagementState: exportQualityStateSnapshot(),
+      savedReportConfigs:
+        isDatabaseUrlConfigured() && savedReportConfigsSnapshotStore.length > 0
+          ? savedReportConfigsSnapshotStore
+          : exportFallbackReportConfigsSnapshot(),
+      systemSettings: Array.from(mergedSettings.values()),
+      masterCategories:
+        masterCategoriesSnapshotStore.length > 0
+          ? masterCategoriesSnapshotStore
+          : DEFAULT_MASTER_CATEGORIES,
     })
   );
 }
 
 export function computeLocalSyncSnapshotInfo(): {
   inventoryPayload: any;
-  wipPayload: ReturnType<typeof exportProductionWipSnapshotPayload>;
+  wipPayload: ReturnType<typeof exportProductionWipSnapshotPayload> & {
+    machineAssignments?: any[];
+    productionReports?: any[];
+    workOrderLogs?: any[];
+  };
   counts: SyncEntityCounts;
   hash: string;
 } {
   const inventoryPayload = buildInventoryAppStatePayload();
-  const wipPayload = exportProductionWipSnapshotPayload();
+  const baseWip = exportProductionWipSnapshotPayload();
+  const wipPayload = {
+    ...baseWip,
+    ...(Array.isArray(wipExtrasSnapshot.machineAssignments) && wipExtrasSnapshot.machineAssignments.length > 0
+      ? { machineAssignments: wipExtrasSnapshot.machineAssignments }
+      : {}),
+    ...(Array.isArray(wipExtrasSnapshot.productionReports) && wipExtrasSnapshot.productionReports.length > 0
+      ? { productionReports: wipExtrasSnapshot.productionReports }
+      : {}),
+    ...(Array.isArray(wipExtrasSnapshot.workOrderLogs) && wipExtrasSnapshot.workOrderLogs.length > 0
+      ? { workOrderLogs: wipExtrasSnapshot.workOrderLogs }
+      : {}),
+  };
   const counts: SyncEntityCounts = {
     parts: partsStore.length,
     contracts: contractsStore.length,
@@ -2819,7 +2939,7 @@ export async function loadInventoryAppState(): Promise<void> {
     }
 
     const dbDocuments = await prisma.inventoryDocument.findMany({
-      where: { postingStatus: 'POSTED' },
+      where: { postingStatus: { in: ['POSTED', 'REVERSED'] } },
       include: {
         warehouse: true,
         targetWarehouse: true,
@@ -2829,89 +2949,26 @@ export async function loadInventoryAppState(): Promise<void> {
             part: true,
             unit: true,
             materialLot: true,
+            physicalCoil: true,
             location: true,
             targetLocation: true,
           },
           orderBy: { lineNumber: 'asc' },
         },
+        transactions: true,
       },
       orderBy: { documentDate: 'asc' },
     });
 
     if (dbDocuments.length || process.env.NODE_ENV === 'production') {
       const mappedDatabaseDocuments = dbDocuments.map(dbDoc => {
-        const lines: InventoryDocumentLine[] = dbDoc.lines.map(line => {
-          const appPart = partsStore.find(part => part.code === line.part.partNumber);
-          return {
-            id: line.id,
-            documentId: dbDoc.id,
-            lineNumber: line.lineNumber,
-            partId: appPart?.id || line.partId,
-            partCode: line.part.partNumber,
-            partName: line.part.name,
-            materialLotId: line.materialLot?.lotNumber,
-            lotNumber: line.materialLot?.lotNumber,
-            heatNumber: line.materialLot?.heatNumber || undefined,
-            ownership: line.ownership as StockOwnership,
-            contractId: line.contractId || undefined,
-            contractNumber: line.contractNumber || undefined,
-            locationCode: line.location?.code,
-            targetLocationCode: line.targetLocation?.code,
-            quantity: Number(line.quantity),
-            unit: line.unit.code as InventoryDocumentLine['unit'],
-            quantityKg: Number(line.weightKg),
-            qualityStatus: line.qualityStatus as StockQualityStatus,
-            unitCost: line.unitCost == null ? undefined : Number(line.unitCost),
-            notes: line.notes || undefined,
-          };
+        const mapped = mapDbDocumentToInventoryDocument(dbDoc);
+        // Preserve app catalog partId when partCode matches partsStore
+        mapped.lines = mapped.lines.map(line => {
+          const appPart = partsStore.find(part => part.code === line.partCode);
+          return appPart ? { ...line, partId: appPart.id } : line;
         });
-        const firstLine = lines[0];
-        const dbType = dbDoc.documentType;
-        let documentType: InventoryDocType;
-        if (dbType === 'RECEIPT') {
-          documentType = firstLine?.partCode && partsStore.find(p => p.code === firstLine.partCode)?.category === 'FINISHED_GOOD'
-            ? 'RECEIPT_FINISHED_GOODS'
-            : 'RECEIPT_RAW_MATERIAL';
-        } else if (dbType === 'ISSUE') {
-          documentType = dbDoc.referenceNumber?.startsWith('SO-') ? 'DELIVERY_CUSTOMER' : 'ISSUE_RAW_MATERIAL';
-        } else if (dbType === 'WIP_TRANSFER') {
-          documentType = 'TRANSFER';
-        } else if (dbType === 'INITIAL_BALANCE') {
-          documentType = 'OPENING_BALANCE';
-        } else if (dbType === 'RETURN') {
-          documentType = 'REVERSAL';
-        } else {
-          documentType = 'ADJUSTMENT';
-        }
-
-        return {
-          id: dbDoc.id,
-          documentNumber: dbDoc.documentNumber,
-          documentType,
-          documentDate: dbDoc.documentDate.toISOString(),
-          documentStatus: dbDoc.documentStatus as InventoryDocument['documentStatus'],
-          postingStatus: dbDoc.postingStatus as InventoryDocument['postingStatus'],
-          warehouseId: dbDoc.warehouse.code,
-          warehouseName: dbDoc.warehouse.name,
-          targetWarehouseId: dbDoc.targetWarehouse?.code,
-          targetWarehouseName: dbDoc.targetWarehouse?.name,
-          ownership: firstLine?.ownership || 'COMPANY_OWNED',
-          contractId: firstLine?.contractId,
-          contractNumber: firstLine?.contractNumber,
-          referenceType: dbDoc.referenceType || undefined,
-          referenceNumber: dbDoc.referenceNumber || undefined,
-          reversalOfDocumentId: dbDoc.reversalOfId || undefined,
-          adjustmentReason: dbDoc.notes || undefined,
-          auditNote: dbDoc.notes || undefined,
-          lines,
-          totalQuantity: lines.reduce((sum, line) => sum + line.quantity, 0),
-          totalWeightKg: lines.reduce((sum, line) => sum + line.quantityKg, 0),
-          createdByUid: dbDoc.createdByUser.username,
-          createdByName: dbDoc.createdByUser.fullName,
-          postedAt: dbDoc.postedAt?.toISOString(),
-          createdAt: dbDoc.createdAt.toISOString(),
-          updatedAt: dbDoc.updatedAt.toISOString(),
-        };
+        return mapped;
       });
       const documentsByNumber = new Map(inventoryDocsStore.map(doc => [doc.documentNumber, doc]));
       for (const doc of mappedDatabaseDocuments) documentsByNumber.set(doc.documentNumber, doc);
@@ -8026,6 +8083,500 @@ async function refreshInMemoryStoresFromActivePostgres(): Promise<void> {
         // optional
       }
     })(),
+    (async () => {
+      try {
+        const dbUnits = await prisma.unitOfMeasure.findMany({ where: { active: true } });
+        if (dbUnits.length > 0) {
+          const bySymbol = new Map(unitsStore.map(u => [String(u.symbol || '').trim().toUpperCase(), u]));
+          for (const u of dbUnits) {
+            const symKey = String(u.code || u.symbol || '').trim().toUpperCase();
+            if (!symKey) continue;
+            const prev = bySymbol.get(symKey);
+            bySymbol.set(symKey, {
+              ...(prev || {}),
+              id: prev?.id || u.id,
+              symbol: u.code || u.symbol,
+              title: u.name || prev?.title || u.code,
+              description: prev?.description || u.name || u.code,
+              isBaseUnit: u.isBase ?? prev?.isBaseUnit,
+            });
+          }
+          unitsStore = Array.from(bySymbol.values());
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbWarehouses = await prisma.warehouse.findMany({
+          where: { active: true },
+          include: { locations: { where: { active: true }, select: { code: true } } },
+        });
+        if (dbWarehouses.length > 0) {
+          const byCode = new Map(warehousesStore.map(w => [String(w.code || w.id || '').trim().toUpperCase(), w]));
+          for (const w of dbWarehouses) {
+            const codeKey = String(w.code || '').trim().toUpperCase();
+            if (!codeKey) continue;
+            const prev = byCode.get(codeKey);
+            const locCodes = Array.isArray(w.locations) && w.locations.length > 0
+              ? w.locations.map(l => l.code).filter(Boolean)
+              : prev?.locations || ['LOC-DEFAULT'];
+            byCode.set(codeKey, {
+              ...(prev || {}),
+              id: prev?.id || w.code,
+              code: w.code,
+              name: w.name || prev?.name || w.code,
+              type: (w.type as any) || prev?.type || 'WIP',
+              managerName: w.managerName || prev?.managerName,
+              locations: locCodes,
+            });
+          }
+          warehousesStore = Array.from(byCode.values());
+          WAREHOUSES_LIST.splice(0, WAREHOUSES_LIST.length, ...warehousesStore);
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbCustomers = await prisma.customer.findMany({ where: { active: true } });
+        if (dbCustomers.length > 0) {
+          const byCode = new Map(customersStore.map(c => [String(c.code || c.id || '').trim().toUpperCase(), c]));
+          for (const c of dbCustomers) {
+            const codeKey = String(c.code || '').trim().toUpperCase();
+            if (!codeKey) continue;
+            const prev = byCode.get(codeKey);
+            byCode.set(codeKey, {
+              ...(prev || {}),
+              id: prev?.id || c.id,
+              code: c.code,
+              name: c.name || prev?.name || c.code,
+              contractType: prev?.contractType || 'OEM_CONTRACT',
+              phone: c.phone || prev?.phone,
+              address: c.address || prev?.address,
+            });
+          }
+          customersStore = Array.from(byCode.values());
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbParts = await prisma.part.findMany({
+          where: { active: true },
+          include: { unit: true, material: true },
+        });
+        if (dbParts.length > 0) {
+          const byCode = new Map(partsStore.map(p => [String(p.code || '').trim().toUpperCase(), p]));
+          for (const dbP of dbParts) {
+            const codeKey = String(dbP.partNumber || '').trim().toUpperCase();
+            if (!codeKey) continue;
+            const existing = byCode.get(codeKey);
+            const category = normalizePartCategory(dbP.category, dbP.partNumber);
+            byCode.set(codeKey, {
+              ...(existing || {}),
+              id: existing?.id || dbP.id,
+              code: dbP.partNumber,
+              name: dbP.name || existing?.name || dbP.partNumber,
+              category,
+              unit: normalizePartUnit(dbP.unit?.code, category),
+              weightPerUnitKg: Number(dbP.weightNetKg) || existing?.weightPerUnitKg || 1,
+              sapcoCode: dbP.supplierPartNumber || existing?.sapcoCode,
+              carModel: dbP.carModel || existing?.carModel,
+              thicknessMm: dbP.thicknessMm == null ? existing?.thicknessMm : Number(dbP.thicknessMm),
+              materialGrade: dbP.material?.grade || existing?.materialGrade,
+              minStock: Number(dbP.minSafetyStock) || existing?.minStock || 0,
+              maxStock: dbP.maxStock == null ? existing?.maxStock : Number(dbP.maxStock),
+              leadTimeDays: dbP.leadTimeDays ?? existing?.leadTimeDays,
+              isDemo: false,
+            } as Part);
+          }
+          partsStore = uniqueParts(Array.from(byCode.values()));
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbDies = await prisma.die.findMany({
+          where: { active: true },
+          include: {
+            part: { select: { id: true, partNumber: true, name: true } },
+            machineCompatibilities: { include: { machine: { select: { id: true, code: true } } } },
+          },
+        });
+        if (dbDies.length > 0) {
+          const byCode = new Map(diesStore.map(d => [String(d.code || '').trim().toUpperCase(), d]));
+          for (const d of dbDies) {
+            const codeKey = String(d.code || '').trim().toUpperCase();
+            if (!codeKey) continue;
+            const prev = byCode.get(codeKey);
+            const compatCodes = (d.machineCompatibilities || [])
+              .map((mc: any) => mc.machine?.code)
+              .filter(Boolean);
+            const compatIds = (d.machineCompatibilities || [])
+              .map((mc: any) => mc.machine?.id)
+              .filter(Boolean);
+            byCode.set(codeKey, {
+              ...(prev || {}),
+              id: prev?.id || d.id,
+              code: d.code,
+              name: d.name || prev?.name || d.code,
+              partId: prev?.partId || d.partId,
+              partCode: d.part?.partNumber || prev?.partCode || '',
+              partName: d.part?.name || prev?.partName || '',
+              processType: prev?.processType || 'BLANKING',
+              requiredTonnage: Number(d.tonnageRequired) || prev?.requiredTonnage || 100,
+              compatibleMachineCodes: compatCodes.length > 0 ? compatCodes : prev?.compatibleMachineCodes,
+              compatibleMachineIds: compatIds.length > 0 ? compatIds : prev?.compatibleMachineIds,
+              strokeLifeTarget: d.totalStrokeTarget || prev?.strokeLifeTarget || 200000,
+              currentStrokes: d.currentStrokes ?? prev?.currentStrokes ?? 0,
+              status: (d.status as any) || prev?.status || 'READY',
+              location: d.storageLocation || prev?.location || 'DIE-RACK',
+            } as DieMold);
+          }
+          diesStore = uniqueById(Array.from(byCode.values()));
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbShifts = await prisma.shift.findMany({ where: { active: true } });
+        if (dbShifts.length > 0) {
+          const byCode = new Map(shiftsStore.map(s => [String(s.code || '').trim().toUpperCase(), s]));
+          for (const s of dbShifts) {
+            const codeKey = String(s.code || '').trim().toUpperCase();
+            if (!codeKey) continue;
+            const prev = byCode.get(codeKey);
+            byCode.set(codeKey, {
+              ...(prev || {}),
+              id: prev?.id || s.id,
+              code: s.code,
+              name: s.name || prev?.name || s.code,
+              startTime: s.startTime || prev?.startTime || '07:00',
+              endTime: s.endTime || prev?.endTime || '15:30',
+              netWorkMinutes: Math.round(Number(s.productiveHours || 7.5) * 60),
+              status: s.active ? 'ACTIVE' : 'INACTIVE',
+            });
+          }
+          shiftsStore = Array.from(byCode.values());
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbPlans = await prisma.productionPlan.findMany({
+          include: {
+            planLines: { include: { part: { select: { id: true, partNumber: true, name: true } } } },
+          },
+          orderBy: { startDate: 'desc' },
+        });
+        if (dbPlans.length > 0) {
+          const byPlanNum = new Map(plansStore.map(p => [String(p.planNumber || p.id || '').trim().toUpperCase(), p]));
+          for (const pl of dbPlans) {
+            const firstLine = pl.planLines?.[0];
+            const key = String(pl.planNumber || pl.id).trim().toUpperCase();
+            const prev = byPlanNum.get(key);
+            const plannedQty = (pl.planLines || []).reduce((s, l) => s + Number(l.plannedQty || 0), 0);
+            const producedQty = (pl.planLines || []).reduce((s, l) => s + Number(l.producedQty || 0), 0);
+            byPlanNum.set(key, {
+              ...(prev || {}),
+              id: pl.id,
+              planNumber: pl.planNumber,
+              title: pl.title || prev?.title || pl.planNumber,
+              partId: firstLine?.partId || prev?.partId || '',
+              partCode: firstLine?.part?.partNumber || prev?.partCode || '',
+              partName: firstLine?.part?.name || prev?.partName || '',
+              plannedQty: plannedQty || prev?.plannedQty || 0,
+              producedQty: producedQty || prev?.producedQty || 0,
+              startDate: pl.startDate instanceof Date ? pl.startDate.toISOString() : String(pl.startDate),
+              endDate: pl.endDate instanceof Date ? pl.endDate.toISOString() : String(pl.endDate),
+              priority: ((firstLine?.priority as 1 | 2 | 3) || prev?.priority || 1),
+              status: (pl.status as any) || prev?.status || 'DRAFT',
+              notes: pl.notes || prev?.notes,
+              createdAt: pl.createdAt instanceof Date ? pl.createdAt.toISOString() : prev?.createdAt,
+            });
+          }
+          plansStore = uniqueById(Array.from(byPlanNum.values()));
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbReservations = await prisma.inventoryReservation.findMany({
+          include: {
+            part: { include: { unit: true } },
+            warehouse: true,
+            materialLot: true,
+            reservedForMO: true,
+            reservedForCO: true,
+          },
+          orderBy: { createdAt: 'asc' },
+        });
+        if (dbReservations.length > 0) {
+          reservationsStore.splice(
+            0,
+            reservationsStore.length,
+            ...dbReservations.map(row => {
+              const appPart = partsStore.find(part => part.code === row.part.partNumber);
+              return {
+                id: row.id,
+                reservationNumber: row.reservationNumber,
+                partId: appPart?.id || row.partId,
+                partCode: row.part.partNumber,
+                partName: row.part.name,
+                warehouseId: row.warehouse.code,
+                warehouseName: row.warehouse.name,
+                materialLotId: row.materialLot?.lotNumber,
+                lotNumber: row.materialLot?.lotNumber,
+                ownership: 'COMPANY_OWNED' as InventoryReservation['ownership'],
+                reservedFor: row.reservedForMO?.moNumber || row.reservedForCO?.orderNumber || 'سفارش نامشخص',
+                quantity: Number(row.quantity),
+                quantityKg: Number(row.weightKg),
+                unit: row.part.unit.code as InventoryReservation['unit'],
+                status: row.status as InventoryReservation['status'],
+                validUntil: row.validUntil?.toISOString(),
+                createdAt: row.createdAt.toISOString(),
+              };
+            }),
+          );
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const prs = await listPurchaseRequisitions({}, { role: 'ADMIN' });
+        if (Array.isArray(prs) && prs.length > 0) {
+          mrpPurchaseRequisitionsStore.splice(0, mrpPurchaseRequisitionsStore.length, ...(prs as any[]));
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const qRecords = await dbLoadAllQualityRecords();
+        if (
+          qRecords.inspections.length > 0 ||
+          qRecords.ncrs.length > 0 ||
+          qRecords.reworkOrders.length > 0
+        ) {
+          hydrateQualityStateSnapshot(qRecords);
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbReportConfigs = await prisma.savedReportConfig.findMany({ orderBy: { createdAt: 'desc' } });
+        if (dbReportConfigs.length > 0) {
+          savedReportConfigsSnapshotStore = dbReportConfigs.map(record => ({
+            id: record.id,
+            name: record.name,
+            reportType: record.reportType as SavedReportConfig['reportType'],
+            selectedColumns: Array.isArray(record.selectedColumns) ? (record.selectedColumns as string[]) : [],
+            groupBy: Array.isArray(record.groupBy) ? (record.groupBy as string[]) : [],
+            filters: record.filters && typeof record.filters === 'object' ? (record.filters as any) : {},
+            sortBy: record.sortBy || undefined,
+            sortOrder: record.sortOrder === 'desc' ? 'desc' : 'asc',
+            createdAt: record.createdAt.toISOString(),
+          }));
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbSettings = await prisma.systemSetting.findMany({
+          where: {
+            OR: [
+              { category: { in: ['WORKSPACE_PREFS', 'PLANNING_CONTROL', 'PLANNING_EXTENSIONS'] } },
+              { key: { startsWith: 'WORKSPACE_PREFS:' } },
+              { key: { startsWith: 'PLN' } },
+              { key: { startsWith: 'PL' } },
+              { key: { startsWith: 'UX8:' } },
+            ],
+          },
+        });
+        if (dbSettings.length > 0) {
+          systemSettingsSnapshotStore = dbSettings.map(s => ({
+            key: s.key,
+            value: s.value,
+            category: s.category,
+            description: s.description,
+          }));
+          for (const s of dbSettings) {
+            if (s.key.startsWith('WORKSPACE_PREFS:')) {
+              try {
+                const parsed = JSON.parse(s.value);
+                if (parsed && typeof parsed === 'object') {
+                  workspacePreferencesMemoryStore.set(s.key, parsed as Record<string, unknown>);
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const dbCats = await prisma.masterCategory.findMany({
+          where: { isDeleted: false },
+          include: {
+            items: {
+              where: { isDeleted: false },
+              orderBy: { orderIndex: 'asc' },
+            },
+          },
+          orderBy: { code: 'asc' },
+        });
+        if (dbCats.length > 0) {
+          masterCategoriesSnapshotStore = dbCats.map(cat => ({
+            id: cat.id,
+            code: cat.code,
+            name: cat.name,
+            description: cat.description,
+            isSystem: cat.isSystem,
+            isDeleted: cat.isDeleted,
+            items: cat.items.map(it => ({
+              id: it.id,
+              code: it.code,
+              value: it.value,
+              orderIndex: it.orderIndex,
+              isActive: it.isActive,
+              metadata: it.metadata,
+              isDeleted: it.isDeleted,
+            })),
+          }));
+        }
+      } catch {
+        // optional
+      }
+    })(),
+    (async () => {
+      try {
+        const [assignments, reports, workLogs] = await Promise.all([
+          prisma.machineAssignment.findMany({
+            include: {
+              machine: { select: { code: true } },
+              shift: { select: { code: true } },
+              productionOperation: {
+                select: {
+                  stepNumber: true,
+                  manufacturingOrderId: true,
+                  manufacturingOrder: { select: { moNumber: true } },
+                },
+              },
+            },
+            orderBy: { assignedDate: 'desc' },
+            take: 1000,
+          }),
+          prisma.productionReport.findMany({
+            include: {
+              scraps: true,
+              machine: { select: { code: true } },
+              shift: { select: { code: true } },
+              manufacturingOrder: { select: { moNumber: true } },
+              productionOperation: { select: { stepNumber: true } },
+            },
+            orderBy: { reportDate: 'desc' },
+            take: 1000,
+          }),
+          prisma.productionLog.findMany({
+            where: { isDeleted: false },
+            orderBy: { logDate: 'desc' },
+            take: 1000,
+          }),
+        ]);
+        wipExtrasSnapshot = {
+          machineAssignments: assignments.map(a => ({
+            id: a.id,
+            machineId: a.machineId,
+            machineCode: a.machine?.code,
+            productionOperationId: a.productionOperationId,
+            manufacturingOrderId: a.productionOperation?.manufacturingOrderId,
+            moNumber: a.productionOperation?.manufacturingOrder?.moNumber,
+            stepNumber: a.productionOperation?.stepNumber,
+            shiftId: a.shiftId,
+            shiftCode: a.shift?.code,
+            assignedDate: a.assignedDate.toISOString(),
+            status: a.status,
+            notes: a.notes,
+          })),
+          productionReports: reports.map(r => ({
+            id: r.id,
+            reportNumber: r.reportNumber,
+            manufacturingOrderId: r.manufacturingOrderId,
+            moNumber: r.manufacturingOrder?.moNumber,
+            productionOperationId: r.productionOperationId,
+            stepNumber: r.productionOperation?.stepNumber,
+            machineId: r.machineId,
+            machineCode: r.machine?.code,
+            dieId: r.dieId,
+            shiftId: r.shiftId,
+            shiftCode: r.shift?.code,
+            reportDate: r.reportDate.toISOString(),
+            strokeCounterStart: r.strokeCounterStart,
+            strokeCounterEnd: r.strokeCounterEnd,
+            goodQuantity: Number(r.goodQuantity),
+            scrapQuantity: Number(r.scrapQuantity),
+            reworkQuantity: Number(r.reworkQuantity),
+            rejectedQuantity: Number(r.rejectedQuantity),
+            scrapReasonText: r.scrapReasonText,
+            wipIdempotencyKey: r.wipIdempotencyKey,
+            runTimeMinutes: r.runTimeMinutes,
+            downtimeMinutes: r.downtimeMinutes,
+            downtimeReason: r.downtimeReason,
+            documentStatus: r.documentStatus,
+            postingStatus: r.postingStatus,
+            notes: r.notes,
+            scraps: (r.scraps || []).map(sc => ({
+              id: sc.id,
+              scrapReason: sc.scrapReason,
+              quantity: Number(sc.quantity),
+              weightKg: Number(sc.weightKg),
+              isRecoverable: sc.isRecoverable,
+              notes: sc.notes,
+            })),
+          })),
+          workOrderLogs: workLogs.map(wl => ({
+            id: wl.id,
+            workOrderId: wl.workOrderId,
+            operationId: wl.operationId,
+            goodQuantity: Number(wl.goodQuantity),
+            scrapQuantity: Number(wl.scrapQuantity),
+            operatorId: wl.operatorId,
+            isApproved: wl.isApproved,
+            approvedBy: wl.approvedBy,
+            approvedAt: wl.approvedAt ? wl.approvedAt.toISOString() : null,
+            logDate: wl.logDate.toISOString(),
+            shiftName: wl.shiftName,
+            notes: wl.notes,
+          })),
+        };
+      } catch {
+        // optional
+      }
+    })(),
   ]);
 }
 
@@ -12704,6 +13255,10 @@ apiRouter.post('/quality/inspections', async (req: Request, res: Response) => {
     if (!result.ok) {
       return res.status(result.statusCode).json({ success: false, error: result.error });
     }
+    if (!result.idempotentReplay) {
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
+    }
     return res.status(result.statusCode).json({
       success: true,
       idempotentReplay: Boolean(result.idempotentReplay),
@@ -12748,6 +13303,10 @@ apiRouter.post('/quality/inspections/:id/decide', async (req: Request, res: Resp
     );
     if (!result.ok) {
       return res.status(result.statusCode).json({ success: false, error: result.error });
+    }
+    if (!result.idempotentReplay) {
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
     }
     return res.status(result.statusCode).json({
       success: true,
@@ -12816,6 +13375,10 @@ apiRouter.post('/quality/ncrs', async (req: Request, res: Response) => {
     if (!result.ok) {
       return res.status(result.statusCode).json({ success: false, error: result.error });
     }
+    if (!result.idempotentReplay) {
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
+    }
     return res.status(result.statusCode).json({
       success: true,
       idempotentReplay: Boolean(result.idempotentReplay),
@@ -12860,6 +13423,10 @@ apiRouter.post('/quality/ncrs/:id/contain', async (req: Request, res: Response) 
     if (!result.ok) {
       return res.status(result.statusCode).json({ success: false, error: result.error });
     }
+    if (!result.idempotentReplay) {
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
+    }
     return res.status(result.statusCode).json({
       success: true,
       idempotentReplay: Boolean(result.idempotentReplay),
@@ -12901,6 +13468,10 @@ apiRouter.post('/quality/ncrs/:id/disposition', async (req: Request, res: Respon
     );
     if (!result.ok) {
       return res.status(result.statusCode).json({ success: false, error: result.error });
+    }
+    if (!result.idempotentReplay) {
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
     }
     return res.status(result.statusCode).json({
       success: true,
@@ -12961,6 +13532,10 @@ apiRouter.post('/quality/rework-orders/:id/complete', async (req: Request, res: 
     );
     if (!result.ok) {
       return res.status(result.statusCode).json({ success: false, error: result.error });
+    }
+    if (!result.idempotentReplay) {
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
     }
     return res.status(result.statusCode).json({
       success: true,
@@ -13605,13 +14180,19 @@ apiRouter.post('/inventory/reconciliation/count', async (req: Request, res: Resp
     }
 
     const countFingerprint = JSON.stringify({
+      balanceId: payload.balanceId ? String(payload.balanceId) : null,
       partId: String(payload.partId),
       warehouseId: String(payload.warehouseId),
       locationCode: payload.locationCode ? String(payload.locationCode) : null,
       lotNumber: payload.lotNumber ? String(payload.lotNumber) : null,
+      physicalCoilId: payload.physicalCoilId ? String(payload.physicalCoilId) : null,
+      qualityStatus: payload.qualityStatus || null,
       ownership: payload.ownership || null,
       contractId: payload.contractId ? String(payload.contractId) : null,
+      contractNumber: payload.contractNumber ? String(payload.contractNumber) : null,
       countedQty: Number(payload.countedQty),
+      countedWeightKg:
+        payload.countedWeightKg !== undefined ? Number(payload.countedWeightKg) : null,
     });
 
     if (idempotencyKey && cycleCountIdempotencyMap.has(idempotencyKey)) {
@@ -13749,6 +14330,7 @@ apiRouter.post('/inventory/reconciliation/count', async (req: Request, res: Resp
     }
 
     const plan = buildCycleCountAdjustmentPlan({
+      balanceId: payload.balanceId ? String(payload.balanceId) : undefined,
       partId: resolvedPartId,
       warehouseId: resolvedWarehouseId,
       locationCode: payload.locationCode ? String(payload.locationCode) : undefined,
@@ -13820,10 +14402,36 @@ apiRouter.post('/inventory/reconciliation/count', async (req: Request, res: Resp
           message: `درخواست تکراری تعدیل شمارش فیزیکی به صورت ایمن بازپخش شد.`,
         });
       }
-      if (dbResult.dbDocumentId) adjDoc.id = dbResult.dbDocumentId;
-      if (dbResult.dbDocumentNumber) adjDoc.documentNumber = dbResult.dbDocumentNumber;
-      inventoryDocsStore.unshift(adjDoc);
-      applyPostedDocumentSideEffects(adjDoc);
+      const nowIso = new Date().toISOString();
+      const finalPostedDoc: InventoryDocument = dbResult.postedDocument
+        ? {
+            ...adjDoc,
+            ...dbResult.postedDocument,
+            id: dbResult.dbDocumentId || dbResult.postedDocument.id || adjDoc.id,
+            documentNumber:
+              dbResult.dbDocumentNumber || dbResult.postedDocument.documentNumber || adjDoc.documentNumber,
+            documentStatus: 'CONFIRMED',
+            postingStatus: 'POSTED',
+            postedAt: dbResult.postedDocument.postedAt || adjDoc.postedAt || nowIso,
+            updatedAt: nowIso,
+          }
+        : {
+            ...adjDoc,
+            id: dbResult.dbDocumentId || adjDoc.id,
+            documentNumber: dbResult.dbDocumentNumber || adjDoc.documentNumber,
+            documentStatus: 'CONFIRMED',
+            postingStatus: 'POSTED',
+            postedAt: adjDoc.postedAt || nowIso,
+            updatedAt: nowIso,
+          };
+      const existingDocIdx = inventoryDocsStore.findIndex(
+        d => d.id === finalPostedDoc.id || d.documentNumber === finalPostedDoc.documentNumber
+      );
+      if (existingDocIdx >= 0) {
+        inventoryDocsStore.splice(existingDocIdx, 1);
+      }
+      inventoryDocsStore.unshift(finalPostedDoc);
+      applyPostedDocumentSideEffects(finalPostedDoc);
       await persistInventoryAppState().catch(() => {});
       invalidateAllApiReadCache();
       const dbSuccessResp = {
@@ -13834,8 +14442,8 @@ apiRouter.post('/inventory/reconciliation/count', async (req: Request, res: Resp
         countedQty: plan.countedQty,
         varianceQty: plan.varianceQty,
         varianceWeightKg: plan.varianceWeightKg,
-        data: adjDoc,
-        message: `صورتجلسه شمارش فیزیکی ثبت شد و سند تعدیل «${adjDoc.documentNumber}» (${plan.varianceQty >= 0 ? '+' : ''}${plan.varianceQty}) در کاردکس قطعی گردید.`,
+        data: finalPostedDoc,
+        message: `صورتجلسه شمارش فیزیکی ثبت شد و سند تعدیل «${finalPostedDoc.documentNumber}» (${plan.varianceQty >= 0 ? '+' : ''}${plan.varianceQty}) در کاردکس قطعی گردید.`,
       };
       if (idempotencyKey) {
         cycleCountIdempotencyMap.set(idempotencyKey, { fingerprint: countFingerprint, response: dbSuccessResp });
@@ -15308,6 +15916,11 @@ apiRouter.post('/inventory/contracts/:id/allocate-coil', async (req: Request, re
         }));
       }
 
+      if (!dbRes.idempotentReplay) {
+        invalidateAllApiReadCache();
+        await persistInventoryAppState().catch(() => {});
+      }
+
       return res.status(200).json({
         success: true,
         idempotentReplay: Boolean(dbRes.idempotentReplay),
@@ -15355,6 +15968,7 @@ apiRouter.post('/inventory/contracts/:id/allocate-coil', async (req: Request, re
       coil.allocations.push(allocRecord);
     }
 
+    invalidateAllApiReadCache();
     await persistInventoryAppState();
     res.json({
       success: true,
@@ -15460,6 +16074,7 @@ apiRouter.post('/inventory/material-issues', async (req: Request, res: Response)
       );
       await persistInventoryAppState();
       await persistProductionWipState();
+      invalidateAllApiReadCache();
       return res.status(result.replayed ? 200 : 201).json({
         success: true,
         replayed: result.replayed,
@@ -15737,11 +16352,42 @@ apiRouter.post('/inventory/material-issues', async (req: Request, res: Response)
       return {
         document: await tx.inventoryDocument.findUnique({
           where: { id: document.id },
-          include: { lines: true, transactions: true },
+          include: {
+            warehouse: true,
+            targetWarehouse: true,
+            createdByUser: true,
+            lines: {
+              include: {
+                part: true,
+                unit: true,
+                materialLot: true,
+                physicalCoil: true,
+                location: true,
+                targetLocation: true,
+              },
+              orderBy: { lineNumber: 'asc' },
+            },
+            transactions: true,
+          },
         }),
         replayed: false,
       };
     }, { isolationLevel: 'Serializable', maxWait: 10000, timeout: 30000 });
+
+    if (!result.replayed && result.document) {
+      try {
+        const mappedDoc = mapDbDocumentToInventoryDocument(result.document);
+        const dupIdx = inventoryDocsStore.findIndex(
+          d => d.id === mappedDoc.id || d.documentNumber === mappedDoc.documentNumber
+        );
+        if (dupIdx >= 0) inventoryDocsStore.splice(dupIdx, 1);
+        inventoryDocsStore.unshift(mappedDoc);
+      } catch {
+        // fallback refresh will still capture it
+      }
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
+    }
 
     return res.status(result.replayed ? 200 : 201).json({
       success: true,
@@ -16262,6 +16908,8 @@ apiRouter.post('/inventory/coils', async (req: Request, res: Response) => {
       if (dbResult.postedDocument) {
         inventoryDocsStore.unshift(dbResult.postedDocument);
       }
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
     }
 
     return res.status(dbResult.idempotentReplay ? 200 : 201).json({
@@ -16295,6 +16943,7 @@ apiRouter.post('/inventory/coils/:id/issue', async (req: Request, res: Response)
       );
       await persistProductionWipState();
       await persistInventoryAppState();
+      invalidateAllApiReadCache();
       return res.json(resp);
     }
 
@@ -16419,6 +17068,45 @@ apiRouter.post('/inventory/coils/:id/issue', async (req: Request, res: Response)
       issuedAt: row.issuedAt instanceof Date ? row.issuedAt.toISOString() : String(row.issuedAt),
     }));
     coilIssueRecordsStore.unshift(...issueRecords);
+    if (result.documentNumber) {
+      try {
+        const dbIssuedDoc = await prisma.inventoryDocument.findUnique({
+          where: { documentNumber: result.documentNumber },
+          include: {
+            warehouse: true,
+            targetWarehouse: true,
+            createdByUser: true,
+            lines: {
+              include: {
+                part: true,
+                unit: true,
+                materialLot: true,
+                physicalCoil: true,
+                location: true,
+                targetLocation: true,
+              },
+              orderBy: { lineNumber: 'asc' },
+            },
+            transactions: true,
+          },
+        });
+        if (dbIssuedDoc) {
+          const mappedDoc = mapDbDocumentToInventoryDocument(dbIssuedDoc);
+          const dupIdx = inventoryDocsStore.findIndex(
+            d => d.id === mappedDoc.id || d.documentNumber === mappedDoc.documentNumber
+          );
+          if (dupIdx >= 0) inventoryDocsStore.splice(dupIdx, 1);
+          inventoryDocsStore.unshift(mappedDoc);
+        }
+      } catch {
+        // refresh will capture it on next push
+      }
+    }
+    invalidateAllApiReadCache();
+    await persistInventoryAppState().catch(() => {});
+    if (result.wipInput) {
+      await persistProductionWipState().catch(() => {});
+    }
     res.json({
       success: true,
       message: result.message || `حواله ${totalIssuedKg} کیلوگرم از کلاف «${dbCoilPreview.coilId}» در سند ${result.documentNumber} ثبت شد.`,
@@ -16609,6 +17297,7 @@ apiRouter.post('/inventory/coils/:id/return', async (req: Request, res: Response
         warehousesStore,
       );
       if (!resp.idempotentReplay) {
+        invalidateAllApiReadCache();
         await persistInventoryAppState();
       }
       return res.json(resp);
@@ -16654,8 +17343,12 @@ apiRouter.post('/inventory/coils/:id/return', async (req: Request, res: Response
       memCoil.version = dbRes.coil.version ?? (memCoil.version || 1) + 1;
       memCoil.updatedAt = new Date().toISOString();
     }
-    if (!dbRes.idempotentReplay && dbRes.returnDocument) {
-      inventoryDocsStore.unshift(dbRes.returnDocument);
+    if (!dbRes.idempotentReplay) {
+      if (dbRes.returnDocument) {
+        inventoryDocsStore.unshift(dbRes.returnDocument);
+      }
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
     }
 
     return res.status(200).json({
@@ -16685,6 +17378,7 @@ apiRouter.post('/inventory/coils/:id/allocate', async (req: Request, res: Respon
         physicalCoilsStore,
         contractsStore,
       );
+      invalidateAllApiReadCache();
       await persistInventoryAppState();
       return res.json(resp);
     }
@@ -16740,6 +17434,10 @@ apiRouter.post('/inventory/coils/:id/allocate', async (req: Request, res: Respon
         notes: a.notes,
       }));
       memCoil.updatedAt = new Date().toISOString();
+    }
+    if (!dbRes.idempotentReplay) {
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
     }
 
     return res.status(200).json({
@@ -17755,6 +18453,8 @@ apiRouter.post('/inventory/report-configs', async (req: Request, res: Response) 
 
     if (!isDatabaseUrlConfigured()) {
       const data = saveFallbackReportConfig(payload);
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
       return res.status(201).json({ success: true, message: 'قالب گزارش سفارشی با موفقیت ذخیره شد.', data });
     }
 
@@ -17807,6 +18507,7 @@ apiRouter.post('/inventory/report-configs', async (req: Request, res: Response) 
       sortOrder: record.sortOrder === 'desc' ? 'desc' : 'asc',
       createdAt: record.createdAt.toISOString(),
     };
+    invalidateAllApiReadCache();
     res.status(201).json({ success: true, message: 'پیکربندی گزارش در PostgreSQL ذخیره شد.', data });
   } catch (err) {
     res.status(500).json({
@@ -17827,10 +18528,13 @@ apiRouter.delete('/inventory/report-configs/:id', async (req: Request, res: Resp
       if (!deleted) {
         return res.status(404).json({ success: false, error: 'قالب گزارش ذخیره‌شده یافت نشد.' });
       }
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
       return res.json({ success: true, message: 'قالب گزارش ذخیره‌شده حذف شد.' });
     }
 
     await getPrismaClient().savedReportConfig.delete({ where: { id } });
+    invalidateAllApiReadCache();
     return res.json({ success: true, message: 'پیکربندی گزارش از PostgreSQL حذف شد.' });
   } catch (err) {
     res.status(500).json({
@@ -22720,6 +23424,10 @@ apiRouter.post('/planning/mps-plans', async (req: Request, res: Response) => {
       createdBy: typeof req.body?.createdBy === 'string' ? req.body.createdBy : undefined,
       lines: Array.isArray(req.body?.lines) ? req.body.lines : [],
     });
+    if (result.issuedMos.length > 0) {
+      await syncWipReadCacheFromPostgres().catch(() => {});
+    }
+    invalidateAllApiReadCache();
     return res.status(201).json({
       success: true,
       message: `برنامه تولید ${result.plan.planNumber} با موفقیت ثبت شد${result.issuedMos.length > 0 ? ` و ${result.issuedMos.length} دستور کار صادر گردید` : ''}.`,
@@ -22744,6 +23452,8 @@ apiRouter.post('/planning/mps-plans/:planLineId/issue-mo', async (req: Request, 
       createdBy: typeof req.body?.createdBy === 'string' ? req.body.createdBy : undefined,
       notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
     });
+    await syncWipReadCacheFromPostgres().catch(() => {});
+    invalidateAllApiReadCache();
     return res.status(201).json({
       success: true,
       message: `دستور کار ${mo.moNumber} با اتصال مستقیم به برنامه MPS صادر شد.`,
@@ -26416,6 +27126,8 @@ apiRouter.post('/mrp/mos/:id/reserve', async (req: Request, res: Response) => {
           error: outcome.error,
         });
       }
+      invalidateAllApiReadCache();
+      await persistInventoryAppState().catch(() => {});
       return res.json({
         success: true,
         source: 'POSTGRESQL_MRP_RESERVATIONS',
@@ -26425,6 +27137,7 @@ apiRouter.post('/mrp/mos/:id/reserve', async (req: Request, res: Response) => {
     }
 
     const result = autoReserveMoMaterials(req.params.id);
+    invalidateAllApiReadCache();
     await persistInventoryAppState();
     res.json({ success: true, message: 'رزرو خودکار مواد با موفقیت انجام شد.', data: result });
   } catch (error) {
@@ -26663,6 +27376,9 @@ apiRouter.post('/mrp/purchase-requisitions', async (req: Request, res: Response)
       }
 
       const result = await createPurchaseRequisition(body, actor);
+      if (!result.idempotentReplay) {
+        invalidateAllApiReadCache();
+      }
       return res.status(result.idempotentReplay ? 200 : 201).json({
         ok: true,
         success: true,
@@ -26731,6 +27447,7 @@ apiRouter.post('/mrp/purchase-requisitions', async (req: Request, res: Response)
       timestamp: nowIso,
     });
 
+    invalidateAllApiReadCache();
     await persistInventoryAppState();
     return res.status(201).json({
       success: true,
@@ -26755,6 +27472,7 @@ apiRouter.patch('/mrp/purchase-requisitions/:id', async (req: Request, res: Resp
     const actor = extractPrActorContext(req);
     const key = decodeURIComponent(req.params.id);
     const updatedPr = await updatePurchaseRequisition(key, req.body || {}, actor);
+    invalidateAllApiReadCache();
     return res.json({
       ok: true,
       success: true,
@@ -26779,6 +27497,7 @@ apiRouter.post('/mrp/purchase-requisitions/:id/approve', async (req: Request, re
     const actor = extractPrActorContext(req);
     const key = decodeURIComponent(req.params.id);
     const updatedPr = await approvePurchaseRequisition(key, req.body || {}, actor);
+    invalidateAllApiReadCache();
     return res.json({
       ok: true,
       success: true,
@@ -26803,6 +27522,7 @@ apiRouter.post('/mrp/purchase-requisitions/:id/order', async (req: Request, res:
     const actor = extractPrActorContext(req);
     const key = decodeURIComponent(req.params.id);
     const updatedPr = await markPurchaseRequisitionOrdered(key, req.body || {}, actor);
+    invalidateAllApiReadCache();
     return res.json({
       ok: true,
       success: true,
@@ -26820,6 +27540,7 @@ apiRouter.post('/mrp/purchase-requisitions/:id/cancel', async (req: Request, res
     if (isDatabaseUrlConfigured()) {
       const actor = extractPrActorContext(req);
       const updatedPr = await cancelPurchaseRequisition(key, req.body || {}, actor);
+      invalidateAllApiReadCache();
       return res.json({
         ok: true,
         success: true,
@@ -26856,6 +27577,7 @@ apiRouter.post('/mrp/purchase-requisitions/:prNumber/reverse', async (req: Reque
         },
         actor
       );
+      invalidateAllApiReadCache();
       return res.json({
         ok: true,
         success: true,
@@ -26888,6 +27610,7 @@ apiRouter.post('/mrp/purchase-requisitions/:prNumber/reverse', async (req: Reque
       details: `ابطال غیرتخریبی درخواست خرید ${record.prNumber} (${record.materialCode}). علت: ${reason}`,
       timestamp: new Date().toISOString(),
     });
+    invalidateAllApiReadCache();
     await persistInventoryAppState();
     return res.json({ success: true, message: `درخواست خرید ${record.prNumber} با ثبت تاریخچه ممیزی ابطال شد.`, data: record });
   } catch (error) {
@@ -26916,6 +27639,9 @@ apiRouter.post('/mrp/purchase-requisitions/:id/receipts/:linkId/return', async (
     }
 
     const result = await returnPurchaseRequisitionReceipt(idOrPrNumber, receiptLinkId, body, actor);
+    if (!result.idempotentReplay) {
+      invalidateAllApiReadCache();
+    }
     return res.status(result.idempotentReplay ? 200 : 201).json({
       ok: true,
       success: true,
@@ -27978,6 +28704,7 @@ apiRouter.post('/master-data/:categoryCode/items', async (req: Request, res: Res
       },
     });
 
+    invalidateAllApiReadCache();
     res.status(201).json({
       success: true,
       message: `آیتم «${newItem.value}» با موفقیت در دسته‌بندی ${category.name} ثبت گردید.`,
@@ -28004,6 +28731,7 @@ apiRouter.post('/master-data/:categoryCode/items', async (req: Request, res: Res
       } else {
         defaultTpl.items.push(itemRecord);
       }
+      invalidateAllApiReadCache();
       await persistInventoryAppState().catch(() => {});
       return res.status(201).json({
         success: true,
@@ -28350,6 +29078,7 @@ apiRouter.post('/erp-services/wip-log', async (req: Request, res: Response) => {
       },
     });
 
+    invalidateAllApiReadCache();
     const updatedFlow = await WipService.getWorkOrderMaterialFlow(bufferCheck.workOrder.id);
     res.status(201).json({
       success: true,
@@ -29180,15 +29909,63 @@ apiRouter.use(
     getPlans: () => plansStore,
     updatePlanBulk: updates => {
       let updatedCount = 0;
+      const dbTasks: Array<() => Promise<unknown>> = [];
+      const toPlanPriority = (raw: unknown): 1 | 2 | 3 | undefined => {
+        if (raw === undefined || raw === null || raw === '') return undefined;
+        const n = Number(raw);
+        if (n === 1 || n === 2 || n === 3) return n;
+        const s = String(raw).trim().toUpperCase();
+        if (s === 'CRITICAL' || s === 'URGENT' || s === 'HIGH') return 3;
+        if (s === 'MEDIUM' || s === 'NORMAL') return 2;
+        if (s === 'LOW') return 1;
+        return undefined;
+      };
       for (const u of updates) {
-        const plan = plansStore.find(p => p.id === u.id);
+        const parsedPriority = toPlanPriority(u.priority);
+        const plan = plansStore.find(p => p.id === u.id || p.planNumber === u.id);
         if (plan) {
-          if (u.dueDate) (plan as any).targetDate = u.dueDate;
-          if (u.priority) (plan as any).priority = u.priority;
+          if (u.dueDate) {
+            plan.endDate = u.dueDate;
+            (plan as any).targetDate = u.dueDate;
+          }
+          if (parsedPriority) {
+            plan.priority = parsedPriority;
+          }
           if (typeof u.quantity === 'number' && Number.isFinite(u.quantity) && u.quantity > 0) {
+            plan.plannedQty = u.quantity;
             (plan as any).plannedQuantity = u.quantity;
           }
           updatedCount += 1;
+          if (isDatabaseUrlConfigured()) {
+            const planId = plan.id;
+            const dueDate = u.dueDate;
+            const qty = u.quantity;
+            dbTasks.push(async () => {
+              const prisma = getPrismaClient();
+              if (dueDate) {
+                const dt = new Date(dueDate);
+                if (!Number.isNaN(dt.getTime())) {
+                  await prisma.productionPlan.updateMany({
+                    where: { OR: [{ id: planId }, { planNumber: plan.planNumber }] },
+                    data: { endDate: dt },
+                  });
+                }
+              }
+              if (parsedPriority || (typeof qty === 'number' && Number.isFinite(qty) && qty > 0)) {
+                const lineData: any = {};
+                if (parsedPriority) lineData.priority = parsedPriority;
+                if (typeof qty === 'number' && Number.isFinite(qty) && qty > 0) lineData.plannedQty = qty;
+                if (dueDate) {
+                  const dt = new Date(dueDate);
+                  if (!Number.isNaN(dt.getTime())) lineData.plannedEndDate = dt;
+                }
+                await prisma.productionPlanLine.updateMany({
+                  where: { planId },
+                  data: lineData,
+                });
+              }
+            });
+          }
         }
         const mo = manufacturingOrdersStore.find(m => m.id === u.id || m.moNumber === u.id);
         if (mo) {
@@ -29198,10 +29975,36 @@ apiRouter.use(
             (mo as any).targetQuantity = u.quantity;
           }
           updatedCount += 1;
+          if (isDatabaseUrlConfigured()) {
+            const moId = mo.id;
+            const moNum = mo.moNumber;
+            const moData: any = {};
+            if (u.dueDate) {
+              const dt = new Date(u.dueDate);
+              if (!Number.isNaN(dt.getTime())) moData.scheduledEndDate = dt;
+            }
+            if (parsedPriority) moData.priority = parsedPriority;
+            if (typeof u.quantity === 'number' && Number.isFinite(u.quantity) && u.quantity > 0) {
+              moData.targetQty = u.quantity;
+            }
+            if (Object.keys(moData).length > 0) {
+              dbTasks.push(async () => {
+                await getPrismaClient().manufacturingOrder.updateMany({
+                  where: { OR: [{ id: moId }, { moNumber: moNum }] },
+                  data: moData,
+                });
+              });
+            }
+          }
         }
       }
       if (updatedCount > 0) {
         invalidateAllApiReadCache();
+        void persistInventoryAppState().catch(() => {});
+        void persistProductionWipState().catch(() => {});
+        if (dbTasks.length > 0) {
+          void Promise.allSettled(dbTasks.map(fn => fn())).catch(() => {});
+        }
       }
       return updatedCount;
     },

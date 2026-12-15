@@ -1893,6 +1893,21 @@ export async function syncSnapshotBundleToRelationalPostgres(
             });
             if (existingMoTx.length > 0) continue;
 
+            const hasAdjustmentAtBucket = await prisma.inventoryTransaction.findFirst({
+              where: {
+                partId: mo.partId,
+                warehouseId: loc.warehouseId,
+                locationId: loc.id,
+                postingStatus: 'POSTED',
+                OR: [
+                  { transactionType: { in: ['ADJUSTMENT_POS', 'ADJUSTMENT_NEG'] } },
+                  { document: { referenceType: 'PHYSICAL_COUNT' } },
+                ],
+              },
+              select: { id: true },
+            });
+            if (hasAdjustmentAtBucket) continue;
+
             const deltaWeight = Math.round(stageQty * unitWt * 1_000_000) / 1_000_000;
             const existingBal = await prisma.stockBalance.findFirst({
               where: {
@@ -1906,6 +1921,12 @@ export async function syncSnapshotBundleToRelationalPostgres(
                 qualityStatus: 'AVAILABLE',
               },
             });
+
+            // Skip seeding WIP staging kardex if an existing stock balance already holds stock at this location
+            // (prevents double-counting on repeated syncs when stock came from ledger documents).
+            if (existingBal && Number(existingBal.quantityOnHand || 0) >= stageQty - 1e-6) {
+              continue;
+            }
 
             let qtyAfter = stageQty;
             let kgAfter = deltaWeight;
@@ -1982,6 +2003,768 @@ export async function syncSnapshotBundleToRelationalPostgres(
     summary.warnings.push(
       `WIP staging balance sync warning: ${err instanceof Error ? err.message : String(err)}`
     );
+  }
+
+  // 14. Sync Purchase Requisitions + Lines
+  try {
+    const rawPrs: any[] = Array.isArray(inventoryPayload?.purchaseRequisitions)
+      ? inventoryPayload.purchaseRequisitions
+      : [];
+    if (
+      rawPrs.length > 0 &&
+      typeof prisma.purchaseRequisition?.upsert === 'function' &&
+      typeof prisma.unitOfMeasure?.findMany === 'function'
+    ) {
+      const unitsAll = await prisma.unitOfMeasure.findMany({ select: { id: true, code: true } });
+      const unitByIdMap = new Map(unitsAll.map(u => [u.id, u.id]));
+      const unitByCodeMap = new Map(unitsAll.map(u => [u.code.trim().toUpperCase(), u.id]));
+      const fallbackUnitId = unitByCodeMap.get('PCS') || unitsAll[0]?.id;
+      const validPrStatuses = new Set(['OPEN', 'APPROVED', 'ORDERED', 'PARTIALLY_RECEIVED', 'CLOSED', 'CANCELLED']);
+
+      for (const pr of rawPrs) {
+        const prNumber = String(pr?.prNumber || '').trim();
+        if (!prNumber) continue;
+        const rawStatus = String(pr?.status || 'OPEN').trim().toUpperCase();
+        const status = (validPrStatuses.has(rawStatus) ? rawStatus : 'OPEN') as any;
+
+        const inputLines: any[] =
+          Array.isArray(pr?.lines) && pr.lines.length > 0
+            ? pr.lines
+            : pr?.materialCode || pr?.partId
+              ? [
+                  {
+                    partId: pr.partId,
+                    partCode: pr.materialCode,
+                    unitCode: pr.unit || 'KG',
+                    requestedQty: pr.quantity ?? 0,
+                    requestedWeightKg: pr.unit === 'KG' ? pr.quantity : null,
+                    receivedQty: 0,
+                    requiredDate: pr.createdAt || new Date().toISOString(),
+                    supplySource: 'MARKET_PURCHASE',
+                    notes: pr.notes || null,
+                    lineNumber: 1,
+                  },
+                ]
+              : [];
+
+        const resolvedLines: Array<{
+          lineNumber: number;
+          partId: string;
+          unitId: string;
+          requestedQty: Prisma.Decimal;
+          requestedWeightKg: Prisma.Decimal | null;
+          receivedQty: Prisma.Decimal;
+          receivedWeightKg: Prisma.Decimal | null;
+          mrpShortageAtCreation: Prisma.Decimal | null;
+          requiredDate: Date;
+          supplySource: 'MARKET_PURCHASE' | 'SAPCO_CONTRACT';
+          materialContractId: string | null;
+          status: any;
+          notes: string | null;
+        }> = [];
+
+        for (let i = 0; i < inputLines.length; i += 1) {
+          const ln = inputLines[i];
+          const resolvedPart = resolveExistingDbPart(ln?.partId, ln?.partCode);
+          if (!resolvedPart) continue;
+          const resolvedUnitId =
+            (ln?.unitId && unitByIdMap.get(String(ln.unitId))) ||
+            (ln?.unitCode && unitByCodeMap.get(String(ln.unitCode).trim().toUpperCase())) ||
+            resolvedPart.unitId ||
+            fallbackUnitId;
+          if (!resolvedUnitId) continue;
+          const lineStatusRaw = String(ln?.status || status).trim().toUpperCase();
+          const lineStatus = validPrStatuses.has(lineStatusRaw) ? lineStatusRaw : status;
+          const contractHit =
+            (ln?.materialContractId && contractById.get(String(ln.materialContractId))) ||
+            (ln?.materialContractNumber && contractByNumber.get(String(ln.materialContractNumber).trim()));
+          resolvedLines.push({
+            lineNumber: Number.isFinite(Number(ln?.lineNumber)) ? Math.round(Number(ln.lineNumber)) : i + 1,
+            partId: resolvedPart.id,
+            unitId: resolvedUnitId,
+            requestedQty: toDec(ln?.requestedQty ?? 0),
+            requestedWeightKg: ln?.requestedWeightKg != null ? toDec(ln.requestedWeightKg) : null,
+            receivedQty: toDec(ln?.receivedQty ?? 0),
+            receivedWeightKg: ln?.receivedWeightKg != null ? toDec(ln.receivedWeightKg) : null,
+            mrpShortageAtCreation: ln?.mrpShortageAtCreation != null ? toDec(ln.mrpShortageAtCreation) : null,
+            requiredDate: parseDateSafe(ln?.requiredDate),
+            supplySource: ln?.supplySource === 'SAPCO_CONTRACT' ? 'SAPCO_CONTRACT' : 'MARKET_PURCHASE',
+            materialContractId: contractHit?.id || null,
+            status: lineStatus,
+            notes: ln?.notes ? String(ln.notes) : null,
+          });
+        }
+        if (resolvedLines.length === 0) continue;
+
+        try {
+          const existingPr = await prisma.purchaseRequisition.findUnique({ where: { prNumber }, select: { id: true } });
+          const prHeaderData = {
+            status,
+            mrpRunRef: pr.mrpRunRef ? String(pr.mrpRunRef) : null,
+            mrpHorizonDays: Number.isFinite(Number(pr.mrpHorizonDays)) ? Math.round(Number(pr.mrpHorizonDays)) : null,
+            mrpReferenceDate: pr.mrpReferenceDate ? parseDateSafe(pr.mrpReferenceDate) : null,
+            requestedByName: pr.requestedByName || pr.requestedBy || null,
+            approvedByName: pr.approvedByName || null,
+            approvedAt: pr.approvedAt ? parseDateSafe(pr.approvedAt) : null,
+            orderedByName: pr.orderedByName || null,
+            orderedAt: pr.orderedAt ? parseDateSafe(pr.orderedAt) : null,
+            externalOrderRef: pr.externalOrderRef || null,
+            cancelledByName: pr.cancelledByName || null,
+            cancelledAt: pr.cancelledAt ? parseDateSafe(pr.cancelledAt) : null,
+            cancellationReason: pr.cancellationReason || null,
+            notes: pr.notes || null,
+          };
+          const upsertedPr = existingPr
+            ? await prisma.purchaseRequisition.update({
+                where: { id: existingPr.id },
+                data: prHeaderData,
+                select: { id: true },
+              })
+            : await prisma.purchaseRequisition.create({
+                data: {
+                  id: pr.id ? String(pr.id) : undefined,
+                  prNumber,
+                  ...prHeaderData,
+                },
+                select: { id: true },
+              });
+
+          for (const line of resolvedLines) {
+            const existingLine = await prisma.purchaseRequisitionLine.findFirst({
+              where: { requisitionId: upsertedPr.id, lineNumber: line.lineNumber },
+              select: { id: true },
+            });
+            if (existingLine) {
+              await prisma.purchaseRequisitionLine.update({
+                where: { id: existingLine.id },
+                data: {
+                  partId: line.partId,
+                  unitId: line.unitId,
+                  requestedQty: line.requestedQty,
+                  requestedWeightKg: line.requestedWeightKg,
+                  receivedQty: line.receivedQty,
+                  receivedWeightKg: line.receivedWeightKg,
+                  requiredDate: line.requiredDate,
+                  supplySource: line.supplySource,
+                  materialContractId: line.materialContractId,
+                  status: line.status,
+                  notes: line.notes,
+                },
+              });
+            } else {
+              await prisma.purchaseRequisitionLine.create({
+                data: {
+                  requisitionId: upsertedPr.id,
+                  ...line,
+                },
+              });
+            }
+          }
+        } catch (prErr) {
+          summary.warnings.push(
+            `PurchaseRequisition ${prNumber}: ${prErr instanceof Error ? prErr.message : String(prErr)}`
+          );
+        }
+      }
+    }
+  } catch (err) {
+    summary.warnings.push(
+      `PurchaseRequisition sync warning: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  // 15. Sync Quality Inspections, NCRs & Rework Orders
+  try {
+    const qm = inventoryPayload?.qualityManagementState;
+    if (qm && typeof qm === 'object' && typeof prisma.qualityInspection?.findUnique === 'function') {
+      const [allWarehouses, allLots, allCoils, allDocs, allProdOps] = await Promise.all([
+        prisma.warehouse.findMany({ select: { id: true, code: true } }),
+        prisma.materialLot.findMany({ select: { id: true, lotNumber: true } }),
+        prisma.physicalCoil.findMany({ select: { id: true, coilId: true, coilPackNumber: true } }),
+        prisma.inventoryDocument.findMany({ select: { id: true, documentNumber: true } }),
+        prisma.productionOperation.findMany({ select: { id: true, manufacturingOrderId: true, stepNumber: true } }),
+      ]);
+      const whById = new Map(allWarehouses.map(w => [w.id, w.id]));
+      const whByCode = new Map(allWarehouses.map(w => [w.code.trim().toUpperCase(), w.id]));
+      const lotById = new Map(allLots.map(l => [l.id, l.id]));
+      const lotByNum = new Map(allLots.map(l => [l.lotNumber.trim().toUpperCase(), l.id]));
+      const coilById = new Map(allCoils.map(c => [c.id, c.id]));
+      const coilByCode = new Map(allCoils.map(c => [c.coilId.trim().toUpperCase(), c.id]));
+      const docById = new Map(allDocs.map(d => [d.id, d.id]));
+      const docByNum = new Map(allDocs.map(d => [d.documentNumber.trim().toUpperCase(), d.id]));
+      const opById = new Map(allProdOps.map(o => [o.id, o.id]));
+
+      const inspIdMap = new Map<string, string>();
+      const ncrIdMap = new Map<string, string>();
+
+      const resolveQmLinks = (rec: any) => {
+        const partHit = resolveExistingDbPart(rec.partId, rec.partCode);
+        const whId =
+          (rec.warehouseId && whById.get(String(rec.warehouseId))) ||
+          (rec.warehouseId && whByCode.get(String(rec.warehouseId).trim().toUpperCase())) ||
+          null;
+        const lotId =
+          (rec.materialLotId && lotById.get(String(rec.materialLotId))) ||
+          (rec.lotNumber && lotByNum.get(String(rec.lotNumber).trim().toUpperCase())) ||
+          null;
+        const coilId =
+          (rec.physicalCoilId && coilById.get(String(rec.physicalCoilId))) ||
+          (rec.coilId && (coilById.get(String(rec.coilId)) || coilByCode.get(String(rec.coilId).trim().toUpperCase()))) ||
+          null;
+        const moHit =
+          (rec.moNumber && syncedMoByNumber.get(String(rec.moNumber).trim().toUpperCase())) ||
+          (rec.moId && syncedMoBySnapshotId.get(String(rec.moId))) ||
+          null;
+        const mappedOp = rec.operationId ? syncedOpBySnapshotId.get(String(rec.operationId)) || String(rec.operationId) : null;
+        const opId = mappedOp && opById.get(mappedOp) ? mappedOp : null;
+        const contractHit =
+          (rec.contractId && contractById.get(String(rec.contractId))) ||
+          (rec.contractNumber && contractByNumber.get(String(rec.contractNumber).trim())) ||
+          null;
+        return {
+          partId: partHit?.id || null,
+          partRefId: String(rec.partId || partHit?.id || rec.partCode || 'UNKNOWN'),
+          warehouseId: whId,
+          warehouseRefId: rec.warehouseId ? String(rec.warehouseId) : null,
+          materialLotId: lotId,
+          physicalCoilId: coilId,
+          coilRefId: rec.physicalCoilId || rec.coilId || null,
+          manufacturingOrderId: moHit?.id || null,
+          moRefId: rec.moId ? String(rec.moId) : null,
+          productionOperationId: opId,
+          operationRefId: rec.operationId ? String(rec.operationId) : null,
+          materialContractId: contractHit?.id || null,
+          contractRefId: rec.contractId ? String(rec.contractId) : null,
+        };
+      };
+
+      const resolveDocRef = (idVal: any, numVal: any): string | null =>
+        (idVal && docById.get(String(idVal))) ||
+        (numVal && docByNum.get(String(numVal).trim().toUpperCase())) ||
+        null;
+
+      const rawInsps: any[] = Array.isArray(qm.inspections) ? qm.inspections : [];
+      for (const ins of rawInsps) {
+        const insNum = String(ins?.inspectionNumber || '').trim();
+        if (!insNum) continue;
+        try {
+          const fk = resolveQmLinks(ins);
+          const data: any = {
+            inspectionType: ins.inspectionType || 'IN_PROCESS',
+            status: ins.status || 'PENDING',
+            decision: ins.decision || 'PENDING',
+            resultingQualityStatus: ins.resultingQualityStatus || null,
+            ...fk,
+            partCode: String(ins.partCode || ''),
+            partName: String(ins.partName || ''),
+            warehouseName: ins.warehouseName || null,
+            locationCode: ins.locationCode || null,
+            balanceId: ins.balanceId || null,
+            lotNumber: ins.lotNumber || null,
+            heatNumber: ins.heatNumber || null,
+            coilId: ins.coilId || null,
+            coilPackNumber: ins.coilPackNumber || null,
+            moNumber: ins.moNumber || null,
+            operationCode: ins.operationCode || null,
+            operationName: ins.operationName || null,
+            contractNumber: ins.contractNumber || null,
+            supplierName: ins.supplierName || null,
+            ownership: ins.ownership || null,
+            sourceDocumentNumber: ins.sourceDocumentNumber || null,
+            inspectedQty: toDec(ins.inspectedQty ?? 0),
+            acceptedQty: toDec(ins.acceptedQty ?? 0),
+            rejectedQty: toDec(ins.rejectedQty ?? 0),
+            reworkQty: toDec(ins.reworkQty ?? 0),
+            unit: String(ins.unit || 'PCS'),
+            weightKg: toDec(ins.weightKg ?? 0),
+            checklist: Array.isArray(ins.checklist) ? ins.checklist : [],
+            defectCodes: Array.isArray(ins.defectCodes) ? ins.defectCodes : [],
+            defectCategory: ins.defectCategory || null,
+            defectSummary: ins.defectSummary || null,
+            notes: ins.notes || null,
+            linkedQmDocumentId: resolveDocRef(ins.linkedQmDocumentId, ins.linkedQmDocumentNumber),
+            linkedQmDocumentNumber: ins.linkedQmDocumentNumber || null,
+            linkedNcrId: ins.linkedNcrId || null,
+            linkedNcrNumber: ins.linkedNcrNumber || null,
+            inspectorUid: String(ins.inspectorUid || 'USR-QC'),
+            inspectorName: String(ins.inspectorName || 'بازرس کنترل کیفیت'),
+            inspectedAt: parseDateSafe(ins.inspectedAt),
+            decidedAt: ins.decidedAt ? parseDateSafe(ins.decidedAt) : null,
+          };
+          const existing = await prisma.qualityInspection.findUnique({ where: { inspectionNumber: insNum }, select: { id: true } });
+          const saved = existing
+            ? await prisma.qualityInspection.update({ where: { id: existing.id }, data, select: { id: true } })
+            : await prisma.qualityInspection.create({
+                data: { id: ins.id ? String(ins.id) : undefined, inspectionNumber: insNum, ...data },
+                select: { id: true },
+              });
+          inspIdMap.set(String(ins.id || insNum), saved.id);
+          inspIdMap.set(insNum, saved.id);
+        } catch (insErr) {
+          summary.warnings.push(`QualityInspection ${insNum}: ${insErr instanceof Error ? insErr.message : String(insErr)}`);
+        }
+      }
+
+      const rawNcrs: any[] = Array.isArray(qm.ncrs) ? qm.ncrs : [];
+      for (const ncr of rawNcrs) {
+        const ncrNum = String(ncr?.ncrNumber || '').trim();
+        if (!ncrNum) continue;
+        try {
+          const fk = resolveQmLinks(ncr);
+          const resolvedInspId =
+            (ncr.inspectionId && inspIdMap.get(String(ncr.inspectionId))) ||
+            (ncr.inspectionNumber && inspIdMap.get(String(ncr.inspectionNumber))) ||
+            null;
+          const data: any = {
+            title: String(ncr.title || ncrNum),
+            sourceType: ncr.sourceType || 'IN_PROCESS_INSPECTION',
+            severity: ncr.severity || 'MAJOR',
+            category: ncr.category || 'OTHER',
+            defectCode: String(ncr.defectCode || 'DEF-OTHER'),
+            defectLabelFa: String(ncr.defectLabelFa || 'عدم انطباق کیفی'),
+            status: ncr.status || 'OPEN',
+            disposition: ncr.disposition || 'PENDING',
+            resultingQualityStatus: ncr.resultingQualityStatus || null,
+            inspectionId: resolvedInspId,
+            inspectionNumber: ncr.inspectionNumber || null,
+            ...fk,
+            partCode: String(ncr.partCode || ''),
+            partName: String(ncr.partName || ''),
+            warehouseName: ncr.warehouseName || null,
+            locationCode: ncr.locationCode || null,
+            balanceId: ncr.balanceId || null,
+            lotNumber: ncr.lotNumber || null,
+            heatNumber: ncr.heatNumber || null,
+            coilId: ncr.coilId || null,
+            coilPackNumber: ncr.coilPackNumber || null,
+            moNumber: ncr.moNumber || null,
+            operationCode: ncr.operationCode || null,
+            operationName: ncr.operationName || null,
+            contractNumber: ncr.contractNumber || null,
+            supplierName: ncr.supplierName || null,
+            ownership: ncr.ownership || null,
+            affectedQty: toDec(ncr.affectedQty ?? 0),
+            containedQty: toDec(ncr.containedQty ?? 0),
+            reworkedGoodQty: toDec(ncr.reworkedGoodQty ?? 0),
+            scrappedQty: toDec(ncr.scrappedQty ?? 0),
+            returnedToProductionQty: toDec(ncr.returnedToProductionQty ?? 0),
+            returnedToSupplierQty: toDec(ncr.returnedToSupplierQty ?? 0),
+            unit: String(ncr.unit || 'PCS'),
+            weightKg: toDec(ncr.weightKg ?? 0),
+            description: String(ncr.description || ''),
+            containmentAction: ncr.containmentAction || null,
+            containedAt: ncr.containedAt ? parseDateSafe(ncr.containedAt) : null,
+            containedByName: ncr.containedByName || null,
+            containmentQmDocId: resolveDocRef(ncr.containmentQmDocId, ncr.containmentQmDocNumber),
+            containmentQmDocNumber: ncr.containmentQmDocNumber || null,
+            rootCause: ncr.rootCause || null,
+            correctiveAction: ncr.correctiveAction || null,
+            dispositionNotes: ncr.dispositionNotes || null,
+            dispositionedAt: ncr.dispositionedAt ? parseDateSafe(ncr.dispositionedAt) : null,
+            dispositionedByName: ncr.dispositionedByName || null,
+            dispositionDocId: resolveDocRef(ncr.dispositionDocId, ncr.dispositionDocNumber),
+            dispositionDocNumber: ncr.dispositionDocNumber || null,
+            linkedReworkOrderId: ncr.linkedReworkOrderId || null,
+            linkedReworkNumber: ncr.linkedReworkNumber || null,
+            closedAt: ncr.closedAt ? parseDateSafe(ncr.closedAt) : null,
+            closedByName: ncr.closedByName || null,
+            createdByUid: String(ncr.createdByUid || 'USR-QC'),
+            createdByName: String(ncr.createdByName || 'بازرس کنترل کیفیت'),
+          };
+          const existing = await prisma.qualityNonconformance.findUnique({ where: { ncrNumber: ncrNum }, select: { id: true } });
+          const saved = existing
+            ? await prisma.qualityNonconformance.update({ where: { id: existing.id }, data, select: { id: true } })
+            : await prisma.qualityNonconformance.create({
+                data: { id: ncr.id ? String(ncr.id) : undefined, ncrNumber: ncrNum, ...data },
+                select: { id: true },
+              });
+          ncrIdMap.set(String(ncr.id || ncrNum), saved.id);
+          ncrIdMap.set(ncrNum, saved.id);
+        } catch (ncrErr) {
+          summary.warnings.push(`QualityNonconformance ${ncrNum}: ${ncrErr instanceof Error ? ncrErr.message : String(ncrErr)}`);
+        }
+      }
+
+      const rawReworks: any[] = Array.isArray(qm.reworkOrders) ? qm.reworkOrders : [];
+      for (const rw of rawReworks) {
+        const rwNum = String(rw?.reworkNumber || '').trim();
+        if (!rwNum) continue;
+        const resolvedNcrId =
+          (rw.ncrId && ncrIdMap.get(String(rw.ncrId))) ||
+          (rw.ncrNumber && ncrIdMap.get(String(rw.ncrNumber))) ||
+          null;
+        if (!resolvedNcrId) continue;
+        try {
+          const fk = resolveQmLinks(rw);
+          const resolvedInspId =
+            (rw.inspectionId && inspIdMap.get(String(rw.inspectionId))) || null;
+          const data: any = {
+            ncrId: resolvedNcrId,
+            ncrNumber: String(rw.ncrNumber || ''),
+            inspectionId: resolvedInspId,
+            ...fk,
+            partCode: String(rw.partCode || ''),
+            partName: String(rw.partName || ''),
+            locationCode: rw.locationCode || null,
+            balanceId: rw.balanceId || null,
+            lotNumber: rw.lotNumber || null,
+            coilId: rw.coilId || null,
+            moNumber: rw.moNumber || null,
+            sourceOperationCode: rw.sourceOperationCode || null,
+            targetOperationCode: rw.targetOperationCode || null,
+            contractNumber: rw.contractNumber || null,
+            ownership: rw.ownership || null,
+            plannedReworkQty: toDec(rw.plannedReworkQty ?? 0),
+            completedGoodQty: toDec(rw.completedGoodQty ?? 0),
+            scrappedQty: toDec(rw.scrappedQty ?? 0),
+            remainingQty: toDec(rw.remainingQty ?? 0),
+            unit: String(rw.unit || 'PCS'),
+            weightKg: toDec(rw.weightKg ?? 0),
+            status: rw.status || 'OPEN',
+            instructions: String(rw.instructions || 'بازکاری و تایید مجدد کنترل کیفیت'),
+            returnToProduction: rw.returnToProduction !== false,
+            returnDocumentId: resolveDocRef(rw.returnDocumentId, rw.returnDocumentNumber),
+            returnDocumentNumber: rw.returnDocumentNumber || null,
+            scrapDocumentId: resolveDocRef(rw.scrapDocumentId, rw.scrapDocumentNumber),
+            scrapDocumentNumber: rw.scrapDocumentNumber || null,
+            assignedToName: rw.assignedToName || null,
+            completionNotes: rw.completionNotes || null,
+            createdByUid: String(rw.createdByUid || 'USR-QC'),
+            createdByName: String(rw.createdByName || 'بازرس کنترل کیفیت'),
+            completedAt: rw.completedAt ? parseDateSafe(rw.completedAt) : null,
+          };
+          const existing = await prisma.qualityReworkOrder.findUnique({ where: { reworkNumber: rwNum }, select: { id: true } });
+          if (existing) {
+            await prisma.qualityReworkOrder.update({ where: { id: existing.id }, data });
+          } else {
+            await prisma.qualityReworkOrder.create({
+              data: { id: rw.id ? String(rw.id) : undefined, reworkNumber: rwNum, ...data },
+            });
+          }
+        } catch (rwErr) {
+          summary.warnings.push(`QualityReworkOrder ${rwNum}: ${rwErr instanceof Error ? rwErr.message : String(rwErr)}`);
+        }
+      }
+    }
+  } catch (err) {
+    summary.warnings.push(`Quality sync warning: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 16. Sync SavedReportConfigs
+  try {
+    const reportConfigs: any[] = Array.isArray(inventoryPayload?.savedReportConfigs)
+      ? inventoryPayload.savedReportConfigs
+      : [];
+    if (reportConfigs.length > 0 && typeof prisma.savedReportConfig?.upsert === 'function') {
+      for (const cfg of reportConfigs) {
+        const id = String(cfg?.id || '').trim();
+        const name = String(cfg?.name || '').trim();
+        if (!id || !name) continue;
+        await prisma.savedReportConfig.upsert({
+          where: { id },
+          create: {
+            id,
+            name,
+            reportType: String(cfg.reportType || 'CUSTOM'),
+            selectedColumns: Array.isArray(cfg.selectedColumns) ? cfg.selectedColumns : [],
+            groupBy: Array.isArray(cfg.groupBy) ? cfg.groupBy : [],
+            filters: cfg.filters && typeof cfg.filters === 'object' ? cfg.filters : {},
+            sortBy: cfg.sortBy ? String(cfg.sortBy) : null,
+            sortOrder: cfg.sortOrder === 'desc' ? 'desc' : 'asc',
+          },
+          update: {
+            name,
+            reportType: String(cfg.reportType || 'CUSTOM'),
+            selectedColumns: Array.isArray(cfg.selectedColumns) ? cfg.selectedColumns : [],
+            groupBy: Array.isArray(cfg.groupBy) ? cfg.groupBy : [],
+            filters: cfg.filters && typeof cfg.filters === 'object' ? cfg.filters : {},
+            sortBy: cfg.sortBy ? String(cfg.sortBy) : null,
+            sortOrder: cfg.sortOrder === 'desc' ? 'desc' : 'asc',
+          },
+        });
+      }
+    }
+  } catch (err) {
+    summary.warnings.push(`SavedReportConfig sync warning: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 17. Sync SystemSettings (Workspace Prefs, Planning Control & Planning Extensions)
+  try {
+    const sysSettings: any[] = Array.isArray(inventoryPayload?.systemSettings)
+      ? inventoryPayload.systemSettings
+      : [];
+    if (sysSettings.length > 0 && typeof prisma.systemSetting?.upsert === 'function') {
+      for (const s of sysSettings) {
+        const key = String(s?.key || '').trim();
+        if (!key || typeof s?.value !== 'string') continue;
+        await prisma.systemSetting.upsert({
+          where: { key },
+          create: {
+            key,
+            value: s.value,
+            category: String(s.category || 'GENERAL'),
+            description: s.description ? String(s.description) : null,
+          },
+          update: {
+            value: s.value,
+            category: String(s.category || 'GENERAL'),
+          },
+        });
+      }
+    }
+  } catch (err) {
+    summary.warnings.push(`SystemSetting sync warning: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 18. Sync MasterCategories & MasterItems
+  try {
+    const masterCategories: any[] = Array.isArray(inventoryPayload?.masterCategories)
+      ? inventoryPayload.masterCategories
+      : [];
+    if (
+      masterCategories.length > 0 &&
+      typeof prisma.masterCategory?.upsert === 'function' &&
+      typeof prisma.masterItem?.upsert === 'function'
+    ) {
+      for (const cat of masterCategories) {
+        const code = String(cat?.code || '').trim().toUpperCase();
+        const name = String(cat?.name || code).trim();
+        if (!code) continue;
+        const dbCat = await prisma.masterCategory.upsert({
+          where: { code },
+          create: {
+            code,
+            name,
+            description: cat.description ? String(cat.description) : null,
+            isSystem: Boolean(cat.isSystem),
+            isDeleted: Boolean(cat.isDeleted),
+          },
+          update: {
+            name,
+            description: cat.description ? String(cat.description) : null,
+            isDeleted: Boolean(cat.isDeleted),
+          },
+          select: { id: true },
+        });
+        const items: any[] = Array.isArray(cat.items) ? cat.items : [];
+        for (const it of items) {
+          const itemCode = String(it?.code || '').trim().toUpperCase();
+          const itemValue = String(it?.value || '').trim();
+          if (!itemCode || !itemValue) continue;
+          await prisma.masterItem.upsert({
+            where: { categoryId_code: { categoryId: dbCat.id, code: itemCode } },
+            create: {
+              categoryId: dbCat.id,
+              code: itemCode,
+              value: itemValue,
+              orderIndex: Number.isFinite(Number(it.orderIndex)) ? Math.round(Number(it.orderIndex)) : 0,
+              isActive: it.isActive !== false,
+              metadata: it.metadata ?? undefined,
+              isDeleted: Boolean(it.isDeleted),
+            },
+            update: {
+              value: itemValue,
+              orderIndex: Number.isFinite(Number(it.orderIndex)) ? Math.round(Number(it.orderIndex)) : 0,
+              isActive: it.isActive !== false,
+              metadata: it.metadata ?? undefined,
+              isDeleted: Boolean(it.isDeleted),
+            },
+          });
+        }
+      }
+    }
+  } catch (err) {
+    summary.warnings.push(`MasterCategory sync warning: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 19. Sync Shop-Floor ProductionReports, Scraps, MachineAssignments & D3 ProductionLogs
+  try {
+    const wipExtras = (wipPayload || {}) as any;
+    const rawAssignments: any[] = Array.isArray(wipExtras.machineAssignments) ? wipExtras.machineAssignments : [];
+    const rawReports: any[] = Array.isArray(wipExtras.productionReports) ? wipExtras.productionReports : [];
+    const rawWorkOrderLogs: any[] = Array.isArray(wipExtras.workOrderLogs) ? wipExtras.workOrderLogs : [];
+
+    if ((rawAssignments.length > 0 || rawReports.length > 0) && typeof prisma.productionOperation?.findMany === 'function') {
+      const [allShifts, allProdOps, allMachines] = await Promise.all([
+        prisma.shift.findMany({ select: { id: true, code: true } }),
+        prisma.productionOperation.findMany({ select: { id: true, manufacturingOrderId: true, stepNumber: true } }),
+        prisma.machine.findMany({ select: { id: true, code: true } }),
+      ]);
+      const shiftById = new Map(allShifts.map(s => [s.id, s.id]));
+      const shiftByCode = new Map(allShifts.map(s => [s.code.trim().toUpperCase(), s.id]));
+      const defaultShiftId = allShifts[0]?.id;
+      const opById = new Map(allProdOps.map(o => [o.id, o.id]));
+      const opByMoStep = new Map(allProdOps.map(o => [`${o.manufacturingOrderId}::${o.stepNumber}`, o.id]));
+      const mById = new Map(allMachines.map(m => [m.id, m.id]));
+      const mByCode = new Map(allMachines.map(m => [m.code.trim().toUpperCase(), m.id]));
+
+      const resolveOpRef = (rec: any): string | null => {
+        if (rec.productionOperationId) {
+          const mapped = syncedOpBySnapshotId.get(String(rec.productionOperationId)) || String(rec.productionOperationId);
+          if (opById.has(mapped)) return mapped;
+        }
+        const moHit =
+          (rec.moNumber && syncedMoByNumber.get(String(rec.moNumber).trim().toUpperCase())) ||
+          (rec.manufacturingOrderId && syncedMoBySnapshotId.get(String(rec.manufacturingOrderId)));
+        if (moHit && rec.stepNumber != null) {
+          return opByMoStep.get(`${moHit.id}::${Math.round(Number(rec.stepNumber))}`) || null;
+        }
+        return null;
+      };
+
+      const resolveMachineRef = (rec: any): string | null =>
+        (rec.machineId && mById.get(String(rec.machineId))) ||
+        (rec.machineCode && mByCode.get(String(rec.machineCode).trim().toUpperCase())) ||
+        null;
+
+      const resolveShiftRef = (rec: any): string | undefined =>
+        (rec.shiftId && shiftById.get(String(rec.shiftId))) ||
+        (rec.shiftCode && shiftByCode.get(String(rec.shiftCode).trim().toUpperCase())) ||
+        defaultShiftId;
+
+      for (const a of rawAssignments) {
+        if (!a?.id) continue;
+        const machineId = resolveMachineRef(a);
+        const productionOperationId = resolveOpRef(a);
+        const shiftId = resolveShiftRef(a);
+        if (!machineId || !productionOperationId || !shiftId) continue;
+        try {
+          await prisma.machineAssignment.upsert({
+            where: { id: String(a.id) },
+            create: {
+              id: String(a.id),
+              machineId,
+              productionOperationId,
+              shiftId,
+              assignedDate: parseDateSafe(a.assignedDate),
+              status: a.status || 'SCHEDULED',
+              notes: a.notes || null,
+            },
+            update: {
+              machineId,
+              productionOperationId,
+              shiftId,
+              assignedDate: parseDateSafe(a.assignedDate),
+              status: a.status || 'SCHEDULED',
+              notes: a.notes || null,
+            },
+          });
+        } catch {
+          // ignore duplicate/constraint error
+        }
+      }
+
+      for (const rep of rawReports) {
+        if (!rep?.id) continue;
+        const productionOperationId = resolveOpRef(rep);
+        const machineId = resolveMachineRef(rep);
+        const shiftId = resolveShiftRef(rep);
+        const moHit =
+          (rep.moNumber && syncedMoByNumber.get(String(rep.moNumber).trim().toUpperCase())) ||
+          (rep.manufacturingOrderId && syncedMoBySnapshotId.get(String(rep.manufacturingOrderId)));
+        if (!moHit || !productionOperationId || !machineId || !shiftId) continue;
+        try {
+          const dieHit = rep.dieId ? dieById.get(String(rep.dieId)) : undefined;
+          const existsRep = await prisma.productionReport.findUnique({ where: { id: String(rep.id) }, select: { id: true } });
+          if (!existsRep) {
+            const repNumber = rep.reportNumber
+              ? String(rep.reportNumber)
+              : `PR-SYNC-${String(rep.id).slice(0, 12)}`;
+            await prisma.productionReport.create({
+              data: {
+                id: String(rep.id),
+                reportNumber: repNumber,
+                manufacturingOrderId: moHit.id,
+                productionOperationId,
+                machineId,
+                dieId: dieHit?.id || null,
+                shiftId,
+                reportDate: parseDateSafe(rep.reportDate),
+                strokeCounterStart: rep.strokeCounterStart ?? null,
+                strokeCounterEnd: rep.strokeCounterEnd ?? null,
+                goodQuantity: toDec(rep.goodQuantity ?? 0),
+                scrapQuantity: toDec(rep.scrapQuantity ?? 0),
+                reworkQuantity: toDec(rep.reworkQuantity ?? 0),
+                rejectedQuantity: toDec(rep.rejectedQuantity ?? 0),
+                scrapReasonText: rep.scrapReasonText || null,
+                wipIdempotencyKey: rep.wipIdempotencyKey || null,
+                runTimeMinutes: rep.runTimeMinutes ?? 0,
+                downtimeMinutes: rep.downtimeMinutes ?? 0,
+                downtimeReason: rep.downtimeReason || null,
+                documentStatus: rep.documentStatus || 'CONFIRMED',
+                postingStatus: rep.postingStatus || 'POSTED',
+                notes: rep.notes || null,
+              },
+            });
+            const scraps: any[] = Array.isArray(rep.scraps) ? rep.scraps : [];
+            for (const sc of scraps) {
+              if (!sc?.id) continue;
+              await prisma.productionScrap.upsert({
+                where: { id: String(sc.id) },
+                create: {
+                  id: String(sc.id),
+                  productionReportId: String(rep.id),
+                  productionOperationId,
+                  scrapReason: sc.scrapReason || 'OTHER',
+                  quantity: toDec(sc.quantity ?? 0),
+                  weightKg: toDec(sc.weightKg ?? 0),
+                  isRecoverable: Boolean(sc.isRecoverable),
+                  notes: sc.notes || null,
+                },
+                update: {},
+              });
+            }
+          }
+        } catch {
+          // ignore duplicate idempotencyKey or constraint issue
+        }
+      }
+    }
+
+    if (
+      rawWorkOrderLogs.length > 0 &&
+      typeof prisma.productionLog?.upsert === 'function' &&
+      typeof prisma.workOrder?.findUnique === 'function' &&
+      typeof prisma.routingOperation?.findUnique === 'function'
+    ) {
+      for (const wlog of rawWorkOrderLogs) {
+        if (!wlog?.id || !wlog?.workOrderId || !wlog?.operationId) continue;
+        try {
+          const [wo, rop] = await Promise.all([
+            prisma.workOrder.findUnique({ where: { id: String(wlog.workOrderId) }, select: { id: true } }),
+            prisma.routingOperation.findUnique({ where: { id: String(wlog.operationId) }, select: { id: true } }),
+          ]);
+          if (!wo || !rop) continue;
+          await prisma.productionLog.upsert({
+            where: { id: String(wlog.id) },
+            create: {
+              id: String(wlog.id),
+              workOrderId: wo.id,
+              operationId: rop.id,
+              goodQuantity: toDec(wlog.goodQuantity ?? 0),
+              scrapQuantity: toDec(wlog.scrapQuantity ?? 0),
+              operatorId: wlog.operatorId || null,
+              isApproved: Boolean(wlog.isApproved),
+              approvedBy: wlog.approvedBy || null,
+              approvedAt: wlog.approvedAt ? parseDateSafe(wlog.approvedAt) : null,
+              logDate: parseDateSafe(wlog.logDate),
+              shiftName: wlog.shiftName || null,
+              notes: wlog.notes || null,
+            },
+            update: {
+              goodQuantity: toDec(wlog.goodQuantity ?? 0),
+              scrapQuantity: toDec(wlog.scrapQuantity ?? 0),
+              isApproved: Boolean(wlog.isApproved),
+              notes: wlog.notes || null,
+            },
+          });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch (err) {
+    summary.warnings.push(`Shop-floor reports/logs sync warning: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   emitProgress('done', 'همگام‌سازی جداول رابطه‌ای تکمیل شد.', 1);
