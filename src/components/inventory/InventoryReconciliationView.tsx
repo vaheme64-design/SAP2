@@ -41,6 +41,7 @@ import { EmptyState } from '../common/EmptyState';
 import { SearchableSelect } from '../common/SearchableSelect';
 import { ClearFiltersButton } from '../common/ClearFiltersButton';
 import { useErpRouter } from '../../context/RouterContext';
+import { invalidateErpCacheTags } from '../../utils/erpDataCacheTags';
 
 interface ReconciliationDiscrepancy {
   id: string;
@@ -254,7 +255,10 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await fetch('/api/inventory/reconciliation');
+      const res = await fetch('/api/inventory/reconciliation', {
+        cache: 'no-store',
+        headers: { 'x-kpims-nocache': '1' },
+      });
       const json = await res.json();
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'خطا در دریافت گزارش تطبیق انبار');
@@ -270,9 +274,13 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
   const loadProductionComparison = useCallback(async () => {
     setMoLoading(true);
     try {
-      const reqs: Promise<Response>[] = [fetch('/api/wip/orders')];
+      const noCacheInit: RequestInit = {
+        cache: 'no-store',
+        headers: { 'x-kpims-nocache': '1' },
+      };
+      const reqs: Promise<Response>[] = [fetch('/api/wip/orders', noCacheInit)];
       if (!documentsProp || documentsProp.length === 0) {
-        reqs.push(fetch('/api/inventory/documents'));
+        reqs.push(fetch('/api/inventory/documents', noCacheInit));
       }
       const [ordersRes, docsRes] = await Promise.all(reqs);
       if (ordersRes?.ok) {
@@ -337,6 +345,8 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
     warehouseId: string;
     locationCode?: string;
     lotNumber?: string;
+    physicalCoilId?: string;
+    qualityStatus?: any;
     ownership?: any;
     contractId?: string;
     contractNumber?: string;
@@ -357,6 +367,8 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
         warehouseId: payload.warehouseId,
         locationCode: payload.locationCode,
         lotNumber: payload.lotNumber,
+        physicalCoilId: payload.physicalCoilId,
+        qualityStatus: payload.qualityStatus,
         ownership: payload.ownership,
         contractId: payload.contractId,
         contractNumber: payload.contractNumber,
@@ -410,6 +422,8 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
         warehouseId: bal.warehouseId,
         locationCode: bal.locationCode,
         lotNumber: bal.lotNumber,
+        physicalCoilId: bal.physicalCoilId,
+        qualityStatus: bal.qualityStatus,
         ownership: bal.ownership,
         contractId: bal.contractId,
         contractNumber: bal.contractNumber,
@@ -433,6 +447,8 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
         delete next[bal.id];
         return next;
       });
+      (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache?.();
+      invalidateErpCacheTags(['summary', 'transactions', 'coils', 'plans']);
       await Promise.all([onRefresh(), loadReconciliation(), loadProductionComparison()]);
     } catch (err: any) {
       setCountFeedback({ type: 'error', message: err?.message || 'خطا در ثبت تعدیل' });
@@ -475,6 +491,8 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
       setNewItemQty('');
       setNewItemRef('');
       setShowNewItemForm(false);
+      (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache?.();
+      invalidateErpCacheTags(['summary', 'transactions', 'coils', 'plans']);
       await Promise.all([onRefresh(), loadReconciliation(), loadProductionComparison()]);
     } catch (err: any) {
       setCountFeedback({ type: 'error', message: err?.message || 'خطا در ثبت موجودی جدید' });
@@ -659,6 +677,8 @@ export const InventoryReconciliationView: React.FC<InventoryReconciliationViewPr
         type: 'success',
         message: json.message || 'ردیف‌های تکراری بدون کاردکس پاکسازی و وزن کلاف‌ها همسان‌سازی شد.',
       });
+      (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache?.();
+      invalidateErpCacheTags(['summary', 'transactions', 'coils', 'plans']);
       await Promise.all([onRefresh(), loadReconciliation()]);
     } catch (err: any) {
       setRepairResult({

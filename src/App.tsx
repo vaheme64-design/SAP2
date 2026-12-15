@@ -360,11 +360,14 @@ function AppContent() {
         if (existingPromise && !force) {
           return existingPromise;
         }
+        const fetchInit: RequestInit | undefined = force
+          ? { cache: 'no-store', headers: { 'x-kpims-nocache': '1' } }
+          : undefined;
 
         const task = (async () => {
           switch (tag) {
             case 'summary': {
-              const res = await fetch('/api/inventory/summary').then(r => r.json());
+              const res = await fetch('/api/inventory/summary', fetchInit).then(r => r.json());
               if (res?.success) {
                 setSummary(res.data);
                 snapshotPatch.summary = res.data;
@@ -372,7 +375,7 @@ function AppContent() {
               break;
             }
             case 'transactions': {
-              const res = await fetch('/api/inventory/transactions').then(r => r.json());
+              const res = await fetch('/api/inventory/transactions', fetchInit).then(r => r.json());
               if (res?.success) {
                 const clean = uniqueById<InventoryTransaction>(res.data);
                 setTransactions(clean);
@@ -381,7 +384,7 @@ function AppContent() {
               break;
             }
             case 'parts': {
-              const res = await fetch('/api/parts').then(r => r.json());
+              const res = await fetch('/api/parts', fetchInit).then(r => r.json());
               if (res?.success) {
                 const clean = uniqueById<Part>(res.data);
                 setParts(clean);
@@ -390,7 +393,7 @@ function AppContent() {
               break;
             }
             case 'machines': {
-              const res = await fetch('/api/machines').then(r => r.json());
+              const res = await fetch('/api/machines', fetchInit).then(r => r.json());
               if (res?.success) {
                 const clean = uniqueById<Machine>(res.data);
                 setMachines(clean);
@@ -399,7 +402,7 @@ function AppContent() {
               break;
             }
             case 'routings': {
-              const res = await fetch('/api/routings').then(r => r.json());
+              const res = await fetch('/api/routings', fetchInit).then(r => r.json());
               if (res?.success) {
                 const clean = uniqueById<Routing>(res.data);
                 setRoutings(clean);
@@ -408,7 +411,7 @@ function AppContent() {
               break;
             }
             case 'dies': {
-              const res = await fetch('/api/dies')
+              const res = await fetch('/api/dies', fetchInit)
                 .then(r => r.json())
                 .catch(() => ({ success: false }));
               if (res?.success) {
@@ -419,7 +422,7 @@ function AppContent() {
               break;
             }
             case 'operators': {
-              const res = await fetch('/api/operators')
+              const res = await fetch('/api/operators', fetchInit)
                 .then(r => r.json())
                 .catch(() => ({ success: false }));
               if (res?.success) {
@@ -430,7 +433,7 @@ function AppContent() {
               break;
             }
             case 'halls': {
-              const res = await fetch('/api/halls')
+              const res = await fetch('/api/halls', fetchInit)
                 .then(r => r.json())
                 .catch(() => ({ success: false }));
               if (res?.success) {
@@ -441,7 +444,7 @@ function AppContent() {
               break;
             }
             case 'plans': {
-              const res = await fetch('/api/planning')
+              const res = await fetch('/api/planning', fetchInit)
                 .then(r => r.json())
                 .catch(() => ({ success: false }));
               if (res?.success) {
@@ -452,7 +455,7 @@ function AppContent() {
               break;
             }
             case 'coils': {
-              const res = await fetch('/api/sapco/coils')
+              const res = await fetch('/api/sapco/coils', fetchInit)
                 .then(async r => {
                   if (!r.ok) {
                     return {
@@ -771,6 +774,7 @@ function AppContent() {
       const resData = (finalJob.result || {}) as Record<string, any>;
       if (resData.checkResult) setCloudSyncCheck(resData.checkResult as CloudSyncCheckResult);
       setDismissedRemoteHash(null);
+      (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache?.();
       await loadAllData('all', { force: true });
       window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'CLOUD_PULL' } }));
       const warnText = resData.localPgWarning ? ` (هشدار دیتابیس محلی: ${resData.localPgWarning})` : '';
@@ -811,6 +815,7 @@ function AppContent() {
           const resData = (finalJob.result || {}) as Record<string, any>;
           if (resData.checkResult) setCloudSyncCheck(resData.checkResult as CloudSyncCheckResult);
           if (finalJob.kind === 'PULL') {
+            (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache?.();
             await loadAllData('all', { force: true });
             window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'CLOUD_PULL' } }));
           }

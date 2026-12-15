@@ -570,6 +570,9 @@ export async function postInventoryDocumentInTransaction(
             where: { warehouseId, active: true, OR: [{ code: key }, { id: key }] },
           });
           if (!location) {
+            if (key.toUpperCase() === 'LOC-DEFAULT') {
+              return null;
+            }
             throw new InventoryPostingError(
               'LOCATION_NOT_FOUND',
               400,
@@ -699,7 +702,7 @@ export async function postInventoryDocumentInTransaction(
           };
 
           let existingBalance = await tx.stockBalance.findFirst({ where: balanceKey });
-          if (!existingBalance && signedQuantity < 0 && movementType === 'OUTBOUND') {
+          if (!existingBalance && signedQuantity < 0 && (movementType === 'OUTBOUND' || movementType === 'ADJUSTMENT_NEG')) {
             if (physicalCoilId || materialLotId) {
               existingBalance =
                 (await tx.stockBalance.findFirst({
@@ -727,16 +730,26 @@ export async function postInventoryDocumentInTransaction(
                 }));
             }
             if (!existingBalance) {
-              existingBalance = await tx.stockBalance.findFirst({
-                where: {
-                  partId,
-                  warehouseId,
-                  ...(locationId ? { locationId } : {}),
-                  qualityStatus,
-                  quantityOnHand: { gte: round6(absQty - EPS) },
-                },
-                orderBy: { quantityAvailable: 'desc' },
-              });
+              existingBalance =
+                (await tx.stockBalance.findFirst({
+                  where: {
+                    partId,
+                    warehouseId,
+                    ...(locationId ? { locationId } : { locationId: null }),
+                    qualityStatus,
+                    quantityOnHand: { gte: round6(absQty - EPS) },
+                  },
+                  orderBy: { quantityAvailable: 'desc' },
+                })) ||
+                (await tx.stockBalance.findFirst({
+                  where: {
+                    partId,
+                    warehouseId,
+                    qualityStatus,
+                    quantityOnHand: { gte: round6(absQty - EPS) },
+                  },
+                  orderBy: { quantityAvailable: 'desc' },
+                }));
             }
           }
           const currentQty = round6(Number(existingBalance?.quantityOnHand || 0));
@@ -3484,9 +3497,29 @@ export function inferDbDocumentSemantics(
 
   if (auditPostedDocument?.documentType) {
     const firstLine = auditPostedDocument.lines?.[0];
+    let resolvedMvt = auditPostedDocument.movementType;
+    if (!resolvedMvt && auditPostedDocument.documentType === 'ADJUSTMENT') {
+      const trxsAudit: any[] = Array.isArray(dbDoc?.transactions) ? dbDoc.transactions : [];
+      const hasNeg =
+        trxsAudit.some(
+          (t: any) =>
+            t?.transactionType === 'ADJUSTMENT_NEG' ||
+            Number(t?.quantitySigned || 0) < -1e-6 ||
+            Number(t?.weightKgSigned || 0) < -1e-6
+        ) || Number(firstLine?.quantity || 0) < -1e-6;
+      const hasPos =
+        trxsAudit.some(
+          (t: any) =>
+            t?.transactionType === 'ADJUSTMENT_POS' ||
+            Number(t?.quantitySigned || 0) > 1e-6 ||
+            Number(t?.weightKgSigned || 0) > 1e-6
+        ) || Number(firstLine?.quantity || 0) > 1e-6;
+      if (hasNeg && !hasPos) resolvedMvt = '702';
+      else if (hasPos && !hasNeg) resolvedMvt = '701';
+    }
     return {
       documentType: auditPostedDocument.documentType,
-      movementType: auditPostedDocument.movementType,
+      movementType: resolvedMvt,
       qmStatusTarget: auditPostedDocument.qmStatusTarget,
       sourceQualityStatus: firstLine?.sourceQualityStatus,
       targetQualityStatus: firstLine?.targetQualityStatus,
@@ -3539,6 +3572,26 @@ export function inferDbDocumentSemantics(
   if (dbDoc?.documentType === 'WIP_TRANSFER') return { documentType: 'TRANSFER' };
   if (dbDoc?.documentType === 'RETURN') return { documentType: 'REVERSAL' };
   if (dbDoc?.documentType === 'INITIAL_BALANCE') return { documentType: 'OPENING_BALANCE' };
+  if (dbDoc?.documentType === 'COUNT_ADJUSTMENT') {
+    const hasNeg = trxs.some(
+      (t: any) =>
+        t?.transactionType === 'ADJUSTMENT_NEG' ||
+        Number(t?.quantitySigned || 0) < -1e-6 ||
+        Number(t?.weightKgSigned || 0) < -1e-6
+    );
+    const hasPos = trxs.some(
+      (t: any) =>
+        t?.transactionType === 'ADJUSTMENT_POS' ||
+        Number(t?.quantitySigned || 0) > 1e-6 ||
+        Number(t?.weightKgSigned || 0) > 1e-6
+    );
+    const movementType: SapMovementType | undefined =
+      hasNeg && !hasPos ? '702' : hasPos && !hasNeg ? '701' : undefined;
+    return {
+      documentType: 'ADJUSTMENT',
+      ...(movementType ? { movementType } : {}),
+    };
+  }
   return { documentType: 'ADJUSTMENT' };
 }
 

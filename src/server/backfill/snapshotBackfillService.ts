@@ -3030,6 +3030,7 @@ async function executeBackfillCore(
   // and multi-line documents never skip lines on partial pre-existing state.
   const firstTxIdByDocLine = new Map<string, string>();
   const existingTxMovementKeys = new Set<string>();
+  const existingTxsByDocLineId = new Map<string, (typeof existingTransactions)[number][]>();
   const sortedExistingTxs = [...existingTransactions].sort((a, b) => {
     const dt = parseDate(a.transactionDate).getTime() - parseDate(b.transactionDate).getTime();
     return dt !== 0 ? dt : String(a.transactionNumber).localeCompare(String(b.transactionNumber));
@@ -3047,6 +3048,9 @@ async function executeBackfillCore(
       existingTxMovementKeys.add(
         `${tx.documentLineId}::${tx.warehouseId}::${tx.qualityStatus}::${tx.transactionType}`,
       );
+      const lineTxList = existingTxsByDocLineId.get(tx.documentLineId) || [];
+      lineTxList.push(tx);
+      existingTxsByDocLineId.set(tx.documentLineId, lineTxList);
     }
   }
   const modifiedBalanceKeys = new Set<string>();
@@ -3372,18 +3376,29 @@ async function executeBackfillCore(
         reversalOfTrxId: string | null;
       }) => {
         plannedTxTotal += 1;
-        const trxNumber = `${docNumber}-L${String(lineNumber).padStart(3, '0')}-${m.suffix}`;
+        const linePad = String(lineNumber).padStart(3, '0');
+        const trxNumber = `${docNumber}-L${linePad}-${m.suffix}`;
+        const postAltTrxNumber = `${docNumber}-L${linePad}-POST`;
         const movementSig = `${dbLineId}::${m.warehouseId}::${m.qualityStatus}::${m.transactionType}`;
-        if (
-          txByNumber.has(trxNumber) ||
-          txByNumber.has(`${docNumber}-OUT`) ||
-          txByNumber.has(`${docNumber}-IN`) ||
-          existingTxMovementKeys.has(movementSig)
-        ) {
-          txSkips += 1;
-          recordSkippedNet(part.id, m.warehouseId, m.qualityStatus, m.signedQty, m.signedKg);
-          return;
-        }
+        const existingLineTxs = existingTxsByDocLineId.get(dbLineId) || [];
+
+        const isNonQmAdjustment =
+          !m.isReversal &&
+          m.suffix === 'ADJ' &&
+          (m.transactionType === TransactionType.ADJUSTMENT_POS ||
+            m.transactionType === TransactionType.ADJUSTMENT_NEG);
+
+        const canRepairAdjustmentSign =
+          isNonQmAdjustment &&
+          existingLineTxs.length > 0 &&
+          existingLineTxs.every(
+            (t) =>
+              t.transactionType === TransactionType.ADJUSTMENT_POS ||
+              t.transactionType === TransactionType.ADJUSTMENT_NEG,
+          ) &&
+          (existingLineTxs.some((t) => t.transactionType !== m.transactionType) ||
+            existingLineTxs.length > 1);
+
         const resolvedContract = resolveContractForMovement({
           explicitContractId: ln.contractId || doc.contractId || null,
           explicitContractNumber: ln.contractNumber || doc.contractNumber || null,
@@ -3396,6 +3411,116 @@ async function executeBackfillCore(
           qualityStatus: m.qualityStatus,
           docNumber,
         });
+
+        if (canRepairAdjustmentSign) {
+          const existingSignedQty = existingLineTxs.reduce(
+            (sum, t) => decimalAdd(sum, toDecimal(t.quantitySigned ?? 0)),
+            DECIMAL_ZERO,
+          );
+          const existingSignedKg = existingLineTxs.reduce(
+            (sum, t) => decimalAdd(sum, toDecimal(t.weightKgSigned ?? 0)),
+            DECIMAL_ZERO,
+          );
+          const deltaQty = decimalSub(m.signedQty, existingSignedQty);
+          const deltaKg = decimalSub(m.signedKg, existingSignedKg);
+          const refTx = existingLineTxs[0];
+
+          let targetBucket = getOrCreateBucket({
+            partId: part.id,
+            partNumber: part.partNumber,
+            warehouseId: refTx.warehouseId || m.warehouseId,
+            warehouseCode: m.warehouseCode,
+            locationId: refTx.locationId ?? m.locationId,
+            locationCode: m.locationCode,
+            materialLotId: refTx.materialLotId ?? lot?.id ?? null,
+            lotNumber: lot?.lotNumber ?? null,
+            physicalCoilId: refTx.physicalCoilId ?? coil?.id ?? null,
+            coilId: coil?.coilId ?? null,
+            ownership: refTx.ownership || ownershipNorm.value,
+            contractId: refTx.contractId ?? resolvedContract.contractId,
+            contractNumber: refTx.contractNumber ?? resolvedContract.contractNumber,
+            qualityStatus: refTx.qualityStatus || m.qualityStatus,
+          });
+
+          let repairedQty = decimalAdd(targetBucket.quantityOnHand, deltaQty);
+          let repairedKg = decimalAdd(targetBucket.weightKgOnHand, deltaKg);
+          if (repairedQty.lt(DECIMAL_EPSILON.neg())) {
+            const altBucket = [...balanceBuckets.values()]
+              .filter(
+                (b) =>
+                  b.partId === part.id &&
+                  b.warehouseId === m.warehouseId &&
+                  b.qualityStatus === m.qualityStatus &&
+                  decimalAdd(b.quantityOnHand, deltaQty).gte(DECIMAL_EPSILON.neg()),
+              )
+              .sort((a, b) => Number(b.quantityOnHand) - Number(a.quantityOnHand))[0];
+            if (altBucket) {
+              targetBucket = altBucket;
+              repairedQty = decimalAdd(targetBucket.quantityOnHand, deltaQty);
+              repairedKg = decimalAdd(targetBucket.weightKgOnHand, deltaKg);
+            }
+          }
+
+          if (repairedQty.gte(DECIMAL_EPSILON.neg())) {
+            targetBucket.quantityOnHand = repairedQty.abs().lt(DECIMAL_EPSILON)
+              ? DECIMAL_ZERO
+              : repairedQty;
+            targetBucket.weightKgOnHand =
+              repairedKg.lt(DECIMAL_EPSILON) || targetBucket.quantityOnHand.lte(DECIMAL_EPSILON)
+                ? DECIMAL_ZERO
+                : repairedKg;
+            if (!targetBucket.lastTransactionAt || movementTime.getTime() >= targetBucket.lastTransactionAt.getTime()) {
+              targetBucket.lastTransactionAt = movementTime;
+            }
+            recomputeAvailable(targetBucket);
+            modifiedBalanceKeys.add(targetBucket.key);
+          }
+
+          if (isApply) {
+            await db.inventoryTransaction.update({
+              where: { id: refTx.id },
+              data: {
+                transactionType: m.transactionType,
+                quantity: decimalAbs(m.signedQty),
+                quantitySigned: m.signedQty,
+                weightKg: decimalAbs(m.signedKg),
+                weightKgSigned: m.signedKg,
+                balanceAfter: targetBucket.quantityOnHand,
+                balanceKgAfter: targetBucket.weightKgOnHand,
+              },
+            });
+            for (const dupTx of existingLineTxs.slice(1)) {
+              await db.inventoryTransaction.delete({ where: { id: dupTx.id } });
+              txByNumber.delete(dupTx.transactionNumber);
+            }
+          }
+          refTx.transactionType = m.transactionType;
+          (refTx as any).quantitySigned = m.signedQty;
+          (refTx as any).weightKgSigned = m.signedKg;
+          existingTxsByDocLineId.set(dbLineId, [refTx]);
+
+          conflicts.push({
+            code: 'ADJUSTMENT_SIGN_MISMATCH_REPAIRED',
+            severity: 'WARNING',
+            entity: 'InventoryTransaction',
+            reference: trxNumber,
+            message: `Repaired sign-inverted adjustment transaction(s) for "${docNumber}" line ${lineNumber} to ${m.transactionType} (${m.signedQty.toString()} qty).`,
+          });
+          txSkips += 1;
+          return;
+        }
+
+        if (
+          txByNumber.has(trxNumber) ||
+          ((m.suffix === 'ADJ' || m.suffix === 'REV') && txByNumber.has(postAltTrxNumber)) ||
+          txByNumber.has(`${docNumber}-OUT`) ||
+          txByNumber.has(`${docNumber}-IN`) ||
+          existingTxMovementKeys.has(movementSig)
+        ) {
+          txSkips += 1;
+          recordSkippedNet(part.id, m.warehouseId, m.qualityStatus, m.signedQty, m.signedKg);
+          return;
+        }
 
         let bucket = getOrCreateBucket({
           partId: part.id,
@@ -3414,8 +3539,9 @@ async function executeBackfillCore(
           qualityStatus: m.qualityStatus,
         });
 
+        let effectiveSignedKg = m.signedKg;
         let nextQty = decimalAdd(bucket.quantityOnHand, m.signedQty);
-        let nextKg = decimalAdd(bucket.weightKgOnHand, m.signedKg);
+        let nextKg = decimalAdd(bucket.weightKgOnHand, effectiveSignedKg);
         if (nextQty.lt(DECIMAL_EPSILON.neg()) || nextKg.lt(DECIMAL_EPSILON.neg())) {
           // 1) Try matching a compatible existing bucket for the same (part, warehouse, qualityStatus)
           // where legacy rows may have null or normalized optional dimensions (coil/lot/location/contract).
@@ -3436,17 +3562,22 @@ async function executeBackfillCore(
                 b.contractId === bucket.contractId || b.contractId === null || bucket.contractId === null;
               if (!locCompat || !lotCompat || !coilCompat || !contractCompat) return false;
               const candQty = decimalAdd(b.quantityOnHand, m.signedQty);
-              const candKg = decimalAdd(b.weightKgOnHand, m.signedKg);
-              return candQty.gte(DECIMAL_EPSILON.neg()) && candKg.gte(DECIMAL_EPSILON.neg());
+              const candKg = decimalAdd(b.weightKgOnHand, effectiveSignedKg);
+              if (candQty.lt(DECIMAL_EPSILON.neg())) return false;
+              if (candKg.gte(DECIMAL_EPSILON.neg())) return true;
+              // Allow negative ADJUSTMENT_NEG to match a bucket whose quantity fits cleanly even if weight was miscalibrated
+              return m.transactionType === TransactionType.ADJUSTMENT_NEG;
             })
             .sort((a, b) => {
+              const aKgFits = decimalAdd(a.weightKgOnHand, effectiveSignedKg).gte(DECIMAL_EPSILON.neg()) ? 16 : 0;
+              const bKgFits = decimalAdd(b.weightKgOnHand, effectiveSignedKg).gte(DECIMAL_EPSILON.neg()) ? 16 : 0;
               const score = (x: BalanceBucket) =>
                 (x.physicalCoilId && x.physicalCoilId === bucket.physicalCoilId ? 8 : 0) +
                 (x.materialLotId && x.materialLotId === bucket.materialLotId ? 4 : 0) +
                 (x.contractId && x.contractId === bucket.contractId ? 2 : 0) +
                 (x.locationId && x.locationId === bucket.locationId ? 1 : 0) +
                 (existingBalanceDbIds.has(x.key) ? 1 : 0);
-              return score(b) - score(a);
+              return bKgFits + score(b) - (aKgFits + score(a));
             });
 
           if (compatibleBuckets.length > 0) {
@@ -3460,7 +3591,11 @@ async function executeBackfillCore(
             });
             bucket = matchedBucket;
             nextQty = decimalAdd(bucket.quantityOnHand, m.signedQty);
-            nextKg = decimalAdd(bucket.weightKgOnHand, m.signedKg);
+            nextKg = decimalAdd(bucket.weightKgOnHand, effectiveSignedKg);
+            if (m.transactionType === TransactionType.ADJUSTMENT_NEG && nextKg.lt(DECIMAL_ZERO) && nextQty.abs().lte(DECIMAL_EPSILON)) {
+              effectiveSignedKg = bucket.weightKgOnHand.neg();
+              nextKg = DECIMAL_ZERO;
+            }
           } else {
             // 2) If prior posted transactions in this ledger chain were skipped as already existing,
             // check if target stock_balances fell behind the positive net sum of those skipped transactions.
@@ -3521,7 +3656,7 @@ async function executeBackfillCore(
           bucket.quantityOnHand = decimalAdd(bucket.quantityOnHand, unrecordedQty);
           bucket.weightKgOnHand = decimalAdd(bucket.weightKgOnHand, unrecordedKg);
           nextQty = decimalAdd(bucket.quantityOnHand, m.signedQty);
-          nextKg = decimalAdd(bucket.weightKgOnHand, m.signedKg);
+          nextKg = decimalAdd(bucket.weightKgOnHand, effectiveSignedKg);
           conflicts.push({
             code: 'UNRECORDED_OPENING_BALANCE_RECONCILED',
             severity: 'WARNING',
@@ -3555,8 +3690,8 @@ async function executeBackfillCore(
                 quantity: decimalAbs(m.signedQty),
                 quantitySigned: m.signedQty,
                 unitId: unit.id,
-                weightKg: decimalAbs(m.signedKg),
-                weightKgSigned: m.signedKg,
+                weightKg: decimalAbs(effectiveSignedKg),
+                weightKgSigned: effectiveSignedKg,
                 ownership: ownershipNorm.value,
                 contractId: resolvedContract.contractId,
                 contractNumber: resolvedContract.contractNumber,
@@ -3691,7 +3826,12 @@ async function executeBackfillCore(
       } else if (rawDocType === 'REVERSAL') {
         const origDocNo = doc.referenceNumber ? String(doc.referenceNumber) : '';
         const origTrxId = origDocNo ? (firstTxIdByDocLine.get(`${origDocNo}::${lineNumber}`) ?? null) : null;
-        const isPos = rawQty.gte(DECIMAL_ZERO) && rawKg.gte(DECIMAL_ZERO);
+        const lineMvt = String(ln.movementType || doc.movementType || '').trim();
+        const isExplicitNeg =
+          rawQty.lt(DECIMAL_ZERO) ||
+          rawKg.lt(DECIMAL_ZERO) ||
+          lineMvt === '702';
+        const isPos = !isExplicitNeg;
         await emitMovement({
           suffix: 'REV',
           warehouseId: warehouse.id,
@@ -3706,7 +3846,22 @@ async function executeBackfillCore(
           reversalOfTrxId: origTrxId,
         });
       } else {
-        const isPos = rawQty.gte(DECIMAL_ZERO) && rawKg.gte(DECIMAL_ZERO);
+        const lineMvt = String(ln.movementType || doc.movementType || '').trim();
+        const docLabel = String(doc.movementLabel || '');
+        const docReason = String(doc.adjustmentReason || '');
+        const isLossFromText =
+          !lineMvt &&
+          (docLabel.includes('702') ||
+            docLabel.includes('۷۰۲') ||
+            docLabel.includes('کسری انبارگردانی') ||
+            /اختلاف:\s*-/.test(docReason));
+        const isExplicitNeg =
+          rawQty.lt(DECIMAL_ZERO) ||
+          rawKg.lt(DECIMAL_ZERO) ||
+          lineMvt === '702' ||
+          rawDocType === 'NEGATIVE_ADJUSTMENT' ||
+          isLossFromText;
+        const isPos = !isExplicitNeg;
         await emitMovement({
           suffix: 'ADJ',
           warehouseId: warehouse.id,

@@ -557,6 +557,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         const baseMsg = resData.message || finalJob.message || 'دریافت از دیتابیس آنلاین انجام شد.';
         const hasWarn = Boolean(resData.localPgWarning) || (finalJob.warnings?.length || 0) > 0;
         setDbFeedback({ ok: !hasWarn, text: `${baseMsg}${warnText}` });
+        (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache?.();
         await onRefreshData?.();
         window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'CLOUD_PULL' } }));
         await fetchDbStatus(false);

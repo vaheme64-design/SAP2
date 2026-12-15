@@ -7,6 +7,7 @@ import {
   PhysicalCoil,
   SapcoContract,
   StockOwnership,
+  StockQualityStatus,
   WarehouseDefinition,
 } from '../types/inventory';
 import {
@@ -765,6 +766,8 @@ export interface CycleCountPlanInput {
   warehouseId: string;
   locationCode?: string;
   lotNumber?: string;
+  physicalCoilId?: string;
+  qualityStatus?: StockQualityStatus;
   ownership?: StockOwnership;
   contractId?: string;
   contractNumber?: string;
@@ -854,6 +857,8 @@ export function buildCycleCountAdjustmentPlan(input: CycleCountPlanInput): Cycle
       (b.partId === part.id || b.partCode === part.code) &&
       (b.warehouseId === warehouse.id || b.warehouseId === warehouse.code) &&
       (!input.lotNumber || b.lotNumber === input.lotNumber) &&
+      (!input.physicalCoilId || b.physicalCoilId === input.physicalCoilId) &&
+      (!input.qualityStatus || (b.qualityStatus || 'AVAILABLE') === input.qualityStatus) &&
       (!input.locationCode || b.locationCode === input.locationCode) &&
       (!input.ownership || b.ownership === input.ownership) &&
       (!input.contractId || b.contractId === input.contractId)
@@ -898,10 +903,21 @@ export function buildCycleCountAdjustmentPlan(input: CycleCountPlanInput): Cycle
   const bookPhysicalKg = round3(
     matchingBalances.reduce((sum, b) => sum + Number(b.physicalKg || 0), 0)
   );
-  const varianceWeightKg =
-    input.countedWeightKg !== undefined && Number.isFinite(Number(input.countedWeightKg))
-      ? round3(Number(input.countedWeightKg) - bookPhysicalKg)
-      : round3(varianceQty * weightPerUnit);
+  let varianceWeightKg: number;
+  if (input.countedWeightKg !== undefined && Number.isFinite(Number(input.countedWeightKg))) {
+    varianceWeightKg = round3(Number(input.countedWeightKg) - bookPhysicalKg);
+  } else if (countedQty <= 1e-6) {
+    varianceWeightKg = round3(-bookPhysicalKg);
+  } else if (varianceQty < 0 && bookPhysicalQty > 1e-6) {
+    if (bookPhysicalKg <= 1e-6) {
+      varianceWeightKg = 0;
+    } else {
+      const targetKg = Math.max(0, round3((countedQty / bookPhysicalQty) * bookPhysicalKg));
+      varianceWeightKg = round3(targetKg - bookPhysicalKg);
+    }
+  } else {
+    varianceWeightKg = round3(varianceQty * weightPerUnit);
+  }
 
   const resolvedOwnership: StockOwnership =
     input.ownership || primaryBalance?.ownership || 'COMPANY_OWNED';
@@ -911,6 +927,8 @@ export function buildCycleCountAdjustmentPlan(input: CycleCountPlanInput): Cycle
     input.locationCode || primaryBalance?.locationCode || warehouse.locations?.[0] || 'LOC-01';
   const resolvedLotNumber = input.lotNumber || primaryBalance?.lotNumber;
   const resolvedHeatNumber = primaryBalance?.heatNumber;
+  const resolvedQualityStatus: StockQualityStatus =
+    input.qualityStatus || primaryBalance?.qualityStatus || 'AVAILABLE';
 
   const matchedCoil =
     resolvedLotNumber && input.coils
@@ -958,7 +976,7 @@ export function buildCycleCountAdjustmentPlan(input: CycleCountPlanInput): Cycle
         partId: part.id,
         partCode: part.code,
         partName: part.name,
-        physicalCoilId: matchedCoil?.id || primaryBalance?.physicalCoilId,
+        physicalCoilId: input.physicalCoilId || matchedCoil?.id || primaryBalance?.physicalCoilId,
         coilId: matchedCoil?.coilId,
         coilPackNumber: matchedCoil?.coilPackNumber,
         lotNumber: resolvedLotNumber,
@@ -970,7 +988,7 @@ export function buildCycleCountAdjustmentPlan(input: CycleCountPlanInput): Cycle
         quantity: varianceQty,
         unit: part.unit,
         quantityKg: varianceWeightKg,
-        qualityStatus: 'AVAILABLE',
+        qualityStatus: resolvedQualityStatus,
         movementType,
         notes: `شمارش فیزیکی: ${countedQty} ${part.unit} (دفتری: ${bookPhysicalQty}) — ${trimmedReason}`,
       },

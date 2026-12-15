@@ -49,6 +49,9 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
       apiCache.clear();
       inFlightGets.clear();
       void markIdbPrefetchCacheStale();
+      if (typeof caches !== 'undefined') {
+        void caches.delete('kpims-factory-api-cache').catch(() => {});
+      }
     };
 
     (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache = clearClientApiCache;

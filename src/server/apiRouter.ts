@@ -9098,6 +9098,7 @@ async function executeCloudPushWorkflow(
   setCloudManifestCache(cfg.cloudDbUrl, writeRes.manifest, writeRes.latencyMs);
 
   const checkResult = await evaluateCloudSyncStatus(false, { skipPgRefresh: true });
+  invalidateAllApiReadCache();
   const payload = {
     success: true,
     message: summary,
@@ -9298,6 +9299,11 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
   );
   skipDbPartsMergeAfterPull = !activeIsCloud && !hasRelationalSyncSucceeded;
 
+  if (!activeIsCloud && isDatabaseUrlConfigured() && hasRelationalSyncSucceeded) {
+    await refreshInMemoryStoresFromActivePostgres().catch(() => {});
+  }
+  invalidateAllApiReadCache();
+
   const deactivatedNote = localDeactivatedCount > 0 ? `، ${localDeactivatedCount} قطعه حذف‌شده پاکسازی شد` : '';
   const relSyncNote = effectiveRelationalSync
     ? ` + به‌روزرسانی جداول رابطه‌ای (${effectiveRelationalSync.contractsSynced} قرارداد، ${effectiveRelationalSync.bomsSynced} BOM، ${effectiveRelationalSync.routingsSynced} مسیر، ${effectiveRelationalSync.operationsSynced} عملیات، ${effectiveRelationalSync.manufacturingOrdersSynced} دستور کار)`
@@ -9308,6 +9314,7 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
   setCloudManifestCache(cfg.cloudDbUrl, resolvedManifest, pullLatencyMs);
 
   const checkResult = await evaluateCloudSyncStatus(false, { skipPgRefresh: true });
+  invalidateAllApiReadCache();
   const payload = {
     success: true,
     message: summary,
@@ -9424,6 +9431,7 @@ async function executeActiveDbSyncWorkflow(tracker?: DbSyncTracker) {
     : '';
   const summary = `همگام‌سازی کامل با PostgreSQL (${status.dualLinks?.resolvedTarget || 'PG'}): ${pRes.syncedCount} قطعه، ${Math.max(cRes.syncedCount, relationalSync?.contractsSynced || 0)} قرارداد، ${coilRes.syncedCount} کلاف${relSummaryNote} و Snapshot تولید/انبار ثبت شد.`;
   recordDualDbSyncResult(summary);
+  invalidateAllApiReadCache();
 
   const payload = {
     success: true,
@@ -10316,6 +10324,7 @@ function mapDbDocumentToInventoryDocument(
 ): InventoryDocument {
   const semantics = inferDbDocumentSemantics(dbDoc, auditPostedDoc);
   const txMoByLineId = new Map<string, string>();
+  const txByLineId = new Map<string, any[]>();
   let docMoIdFromTx: string | undefined;
   if (Array.isArray(dbDoc.transactions)) {
     for (const trx of dbDoc.transactions) {
@@ -10324,6 +10333,12 @@ function mapDbDocumentToInventoryDocument(
         if (trx.documentLineId) {
           txMoByLineId.set(String(trx.documentLineId), String(trx.manufacturingOrderId));
         }
+      }
+      if (trx?.documentLineId) {
+        const key = String(trx.documentLineId);
+        const list = txByLineId.get(key) || [];
+        list.push(trx);
+        txByLineId.set(key, list);
       }
     }
   }
@@ -10337,9 +10352,50 @@ function mapDbDocumentToInventoryDocument(
     }
   }
 
+  const isSignedDocType =
+    semantics.documentType === 'ADJUSTMENT' || semantics.documentType === 'REVERSAL';
+
   const mappedLines: InventoryDocumentLine[] = (dbDoc.lines || []).map((l: any, idx: number) => {
     const lineNum = l.lineNumber || idx + 1;
     const auditLine = auditLinesByLineNumber.get(lineNum);
+    const lineTxs = txByLineId.get(String(l.id)) || [];
+
+    const rawAbsQty = Math.abs(Number(l.quantity || 0));
+    const rawAbsKg = Math.abs(Number(l.weightKg || 0));
+    let sign = 1;
+    if (isSignedDocType) {
+      if (lineTxs.length > 0) {
+        const netTxQty = lineTxs.reduce((sum, t) => sum + Number(t?.quantitySigned || 0), 0);
+        const netTxKg = lineTxs.reduce((sum, t) => sum + Number(t?.weightKgSigned || 0), 0);
+        if (netTxQty < -1e-6 || (Math.abs(netTxQty) <= 1e-6 && netTxKg < -1e-6)) {
+          sign = -1;
+        } else if (netTxQty > 1e-6 || netTxKg > 1e-6) {
+          sign = 1;
+        } else if (lineTxs.some(t => t?.transactionType === 'ADJUSTMENT_NEG' || t?.transactionType === 'OUTBOUND')) {
+          sign = -1;
+        }
+      } else if (
+        auditLine &&
+        (Number(auditLine.quantity || 0) < -1e-6 ||
+          Number(auditLine.quantityKg || 0) < -1e-6 ||
+          auditLine.movementType === '702')
+      ) {
+        sign = -1;
+      } else if (semantics.movementType === '702') {
+        sign = -1;
+      }
+    }
+
+    const signedQty = sign < 0 ? -rawAbsQty : Number(l.quantity || 0);
+    const signedKg = sign < 0 ? -rawAbsKg : Number(l.weightKg || 0);
+    const resolvedLineMovementType =
+      auditLine?.movementType ||
+      (semantics.documentType === 'ADJUSTMENT'
+        ? signedQty < -1e-6 || signedKg < -1e-6
+          ? '702'
+          : '701'
+        : semantics.movementType);
+
     return {
       id: l.id,
       documentId: dbDoc.id,
@@ -10358,13 +10414,13 @@ function mapDbDocumentToInventoryDocument(
       contractNumber: l.contractNumber || undefined,
       locationCode: l.location?.code || undefined,
       targetLocationCode: l.targetLocation?.code || undefined,
-      quantity: Number(l.quantity || 0),
+      quantity: signedQty,
       unit: l.unit?.code || 'PCS',
-      quantityKg: Number(l.weightKg || 0),
+      quantityKg: signedKg,
       qualityStatus: (l.qualityStatus || 'AVAILABLE') as StockQualityStatus,
       sourceQualityStatus: semantics.sourceQualityStatus,
       targetQualityStatus: semantics.targetQualityStatus,
-      movementType: semantics.movementType,
+      movementType: resolvedLineMovementType,
       qmStatusTarget: semantics.qmStatusTarget,
       unitCost: l.unitCost !== null && l.unitCost !== undefined ? Number(l.unitCost) : undefined,
       manufacturingOrderId: txMoByLineId.get(String(l.id)) || auditLine?.manufacturingOrderId || undefined,
@@ -10373,6 +10429,13 @@ function mapDbDocumentToInventoryDocument(
   });
   const totalQuantity = mappedLines.reduce((s, l) => s + Number(l.quantity || 0), 0);
   const totalWeightKg = mappedLines.reduce((s, l) => s + Number(l.quantityKg || 0), 0);
+  const resolvedDocMovementType =
+    semantics.movementType ||
+    (semantics.documentType === 'ADJUSTMENT'
+      ? totalQuantity < -1e-6 || totalWeightKg < -1e-6
+        ? '702'
+        : '701'
+      : undefined);
   const resolvedRefType =
     auditPostedDoc?.referenceType ||
     (dbDoc.referenceType ? String(dbDoc.referenceType) : undefined);
@@ -10383,7 +10446,7 @@ function mapDbDocumentToInventoryDocument(
     id: dbDoc.id,
     documentNumber: dbDoc.documentNumber,
     documentType: semantics.documentType,
-    movementType: semantics.movementType,
+    movementType: resolvedDocMovementType,
     qmStatusTarget: semantics.qmStatusTarget,
     idempotencyKey: dbDoc.idempotencyKey || undefined,
     reversalOfDocumentId: dbDoc.reversalOfId || auditPostedDoc?.reversalOfDocumentId || undefined,
@@ -10403,7 +10466,9 @@ function mapDbDocumentToInventoryDocument(
     referenceType: resolvedRefType,
     referenceNumber: dbDoc.referenceNumber || undefined,
     manufacturingOrderId: docMoIdFromTx || auditPostedDoc?.manufacturingOrderId || undefined,
-    adjustmentReason: auditPostedDoc?.adjustmentReason || undefined,
+    adjustmentReason:
+      auditPostedDoc?.adjustmentReason ||
+      (semantics.documentType === 'ADJUSTMENT' && dbDoc.notes ? String(dbDoc.notes) : undefined),
     auditNote: dbDoc.notes || undefined,
     lines: mappedLines,
     totalQuantity: Math.round(totalQuantity * 1000) / 1000,
@@ -13688,6 +13753,8 @@ apiRouter.post('/inventory/reconciliation/count', async (req: Request, res: Resp
       warehouseId: resolvedWarehouseId,
       locationCode: payload.locationCode ? String(payload.locationCode) : undefined,
       lotNumber: payload.lotNumber ? String(payload.lotNumber) : undefined,
+      physicalCoilId: payload.physicalCoilId ? String(payload.physicalCoilId) : undefined,
+      qualityStatus: payload.qualityStatus,
       ownership: payload.ownership,
       contractId: payload.contractId ? String(payload.contractId) : undefined,
       contractNumber: payload.contractNumber ? String(payload.contractNumber) : undefined,
@@ -13758,6 +13825,7 @@ apiRouter.post('/inventory/reconciliation/count', async (req: Request, res: Resp
       inventoryDocsStore.unshift(adjDoc);
       applyPostedDocumentSideEffects(adjDoc);
       await persistInventoryAppState().catch(() => {});
+      invalidateAllApiReadCache();
       const dbSuccessResp = {
         success: true,
         idempotentReplay: false,

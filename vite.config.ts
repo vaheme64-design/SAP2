@@ -85,14 +85,22 @@ export default defineConfig(() => {
           navigateFallback: '/index.html',
           runtimeCaching: [
             {
+              urlPattern: /^\/api\/(db|auth|health|test-erp-flow)(\/.*|\?.*)?$/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^\/api\/.*\?(.*&)?(fresh|nocache|force)=(1|true)/i,
+              handler: 'NetworkOnly',
+            },
+            {
               urlPattern: /^\/api\/.*/i,
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'kpims-factory-api-cache',
-                networkTimeoutSeconds: 3,
+                networkTimeoutSeconds: 15,
                 expiration: {
                   maxEntries: 100,
-                  maxAgeSeconds: 60 * 60 * 24 * 7, // 7 days offline cache for factory floor
+                  maxAgeSeconds: 60 * 60 * 24,
                 },
                 cacheableResponse: {
                   statuses: [0, 200],

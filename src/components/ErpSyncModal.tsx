@@ -98,6 +98,8 @@ export const ErpSyncModal: React.FC<ErpSyncModalProps> = ({
         ok: (finalJob.warnings?.length || 0) === 0,
         message: `${syncRes.message || finalJob.message || 'همگام‌سازی انجام شد.'} (${partsCount} قطعه، ${txCount} سند کاردکس، ${liveOrders} سفارش و ${liveMos} دستور تولید).`,
       });
+      (window as unknown as { __kpimsClearApiCache?: () => void }).__kpimsClearApiCache?.();
+      window.dispatchEvent(new CustomEvent('kpims-master-data-updated', { detail: { type: 'ACTIVE_DB_SYNC' } }));
     } catch (err) {
       setSyncStatus({
         ok: false,

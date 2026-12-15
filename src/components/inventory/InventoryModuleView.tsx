@@ -69,6 +69,7 @@ import { QualityUsageDecisionView } from '../quality/QualityUsageDecisionView';
 import { InventoryReconciliationView } from './InventoryReconciliationView';
 import { InventoryControlSuiteView } from './InventoryControlSuiteView';
 import { useErpRouter } from '../../context/RouterContext';
+import { ERP_CACHE_INVALIDATE_EVENT } from '../../utils/erpDataCacheTags';
 
 export type InventorySubTab =
   | 'DASHBOARD'
@@ -231,7 +232,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
   }, []);
 
   // Load Inventory Data (resilient against transient disconnects, retries automatically, isolates per-endpoint errors)
-  const loadInventoryData = useCallback(async (silent = false) => {
+  const loadInventoryData = useCallback(async (silent = false, forceFresh = false) => {
     activeFetchControllerRef.current?.abort();
     const controller = new AbortController();
     activeFetchControllerRef.current = controller;
@@ -245,7 +246,11 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
         try {
           const response = await fetch(url, {
             signal: controller.signal,
-            headers: { Accept: 'application/json' },
+            ...(forceFresh ? { cache: 'no-store' as RequestCache } : {}),
+            headers: {
+              Accept: 'application/json',
+              ...(forceFresh ? { 'x-kpims-nocache': '1' } : {}),
+            },
           });
           if (!response.ok) {
             if (response.status >= 500 && attempt < retries) {
@@ -341,11 +346,17 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
   }, [loadInventoryData]);
 
   useEffect(() => {
-    const onMasterDataUpdated = () => {
-      void loadInventoryData(true);
+    const onFreshReload = () => {
+      void loadInventoryData(true, true);
     };
-    window.addEventListener('kpims-master-data-updated', onMasterDataUpdated);
-    return () => window.removeEventListener('kpims-master-data-updated', onMasterDataUpdated);
+    window.addEventListener('kpims-master-data-updated', onFreshReload);
+    window.addEventListener('kpims-wip-updated', onFreshReload);
+    window.addEventListener(ERP_CACHE_INVALIDATE_EVENT, onFreshReload);
+    return () => {
+      window.removeEventListener('kpims-master-data-updated', onFreshReload);
+      window.removeEventListener('kpims-wip-updated', onFreshReload);
+      window.removeEventListener(ERP_CACHE_INVALIDATE_EVENT, onFreshReload);
+    };
   }, [loadInventoryData]);
 
   const handleOptimisticQmApplied = useCallback(
@@ -1167,7 +1178,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
           documents={documents}
           currentUser={currentUser}
           onRefresh={async () => {
-            await loadInventoryData(true);
+            await loadInventoryData(true, true);
             if (onGlobalRefresh) await onGlobalRefresh();
           }}
         />
@@ -1182,7 +1193,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
         contracts={contracts}
         initialDraft={initialReceiptDraft}
         onSubmit={handleCreateDocument}
-        onItemCreated={() => loadInventoryData(true)}
+        onItemCreated={() => loadInventoryData(true, true)}
       />
 
       <IssueFormModal
@@ -1198,7 +1209,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
         balances={balances}
         initialDraft={issueModalPreset || initialIssueDraft}
         onSubmit={handleCreateDocument}
-        onItemCreated={() => loadInventoryData(true)}
+        onItemCreated={() => loadInventoryData(true, true)}
       />
 
       <ReturnFromProductionModal
@@ -1215,7 +1226,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
             type: 'success',
             message: 'برگشت مواد / ته‌کلاف از خط تولید (کد حرکت ۲۶۲) ثبت و به موجودی انبار اضافه شد.',
           });
-          await loadInventoryData(true);
+          await loadInventoryData(true, true);
         }}
       />
 
@@ -1226,7 +1237,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
         warehouses={warehouses}
         balances={balances}
         onSubmit={handleCreateDocument}
-        onItemCreated={() => loadInventoryData(true)}
+        onItemCreated={() => loadInventoryData(true, true)}
       />
 
       <MaterialIssueModal
@@ -1234,7 +1245,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
         onClose={() => setIsMaterialIssueOpen(false)}
         onSuccess={async () => {
           setNotification({ type: 'success', message: 'حواله مواد (کد حرکت ۲۶۱) با موفقیت به محل پای‌کار عملیات منتقل شد.' });
-          await loadInventoryData(true);
+          await loadInventoryData(true, true);
         }}
       />
 
@@ -1245,7 +1256,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
         warehouses={warehouses}
         balances={balances}
         onSubmit={handleCreateDocument}
-        onItemCreated={loadInventoryData}
+        onItemCreated={() => loadInventoryData(true, true)}
       />
     </div>
   );
