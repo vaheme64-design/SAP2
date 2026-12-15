@@ -69,7 +69,7 @@ export const FioriKpiStrip: React.FC<FioriKpiStripProps> = ({
         const isInteractive = Boolean(item.onClick);
         const isOddLastOnMobile =
           columns >= 4 && items.length % 2 === 1 && idx === items.length - 1;
-        const baseClasses = `text-right bg-[var(--fiori-bg-surface)] border rounded-[var(--fiori-radius-sm)] px-3 py-2.5 transition-colors flex flex-col justify-between min-w-0 ${
+        const baseClasses = `group text-right bg-[var(--fiori-bg-surface)] border rounded-[var(--fiori-radius-sm)] px-3 py-2.5 flex flex-col justify-between min-w-0 ${
           isOddLastOnMobile ? 'col-span-2 sm:col-span-1' : ''
         } ${
           item.active
@@ -77,8 +77,8 @@ export const FioriKpiStrip: React.FC<FioriKpiStripProps> = ({
             : 'border-[var(--fiori-border-default)]'
         } ${
           isInteractive
-            ? 'cursor-pointer hover:border-[var(--fiori-brand)] hover:bg-[var(--fiori-bg-hover)]/50 fiori-focus-ring'
-            : ''
+            ? 'fiori-kpi-hover cursor-pointer hover:border-[var(--fiori-brand)] hover:bg-[#f7fbff] fiori-focus-ring'
+            : 'fiori-card-hover'
         }`;
 
         const inner = loading ? (
@@ -92,7 +92,7 @@ export const FioriKpiStrip: React.FC<FioriKpiStripProps> = ({
             <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--fiori-text-secondary)]">
               <span className="truncate">{item.label}</span>
               {item.icon && (
-                <span className={`shrink-0 ${ICON_TONE_CLS[tone]}`}>{item.icon}</span>
+                <span className={`shrink-0 transition-transform duration-150 group-hover:scale-110 ${ICON_TONE_CLS[tone]}`}>{item.icon}</span>
               )}
             </div>
 

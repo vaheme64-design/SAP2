@@ -725,10 +725,10 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
           }
         }}
         onDragEnd={() => setDragTile(null)}
-        className={`relative bg-[var(--fiori-bg-surface)] border rounded-[var(--fiori-radius-md)] transition-colors flex flex-col justify-between min-h-[88px] ${
+        className={`relative rounded-[var(--fiori-radius-md)] flex flex-col justify-between min-h-[88px] ${
           customizing
-            ? 'border-dashed border-[var(--fiori-brand)]/60 bg-[var(--fiori-bg-surface)]'
-            : 'border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] hover:bg-[#f7fbff]'
+            ? 'border border-dashed border-[var(--fiori-brand)]/60 bg-[var(--fiori-bg-surface)] transition-colors'
+            : 'fiori-tile'
         }`}
       >
         {customizing && (
@@ -786,7 +786,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
                 {tile.subtitle}
               </div>
             </div>
-            <Icon className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0 mt-0.5 opacity-85 group-hover:opacity-100" />
+            <Icon className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0 mt-0.5 opacity-85 transition-transform duration-150 group-hover:opacity-100 group-hover:scale-110" />
           </div>
 
           <div className="my-1.5 flex items-baseline gap-1 tabular-nums min-h-[20px]">
@@ -817,7 +817,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
               {tile.footerMeta}
             </span>
             {!customizing && (
-              <ArrowUpLeft className="w-3 h-3 text-[var(--fiori-brand)] opacity-55 group-hover:opacity-100 shrink-0" />
+              <ArrowUpLeft className="w-3 h-3 text-[var(--fiori-brand)] opacity-55 transition-all duration-150 group-hover:opacity-100 group-hover:-translate-x-0.5 group-hover:-translate-y-0.5 shrink-0" />
             )}
           </div>
         </button>
@@ -1103,15 +1103,15 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
                               key={t.id}
                               type="button"
                               onClick={() => addTileToSection(section.id, t.id)}
-                              className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-bg)]/40 text-right text-[11px] cursor-pointer transition-colors"
+                              className="fiori-kpi-hover group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] hover:border-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-bg)]/40 text-right text-[11px] cursor-pointer"
                             >
                               <span className="flex items-center gap-1.5 min-w-0">
-                                <TIcon className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0" />
+                                <TIcon className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0 transition-transform duration-150 group-hover:scale-110" />
                                 <span className="truncate font-medium text-[var(--fiori-text-primary)]">
                                   {t.title}
                                 </span>
                               </span>
-                              <Plus className="w-3 h-3 text-[var(--fiori-brand)] shrink-0" />
+                              <Plus className="w-3 h-3 text-[var(--fiori-brand)] shrink-0 transition-transform duration-150 group-hover:scale-110" />
                             </button>
                           );
                         })}

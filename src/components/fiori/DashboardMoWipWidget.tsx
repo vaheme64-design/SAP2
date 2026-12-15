@@ -270,11 +270,11 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
                 productionModuleTab: 'MANUFACTURING_ORDERS_LIST',
               })
             }
-            className="bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[#e3e8ee] hover:border-[#007cc0] rounded px-3 py-2 text-right transition-colors cursor-pointer group"
+            className="fiori-kpi-hover bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[#e3e8ee] hover:border-[#007cc0] rounded px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">کل دستورات (MO)</span>
-              <ClipboardList className="w-3.5 h-3.5 text-[#007cc0] shrink-0" />
+              <ClipboardList className="w-3.5 h-3.5 text-[#007cc0] shrink-0 transition-transform duration-150 group-hover:scale-110" />
             </div>
             <div className="mt-1 flex items-baseline justify-between gap-1">
               <span className="text-lg font-bold font-mono text-[#1d2d3e] leading-none">
@@ -282,7 +282,7 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
               </span>
               <span className="text-[10px] text-[#007cc0] inline-flex items-center gap-0.5 group-hover:underline">
                 <span>مدیریت</span>
-                <ArrowUpLeft className="w-3 h-3" />
+                <ArrowUpLeft className="w-3 h-3 transition-transform duration-150 group-hover:-translate-x-0.5 group-hover:-translate-y-0.5" />
               </span>
             </div>
           </button>
@@ -294,11 +294,11 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
               setStatusFilter('ACTIVE');
               setExpandedDetails(true);
             }}
-            className="bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[#e3e8ee] hover:border-[#007cc0] rounded px-3 py-2 text-right transition-colors cursor-pointer group"
+            className="fiori-kpi-hover bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[#e3e8ee] hover:border-[#007cc0] rounded px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">در حال انجام</span>
-              <PlayCircle className="w-3.5 h-3.5 text-[#007cc0] shrink-0" />
+              <PlayCircle className="w-3.5 h-3.5 text-[#007cc0] shrink-0 transition-transform duration-150 group-hover:scale-110" />
             </div>
             <div className="mt-1 flex items-baseline justify-between gap-1">
               <span className="text-lg font-bold font-mono text-[#007cc0] leading-none">
@@ -315,12 +315,12 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
               setStatusFilter('STOPPED');
               setExpandedDetails(true);
             }}
-            className="bg-[#fafbfc] hover:bg-[#fff8ee] border border-[#e3e8ee] hover:border-[#e9730c] rounded px-3 py-2 text-right transition-colors cursor-pointer group"
+            className="fiori-kpi-hover bg-[#fafbfc] hover:bg-[#fff8ee] border border-[#e3e8ee] hover:border-[#e9730c] rounded px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">متوقف / منتظر</span>
               <PauseCircle
-                className={`w-3.5 h-3.5 shrink-0 ${
+                className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 group-hover:scale-110 ${
                   metrics.stoppedCount > 0 ? 'text-[#bb0000]' : 'text-[#666666]'
                 }`}
               />
@@ -346,11 +346,11 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
               setStatusFilter('COMPLETED');
               setExpandedDetails(true);
             }}
-            className="bg-[#fafbfc] hover:bg-[#f1f9f4] border border-[#e3e8ee] hover:border-[#107e3e] rounded px-3 py-2 text-right transition-colors cursor-pointer group"
+            className="fiori-kpi-hover bg-[#fafbfc] hover:bg-[#f1f9f4] border border-[#e3e8ee] hover:border-[#107e3e] rounded px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">تکمیل‌شده</span>
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#107e3e] shrink-0" />
+              <CheckCircle2 className="w-3.5 h-3.5 text-[#107e3e] shrink-0 transition-transform duration-150 group-hover:scale-110" />
             </div>
             <div className="mt-1 flex items-baseline justify-between gap-1">
               <span className="text-lg font-bold font-mono text-[#107e3e] leading-none">
@@ -364,11 +364,11 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
           <button
             type="button"
             onClick={() => router.navigate({ tab: 'wip', wipSubTab: 'ORDERS' })}
-            className="col-span-2 sm:col-span-1 bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[#e3e8ee] hover:border-[#007cc0] rounded px-3 py-2 text-right transition-colors cursor-pointer group"
+            className="fiori-kpi-hover col-span-2 sm:col-span-1 bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[#e3e8ee] hover:border-[#007cc0] rounded px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">قطعات WIP · سالن‌ها</span>
-              <Activity className="w-3.5 h-3.5 text-[#e9730c] shrink-0" />
+              <Activity className="w-3.5 h-3.5 text-[#e9730c] shrink-0 transition-transform duration-150 group-hover:scale-110" />
             </div>
             <div className="mt-1 flex items-baseline justify-between gap-1">
               <span className="text-lg font-bold font-mono text-[#1d2d3e] leading-none">

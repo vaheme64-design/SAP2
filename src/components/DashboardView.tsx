@@ -395,7 +395,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         {/* 3 Hairline-Divided SAP Header Facets */}
         <div className="grid grid-cols-1 lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x lg:divide-x-reverse divide-[#e8e8e8] bg-[#ffffff]">
           {/* Tier 1: Raw Materials & Fasteners */}
-          <div className="p-3.5 flex flex-col justify-between gap-2">
+          <div className="fiori-facet-hover p-3.5 flex flex-col justify-between gap-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-[#333333]">
                 سطح ۱: مواد اولیه و اتصالات
@@ -475,7 +475,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           {/* Tier 2: WIP Sub-Assemblies */}
-          <div className="p-3.5 flex flex-col justify-between gap-2">
+          <div className="fiori-facet-hover p-3.5 flex flex-col justify-between gap-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-[#333333]">
                 سطح ۲: نیمه‌ساخته پای خط (WIP)
@@ -540,7 +540,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           {/* Tier 3: Finished Goods & Traceability Status */}
-          <div className="p-3.5 flex flex-col justify-between gap-2 tabular-nums">
+          <div className="fiori-facet-hover p-3.5 flex flex-col justify-between gap-2 tabular-nums">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-[#333333]">
                 سطح ۳: محصول نهایی آماده تحویل

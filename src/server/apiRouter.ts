@@ -9665,6 +9665,165 @@ async function executeCloudPushWorkflow(
   return payload;
 }
 
+export interface PullTableVerificationItem {
+  table: string;
+  labelFa: string;
+  expected: number;
+  actual: number;
+  ok: boolean;
+}
+
+export interface PullVerificationResult {
+  verified: boolean;
+  checkedTables: number;
+  mismatches: string[];
+  tableCounts: Record<string, { expected: number; actual: number; ok: boolean }>;
+  items: PullTableVerificationItem[];
+}
+
+export async function verifyRelationalTablesAfterPull(
+  prisma: any,
+  expectedInvPayload: any,
+  expectedWipPayload: any,
+): Promise<PullVerificationResult> {
+  const safeCount = async (delegateName: string, where?: Record<string, any>): Promise<number | null> => {
+    try {
+      const delegate = prisma?.[delegateName];
+      if (!delegate || typeof delegate.count !== 'function') return null;
+      return await delegate.count(where ? { where } : undefined);
+    } catch {
+      return null;
+    }
+  };
+
+  const expectedParts = Array.isArray(expectedInvPayload?.parts)
+    ? new Set(
+        expectedInvPayload.parts
+          .map((p: any) => String(p?.code || '').trim())
+          .filter(Boolean),
+      ).size
+    : 0;
+  const expectedWarehouses = Array.isArray(expectedInvPayload?.warehouses) ? expectedInvPayload.warehouses.length : 0;
+  const expectedContracts = Array.isArray(expectedInvPayload?.contracts) ? expectedInvPayload.contracts.length : 0;
+  const expectedCoils = Array.isArray(expectedInvPayload?.physicalCoils) ? expectedInvPayload.physicalCoils.length : 0;
+  const expectedCustomerOrders = Array.isArray(expectedInvPayload?.customerOrders)
+    ? expectedInvPayload.customerOrders.length
+    : 0;
+  const expectedBoms = Array.isArray(expectedInvPayload?.advancedBoms) ? expectedInvPayload.advancedBoms.length : 0;
+  const expectedRoutings = Array.isArray(expectedInvPayload?.routings) ? expectedInvPayload.routings.length : 0;
+  const expectedMos = Array.isArray(expectedWipPayload?.manufacturingOrders)
+    ? expectedWipPayload.manufacturingOrders.length
+    : 0;
+  const expectedDocs = Array.isArray(expectedInvPayload?.inventoryDocuments)
+    ? expectedInvPayload.inventoryDocuments.filter((d: any) => d?.documentNumber).length
+    : 0;
+  const expectedTx = Array.isArray(expectedInvPayload?.transactions) ? expectedInvPayload.transactions.length : 0;
+  const expectedReports = Array.isArray(expectedWipPayload?.productionReports)
+    ? expectedWipPayload.productionReports.length
+    : 0;
+  const expectedQcInspections = Array.isArray(expectedInvPayload?.qualityManagementState?.inspections)
+    ? expectedInvPayload.qualityManagementState.inspections.length
+    : 0;
+  const expectedPrs = Array.isArray(expectedInvPayload?.purchaseRequisitions)
+    ? expectedInvPayload.purchaseRequisitions.length
+    : 0;
+
+  const [
+    actualParts,
+    actualWarehouses,
+    actualContracts,
+    actualCoils,
+    actualCustomerOrders,
+    actualBoms,
+    actualRoutings,
+    actualMos,
+    actualDocs,
+    actualTx,
+    actualStockBalances,
+    actualReports,
+    actualQcInspections,
+    actualPrs,
+  ] = await Promise.all([
+    safeCount('part', { isActive: true }),
+    safeCount('warehouse'),
+    safeCount('materialContract'),
+    safeCount('physicalCoil'),
+    safeCount('customerOrder'),
+    safeCount('bom'),
+    safeCount('partRoute'),
+    safeCount('manufacturingOrder'),
+    safeCount('inventoryDocument'),
+    safeCount('inventoryTransaction'),
+    safeCount('stockBalance'),
+    safeCount('productionReport'),
+    safeCount('qualityInspection'),
+    safeCount('purchaseRequisition'),
+  ]);
+
+  const rawChecks: Array<{
+    table: string;
+    labelFa: string;
+    expected: number;
+    actual: number | null;
+    customOk?: (actual: number) => boolean;
+  }> = [
+    { table: 'parts', labelFa: 'کاتالوگ قطعات', expected: expectedParts, actual: actualParts },
+    { table: 'warehouses', labelFa: 'انبارها', expected: expectedWarehouses, actual: actualWarehouses },
+    { table: 'material_contracts', labelFa: 'قراردادهای ورق', expected: expectedContracts, actual: actualContracts },
+    { table: 'physical_coils', labelFa: 'کلاف‌های فیزیکی', expected: expectedCoils, actual: actualCoils },
+    { table: 'customer_orders', labelFa: 'سفارشات مشتری', expected: expectedCustomerOrders, actual: actualCustomerOrders },
+    { table: 'boms', labelFa: 'ساختار محصول (BOM)', expected: expectedBoms, actual: actualBoms },
+    { table: 'part_routes', labelFa: 'مسیرهای تولید', expected: expectedRoutings, actual: actualRoutings },
+    { table: 'manufacturing_orders', labelFa: 'دستورات ساخت (MO)', expected: expectedMos, actual: actualMos },
+    { table: 'inventory_documents', labelFa: 'اسناد انبار', expected: expectedDocs, actual: actualDocs },
+    { table: 'inventory_transactions', labelFa: 'گردش و کاردکس انبار', expected: expectedTx, actual: actualTx },
+    {
+      table: 'stock_balances',
+      labelFa: 'مانده موجودی انبار',
+      expected: expectedTx > 0 || expectedDocs > 0 ? 1 : 0,
+      actual: actualStockBalances,
+      customOk: actual => (expectedTx > 0 || expectedDocs > 0 ? actual > 0 : true),
+    },
+    { table: 'production_reports', labelFa: 'گزارش‌های تولید', expected: expectedReports, actual: actualReports },
+    { table: 'quality_inspections', labelFa: 'بازرسی‌های کیفی', expected: expectedQcInspections, actual: actualQcInspections },
+    { table: 'purchase_requisitions', labelFa: 'درخواست‌های خرید', expected: expectedPrs, actual: actualPrs },
+  ];
+
+  const items: PullTableVerificationItem[] = [];
+  const mismatches: string[] = [];
+  const tableCounts: Record<string, { expected: number; actual: number; ok: boolean }> = {};
+
+  for (const chk of rawChecks) {
+    if (chk.actual === null) continue;
+    const ok = chk.customOk
+      ? chk.customOk(chk.actual)
+      : chk.expected === 0 || chk.actual >= chk.expected;
+    items.push({
+      table: chk.table,
+      labelFa: chk.labelFa,
+      expected: chk.expected,
+      actual: chk.actual,
+      ok,
+    });
+    tableCounts[chk.table] = {
+      expected: chk.expected,
+      actual: chk.actual,
+      ok,
+    };
+    if (!ok) {
+      mismatches.push(`${chk.labelFa} (${chk.table}): ${chk.actual} از ${chk.expected} ردیف در جدول ثبت شده`);
+    }
+  }
+
+  return {
+    verified: mismatches.length === 0,
+    checkedTables: items.length,
+    mismatches,
+    tableCounts,
+    items,
+  };
+}
+
 async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
   const cfg = readDualDbStoredConfig();
   if (!isValidPostgresUrlSyntax(cfg.cloudDbUrl)) {
@@ -9769,6 +9928,10 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
 
   let activeRelationalSync: RelationalSyncSummary | null = null;
   let activeRelationalWarning: string | undefined;
+  let pullVerification: PullVerificationResult | null = null;
+  const expectedInvForVerify = pulled.invPayload || postPullInfo.inventoryPayload;
+  const expectedWipForVerify = pulled.wipPayload || postPullInfo.wipPayload;
+
   tracker?.setStage('sync_active_pg', 45, 'همگام‌سازی جداول رابطه‌ای پایگاه داده فعال...');
   if (!activeIsCloud && isDatabaseUrlConfigured()) {
     try {
@@ -9776,8 +9939,8 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
       await syncPartsToPostgres(partsStore, undefined, { deactivateMissing: true });
       activeRelationalSync = await syncSnapshotBundleToRelationalPostgres(
         getPrismaClient(),
-        pulled.invPayload || postPullInfo.inventoryPayload,
-        pulled.wipPayload || postPullInfo.wipPayload,
+        expectedInvForVerify,
+        expectedWipForVerify,
         relUpd => {
           const pct = 45 + Math.round(relUpd.fraction * 25);
           tracker?.updateProgress(pct, relUpd.detail ? `${relUpd.label} (${relUpd.detail})` : relUpd.label, relUpd.completed, relUpd.total);
@@ -9787,6 +9950,11 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
         activeRelationalWarning = activeRelationalSync.warnings.slice(0, 3).join(' | ');
         tracker?.addWarning('دیتابیس فعال', activeRelationalWarning);
       }
+      pullVerification = await verifyRelationalTablesAfterPull(
+        getPrismaClient(),
+        expectedInvForVerify,
+        expectedWipForVerify,
+      );
     } catch (relErr) {
       activeRelationalWarning = relErr instanceof Error ? relErr.message : String(relErr);
       console.warn('[KPIMS Cloud Pull] Active PostgreSQL relational sync warning:', activeRelationalWarning);
@@ -9821,10 +9989,10 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
         try {
           localRelationalSync = await syncSnapshotBundleToRelationalPostgres(
             tempLocalPrisma,
-            pulled.invPayload || postPullInfo.inventoryPayload,
-            pulled.wipPayload || postPullInfo.wipPayload,
+            expectedInvForVerify,
+            expectedWipForVerify,
             relUpd => {
-              const pct = 74 + Math.round(relUpd.fraction * 18);
+              const pct = 74 + Math.round(relUpd.fraction * 16);
               tracker?.updateProgress(pct, relUpd.detail ? `${relUpd.label} (${relUpd.detail})` : relUpd.label, relUpd.completed, relUpd.total);
             },
           );
@@ -9832,6 +10000,11 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
             const relWarn = localRelationalSync.warnings.slice(0, 3).join(' | ');
             localPgWarning = [localPgWarning, relWarn].filter(Boolean).join(' | ');
           }
+          pullVerification = await verifyRelationalTablesAfterPull(
+            tempLocalPrisma,
+            expectedInvForVerify,
+            expectedWipForVerify,
+          );
         } finally {
           await tempLocalPrisma.$disconnect().catch(() => {});
         }
@@ -9842,7 +10015,13 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
     }
   }
 
-  tracker?.setStage('finalize', 94, 'ثبت وضعیت نهایی و بروزرسانی مانیفست...');
+  let verificationWarning: string | undefined;
+  if (pullVerification && !pullVerification.verified) {
+    verificationWarning = pullVerification.mismatches.slice(0, 4).join(' | ');
+    tracker?.addWarning('راستی‌آزمایی جداول پس از Pull', verificationWarning);
+  }
+
+  tracker?.setStage('finalize', 94, 'ثبت وضعیت نهایی و راستی‌آزمایی جداول دیتابیس...');
   const effectiveRelationalSync = activeRelationalSync || localRelationalSync;
   const hasRelationalSyncSucceeded = Boolean(
     (activeRelationalSync && !activeRelationalWarning) ||
@@ -9859,8 +10038,14 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
   const relSyncNote = effectiveRelationalSync
     ? ` + به‌روزرسانی جداول رابطه‌ای (${effectiveRelationalSync.contractsSynced} قرارداد، ${effectiveRelationalSync.bomsSynced} BOM، ${effectiveRelationalSync.routingsSynced} مسیر، ${effectiveRelationalSync.operationsSynced} عملیات، ${effectiveRelationalSync.manufacturingOrdersSynced} دستور کار)`
     : '';
-  const combinedPullWarning = [activeRelationalWarning, localPgWarning].filter(Boolean).join(' | ') || undefined;
-  const summary = `به‌روزرسانی محلی (Pull #${resolvedManifest.revision}) از «${resolvedManifest.deviceLabel}» با موفقیت انجام شد (${postPullInfo.counts.parts} قطعه، ${postPullInfo.counts.manufacturingOrders} دستور تولید${relSyncNote}${localPgUpdated ? ` + ذخیره در PostgreSQL محلی${deactivatedNote}` : ''}).`;
+  const verifyNote = pullVerification
+    ? pullVerification.verified
+      ? ` + راستی‌آزمایی جداول دیتابیس تأیید شد (${pullVerification.checkedTables} جدول بررسی شد)`
+      : ` + هشدار راستی‌آزمایی جداول (${pullVerification.mismatches.length} مورد اختلاف)`
+    : '';
+  const combinedPullWarning =
+    [activeRelationalWarning, localPgWarning, verificationWarning].filter(Boolean).join(' | ') || undefined;
+  const summary = `به‌روزرسانی محلی (Pull #${resolvedManifest.revision}) از «${resolvedManifest.deviceLabel}» با موفقیت انجام شد (${postPullInfo.counts.parts} قطعه، ${postPullInfo.counts.manufacturingOrders} دستور تولید${relSyncNote}${localPgUpdated ? ` + ذخیره در PostgreSQL محلی${deactivatedNote}` : ''}${verifyNote}).`;
   recordCloudSyncCompleted(resolvedManifest, postPullInfo.hash, summary);
   setCloudManifestCache(cfg.cloudDbUrl, resolvedManifest, pullLatencyMs);
 
@@ -9875,6 +10060,7 @@ async function executeCloudPullWorkflow(tracker?: DbSyncTracker) {
     localDeactivatedCount,
     localPgWarning: combinedPullWarning,
     relationalSync: effectiveRelationalSync,
+    pullVerification,
     counts: postPullInfo.counts,
     checkResult,
     status: await checkDatabaseConnection(false),
