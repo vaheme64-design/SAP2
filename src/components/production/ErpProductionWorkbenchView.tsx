@@ -91,6 +91,7 @@ import { CreateMoModal } from '../wip/CreateMoModal';
 import { ShopFloorExecutionView } from './ShopFloorExecutionView';
 import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
 import { CoilCuttingProgramView } from './CoilCuttingProgramView';
+import { EngineeringReadinessView } from './EngineeringReadinessView';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 
@@ -167,6 +168,7 @@ export type ProductionWorkbenchSubTab =
   | 'SHOP_FLOOR_EXECUTION'
   | 'MANUFACTURING_ORDERS_LIST'
   | 'COIL_CUTTING_PROGRAM'
+  | 'ENGINEERING_READINESS'
   | 'MULTI_PART_SCHEDULER'
   | 'DAILY_DISPATCH_SHEET'
   | 'LIVE_WIP_OP_TRACKER'
@@ -3207,7 +3209,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const showCompactActionFilterBar =
     activeModuleTab !== 'SHOP_FLOOR_EXECUTION' &&
     activeModuleTab !== 'MANUFACTURING_ORDERS_LIST' &&
-    activeModuleTab !== 'COIL_CUTTING_PROGRAM';
+    activeModuleTab !== 'COIL_CUTTING_PROGRAM' &&
+    activeModuleTab !== 'ENGINEERING_READINESS';
 
   return (
     <div className="space-y-3 text-right font-sans" dir="rtl">
@@ -3436,6 +3439,13 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           parts={parts}
           onRefreshData={handleUnifiedRefresh}
         />
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB 0.6: ENGINEERING READINESS (پایش مسیر تولید و BOM + شروع تولید) */}
+      {/* ==================================================================== */}
+      {activeModuleTab === 'ENGINEERING_READINESS' && (
+        <EngineeringReadinessView onRefreshData={handleUnifiedRefresh} />
       )}
 
       {/* ==================================================================== */}

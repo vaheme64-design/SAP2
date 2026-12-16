@@ -22,6 +22,7 @@ import {
   Warehouse,
   PackageCheck,
   BarChart3,
+  ClipboardCheck,
 } from 'lucide-react';
 import type { Part } from '../../types/inventory';
 import {
@@ -41,6 +42,23 @@ import { FioriMessageStrip } from '../fiori/ui';
 import { useErpRouter } from '../../context/RouterContext';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { CuttingProgramPrintModal, mapRowsToPrintData } from './CuttingProgramPrintModal';
+
+export const CUTTING_PREFILL_STORAGE_KEY = 'kpims_cutting_prefill_v1';
+
+export interface CuttingProgramPrefillPayload {
+  partId?: string;
+  partCode?: string;
+  partName?: string;
+  rawMaterialPartId?: string | null;
+  rawMaterialCode?: string;
+  rawMaterialName?: string;
+  thicknessMm?: number;
+  coilWidthMm?: number;
+  materialGrade?: string;
+  cutDimensionMm?: number | null;
+  piecesPerStrip?: number | null;
+  targetQty?: number | null;
+}
 
 export interface CoilCuttingProgramViewProps {
   parts: Part[];
@@ -169,6 +187,19 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
   const [coils, setCoils] = useState<WarehouseCoilOption[]>([]);
   const [openMos, setOpenMos] = useState<OpenMoOption[]>([]);
   const [operators, setOperators] = useState<Array<{ id: string; code?: string; name: string }>>([]);
+  const [bomSheetByPartId, setBomSheetByPartId] = useState<
+    Record<
+      string,
+      {
+        partId: string;
+        partCode: string;
+        partName: string;
+        materialGrade?: string;
+        thicknessMm?: number;
+        widthMm?: number;
+      }
+    >
+  >({});
 
   // Editor state
   const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
@@ -206,11 +237,12 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
   const loadAllData = useCallback(async () => {
     setLoading(true);
     try {
-      const [progRes, coilsRes, mosRes, opsRes] = await Promise.all([
+      const [progRes, coilsRes, mosRes, opsRes, readinessRes] = await Promise.all([
         fetch('/api/cutting-programs'),
         fetch('/api/inventory/coils').catch(() => null),
         fetch('/api/wip/manufacturing-orders').catch(() => null),
         fetch('/api/operators').catch(() => null),
+        fetch('/api/engineering/readiness').catch(() => null),
       ]);
 
       if (progRes.ok) {
@@ -279,6 +311,35 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
           })),
         );
       }
+
+      if (readinessRes && readinessRes.ok) {
+        const rJson = await readinessRes.json();
+        const items = Array.isArray(rJson?.data?.items) ? rJson.data.items : [];
+        const map: Record<
+          string,
+          {
+            partId: string;
+            partCode: string;
+            partName: string;
+            materialGrade?: string;
+            thicknessMm?: number;
+            widthMm?: number;
+          }
+        > = {};
+        for (const item of items) {
+          if (item?.partId && item?.primaryRawMaterial) {
+            map[item.partId] = {
+              partId: item.primaryRawMaterial.partId || '',
+              partCode: item.primaryRawMaterial.partCode || '',
+              partName: item.primaryRawMaterial.partName || '',
+              materialGrade: item.primaryRawMaterial.materialGrade || '',
+              thicknessMm: Number(item.primaryRawMaterial.thicknessMm || 0) || 0,
+              widthMm: Number(item.primaryRawMaterial.widthMm || 0) || 0,
+            };
+          }
+        }
+        setBomSheetByPartId(map);
+      }
     } catch (err) {
       setNotice({
         tone: 'error',
@@ -343,30 +404,261 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     [activeWarehouseCoils],
   );
 
-  // Unified Coil/Sheet options (live active physical warehouse coils first + raw material catalog sheets)
-  const coilSelectOptions = useMemo<SearchableOption[]>(() => {
-    const opts: SearchableOption[] = [];
-    for (const c of activeWarehouseCoils) {
-      const qualWarn =
-        c.qualityStatus && c.qualityStatus !== 'AVAILABLE' ? ` · ⚠ ${c.qualityStatus}` : '';
-      const whLabel = c.warehouseName ? ` · ${c.warehouseName}` : '';
-      opts.push({
-        value: `COIL:${c.id}`,
-        label: `[رول فعال] ${c.coilNumber} · ${c.materialGrade || 'ورق'} (${toPersianDigits(c.thicknessMm || 0)}×${toPersianDigits(c.widthMm || 0)})`,
-        sublabel: `مانده انبار: ${formatNumber(Math.round(c.remainingWeightKg))} از ${formatNumber(Math.round(c.initialWeightKg || c.remainingWeightKg))} kg · کد: ${c.partCode || '—'}${whLabel}${qualWarn}`,
-      });
+  // Build unified Raw Sheet Material catalog (Warehouse catalog + any sheet referenced by active coils)
+  const sheetMaterialCatalog = useMemo(() => {
+    interface SheetCatalogItem {
+      key: string;
+      partId: string;
+      partCode: string;
+      partName: string;
+      materialGrade: string;
+      thicknessMm: number;
+      widthMm: number;
+      activeCoils: WarehouseCoilOption[];
+      totalRemainingKg: number;
     }
+
+    const byKey = new Map<string, SheetCatalogItem>();
+    const codeToKey = new Map<string, string>();
+
+    const normalizeCode = (c?: string) => String(c || '').trim().toLowerCase();
+
     for (const rm of rawMaterialParts) {
-      opts.push({
-        value: `PART:${rm.id}`,
-        label: `[کاتالوگ انبار] ${rm.name} (${rm.code})`,
-        sublabel: `${(rm as any).materialGrade || ''} ${
-          (rm as any).thicknessMm ? `ضخامت ${toPersianDigits((rm as any).thicknessMm)}mm` : ''
-        } ${(rm as any).widthMm ? `عرض ${toPersianDigits((rm as any).widthMm)}mm` : ''}`.trim(),
-      });
+      const key = rm.id;
+      const codeNorm = normalizeCode(rm.code);
+      const item: SheetCatalogItem = {
+        key,
+        partId: rm.id,
+        partCode: rm.code || '',
+        partName: rm.name || rm.code || 'ورق خام',
+        materialGrade: (rm as any).materialGrade || (rm as any).alloy || '',
+        thicknessMm: Number((rm as any).thicknessMm || (rm as any).thickness || 0) || 0,
+        widthMm: Number((rm as any).widthMm || (rm as any).width || 0) || 0,
+        activeCoils: [],
+        totalRemainingKg: 0,
+      };
+      byKey.set(key, item);
+      if (codeNorm) codeToKey.set(codeNorm, key);
     }
-    return opts;
-  }, [activeWarehouseCoils, rawMaterialParts]);
+
+    // Attach active warehouse coils to their parent Sheet item (and auto-register sheet if missing from rawMaterialParts)
+    for (const c of activeWarehouseCoils) {
+      const codeNorm = normalizeCode(c.partCode);
+      let targetKey =
+        (c.partId && byKey.has(c.partId) ? c.partId : undefined) ||
+        (codeNorm && codeToKey.get(codeNorm));
+
+      if (!targetKey) {
+        const matchedCatalogPart =
+          (c.partId && parts.find(p => p.id === c.partId)) ||
+          (codeNorm && parts.find(p => normalizeCode(p.code) === codeNorm)) ||
+          null;
+        targetKey = matchedCatalogPart?.id || c.partId || (c.partCode ? `CODE:${c.partCode}` : `COIL_GROUP:${c.id}`);
+        const newItem: SheetCatalogItem = {
+          key: targetKey,
+          partId: matchedCatalogPart?.id || c.partId || '',
+          partCode: matchedCatalogPart?.code || c.partCode || '',
+          partName:
+            matchedCatalogPart?.name ||
+            c.partName ||
+            `${c.materialGrade || 'ورق'} ${c.thicknessMm || ''}×${c.widthMm || ''}`.trim(),
+          materialGrade: c.materialGrade || '',
+          thicknessMm: c.thicknessMm || 0,
+          widthMm: c.widthMm || 0,
+          activeCoils: [],
+          totalRemainingKg: 0,
+        };
+        byKey.set(targetKey, newItem);
+        if (codeNorm) codeToKey.set(codeNorm, targetKey);
+      }
+
+      const sheet = byKey.get(targetKey)!;
+      if (!sheet.activeCoils.some(x => x.id === c.id)) {
+        sheet.activeCoils.push(c);
+        sheet.totalRemainingKg += Math.max(0, Number(c.remainingWeightKg || 0));
+      }
+      if (!sheet.materialGrade && c.materialGrade) sheet.materialGrade = c.materialGrade;
+      if (!sheet.thicknessMm && c.thicknessMm) sheet.thicknessMm = c.thicknessMm;
+      if (!sheet.widthMm && c.widthMm) sheet.widthMm = c.widthMm;
+    }
+
+    // Sort: sheets with active coils in stock FIRST (by remaining kg desc), then catalog sheets alphabetically
+    return Array.from(byKey.values()).sort((a, b) => {
+      if (a.activeCoils.length > 0 && b.activeCoils.length === 0) return -1;
+      if (a.activeCoils.length === 0 && b.activeCoils.length > 0) return 1;
+      if (b.totalRemainingKg !== a.totalRemainingKg) return b.totalRemainingKg - a.totalRemainingKg;
+      return (a.partCode || a.partName).localeCompare(b.partCode || b.partName, 'fa');
+    });
+  }, [rawMaterialParts, activeWarehouseCoils, parts]);
+
+  // Step 1 Searchable options: Sheet / Material Code & Name (e.g. 110033 — ورق 2*1000)
+  const sheetMaterialOptions = useMemo<SearchableOption[]>(() => {
+    return sheetMaterialCatalog.map(sheet => {
+      const dims =
+        sheet.thicknessMm || sheet.widthMm
+          ? `${toPersianDigits(sheet.thicknessMm || 0)}×${toPersianDigits(sheet.widthMm || 0)}`
+          : '';
+      const stockSummary =
+        sheet.activeCoils.length > 0
+          ? `${toPersianDigits(sheet.activeCoils.length)} کویل‌پک فعال · مانده: ${formatNumber(Math.round(sheet.totalRemainingKg))} kg`
+          : 'بدون کویل‌پک فعال در انبار';
+      return {
+        value: sheet.key,
+        label: sheet.partCode ? `${sheet.partCode} — ${sheet.partName}` : sheet.partName,
+        sublabel: [stockSummary, sheet.materialGrade, dims].filter(Boolean).join(' · '),
+      };
+    });
+  }, [sheetMaterialCatalog]);
+
+  const resolveSheetForRow = useCallback(
+    (row: CuttingProgramRow) => {
+      if (row.rawMaterialPartId) {
+        const byId = sheetMaterialCatalog.find(
+          s => s.key === row.rawMaterialPartId || s.partId === row.rawMaterialPartId,
+        );
+        if (byId) return byId;
+      }
+      if (row.rawMaterialCode && row.rawMaterialCode.trim()) {
+        const norm = row.rawMaterialCode.trim().toLowerCase();
+        const byCode = sheetMaterialCatalog.find(s => s.partCode.trim().toLowerCase() === norm);
+        if (byCode) return byCode;
+      }
+      if (row.coilId) {
+        const byCoil = sheetMaterialCatalog.find(s => s.activeCoils.some(c => c.id === row.coilId));
+        if (byCoil) return byCoil;
+      }
+      return null;
+    },
+    [sheetMaterialCatalog],
+  );
+
+  // Step 2: Coil Pack options filtered strictly to the selected Sheet on this row
+  const getCoilOptionsForRow = useCallback(
+    (row: CuttingProgramRow): { options: SearchableOption[]; matchedSheetCount: number; filteredBySheet: boolean } => {
+      const sheet = resolveSheetForRow(row);
+      const sourceCoils = sheet
+        ? sheet.activeCoils
+        : activeWarehouseCoils;
+
+      // Ensure currently selected coil on this row stays visible even if remaining weight reached 0 after issue
+      const list = [...sourceCoils];
+      if (row.coilId && !list.some(c => c.id === row.coilId)) {
+        const current = coils.find(c => c.id === row.coilId);
+        if (current) list.unshift(current);
+      }
+
+      const options: SearchableOption[] = list.map(c => {
+        const qualWarn =
+          c.qualityStatus && c.qualityStatus !== 'AVAILABLE' ? ` · ⚠ ${c.qualityStatus}` : '';
+        const whLabel = c.warehouseName ? ` · ${c.warehouseName}` : '';
+        const heatLabel = c.heatNumber ? ` · ذوب ${c.heatNumber}` : '';
+        const sheetTag = !sheet && c.partCode ? ` · کد ${c.partCode}` : '';
+        return {
+          value: c.id,
+          label: `${c.coilNumber} · مانده ${formatNumber(Math.round(c.remainingWeightKg))} kg`,
+          sublabel: `از ${formatNumber(Math.round(c.initialWeightKg || c.remainingWeightKg))} kg · ${c.materialGrade || 'ورق'} (${toPersianDigits(c.thicknessMm || 0)}×${toPersianDigits(c.widthMm || 0)})${sheetTag}${heatLabel}${whLabel}${qualWarn}`,
+        };
+      });
+
+      return {
+        options,
+        matchedSheetCount: sheet ? sheet.activeCoils.length : activeWarehouseCoils.length,
+        filteredBySheet: Boolean(sheet),
+      };
+    },
+    [resolveSheetForRow, activeWarehouseCoils, coils],
+  );
+
+  // Consume optional handoff prefill from Engineering Readiness view
+  useEffect(() => {
+    if (loading || parts.length === 0) return;
+    let raw: string | null = null;
+    try {
+      raw = window.sessionStorage.getItem(CUTTING_PREFILL_STORAGE_KEY);
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    try {
+      window.sessionStorage.removeItem(CUTTING_PREFILL_STORAGE_KEY);
+      const prefill = JSON.parse(raw) as CuttingProgramPrefillPayload;
+      if (!prefill || (!prefill.partId && !prefill.partCode)) return;
+
+      const part =
+        (prefill.partId && parts.find(p => p.id === prefill.partId)) ||
+        (prefill.partCode && parts.find(p => p.code === prefill.partCode)) ||
+        null;
+      const savedSpec = part ? partSpecs[part.id] : undefined;
+
+      const matchedSheet =
+        (prefill.rawMaterialPartId &&
+          sheetMaterialCatalog.find(
+            s => s.partId === prefill.rawMaterialPartId || s.key === prefill.rawMaterialPartId,
+          )) ||
+        (prefill.rawMaterialCode &&
+          sheetMaterialCatalog.find(
+            s => s.partCode.trim().toLowerCase() === prefill.rawMaterialCode!.trim().toLowerCase(),
+          )) ||
+        null;
+
+      const autoCoil = matchedSheet && matchedSheet.activeCoils.length === 1 ? matchedSheet.activeCoils[0] : null;
+      const thicknessMm =
+        autoCoil?.thicknessMm || matchedSheet?.thicknessMm || prefill.thicknessMm || 0;
+      const coilWidthMm =
+        autoCoil?.widthMm || matchedSheet?.widthMm || prefill.coilWidthMm || 1000;
+      const cutDimensionMm =
+        prefill.cutDimensionMm ?? savedSpec?.defaultCutDimensionMm ?? 0;
+      const piecesPerStrip =
+        prefill.piecesPerStrip ?? savedSpec?.piecesPerStrip ?? null;
+      const estimatedSheetCount =
+        prefill.targetQty && piecesPerStrip && piecesPerStrip > 0
+          ? Math.ceil(prefill.targetQty / piecesPerStrip)
+          : 0;
+      const exactKg = calculateExactCuttingWeightKg(
+        thicknessMm,
+        coilWidthMm,
+        cutDimensionMm,
+        estimatedSheetCount,
+      );
+
+      const seededRow: CuttingProgramRow = {
+        ...createEmptyRow(1),
+        partId: part?.id || prefill.partId || '',
+        partCode: part?.code || prefill.partCode || '',
+        partName: part?.name || prefill.partName || '',
+        rawMaterialPartId: matchedSheet?.partId || prefill.rawMaterialPartId || null,
+        rawMaterialCode:
+          matchedSheet?.partCode || prefill.rawMaterialCode || savedSpec?.defaultRawMaterialCode || '',
+        materialGrade:
+          autoCoil?.materialGrade || matchedSheet?.materialGrade || prefill.materialGrade || '',
+        thicknessMm,
+        coilWidthMm,
+        coilId: autoCoil?.id || null,
+        coilCode: autoCoil?.coilCode || null,
+        coilPackSerial: autoCoil?.coilNumber || '',
+        cutDimensionMm,
+        sideCutMm: savedSpec?.defaultSideCutMm ?? null,
+        piecesPerStrip,
+        sheetCount: estimatedSheetCount,
+        cutWeightKg: roundCuttingWeightKg(exactKg),
+        estimatedPartsQty:
+          piecesPerStrip && estimatedSheetCount > 0 ? Math.round(piecesPerStrip * estimatedSheetCount) : null,
+      };
+
+      setEditingId(null);
+      setSubView('EDITOR');
+      setRows([seededRow]);
+      setNotice({
+        tone: 'info',
+        title: `قطعه «${seededRow.partName || seededRow.partCode}» از صفحه آمادگی تولید بارگذاری شد`,
+        detail: matchedSheet
+          ? `ورق ماده اولیه BOM (${matchedSheet.partCode} — ${matchedSheet.partName}) با ${toPersianDigits(matchedSheet.activeCoils.length)} کویل‌پک فعال آماده انتخاب است.`
+          : 'اکنون جنس ورق و کویل‌پک مورد نظر را انتخاب و تعداد برگ برش را وارد کنید.',
+      });
+    } catch {
+      // Ignore malformed prefill payload
+    }
+  }, [loading, parts, partSpecs, sheetMaterialCatalog]);
 
   // Live exact total weight calculation + per-coil remaining balance preview
   const liveWeightSummary = useMemo(() => {
@@ -482,55 +774,137 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     [],
   );
 
-  const handleSelectCoilOrSheet = (rowId: string, selectedVal: string) => {
-    if (!selectedVal) return;
-    if (selectedVal.startsWith('COIL:')) {
-      const coilId = selectedVal.slice(5);
-      const coil = coils.find(c => c.id === coilId);
-      if (!coil) return;
+  // Step 1 handler: Select Sheet / Raw Material (e.g. code 110033 / name 2*1000) -> filters Step 2 coils
+  const handleSelectSheetMaterial = (rowId: string, sheetKey: string) => {
+    if (!sheetKey) {
       updateRowField(rowId, prev => ({
         ...prev,
-        coilId: coil.id,
-        coilCode: coil.coilCode || null,
-        coilPackSerial: coil.coilNumber,
-        thicknessMm: coil.thicknessMm || prev.thicknessMm,
-        coilWidthMm: coil.widthMm || prev.coilWidthMm || 1000,
-        materialGrade: coil.materialGrade || prev.materialGrade,
-        rawMaterialCode: coil.partCode || prev.rawMaterialCode,
-        rawMaterialPartId: coil.partId || prev.rawMaterialPartId,
+        rawMaterialPartId: null,
+        rawMaterialCode: '',
+        coilId: null,
+        coilCode: null,
+        coilPackSerial: '',
       }));
-    } else if (selectedVal.startsWith('PART:')) {
-      const rmId = selectedVal.slice(5);
-      const rm = rawMaterialParts.find(p => p.id === rmId);
-      if (!rm) return;
+      return;
+    }
+
+    const sheet = sheetMaterialCatalog.find(s => s.key === sheetKey);
+    if (!sheet) return;
+
+    updateRowField(rowId, prev => {
+      const currentCoilStillValid =
+        prev.coilId && sheet.activeCoils.some(c => c.id === prev.coilId);
+      const autoSingleCoil =
+        !currentCoilStillValid && sheet.activeCoils.length === 1 ? sheet.activeCoils[0] : null;
+
+      return {
+        ...prev,
+        rawMaterialPartId: sheet.partId || null,
+        rawMaterialCode: sheet.partCode || prev.rawMaterialCode,
+        materialGrade:
+          autoSingleCoil?.materialGrade || sheet.materialGrade || prev.materialGrade || '',
+        thicknessMm:
+          autoSingleCoil?.thicknessMm || sheet.thicknessMm || prev.thicknessMm,
+        coilWidthMm:
+          autoSingleCoil?.widthMm || sheet.widthMm || prev.coilWidthMm || 1000,
+        coilId: currentCoilStillValid ? prev.coilId : autoSingleCoil ? autoSingleCoil.id : null,
+        coilCode: currentCoilStillValid
+          ? prev.coilCode
+          : autoSingleCoil
+            ? autoSingleCoil.coilCode || null
+            : null,
+        coilPackSerial: currentCoilStillValid
+          ? prev.coilPackSerial
+          : autoSingleCoil
+            ? autoSingleCoil.coilNumber
+            : '',
+      };
+    });
+  };
+
+  // Step 2 handler: Select a specific Coil Pack belonging to that Sheet
+  const handleSelectCoilPack = (rowId: string, coilId: string) => {
+    if (!coilId) {
       updateRowField(rowId, prev => ({
         ...prev,
         coilId: null,
-        rawMaterialPartId: rm.id,
-        rawMaterialCode: rm.code,
-        materialGrade: (rm as any).materialGrade || (rm as any).alloy || prev.materialGrade || '',
-        thicknessMm: Number((rm as any).thicknessMm || (rm as any).thickness) || prev.thicknessMm,
-        coilWidthMm: Number((rm as any).widthMm || (rm as any).width) || prev.coilWidthMm || 1000,
+        coilCode: null,
+        coilPackSerial: '',
       }));
+      return;
     }
+    const coil = coils.find(c => c.id === coilId);
+    if (!coil) return;
+
+    updateRowField(rowId, prev => ({
+      ...prev,
+      coilId: coil.id,
+      coilCode: coil.coilCode || null,
+      coilPackSerial: coil.coilNumber,
+      thicknessMm: coil.thicknessMm || prev.thicknessMm,
+      coilWidthMm: coil.widthMm || prev.coilWidthMm || 1000,
+      materialGrade: coil.materialGrade || prev.materialGrade,
+      rawMaterialCode: coil.partCode || prev.rawMaterialCode,
+      rawMaterialPartId: coil.partId || prev.rawMaterialPartId,
+    }));
   };
 
   const handleSelectPart = (rowId: string, partId: string) => {
     const part = parts.find(p => p.id === partId);
     if (!part) return;
     const savedSpec = partSpecs[part.id];
+    const bomSheet = bomSheetByPartId[part.id];
 
-    updateRowField(rowId, prev => ({
-      ...prev,
-      partId: part.id,
-      partCode: part.code,
-      partName: part.name,
-      cutDimensionMm: savedSpec?.defaultCutDimensionMm ?? prev.cutDimensionMm,
-      sideCutMm: savedSpec?.defaultSideCutMm ?? prev.sideCutMm,
-      piecesPerStrip: savedSpec?.piecesPerStrip ?? prev.piecesPerStrip,
-      rawMaterialCode:
-        prev.rawMaterialCode || savedSpec?.defaultRawMaterialCode || (part as any).rawMaterialCode || '',
-    }));
+    // If the row has no sheet chosen yet, auto-link from BOM primary sheet or saved spec rawMaterialCode
+    const candidateSheetCode =
+      bomSheet?.partCode || savedSpec?.defaultRawMaterialCode || (part as any).rawMaterialCode || '';
+    const candidateSheet =
+      (bomSheet?.partId && sheetMaterialCatalog.find(s => s.partId === bomSheet.partId)) ||
+      (candidateSheetCode &&
+        sheetMaterialCatalog.find(
+          s => s.partCode.trim().toLowerCase() === candidateSheetCode.trim().toLowerCase(),
+        )) ||
+      null;
+
+    updateRowField(rowId, prev => {
+      const shouldFillSheet = !prev.rawMaterialPartId && !prev.rawMaterialCode && !prev.coilId;
+      const autoSingleCoil =
+        shouldFillSheet && candidateSheet && candidateSheet.activeCoils.length === 1
+          ? candidateSheet.activeCoils[0]
+          : null;
+
+      return {
+        ...prev,
+        partId: part.id,
+        partCode: part.code,
+        partName: part.name,
+        cutDimensionMm: savedSpec?.defaultCutDimensionMm ?? prev.cutDimensionMm,
+        sideCutMm: savedSpec?.defaultSideCutMm ?? prev.sideCutMm,
+        piecesPerStrip: savedSpec?.piecesPerStrip ?? prev.piecesPerStrip,
+        rawMaterialPartId: shouldFillSheet
+          ? candidateSheet?.partId || bomSheet?.partId || prev.rawMaterialPartId
+          : prev.rawMaterialPartId,
+        rawMaterialCode: shouldFillSheet
+          ? candidateSheet?.partCode || candidateSheetCode || prev.rawMaterialCode
+          : prev.rawMaterialCode,
+        materialGrade:
+          shouldFillSheet && (autoSingleCoil?.materialGrade || candidateSheet?.materialGrade || bomSheet?.materialGrade)
+            ? autoSingleCoil?.materialGrade || candidateSheet?.materialGrade || bomSheet?.materialGrade || prev.materialGrade
+            : prev.materialGrade,
+        thicknessMm:
+          shouldFillSheet && (autoSingleCoil?.thicknessMm || candidateSheet?.thicknessMm || bomSheet?.thicknessMm)
+            ? autoSingleCoil?.thicknessMm || candidateSheet?.thicknessMm || bomSheet?.thicknessMm || prev.thicknessMm
+            : prev.thicknessMm,
+        coilWidthMm:
+          shouldFillSheet && (autoSingleCoil?.widthMm || candidateSheet?.widthMm || bomSheet?.widthMm)
+            ? autoSingleCoil?.widthMm || candidateSheet?.widthMm || bomSheet?.widthMm || prev.coilWidthMm
+            : prev.coilWidthMm,
+        coilId: shouldFillSheet && autoSingleCoil ? autoSingleCoil.id : prev.coilId,
+        coilCode: shouldFillSheet && autoSingleCoil ? autoSingleCoil.coilCode || null : prev.coilCode,
+        coilPackSerial:
+          shouldFillSheet && autoSingleCoil ? autoSingleCoil.coilNumber : prev.coilPackSerial,
+      };
+    });
   };
 
   const handleAddRow = (copyLastCoil = false) => {
@@ -1054,6 +1428,22 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
 
           <button
             type="button"
+            onClick={() =>
+              router.navigate({
+                tab: 'production',
+                productionViewMode: 'ERP_WORKBENCH',
+                productionModuleTab: 'ENGINEERING_READINESS',
+              })
+            }
+            className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer"
+            title="بررسی قطعات دارای مسیر تولید و BOM تکمیل و شروع مستقیم تولید یا برشکاری"
+          >
+            <ClipboardCheck className="w-3.5 h-3.5 text-[var(--fiori-positive)]" />
+            <span>آمادگی تولید (مسیر و BOM)</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => router.navigate({ tab: 'inventory', inventorySubTab: 'CUTTING_REPORT' })}
             className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer"
             title="مشاهده گزارش برشکاری، حواله‌های ۲۶۱ و مانده رول‌ها در انبار"
@@ -1364,8 +1754,8 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                     </th>
                   </tr>
                   <tr className="bg-[#f7f9fb] border-b border-[var(--fiori-border-default)] text-[10px] font-semibold text-[var(--fiori-text-secondary)]">
-                    <th className="px-2 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] min-w-[175px]">
-                      انتخاب رول / شماره سریال (coil pack)
+                    <th className="px-2 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] min-w-[235px]">
+                      ۱. کد/نام ورق ← ۲. کویل‌پک (coil pack)
                     </th>
                     <th className="px-1.5 py-1.5 text-center border-l border-[var(--fiori-border-subtle)] w-16">
                       ضخامت (mm)
@@ -1403,11 +1793,12 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                     const matchingMos = openMos.filter(
                       m => m.partId === row.partId || (row.partCode && m.partCode === row.partCode),
                     );
-                    const selectedCoilKey = row.coilId
-                      ? `COIL:${row.coilId}`
-                      : row.rawMaterialPartId
-                        ? `PART:${row.rawMaterialPartId}`
-                        : '';
+                    const matchedSheet = resolveSheetForRow(row);
+                    const {
+                      options: rowCoilOptions,
+                      matchedSheetCount,
+                      filteredBySheet,
+                    } = getCoilOptionsForRow(row);
 
                     return (
                       <tr key={row.id} className="hover:bg-[#f8fbff]/70 align-top">
@@ -1416,15 +1807,58 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                           {toPersianDigits(idx + 1)}
                         </td>
 
-                        {/* Coil / Sheet Picker + Coil Pack Serial + Live Remaining Weight */}
-                        <td className="px-2 py-2 border-l border-[var(--fiori-border-subtle)] space-y-1">
-                          <SearchableSelect
-                            options={coilSelectOptions}
-                            value={selectedCoilKey}
-                            onChange={val => handleSelectCoilOrSheet(row.id, val)}
-                            placeholder="انتخاب رول فعال انبار..."
-                            allowClear
-                          />
+                        {/* Two-Step Cascading Picker: 1) Sheet Material Code/Name -> 2) Filtered Coil Packs */}
+                        <td className="px-2 py-2 border-l border-[var(--fiori-border-subtle)] space-y-1.5">
+                          <div>
+                            <div className="flex items-center justify-between text-[10px] mb-0.5 px-0.5">
+                              <span className="font-semibold text-[#0057b8]">۱. جنس / کد ورق انبار</span>
+                              {matchedSheet && (
+                                <span
+                                  className={`font-mono font-semibold tabular-nums ${
+                                    matchedSheetCount > 0
+                                      ? 'text-[var(--fiori-positive)]'
+                                      : 'text-[var(--fiori-critical)]'
+                                  }`}
+                                >
+                                  {toPersianDigits(matchedSheetCount)} کویل‌پک فعال
+                                </span>
+                              )}
+                            </div>
+                            <SearchableSelect
+                              options={sheetMaterialOptions}
+                              value={matchedSheet?.key || ''}
+                              onChange={val => handleSelectSheetMaterial(row.id, val)}
+                              placeholder="جستجوی کد یا نام ورق (مثلاً 110033 یا 2*1000)..."
+                              allowClear
+                            />
+                          </div>
+
+                          <div>
+                            <div className="flex items-center justify-between text-[10px] mb-0.5 px-0.5">
+                              <span className="font-semibold text-[var(--fiori-text-secondary)]">
+                                {filteredBySheet
+                                  ? `۲. کویل‌پک‌های کد ${matchedSheet?.partCode || 'انتخابی'}`
+                                  : '۲. انتخاب کویل‌پک (همه رول‌ها)'}
+                              </span>
+                              {filteredBySheet && matchedSheetCount === 0 && (
+                                <span className="text-[var(--fiori-critical)]">رول فعال ندارد</span>
+                              )}
+                            </div>
+                            <SearchableSelect
+                              options={rowCoilOptions}
+                              value={row.coilId || ''}
+                              onChange={val => handleSelectCoilPack(row.id, val)}
+                              placeholder={
+                                filteredBySheet
+                                  ? matchedSheetCount > 0
+                                    ? `انتخاب از ${toPersianDigits(matchedSheetCount)} کویل‌پک این ورق...`
+                                    : 'کویل‌پک فعالی برای این ورق موجود نیست'
+                                  : 'ابتدا ورق را انتخاب کنید یا رول را بیابید...'
+                              }
+                              allowClear
+                            />
+                          </div>
+
                           <input
                             type="text"
                             dir="ltr"
@@ -1435,14 +1869,14 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                                 coilPackSerial: e.target.value,
                               }))
                             }
-                            placeholder="شماره سریال coil pack"
+                            placeholder="شماره سریال coil pack (دستی/چاپ)"
                             className="fiori-input w-full font-mono text-[11px] py-1 text-center"
                           />
                           {row.coilId && (() => {
                             const matchedCoil = coils.find(c => c.id === row.coilId);
                             if (!matchedCoil) return null;
                             return (
-                              <div className="flex items-center justify-between gap-1 text-[10px] px-1 py-0.5 rounded bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)] tabular-nums">
+                              <div className="flex items-center justify-between gap-1 text-[10px] px-1.5 py-0.5 rounded bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)] tabular-nums">
                                 <span className="text-[var(--fiori-text-muted)]">مانده انبار:</span>
                                 <span
                                   className={`font-mono font-bold ${

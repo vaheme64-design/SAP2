@@ -31381,6 +31381,441 @@ apiRouter.get('/cutting-programs/warehouse-report', async (_req: Request, res: R
   }
 });
 
+/**
+ * Engineering Readiness Hub:
+ * Audits all manufactured/WIP/FG parts for Routing + BOM completeness, links primary raw material
+ * sheet to live active warehouse coils & open MOs, so planners can see ready vs incomplete parts
+ * and launch Production (MO) or Cutting Programs (FR-023) directly.
+ */
+apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => {
+  try {
+    const dbActive = isDatabaseUrlConfigured();
+    const engDbActive = isEngineeringPostgresActive();
+
+    // 1) Load Routings & BOMs from canonical source
+    let allRoutings: any[] = [...routingsStore];
+    let allBoms: any[] = [...getAllBoms()];
+
+    if (engDbActive) {
+      try {
+        const [dbRoutings, dbBoms] = await Promise.all([
+          listRoutingsFromDb({}),
+          listBomsFromDb({}),
+        ]);
+        if (dbRoutings.length > 0 || allRoutings.length === 0) allRoutings = dbRoutings;
+        if (dbBoms.length > 0 || allBoms.length === 0) allBoms = dbBoms;
+      } catch {
+        // Fallback to in-memory stores
+      }
+    }
+
+    // 2) Load live Parts, active Coils, and Open MOs
+    let allParts: Array<{
+      id: string;
+      code: string;
+      name: string;
+      category: string;
+      carModel?: string;
+      unit?: string;
+      weightNetKg: number;
+      weightGrossKg: number;
+      materialGrade?: string;
+      thicknessMm?: number;
+      widthMm?: number;
+    }> = partsStore.map((p: any) => ({
+      id: p.id,
+      code: p.code || '',
+      name: p.name || '',
+      category: String(p.category || 'FINISHED_GOOD'),
+      carModel: p.carModel || '',
+      unit: p.unit || 'PCS',
+      weightNetKg: Number(p.weightNetKg ?? p.netWeightKg ?? 0) || 0,
+      weightGrossKg: Number(p.weightGrossKg ?? p.grossWeightKg ?? 0) || 0,
+      materialGrade: p.materialGrade || '',
+      thicknessMm: Number(p.thicknessMm || 0) || 0,
+      widthMm: Number(p.widthMm || 0) || 0,
+    }));
+
+    let liveCoils: Array<{
+      id: string;
+      coilId: string;
+      coilPackNumber: string;
+      partId: string;
+      partCode: string;
+      partName: string;
+      materialGrade: string;
+      thicknessMm: number;
+      widthMm: number;
+      remainingWeightKg: number;
+      originalWeightKg: number;
+      physicalStatus: string;
+      qualityStatus: string;
+    }> = [];
+
+    let openMos: Array<{
+      id: string;
+      moNumber: string;
+      partId: string;
+      partCode: string;
+      status: string;
+      targetQuantity: number;
+    }> = [];
+
+    if (dbActive) {
+      try {
+        const prisma = getPrismaClient();
+        const [dbParts, dbCoils, dbMos] = await Promise.all([
+          prisma.part.findMany({
+            where: { active: true },
+            include: { unit: true, material: true },
+            orderBy: { partNumber: 'asc' },
+          }),
+          prisma.physicalCoil.findMany({
+            include: { part: true, material: true },
+          }),
+          prisma.manufacturingOrder.findMany({
+            where: { status: { notIn: ['COMPLETED', 'CLOSED', 'CANCELLED'] } },
+            include: { part: { select: { id: true, partNumber: true } } },
+            orderBy: { createdAt: 'desc' },
+            take: 500,
+          }),
+        ]);
+
+        if (dbParts.length > 0) {
+          allParts = dbParts.map((p: any) => ({
+            id: p.id,
+            code: p.partNumber || '',
+            name: p.name || '',
+            category: String(p.category || 'FINISHED_GOOD'),
+            carModel: p.carModel || '',
+            unit: p.unit?.code || 'PCS',
+            weightNetKg: Number(p.weightNetKg || 0) || 0,
+            weightGrossKg: Number(p.weightGrossKg || 0) || 0,
+            materialGrade: p.material?.grade || '',
+            thicknessMm: Number(p.thicknessMm || 0) || 0,
+            widthMm: Number(p.widthMm || 0) || 0,
+          }));
+        }
+
+        liveCoils = dbCoils.map((c: any) => ({
+          id: c.id,
+          coilId: c.coilId || '',
+          coilPackNumber: c.coilPackNumber || c.coilId || '',
+          partId: c.partId || '',
+          partCode: c.part?.partNumber || '',
+          partName: c.part?.name || '',
+          materialGrade: c.material?.grade || '',
+          thicknessMm: Number(c.thicknessMm || 0) || 0,
+          widthMm: Number(c.widthMm || 0) || 0,
+          remainingWeightKg: Number(c.remainingWeightKg || 0) || 0,
+          originalWeightKg: Number(c.originalWeightKg || 0) || 0,
+          physicalStatus: String(c.physicalStatus || 'IN_STOCK'),
+          qualityStatus: String(c.qualityStatus || 'AVAILABLE'),
+        }));
+
+        openMos = dbMos.map((m: any) => ({
+          id: m.id,
+          moNumber: m.moNumber,
+          partId: m.partId,
+          partCode: m.part?.partNumber || '',
+          status: String(m.status),
+          targetQuantity: Number(m.targetQuantity || 0),
+        }));
+      } catch {
+        // Fallback below
+      }
+    }
+
+    if (liveCoils.length === 0 && physicalCoilsStore.length > 0) {
+      liveCoils = physicalCoilsStore.map((c: any) => ({
+        id: c.id,
+        coilId: c.coilId || '',
+        coilPackNumber: c.coilPackNumber || c.coilId || '',
+        partId: c.partId || '',
+        partCode: c.partCode || '',
+        partName: c.partName || '',
+        materialGrade: c.materialGrade || '',
+        thicknessMm: Number(c.thicknessMm || 0) || 0,
+        widthMm: Number(c.widthMm || 0) || 0,
+        remainingWeightKg: Number(c.remainingWeightKg || 0) || 0,
+        originalWeightKg: Number(c.initialWeightKg || c.originalWeightKg || 0) || 0,
+        physicalStatus: String(c.physicalStatus || 'IN_STOCK'),
+        qualityStatus: String(c.qualityStatus || 'AVAILABLE'),
+      }));
+    }
+
+    if (openMos.length === 0 && manufacturingOrdersStore.length > 0) {
+      openMos = manufacturingOrdersStore
+        .filter((m: any) => !['COMPLETED', 'CLOSED', 'CANCELLED'].includes(String(m.status)))
+        .map((m: any) => ({
+          id: m.id,
+          moNumber: m.moNumber,
+          partId: m.partId,
+          partCode: m.partCode || '',
+          status: String(m.status),
+          targetQuantity: Number(m.targetQuantity || 0),
+        }));
+    }
+
+    // Index lookups
+    const partById = new Map<string, (typeof allParts)[number]>();
+    const partByCode = new Map<string, (typeof allParts)[number]>();
+    for (const p of allParts) {
+      partById.set(p.id, p);
+      if (p.code) partByCode.set(p.code, p);
+    }
+
+    const routingByPartKey = new Map<string, any>();
+    for (const r of allRoutings) {
+      const steps = Array.isArray(r.steps)
+        ? r.steps
+        : Array.isArray(r.operations)
+          ? r.operations
+          : [];
+      const existing = (r.partId && routingByPartKey.get(r.partId)) || (r.partCode && routingByPartKey.get(r.partCode));
+      const existingSteps = existing ? (Array.isArray(existing.steps) ? existing.steps : existing.operations || []) : [];
+      if (!existing || steps.length >= existingSteps.length) {
+        if (r.partId) routingByPartKey.set(r.partId, r);
+        if (r.partCode) routingByPartKey.set(r.partCode, r);
+      }
+    }
+
+    const bomByPartKey = new Map<string, any>();
+    for (const b of allBoms) {
+      const items = Array.isArray(b.items) ? b.items : [];
+      const existing =
+        (b.assemblyPartId && bomByPartKey.get(b.assemblyPartId)) ||
+        (b.assemblyPartCode && bomByPartKey.get(b.assemblyPartCode));
+      const existingItems = existing && Array.isArray(existing.items) ? existing.items : [];
+      if (!existing || (b.isActive && !existing.isActive) || items.length >= existingItems.length) {
+        if (b.assemblyPartId) bomByPartKey.set(b.assemblyPartId, b);
+        if (b.assemblyPartCode) bomByPartKey.set(b.assemblyPartCode, b);
+      }
+    }
+
+    // Group active coils by raw-material partId & partCode
+    const activeCoils = liveCoils.filter(
+      c => c.remainingWeightKg > 0.01 && c.physicalStatus !== 'CONSUMED' && c.physicalStatus !== 'SCRAPPED',
+    );
+    const coilStatsByPartKey = new Map<string, { count: number; totalRemainingKg: number }>();
+    for (const c of activeCoils) {
+      const keys = Array.from(new Set([c.partId, c.partCode].filter(Boolean)));
+      for (const k of keys) {
+        const cur = coilStatsByPartKey.get(k) || { count: 0, totalRemainingKg: 0 };
+        cur.count += 1;
+        cur.totalRemainingKg += c.remainingWeightKg;
+        coilStatsByPartKey.set(k, cur);
+      }
+    }
+
+    const openMosByPartKey = new Map<string, typeof openMos>();
+    for (const mo of openMos) {
+      for (const k of Array.from(new Set([mo.partId, mo.partCode].filter(Boolean)))) {
+        const list = openMosByPartKey.get(k) || [];
+        list.push(mo);
+        openMosByPartKey.set(k, list);
+      }
+    }
+
+    // Filter to producible parts (exclude RAW_MATERIAL & CONSUMABLE)
+    const producibleParts = allParts.filter(
+      p => p.category !== 'RAW_MATERIAL' && p.category !== 'CONSUMABLE',
+    );
+
+    const items = producibleParts.map(part => {
+      const routing = routingByPartKey.get(part.id) || (part.code ? routingByPartKey.get(part.code) : null) || null;
+      const rawSteps = routing
+        ? Array.isArray(routing.steps)
+          ? routing.steps
+          : Array.isArray(routing.operations)
+            ? routing.operations
+            : []
+        : [];
+      const sortedSteps = [...rawSteps].sort(
+        (a: any, b: any) =>
+          (Number(a.sequence ?? a.stepNumber ?? 0) || 0) - (Number(b.sequence ?? b.stepNumber ?? 0) || 0),
+      );
+      const operationsPreview = sortedSteps.map((st: any, i: number) => ({
+        stepNumber: st.stepNumber || `OP-${(i + 1) * 10}`,
+        operationName: st.operationName || st.name || st.stepName || `مرحله ${i + 1}`,
+        processType: st.processType || '',
+        machineName: st.machineName || st.preferredMachineName || '',
+        isCoProductSplit: Boolean(st.isCoProductSplit || st.coProductPartId),
+      }));
+      const hasRouting = operationsPreview.length > 0;
+
+      const bom = bomByPartKey.get(part.id) || (part.code ? bomByPartKey.get(part.code) : null) || null;
+      const rawBomItems = bom && Array.isArray(bom.items) ? bom.items : [];
+      const mappedBomItems = rawBomItems.map((bi: any) => {
+        const compPart =
+          (bi.componentPartId && partById.get(bi.componentPartId)) ||
+          (bi.componentPartCode && partByCode.get(bi.componentPartCode)) ||
+          null;
+        const compId = compPart?.id || bi.componentPartId || '';
+        const compCode = compPart?.code || bi.componentPartCode || '';
+        const compRouting = (compId && routingByPartKey.get(compId)) || (compCode && routingByPartKey.get(compCode));
+        const isRaw =
+          String(bi.componentType || '').toUpperCase() === 'MAIN_SHEET' ||
+          compPart?.category === 'RAW_MATERIAL';
+        return {
+          componentPartId: compId,
+          componentPartCode: compCode,
+          componentPartName: compPart?.name || bi.componentPartName || '—',
+          componentCategory: compPart?.category || (isRaw ? 'RAW_MATERIAL' : 'WIP_PART'),
+          componentType: String(bi.componentType || (isRaw ? 'MAIN_SHEET' : 'SUB_COMPONENT')),
+          quantityPerAssembly: Number(bi.quantityPerAssembly ?? bi.quantity ?? 1) || 0,
+          unit: bi.unit || compPart?.unit || 'PCS',
+          grossWeightKg: Number(bi.grossWeightKg || 0) || 0,
+          netWeightKg: Number(bi.netWeightKg || 0) || 0,
+          subMoRequired: Boolean(bi.subMoRequired),
+          hasSubRouting: Boolean(compRouting),
+          isRawMaterial: isRaw,
+        };
+      });
+      const hasBom = mappedBomItems.length > 0;
+
+      // Resolve primary raw-material sheet from BOM (MAIN_SHEET first, then any RAW_MATERIAL)
+      const sheetBomItem =
+        mappedBomItems.find((x: any) => x.componentType === 'MAIN_SHEET') ||
+        mappedBomItems.find((x: any) => x.isRawMaterial) ||
+        null;
+
+      let primaryRawMaterial: {
+        partId: string;
+        partCode: string;
+        partName: string;
+        materialGrade: string;
+        thicknessMm: number;
+        widthMm: number;
+        grossWeightPerUnitKg: number;
+        activeCoilsCount: number;
+        activeCoilsRemainingKg: number;
+      } | null = null;
+
+      if (sheetBomItem) {
+        const rawPart =
+          partById.get(sheetBomItem.componentPartId) ||
+          (sheetBomItem.componentPartCode ? partByCode.get(sheetBomItem.componentPartCode) : null);
+        const coilStats =
+          coilStatsByPartKey.get(sheetBomItem.componentPartId) ||
+          (sheetBomItem.componentPartCode ? coilStatsByPartKey.get(sheetBomItem.componentPartCode) : null) || {
+            count: 0,
+            totalRemainingKg: 0,
+          };
+        primaryRawMaterial = {
+          partId: rawPart?.id || sheetBomItem.componentPartId,
+          partCode: rawPart?.code || sheetBomItem.componentPartCode,
+          partName: rawPart?.name || sheetBomItem.componentPartName,
+          materialGrade: rawPart?.materialGrade || '',
+          thicknessMm: rawPart?.thicknessMm || 0,
+          widthMm: rawPart?.widthMm || 0,
+          grossWeightPerUnitKg:
+            sheetBomItem.grossWeightKg > 0
+              ? sheetBomItem.grossWeightKg
+              : sheetBomItem.unit === 'KG'
+                ? sheetBomItem.quantityPerAssembly
+                : part.weightGrossKg || 0,
+          activeCoilsCount: coilStats.count,
+          activeCoilsRemainingKg: Math.round(coilStats.totalRemainingKg * 100) / 100,
+        };
+      }
+
+      const readinessStatus: 'READY' | 'MISSING_BOM' | 'MISSING_ROUTING' | 'INCOMPLETE' =
+        hasRouting && hasBom
+          ? 'READY'
+          : hasRouting && !hasBom
+            ? 'MISSING_BOM'
+            : !hasRouting && hasBom
+              ? 'MISSING_ROUTING'
+              : 'INCOMPLETE';
+
+      const missingReasons: string[] = [];
+      if (!hasRouting) missingReasons.push('مسیر تولید (Routing) تعریف نشده است');
+      if (!hasBom) missingReasons.push('درخت محصول (BOM) ثبت نشده است');
+
+      const partMos =
+        openMosByPartKey.get(part.id) || (part.code ? openMosByPartKey.get(part.code) : []) || [];
+      const cuttingSpec = partCuttingSpecsStore[part.id] || null;
+
+      return {
+        partId: part.id,
+        partCode: part.code,
+        partName: part.name,
+        category: part.category,
+        carModel: part.carModel || '',
+        unit: part.unit || 'PCS',
+        weightNetKg: part.weightNetKg,
+        weightGrossKg: part.weightGrossKg,
+        readinessStatus,
+        missingReasons,
+        hasRouting,
+        routingId: routing?.id || null,
+        routingCode: routing?.code || routing?.routingCode || null,
+        routingName: routing?.name || null,
+        operationsCount: operationsPreview.length,
+        operationsPreview,
+        hasBom,
+        bomId: bom?.id || null,
+        bomVersion: bom?.version || null,
+        bomItemsCount: mappedBomItems.length,
+        bomTotalGrossWeightKg: Number(bom?.totalGrossWeightKg || 0) || 0,
+        bomTotalNetWeightKg: Number(bom?.totalNetWeightKg || 0) || 0,
+        bomItems: mappedBomItems,
+        primaryRawMaterial,
+        openMosCount: partMos.length,
+        openMos: partMos.slice(0, 5),
+        hasCuttingSpec: Boolean(cuttingSpec),
+        defaultCutDimensionMm: cuttingSpec?.defaultCutDimensionMm || null,
+        piecesPerStrip: cuttingSpec?.piecesPerStrip || null,
+      };
+    });
+
+    // Sort: READY first, then MISSING_BOM, MISSING_ROUTING, INCOMPLETE, then partCode
+    const rank: Record<string, number> = {
+      READY: 0,
+      MISSING_BOM: 1,
+      MISSING_ROUTING: 2,
+      INCOMPLETE: 3,
+    };
+    items.sort((a, b) => {
+      const diff = (rank[a.readinessStatus] ?? 9) - (rank[b.readinessStatus] ?? 9);
+      if (diff !== 0) return diff;
+      return a.partCode.localeCompare(b.partCode, 'fa');
+    });
+
+    const readyCount = items.filter(i => i.readinessStatus === 'READY').length;
+    const missingBomCount = items.filter(i => i.readinessStatus === 'MISSING_BOM').length;
+    const missingRoutingCount = items.filter(i => i.readinessStatus === 'MISSING_ROUTING').length;
+    const incompleteCount = items.filter(i => i.readinessStatus === 'INCOMPLETE').length;
+    const readyWithCoilStockCount = items.filter(
+      i => i.readinessStatus === 'READY' && (i.primaryRawMaterial?.activeCoilsCount || 0) > 0,
+    ).length;
+
+    return res.json({
+      success: true,
+      data: {
+        summary: {
+          totalParts: items.length,
+          readyCount,
+          missingBomCount,
+          missingRoutingCount,
+          incompleteCount,
+          readyWithCoilStockCount,
+          completionPercent:
+            items.length > 0 ? Math.round((readyCount / items.length) * 1000) / 10 : 0,
+        },
+        items,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در بررسی آمادگی مسیر تولید و BOM قطعات',
+    });
+  }
+});
+
+
 
 
 

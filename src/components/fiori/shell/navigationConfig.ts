@@ -38,6 +38,7 @@ import {
   BookOpen,
   Gauge,
   Scissors,
+  ClipboardCheck,
 } from 'lucide-react';
 import { UserRoleProfile } from '../../../types/inventory';
 import { TabKey } from '../../Sidebar';
@@ -487,6 +488,22 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
               route.tab === 'production' &&
               route.productionViewMode === 'ERP_WORKBENCH' &&
               route.productionModuleTab === 'COIL_CUTTING_PROGRAM',
+          },
+          {
+            id: 'prod-engineering-readiness',
+            label: 'آمادگی تولید (مسیر و BOM)',
+            keywords: 'آمادگی تولید مسیر تولید روتینگ bom درخت محصول شروع تولید mo تکمیل قطعات',
+            icon: ClipboardCheck,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'ENGINEERING_READINESS',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'ENGINEERING_READINESS',
           },
           {
             id: 'prod-matrix',

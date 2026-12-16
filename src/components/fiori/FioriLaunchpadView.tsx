@@ -10,6 +10,7 @@ import {
   Boxes,
   CalendarDays,
   Check,
+  ClipboardCheck,
   ClipboardList,
   Cpu,
   Database,
@@ -321,6 +322,22 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
           onNavigateSubModule('production', {
             productionViewMode: 'ERP_WORKBENCH',
             productionModuleTab: 'COIL_CUTTING_PROGRAM',
+          }),
+      },
+      {
+        id: 'tile-engineering-readiness',
+        category: 'تولید و کارگاه (PP)',
+        title: 'آمادگی تولید (مسیر و BOM)',
+        subtitle: 'پایش تکمیل مسیر/BOM و شروع MO',
+        kpiValue: toPersianDigits(routings.length),
+        kpiUnit: 'مسیر فعال',
+        kpiTone: 'positive',
+        footerMeta: 'شروع مستقیم تولید و برشکاری',
+        icon: ClipboardCheck,
+        onClick: () =>
+          onNavigateSubModule('production', {
+            productionViewMode: 'ERP_WORKBENCH',
+            productionModuleTab: 'ENGINEERING_READINESS',
           }),
       },
       {
