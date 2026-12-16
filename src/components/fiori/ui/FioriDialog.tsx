@@ -65,7 +65,7 @@ export const FioriDialog: React.FC<FioriDialogProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[60] bg-[#1d2d3e]/45 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-4 no-print"
+      className="fixed inset-0 z-[60] bg-[#1d2d3e]/45 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4 no-print fiori-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
@@ -77,7 +77,7 @@ export const FioriDialog: React.FC<FioriDialogProps> = ({
       <div
         ref={dialogPanelRef}
         onClick={e => e.stopPropagation()}
-        className={`w-full ${SIZE_MAP[size]} max-h-[90vh] flex flex-col bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] shadow-[var(--fiori-shadow-dialog)] overflow-hidden ${className}`}
+        className={`w-full ${SIZE_MAP[size]} max-h-[90vh] flex flex-col bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] shadow-[var(--fiori-shadow-dialog)] overflow-hidden fiori-modal-panel ${className}`}
       >
         {/* Dialog Header */}
         <div className="px-4 py-3 bg-[var(--fiori-bg-surface)] border-b border-[var(--fiori-border-subtle)] flex items-start justify-between gap-3 shrink-0">

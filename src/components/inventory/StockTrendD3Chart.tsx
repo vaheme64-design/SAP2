@@ -413,7 +413,7 @@ export const StockTrendD3Chart: React.FC<StockTrendD3ChartProps> = ({
   }, [hoveredDate, series]);
 
   return (
-    <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden">
+    <div className="fiori-horizon-card bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] overflow-hidden">
       {/* Section Header & Controls */}
       <div className="px-3.5 py-2.5 border-b border-[var(--fiori-border-subtle)] bg-[var(--fiori-bg-subtle)]/50 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
         <div>

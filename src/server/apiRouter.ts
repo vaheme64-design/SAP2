@@ -245,6 +245,7 @@ import {
   reallocatePhysicalCoilContractsInDbTransaction,
   autoReserveMoMaterialsInDbTransaction,
   issuePhysicalCoilInDbTransaction,
+  issueCuttingProgramCoilInDbTransaction,
 } from './services/inventoryLedgerService';
 import {
   assertDemoEndpointAllowed,
@@ -30278,12 +30279,21 @@ function normalizeCuttingProgramRows(
       id: String(raw?.id || `CUT-ROW-${Date.now()}-${idx + 1}`),
       rowNo: idx + 1,
       coilId: raw?.coilId ? String(raw.coilId).trim() : null,
+      coilCode: raw?.coilCode ? String(raw.coilCode).trim() : null,
       thicknessMm,
       coilWidthMm,
       coilPackSerial: String(raw?.coilPackSerial || '').trim(),
       materialGrade: String(raw?.materialGrade || '').trim(),
       rawMaterialCode: String(raw?.rawMaterialCode || '').trim(),
       rawMaterialPartId: raw?.rawMaterialPartId ? String(raw.rawMaterialPartId).trim() : null,
+      coilRemainingWeightBeforeKg:
+        raw?.coilRemainingWeightBeforeKg != null && Number.isFinite(Number(raw.coilRemainingWeightBeforeKg))
+          ? Number(raw.coilRemainingWeightBeforeKg)
+          : null,
+      coilRemainingWeightAfterKg:
+        raw?.coilRemainingWeightAfterKg != null && Number.isFinite(Number(raw.coilRemainingWeightAfterKg))
+          ? Number(raw.coilRemainingWeightAfterKg)
+          : null,
       partId: resolvedPartId,
       partCode: resolvedPartCode,
       partName: resolvedPartName,
@@ -30302,6 +30312,15 @@ function normalizeCuttingProgramRows(
       manufacturingOrderStatus: raw?.manufacturingOrderStatus
         ? String(raw.manufacturingOrderStatus).trim()
         : null,
+      warehouseIssueDocId: raw?.warehouseIssueDocId ? String(raw.warehouseIssueDocId).trim() : null,
+      warehouseIssueDocNumber: raw?.warehouseIssueDocNumber
+        ? String(raw.warehouseIssueDocNumber).trim()
+        : null,
+      warehouseIssuedWeightKg:
+        raw?.warehouseIssuedWeightKg != null && Number.isFinite(Number(raw.warehouseIssuedWeightKg))
+          ? Number(raw.warehouseIssuedWeightKg)
+          : null,
+      warehouseIssuedAt: raw?.warehouseIssuedAt ? String(raw.warehouseIssuedAt).trim() : null,
     };
 
     rows.push(row);
@@ -30507,6 +30526,14 @@ apiRouter.put('/cutting-programs/:id', async (req: Request, res: Response) => {
           : existing.status,
       rows,
       totalWeightKg,
+      warehouseIssuedWeightKg:
+        Math.round(
+          rows.reduce((sum, r) => sum + (Number(r.warehouseIssuedWeightKg) || 0), 0) * 100
+        ) / 100,
+      warehouseIssueDocNumbers: Array.from(
+        new Set(rows.map(r => r.warehouseIssueDocNumber).filter((x): x is string => Boolean(x)))
+      ),
+      warehouseIssuedAt: existing.warehouseIssuedAt || null,
       notes: typeof body.notes === 'string' ? body.notes.trim() : existing.notes,
       updatedAt: new Date().toISOString(),
     };
@@ -30785,6 +30812,571 @@ apiRouter.post('/cutting-programs/:id/start-production', async (req: Request, re
     return res.status(500).json({
       success: false,
       message: err instanceof Error ? err.message : 'خطا در اتصال برنامه برشکاری به دستور تولید',
+    });
+  }
+});
+
+/**
+ * Post official Warehouse Goods Issue (MIGO 261) directly from Cutting Program (FR-023) rows.
+ * Deducts exact calculated cut weight from each PhysicalCoil's remainingWeightKg and StockBalance,
+ * creates POSTED InventoryDocument + InventoryTransaction + CoilIssueReturnRecord, and prevents
+ * double deduction via deterministic Idempotency-Key.
+ */
+apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const docIdx = cuttingProgramsStore.findIndex(p => p.id === id);
+    if (docIdx < 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'برنامه برشکاری مورد نظر یافت نشد.',
+      });
+    }
+
+    const doc = cuttingProgramsStore[docIdx];
+    const requestedRowIds: string[] | null = Array.isArray(req.body?.rowIds)
+      ? req.body.rowIds.map((x: any) => String(x))
+      : req.body?.rowId
+        ? [String(req.body.rowId)]
+        : null;
+    const createdByUserId =
+      typeof req.body?.createdByUserId === 'string' ? req.body.createdByUserId : undefined;
+
+    const targetRows = doc.rows.filter(
+      r =>
+        (!requestedRowIds || requestedRowIds.includes(r.id)) &&
+        !r.warehouseIssueDocNumber &&
+        Number(r.cutWeightKg) > 0,
+    );
+
+    if (targetRows.length === 0) {
+      const alreadyIssuedCount = doc.rows.filter(r => Boolean(r.warehouseIssueDocNumber)).length;
+      return res.status(400).json({
+        success: false,
+        message:
+          alreadyIssuedCount > 0
+            ? 'حواله خروجی انبار (۲۶۱) قبلاً برای تمام ردیف‌های دارای وزن این برنامه ثبت شده است.'
+            : 'ردیف دارای وزن مثبت برای صدور حواله انبار (۲۶۱) یافت نشد.',
+      });
+    }
+
+    const dbActive = isDatabaseUrlConfigured();
+    const prisma = dbActive ? getPrismaClient() : null;
+
+    // Group rows by resolved PhysicalCoil ID (falling back to coilPackSerial lookup)
+    const rowsByCoil = new Map<string, CuttingProgramRow[]>();
+    const nonCoilRows: CuttingProgramRow[] = [];
+
+    for (const row of targetRows) {
+      let resolvedCoilId = row.coilId ? String(row.coilId).trim() : '';
+      if (!resolvedCoilId && row.coilPackSerial) {
+        if (dbActive && prisma) {
+          const foundCoil = await prisma.physicalCoil.findFirst({
+            where: {
+              OR: [
+                { coilPackNumber: row.coilPackSerial },
+                { coilId: row.coilPackSerial },
+              ],
+            },
+            select: { id: true, coilId: true },
+          });
+          if (foundCoil) {
+            resolvedCoilId = foundCoil.id;
+            row.coilId = foundCoil.id;
+            row.coilCode = foundCoil.coilId;
+          }
+        } else {
+          const foundMemCoil = physicalCoilsStore.find(
+            c =>
+              c.coilId === row.coilPackSerial ||
+              (c as any).coilPackNumber === row.coilPackSerial ||
+              c.id === row.coilPackSerial,
+          );
+          if (foundMemCoil) {
+            resolvedCoilId = foundMemCoil.id;
+            row.coilId = foundMemCoil.id;
+            row.coilCode = foundMemCoil.coilId;
+          }
+        }
+      }
+
+      if (resolvedCoilId) {
+        const list = rowsByCoil.get(resolvedCoilId) || [];
+        list.push(row);
+        rowsByCoil.set(resolvedCoilId, list);
+      } else {
+        nonCoilRows.push(row);
+      }
+    }
+
+    const issuedDocs: Array<{
+      documentId: string;
+      documentNumber: string;
+      coilId?: string | null;
+      coilSerial?: string;
+      totalWeightKg: number;
+      remainingWeightBeforeKg?: number | null;
+      remainingWeightAfterKg?: number | null;
+      rowIds: string[];
+    }> = [];
+    const errors: Array<{ target: string; error: string }> = [];
+    const issuedAtIso = new Date().toISOString();
+
+    // 1) Process PhysicalCoil-backed rows atomically per coil
+    for (const [coilKey, coilRows] of rowsByCoil.entries()) {
+      const rowIdsKey = coilRows.map(r => r.rowNo).sort((a, b) => a - b).join('-');
+      const issueRequestKey = `CUT-261-${doc.id}-${coilKey}-R${rowIdsKey}`.slice(0, 150);
+      const groupWeightKg =
+        Math.round(coilRows.reduce((sum, r) => sum + Number(r.cutWeightKg || 0), 0) * 100) / 100;
+
+      if (dbActive && prisma) {
+        const result = await issueCuttingProgramCoilInDbTransaction(prisma, {
+          coilIdOrCode: coilKey,
+          cuttingNumber: doc.cuttingNumber,
+          issueRequestKey,
+          rows: coilRows.map(r => ({
+            rowId: r.id,
+            partRef: r.partId || null,
+            partCode: r.partCode || null,
+            partName: r.partName || null,
+            manufacturingOrderRef: r.manufacturingOrderId || r.manufacturingOrderNumber || null,
+            issuedWeightKg: Number(r.cutWeightKg),
+            sheetCount: Number(r.sheetCount || 0),
+            cutDimensionMm: Number(r.cutDimensionMm || 0),
+          })),
+          createdByUserId,
+        });
+
+        if (!result.success || !result.documentNumber) {
+          errors.push({
+            target: coilRows[0]?.coilPackSerial || coilKey,
+            error: result.error || 'خطا در کسر از رول و ثبت حواله ۲۶۱',
+          });
+          continue;
+        }
+
+        // Sync in-memory read caches from PostgreSQL
+        const memCoil = physicalCoilsStore.find(
+          c => c.id === coilKey || c.id === result.coil?.id || c.coilId === result.coil?.coilId,
+        );
+        if (memCoil && result.coil) {
+          memCoil.remainingWeightKg = Number(result.coil.remainingWeightKg);
+          memCoil.physicalStatus = result.coil.physicalStatus;
+          memCoil.updatedAt = issuedAtIso;
+        }
+
+        const mappedRecords: CoilIssueReturnRecord[] = (result.issueRecords || []).map((rec: any) => ({
+          ...rec,
+          issuedWeightKg: Number(rec.issuedWeightKg),
+          consumedWeightKg: Number(rec.consumedWeightKg),
+          returnedWeightKg: Number(rec.returnedWeightKg),
+          outstandingWeightKg: Number(rec.outstandingWeightKg),
+          varianceWeightKg: Number(rec.varianceWeightKg),
+          scrappedKg: Number(rec.varianceWeightKg || 0),
+          issuedAt: rec.issuedAt instanceof Date ? rec.issuedAt.toISOString() : String(rec.issuedAt),
+        }));
+        if (mappedRecords.length > 0) {
+          coilIssueRecordsStore.unshift(...mappedRecords);
+        }
+
+        try {
+          const dbIssuedDoc = await prisma.inventoryDocument.findUnique({
+            where: { documentNumber: result.documentNumber },
+            include: {
+              warehouse: true,
+              targetWarehouse: true,
+              createdByUser: true,
+              lines: {
+                include: {
+                  part: true,
+                  unit: true,
+                  materialLot: true,
+                  physicalCoil: true,
+                  location: true,
+                  targetLocation: true,
+                },
+                orderBy: { lineNumber: 'asc' },
+              },
+              transactions: true,
+            },
+          });
+          if (dbIssuedDoc) {
+            const mappedDoc = mapDbDocumentToInventoryDocument(dbIssuedDoc);
+            const dupIdx = inventoryDocsStore.findIndex(
+              d => d.id === mappedDoc.id || d.documentNumber === mappedDoc.documentNumber,
+            );
+            if (dupIdx >= 0) inventoryDocsStore.splice(dupIdx, 1);
+            inventoryDocsStore.unshift(mappedDoc);
+          }
+        } catch {
+          // Next refresh loads from PostgreSQL
+        }
+
+        for (const r of coilRows) {
+          r.coilId = result.coil?.id || r.coilId;
+          r.coilCode = result.coil?.coilId || r.coilCode;
+          r.coilRemainingWeightBeforeKg = result.remainingWeightBeforeKg ?? null;
+          r.coilRemainingWeightAfterKg = result.remainingWeightAfterKg ?? null;
+          r.warehouseIssueDocId = result.documentId || null;
+          r.warehouseIssueDocNumber = result.documentNumber;
+          r.warehouseIssuedWeightKg = Number(r.cutWeightKg);
+          r.warehouseIssuedAt = issuedAtIso;
+        }
+
+        issuedDocs.push({
+          documentId: result.documentId || result.documentNumber,
+          documentNumber: result.documentNumber,
+          coilId: result.coil?.id || coilKey,
+          coilSerial: coilRows[0]?.coilPackSerial || result.coil?.coilId || coilKey,
+          totalWeightKg: groupWeightKg,
+          remainingWeightBeforeKg: result.remainingWeightBeforeKg ?? null,
+          remainingWeightAfterKg: result.remainingWeightAfterKg ?? null,
+          rowIds: coilRows.map(r => r.id),
+        });
+      } else {
+        // Fallback in-memory mode
+        const memCoil = physicalCoilsStore.find(
+          c => c.id === coilKey || c.coilId === coilKey || (c as any).coilPackNumber === coilKey,
+        );
+        if (!memCoil) {
+          errors.push({
+            target: coilRows[0]?.coilPackSerial || coilKey,
+            error: 'رول ورق در انبار یافت نشد.',
+          });
+          continue;
+        }
+        const beforeKg = Number(memCoil.remainingWeightKg || 0);
+        if (groupWeightKg > beforeKg + 0.01) {
+          errors.push({
+            target: coilRows[0]?.coilPackSerial || memCoil.coilId,
+            error: `وزن برش (${groupWeightKg} kg) از مانده فعلی رول (${beforeKg} kg) بیشتر است.`,
+          });
+          continue;
+        }
+        const afterKg = Math.max(0, Math.round((beforeKg - groupWeightKg) * 100) / 100);
+        memCoil.remainingWeightKg = afterKg;
+        memCoil.physicalStatus = (afterKg <= 0.05 ? 'CONSUMED' : 'PARTIALLY_ISSUED') as any;
+        memCoil.updatedAt = issuedAtIso;
+
+        const docNumber = `ISS-CUT-${doc.cuttingNumber}-${Math.floor(100 + Math.random() * 900)}`;
+        const docId = `DOC-CUT-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+        const rawPart = partsStore.find(
+          p => p.id === memCoil.partId || p.code === coilRows[0]?.rawMaterialCode,
+        );
+
+        const memDoc: any = {
+          id: docId,
+          documentNumber: docNumber,
+          documentType: 'ISSUE_RAW_MATERIAL',
+          documentDate: issuedAtIso,
+          warehouseId: memCoil.warehouseId || 'WH-RAW',
+          referenceType: 'MANUFACTURING_ORDER',
+          referenceNumber: `FR023-${doc.cuttingNumber}`,
+          postingStatus: 'POSTED',
+          status: 'POSTED',
+          notes: `حواله ۲۶۱ خروجی برشکاری شماره ${doc.cuttingNumber} — رول ${coilRows[0]?.coilPackSerial || memCoil.coilId}`,
+          createdAt: issuedAtIso,
+          lines: coilRows.map((r, i) => ({
+            id: `${docId}-L${i + 1}`,
+            lineNumber: i + 1,
+            partId: rawPart?.id || r.rawMaterialPartId || r.partId,
+            partCode: rawPart?.code || r.rawMaterialCode || r.partCode,
+            partName: rawPart?.name || `ورق ${r.materialGrade} ${r.thicknessMm}×${r.coilWidthMm}`,
+            quantity: Number(r.cutWeightKg),
+            unit: 'KG',
+            weightKg: Number(r.cutWeightKg),
+            physicalCoilId: memCoil.id,
+            notes: `برشکاری #${doc.cuttingNumber} | قطعه: ${r.partName || r.partCode} | ${r.sheetCount} برگ`,
+          })),
+        };
+        inventoryDocsStore.unshift(memDoc);
+
+        for (const r of coilRows) {
+          coilIssueRecordsStore.unshift({
+            id: `CIR-CUT-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            coilId: memCoil.id,
+            inventoryDocumentId: docId,
+            partId: r.partId,
+            manufacturingOrderId: r.manufacturingOrderId || undefined,
+            documentNumber: docNumber,
+            issuedWeightKg: Number(r.cutWeightKg),
+            consumedWeightKg: 0,
+            returnedWeightKg: 0,
+            outstandingWeightKg: Number(r.cutWeightKg),
+            varianceWeightKg: 0,
+            scrappedKg: 0,
+            status: 'ISSUED',
+            issuedAt: issuedAtIso,
+            notes: `برشکاری #${doc.cuttingNumber} | قطعه: ${r.partName || r.partCode}`,
+          } as any);
+
+          r.coilRemainingWeightBeforeKg = beforeKg;
+          r.coilRemainingWeightAfterKg = afterKg;
+          r.warehouseIssueDocId = docId;
+          r.warehouseIssueDocNumber = docNumber;
+          r.warehouseIssuedWeightKg = Number(r.cutWeightKg);
+          r.warehouseIssuedAt = issuedAtIso;
+        }
+
+        issuedDocs.push({
+          documentId: docId,
+          documentNumber: docNumber,
+          coilId: memCoil.id,
+          coilSerial: coilRows[0]?.coilPackSerial || memCoil.coilId,
+          totalWeightKg: groupWeightKg,
+          remainingWeightBeforeKg: beforeKg,
+          remainingWeightAfterKg: afterKg,
+          rowIds: coilRows.map(r => r.id),
+        });
+      }
+    }
+
+    // 2) Handle non-coil rows (selected raw material sheet from catalog without a physical coil ID)
+    if (nonCoilRows.length > 0) {
+      errors.push({
+        target: nonCoilRows.map(r => r.partName || r.partCode || `ردیف ${r.rowNo}`).join('، '),
+        error: 'برای کسر خودکار از انبار (حواله ۲۶۱)، لطفاً رول ورق فعال انبار را برای این ردیف انتخاب کنید.',
+      });
+    }
+
+    // Update parent CuttingProgramDocument summary
+    doc.warehouseIssuedWeightKg =
+      Math.round(
+        doc.rows.reduce((sum, r) => sum + (Number(r.warehouseIssuedWeightKg) || 0), 0) * 100
+      ) / 100;
+    doc.warehouseIssueDocNumbers = Array.from(
+      new Set(doc.rows.map(r => r.warehouseIssueDocNumber).filter((x): x is string => Boolean(x)))
+    );
+    if (issuedDocs.length > 0) {
+      doc.warehouseIssuedAt = issuedAtIso;
+      if (doc.status === 'DRAFT' || doc.status === 'ISSUED') {
+        doc.status = 'IN_CUTTING';
+      }
+    }
+    doc.updatedAt = issuedAtIso;
+    cuttingProgramsStore[docIdx] = doc;
+
+    invalidateAllApiReadCache();
+    await persistInventoryAppState();
+
+    const totalPostedKg =
+      Math.round(issuedDocs.reduce((sum, d) => sum + d.totalWeightKg, 0) * 100) / 100;
+
+    return res.status(issuedDocs.length > 0 ? 200 : 400).json({
+      success: issuedDocs.length > 0,
+      message:
+        issuedDocs.length > 0
+          ? `حواله خروجی انبار (۲۶۱) به وزن ${totalPostedKg} کیلوگرم در ${issuedDocs.length} سند (${issuedDocs.map(d => d.documentNumber).join('، ')}) ثبت و از مانده رول کسر شد.${
+              errors.length > 0 ? ` (${errors.length} مورد خطا)` : ''
+            }`
+          : errors[0]?.error || 'ثبت حواله خروجی انبار ناموفق بود.',
+      data: doc,
+      issuedDocs,
+      errors,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در ثبت حواله خروجی برشکاری در انبار',
+    });
+  }
+});
+
+/**
+ * Warehouse Cutting & Active Coil Consumption Report
+ * Connects Cutting Programs (FR-023), MIGO 261 goods issues, and live active PhysicalCoils.
+ */
+apiRouter.get('/cutting-programs/warehouse-report', async (_req: Request, res: Response) => {
+  try {
+    // 1. Load live coils from PostgreSQL (or memory store fallback)
+    let liveCoils: Array<{
+      id: string;
+      coilId: string;
+      coilPackNumber: string;
+      partId: string;
+      partCode: string;
+      partName: string;
+      materialGrade: string;
+      heatNumber: string;
+      thicknessMm: number;
+      widthMm: number;
+      originalWeightKg: number;
+      remainingWeightKg: number;
+      warehouseId: string;
+      warehouseName: string;
+      warehouseLocationCode: string;
+      ownership: string;
+      qualityStatus: string;
+      physicalStatus: string;
+    }> = [];
+
+    if (isDatabaseUrlConfigured()) {
+      try {
+        const prisma = getPrismaClient();
+        const dbCoils = await prisma.physicalCoil.findMany({
+          include: {
+            part: true,
+            material: true,
+            warehouse: true,
+            warehouseLocation: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        });
+        liveCoils = dbCoils.map((c: any) => ({
+          id: c.id,
+          coilId: c.coilId,
+          coilPackNumber: c.coilPackNumber || c.coilId,
+          partId: c.partId || '',
+          partCode: c.part?.partNumber || '',
+          partName: c.part?.name || '',
+          materialGrade: c.material?.grade || '',
+          heatNumber: c.heatNumber || '',
+          thicknessMm: Number(c.thicknessMm || 0),
+          widthMm: Number(c.widthMm || 0),
+          originalWeightKg: Number(c.originalWeightKg || 0),
+          remainingWeightKg: Number(c.remainingWeightKg || 0),
+          warehouseId: c.warehouseId || '',
+          warehouseName: c.warehouse?.name || '',
+          warehouseLocationCode: c.warehouseLocation?.code || '',
+          ownership: String(c.ownership || ''),
+          qualityStatus: String(c.qualityStatus || 'AVAILABLE'),
+          physicalStatus: String(c.physicalStatus || 'IN_STOCK'),
+        }));
+      } catch {
+        // fallback below
+      }
+    }
+
+    if (liveCoils.length === 0 && physicalCoilsStore.length > 0) {
+      liveCoils = physicalCoilsStore.map((c: any) => ({
+        id: c.id,
+        coilId: c.coilId || c.id,
+        coilPackNumber: c.coilPackNumber || c.coilId || c.id,
+        partId: c.partId || '',
+        partCode: c.partCode || '',
+        partName: c.partName || '',
+        materialGrade: c.materialGrade || '',
+        heatNumber: c.heatNumber || '',
+        thicknessMm: Number(c.thicknessMm || 0),
+        widthMm: Number(c.widthMm || 0),
+        originalWeightKg: Number(c.initialWeightKg || c.originalWeightKg || 0),
+        remainingWeightKg: Number(c.remainingWeightKg || 0),
+        warehouseId: c.warehouseId || '',
+        warehouseName: c.warehouseName || 'انبار ورق و رول',
+        warehouseLocationCode: c.locationCode || c.warehouseLocationCode || '',
+        ownership: String(c.ownership || ''),
+        qualityStatus: String(c.qualityStatus || 'AVAILABLE'),
+        physicalStatus: String(c.physicalStatus || 'IN_STOCK'),
+      }));
+    }
+
+    const coilByAnyKey = new Map<string, (typeof liveCoils)[number]>();
+    for (const c of liveCoils) {
+      coilByAnyKey.set(c.id, c);
+      if (c.coilId) coilByAnyKey.set(c.coilId, c);
+      if (c.coilPackNumber) coilByAnyKey.set(c.coilPackNumber, c);
+    }
+
+    // 2. Flatten cutting program rows + accumulate per-coil usage from Cutting Programs
+    const cutIssuedByCoilId = new Map<string, number>();
+    const cutPlannedByCoilId = new Map<string, number>();
+    const cutProgramsByCoilId = new Map<string, Set<string>>();
+
+    const flatRows: any[] = [];
+    let totalPlannedWeightKg = 0;
+    let totalIssuedWeightKg = 0;
+    let totalSheets = 0;
+
+    const sortedPrograms = [...cuttingProgramsStore].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+
+    for (const doc of sortedPrograms) {
+      for (const row of doc.rows) {
+        const matchedCoil =
+          (row.coilId && coilByAnyKey.get(row.coilId)) ||
+          (row.coilCode && coilByAnyKey.get(row.coilCode)) ||
+          (row.coilPackSerial && coilByAnyKey.get(row.coilPackSerial)) ||
+          null;
+
+        const rowCutKg = Number(row.cutWeightKg || 0);
+        const rowIssuedKg = Number(row.warehouseIssuedWeightKg || 0);
+        totalPlannedWeightKg += rowCutKg;
+        totalIssuedWeightKg += rowIssuedKg;
+        totalSheets += Number(row.sheetCount || 0);
+
+        if (matchedCoil) {
+          cutPlannedByCoilId.set(
+            matchedCoil.id,
+            (cutPlannedByCoilId.get(matchedCoil.id) || 0) + rowCutKg,
+          );
+          cutIssuedByCoilId.set(
+            matchedCoil.id,
+            (cutIssuedByCoilId.get(matchedCoil.id) || 0) + rowIssuedKg,
+          );
+          const set = cutProgramsByCoilId.get(matchedCoil.id) || new Set<string>();
+          set.add(doc.cuttingNumber);
+          cutProgramsByCoilId.set(matchedCoil.id, set);
+        }
+
+        flatRows.push({
+          ...row,
+          programId: doc.id,
+          cuttingNumber: doc.cuttingNumber,
+          programDateJalali: doc.programDateJalali,
+          programDateIso: doc.programDateIso,
+          dayOfWeekFa: doc.dayOfWeekFa,
+          operatorCode: doc.operatorCode,
+          programStatus: doc.status,
+          liveCoilRemainingKg: matchedCoil ? matchedCoil.remainingWeightKg : null,
+          liveCoilOriginalKg: matchedCoil ? matchedCoil.originalWeightKg : null,
+          liveCoilWarehouseName: matchedCoil ? matchedCoil.warehouseName : null,
+          liveCoilStatus: matchedCoil ? matchedCoil.physicalStatus : null,
+        });
+      }
+    }
+
+    const activeCoils = liveCoils.filter(
+      c => c.remainingWeightKg > 0.01 && c.physicalStatus !== 'CONSUMED' && c.physicalStatus !== 'SCRAPPED',
+    );
+
+    const coilSummaries = liveCoils.map(c => ({
+      ...c,
+      cutProgramPlannedKg: Math.round((cutPlannedByCoilId.get(c.id) || 0) * 100) / 100,
+      cutProgramIssuedKg: Math.round((cutIssuedByCoilId.get(c.id) || 0) * 100) / 100,
+      cutProgramsCount: cutProgramsByCoilId.get(c.id)?.size || 0,
+      cutProgramNumbers: Array.from(cutProgramsByCoilId.get(c.id) || []),
+      consumedPercent:
+        c.originalWeightKg > 0
+          ? Math.min(100, Math.round(((c.originalWeightKg - c.remainingWeightKg) / c.originalWeightKg) * 1000) / 10)
+          : 0,
+    }));
+
+    return res.json({
+      success: true,
+      data: {
+        summary: {
+          totalPrograms: sortedPrograms.length,
+          totalRows: flatRows.length,
+          totalPlannedWeightKg: Math.round(totalPlannedWeightKg * 100) / 100,
+          totalIssuedWeightKg: Math.round(totalIssuedWeightKg * 100) / 100,
+          pendingIssueWeightKg: Math.max(0, Math.round((totalPlannedWeightKg - totalIssuedWeightKg) * 100) / 100),
+          totalSheets,
+          activeCoilsCount: activeCoils.length,
+          totalActiveCoilsRemainingKg:
+            Math.round(activeCoils.reduce((s, c) => s + c.remainingWeightKg, 0) * 100) / 100,
+          totalActiveCoilsOriginalKg:
+            Math.round(activeCoils.reduce((s, c) => s + c.originalWeightKg, 0) * 100) / 100,
+        },
+        programs: sortedPrograms,
+        rows: flatRows,
+        coils: coilSummaries,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'خطا در تهیه گزارش انبار برشکاری و رول‌ها',
     });
   }
 });

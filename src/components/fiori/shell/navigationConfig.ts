@@ -195,6 +195,14 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
             isActive: route => route.tab === 'inventory' && route.inventorySubTab === 'COILS',
           },
           {
+            id: 'inv-cutting-report',
+            label: 'گزارش برشکاری و مصرف رول (FR-023)',
+            keywords: 'گزارش برش برشکاری رول ورق کویل حواله ۲۶۱ fr-023 مصرف رول مانده وزنی',
+            icon: Scissors,
+            routeParams: { tab: 'inventory', inventorySubTab: 'CUTTING_REPORT', docQuery: null },
+            isActive: route => route.tab === 'inventory' && route.inventorySubTab === 'CUTTING_REPORT',
+          },
+          {
             id: 'inv-alerts',
             label: 'هشدارهای نقطه سفارش (ROP)',
             keywords: 'هشدار کسری نقطه سفارش حداقل موجودی reorder',

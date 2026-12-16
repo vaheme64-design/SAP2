@@ -358,7 +358,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   return (
     <div className="space-y-4" dir="rtl">
       {/* 1. SAP Fiori Dynamic Page Header: 3-Tier Live Stock & Traceability Strip */}
-      <div className="sap-card overflow-hidden">
+      <div className="sap-card fiori-horizon-card rounded-[var(--fiori-radius-lg)] overflow-hidden">
         <div className="px-4 py-2.5 border-b border-[#d9d9d9] bg-[#ffffff] flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
           <div className="flex items-center gap-2.5 flex-wrap">
             <Layers className="w-4 h-4 text-[#007cc0] shrink-0" />
@@ -602,7 +602,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </div>
 
       {/* 2. SAP Fiori IconTabBar Workspace Switcher */}
-      <div className="sap-card overflow-hidden">
+      <div className="sap-card rounded-[var(--fiori-radius-lg)] overflow-hidden">
         <div className="sap-icon-tab-bar px-2">
           <button
             type="button"
@@ -659,7 +659,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* WORKSPACE 2: End-to-End Document Traceability Ledger + Live Material Flow */}
       {activeWorkspace === 'TRACEABILITY_FLOW' && (
         <div className="space-y-4">
-          <div className="sap-card overflow-hidden">
+          <div className="sap-card fiori-horizon-card rounded-[var(--fiori-radius-lg)] overflow-hidden">
             <div className="px-4 py-2.5 border-b border-[#d9d9d9] bg-[#ffffff] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <FileCheck2 className="w-4 h-4 text-[#007cc0]" />
@@ -794,7 +794,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="space-y-4">
           <MachineOeeRechartsWidget machines={machines} />
 
-          <div className="sap-card fiori-horizon-card overflow-hidden">
+          <div className="sap-card fiori-horizon-card rounded-[var(--fiori-radius-lg)] overflow-hidden">
             <div className="px-4 py-2.5 border-b border-[#d9d9d9] bg-[#ffffff] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="flex items-center gap-2 flex-wrap">
                 <TrendingUp className="w-4 h-4 text-[#007cc0]" />
@@ -823,47 +823,47 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div className="p-4 space-y-4">
-              <div className="grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x sm:divide-x-reverse divide-[#e8e8e8] border border-[#d9d9d9] rounded bg-[#f5f5f5]">
-                <div className="p-3">
-                  <span className="text-[11px] text-[#666666] block">
+              <div className="grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x sm:divide-x-reverse divide-[var(--fiori-border-subtle)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] bg-[var(--fiori-bg-subtle)]/70 overflow-hidden">
+                <div className="fiori-facet-hover p-3">
+                  <span className="text-[11px] text-[var(--fiori-text-secondary)] block">
                     میانگین نرخ چرخش ({toPersianDigits(selectedHorizon)} روزه)
                   </span>
-                  <div className="text-lg font-semibold text-[#007cc0] font-mono mt-1 tabular-nums">
+                  <div className="text-lg font-semibold text-[var(--fiori-brand)] font-mono mt-1 tabular-nums">
                     {toPersianDigits(horizonStats.avgItr)}{' '}
-                    <span className="text-[11px] font-sans font-normal text-[#666666]">بار در دوره</span>
+                    <span className="text-[11px] font-sans font-normal text-[var(--fiori-text-secondary)]">بار در دوره</span>
                   </div>
                 </div>
 
-                <div className="p-3">
-                  <span className="text-[11px] text-[#666666] block">
+                <div className="fiori-facet-hover p-3">
+                  <span className="text-[11px] text-[var(--fiori-text-secondary)] block">
                     متوسط ماندگاری در انبار (DSI)
                   </span>
-                  <div className="text-lg font-semibold text-[#333333] font-mono mt-1 tabular-nums">
+                  <div className="text-lg font-semibold text-[var(--fiori-text-primary)] font-mono mt-1 tabular-nums">
                     {toPersianDigits(horizonStats.avgDsi)}{' '}
-                    <span className="text-[11px] font-sans font-normal text-[#666666]">روز کاری</span>
+                    <span className="text-[11px] font-sans font-normal text-[var(--fiori-text-secondary)]">روز کاری</span>
                   </div>
                 </div>
 
-                <div className="p-3">
-                  <span className="text-[11px] text-[#666666] block">
+                <div className="fiori-facet-hover p-3">
+                  <span className="text-[11px] text-[var(--fiori-text-secondary)] block">
                     کل خروج/مصرف ({toPersianDigits(selectedHorizon)} روز)
                   </span>
-                  <div className="text-lg font-semibold text-[#107e3e] font-mono mt-1 tabular-nums">
+                  <div className="text-lg font-semibold text-[var(--fiori-positive)] font-mono mt-1 tabular-nums">
                     {formatNumber(horizonStats.totalConsumption)}{' '}
-                    <span className="text-[11px] font-sans font-normal text-[#666666]">قطعه</span>
+                    <span className="text-[11px] font-sans font-normal text-[var(--fiori-text-secondary)]">قطعه</span>
                   </div>
                 </div>
 
-                <div className="p-3">
-                  <span className="text-[11px] text-[#666666] block">
+                <div className="fiori-facet-hover p-3">
+                  <span className="text-[11px] text-[var(--fiori-text-secondary)] block">
                     توازن سرعت گردش اقلام
                   </span>
                   <div className="flex items-center gap-3 mt-1.5 text-xs">
-                    <span className="text-[#107e3e] font-medium">
+                    <span className="text-[var(--fiori-positive)] font-medium">
                       {toPersianDigits(horizonStats.fastCount)} سریع
                     </span>
-                    <span className="text-[#d9d9d9]">·</span>
-                    <span className="text-[#bb0000] font-medium">
+                    <span className="text-[var(--fiori-border-default)]">·</span>
+                    <span className="text-[var(--fiori-negative)] font-medium">
                       {toPersianDigits(horizonStats.slowCount)} کند
                     </span>
                   </div>

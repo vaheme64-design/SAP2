@@ -23,6 +23,7 @@ import {
   Truck,
   ShieldCheck,
   SlidersHorizontal,
+  Scissors,
 } from 'lucide-react';
 import {
   Part,
@@ -68,6 +69,7 @@ import { EmptyState } from '../common/EmptyState';
 import { QualityUsageDecisionView } from '../quality/QualityUsageDecisionView';
 import { InventoryReconciliationView } from './InventoryReconciliationView';
 import { InventoryControlSuiteView } from './InventoryControlSuiteView';
+import { WarehouseCuttingReportView } from './WarehouseCuttingReportView';
 import { useErpRouter } from '../../context/RouterContext';
 import { ERP_CACHE_INVALIDATE_EVENT } from '../../utils/erpDataCacheTags';
 
@@ -75,6 +77,7 @@ export type InventorySubTab =
   | 'DASHBOARD'
   | 'INQUIRY'
   | 'COILS'
+  | 'CUTTING_REPORT'
   | 'CONTRACTS'
   | 'ALERTS'
   | 'MOVEMENT'
@@ -569,6 +572,7 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
     { id: 'DASHBOARD', label: 'پیشخوان انبار', icon: Boxes },
     { id: 'INQUIRY', label: 'موجودی و استعلام', icon: Search },
     { id: 'COILS', label: 'رول‌های ورق و کویل‌پک', icon: Layers, badge: coils.length },
+    { id: 'CUTTING_REPORT', label: 'گزارش برشکاری و مصرف رول (FR-023)', icon: Scissors },
     { id: 'MOVEMENT', label: 'اسناد و کاردکس رهگیری', icon: FileText, badge: documents.length },
     { id: 'CUSTOM_REPORTS', label: 'گزارش‌ساز پویا و سفارشی', icon: FileSpreadsheet },
     {
@@ -1166,6 +1170,16 @@ export const InventoryModuleView: React.FC<InventoryModuleViewProps> = ({
       {/* Sub-Tab: Advanced Inventory Control Suite (PL-01/02/03/10/11/12) */}
       {activeSubTab === 'CONTROL_SUITE' && (
         <InventoryControlSuiteView currentUser={currentUser} />
+      )}
+
+      {/* Sub-Tab: Warehouse Cutting & Active Coil Consumption Report (FR-023) */}
+      {activeSubTab === 'CUTTING_REPORT' && (
+        <WarehouseCuttingReportView
+          onRefreshInventory={async () => {
+            await loadInventoryData(true, true);
+            if (onGlobalRefresh) await onGlobalRefresh();
+          }}
+        />
       )}
 
       {/* Sub-Tab: 4-Way Reconciliation, Cycle-Count & Material Traceability */}

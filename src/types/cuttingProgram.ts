@@ -60,12 +60,16 @@ export interface CuttingProgramRow {
   rowNo: number;
   // مشخصات رول ورق (from Warehouse Coils / Raw Material Catalog)
   coilId?: string | null;
+  coilCode?: string | null;
   thicknessMm: number;
   coilWidthMm: number;
   coilPackSerial: string;
   materialGrade: string;
   rawMaterialCode: string;
   rawMaterialPartId?: string | null;
+  // مانده وزنی رول در لحظه صدور (برای ردگیری دقیق انبار)
+  coilRemainingWeightBeforeKg?: number | null;
+  coilRemainingWeightAfterKg?: number | null;
   // قطعه مرتبط (from Warehouse Parts Catalog)
   partId: string;
   partCode: string;
@@ -85,6 +89,11 @@ export interface CuttingProgramRow {
   manufacturingOrderId?: string | null;
   manufacturingOrderNumber?: string | null;
   manufacturingOrderStatus?: string | null;
+  // اتصال به سند خروجی انبار (حواله ۲۶۱ / کسر از رول و بارگذاری مواد)
+  warehouseIssueDocId?: string | null;
+  warehouseIssueDocNumber?: string | null;
+  warehouseIssuedWeightKg?: number | null;
+  warehouseIssuedAt?: string | null;
 }
 
 export interface CuttingProgramDocument {
@@ -99,8 +108,12 @@ export interface CuttingProgramDocument {
   status: CuttingProgramStatus;
   rows: CuttingProgramRow[];
   totalWeightKg: number; // وزن کل رول مصرفه (کیلوگرم)
+  warehouseIssuedWeightKg?: number; // مجموع وزن ثبت‌شده در حواله ۲۶۱ انبار
+  warehouseIssuedAt?: string | null;
+  warehouseIssueDocNumbers?: string[];
   notes: string; // توضیحات
   createdBy?: string;
   createdAt: string;
   updatedAt: string;
 }
+

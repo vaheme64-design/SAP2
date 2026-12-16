@@ -10123,5 +10123,568 @@ export async function issuePhysicalCoilInDbTransaction(
   };
 }
 
+export interface CuttingProgramCoilIssueRowInput {
+  rowId: string;
+  partRef?: string | null;
+  partCode?: string | null;
+  partName?: string | null;
+  manufacturingOrderRef?: string | null;
+  issuedWeightKg: number;
+  sheetCount?: number;
+  cutDimensionMm?: number;
+  notes?: string;
+}
+
+export interface IssueCuttingProgramCoilResult {
+  success: boolean;
+  statusCode: number;
+  duplicate?: boolean;
+  errorCode?: string;
+  error?: string;
+  message?: string;
+  documentId?: string;
+  documentNumber?: string;
+  coil?: any;
+  remainingWeightBeforeKg?: number;
+  remainingWeightAfterKg?: number;
+  issueRecords?: any[];
+}
+
+/**
+ * Atomic MIGO 261 goods issue for a PhysicalCoil driven by a Cutting Program (FR-023).
+ * Deducts exact calculated cutting weight from StockBalance, MaterialLot, and PhysicalCoil,
+ * writes POSTED InventoryDocument + InventoryDocumentLine + InventoryTransaction + CoilIssueReturnRecord,
+ * optionally links each row to its ManufacturingOrder & OP-10 (consuming MO reservations if any),
+ * and guarantees idempotency via deterministic issueRequestKey.
+ */
+export async function issueCuttingProgramCoilInDbTransaction(
+  prisma: any,
+  params: {
+    coilIdOrCode: string;
+    cuttingNumber: string;
+    issueRequestKey: string;
+    rows: CuttingProgramCoilIssueRowInput[];
+    createdByUserId?: string;
+    maxSerializationRetries?: number;
+  }
+): Promise<IssueCuttingProgramCoilResult> {
+  const coilRef = String(params.coilIdOrCode || '').trim();
+  const cuttingNumber = String(params.cuttingNumber || '').trim();
+  const issueRequestKey = String(params.issueRequestKey || '').trim();
+  const rows = (params.rows || []).filter(r => Number.isFinite(r.issuedWeightKg) && r.issuedWeightKg > 0);
+  const maxRetries = Math.max(1, params.maxSerializationRetries ?? 5);
+
+  if (!coilRef) {
+    return { success: false, statusCode: 400, errorCode: 'INVALID_COIL_ID', error: 'شناسه کلاف ورق الزامی است.' };
+  }
+  if (issueRequestKey.length < 8 || issueRequestKey.length > 160) {
+    return {
+      success: false,
+      statusCode: 400,
+      errorCode: 'INVALID_ISSUE_REQUEST_KEY',
+      error: 'شناسه یکتای درخواست حواله معتبر نیست.',
+    };
+  }
+  if (rows.length === 0) {
+    return {
+      success: false,
+      statusCode: 400,
+      errorCode: 'EMPTY_CUTTING_ROWS',
+      error: 'هیچ ردیف دارای وزن مثبت برای کسر از رول انتخاب نشده است.',
+    };
+  }
+
+  const totalIssuedKg = round6(rows.reduce((sum, r) => sum + Number(r.issuedWeightKg), 0));
+  const issueRequestFingerprint = JSON.stringify({
+    source: 'CUTTING_PROGRAM',
+    cuttingNumber,
+    coilId: coilRef,
+    rows: rows.map(r => ({
+      rowId: r.rowId,
+      partRef: r.partRef || r.partCode || null,
+      moRef: r.manufacturingOrderRef || null,
+      issuedWeightKg: round6(Number(r.issuedWeightKg)),
+    })),
+  });
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    const issuedAt = new Date();
+    try {
+      const persisted = await prisma.$transaction(
+        async (tx: any) => {
+          const existingDoc = await tx.inventoryDocument.findUnique({
+            where: { issueRequestKey },
+            include: { coilIssueReturnRecords: true },
+          });
+          if (existingDoc) {
+            const existingCoil = await tx.physicalCoil.findFirst({
+              where: {
+                OR: [
+                  ...(existingDoc.coilIssueReturnRecords?.[0]?.coilId
+                    ? [{ id: existingDoc.coilIssueReturnRecords[0].coilId }]
+                    : []),
+                  { id: coilRef },
+                  { coilId: coilRef },
+                  { coilPackNumber: coilRef },
+                ],
+              },
+            });
+            const remAfter = existingCoil ? round6(Number(existingCoil.remainingWeightKg)) : 0;
+            return {
+              duplicate: true,
+              documentId: existingDoc.id,
+              documentNumber: existingDoc.documentNumber,
+              coil: existingCoil,
+              remainingWeightBeforeKg: round6(remAfter + totalIssuedKg),
+              remainingWeightAfterKg: remAfter,
+              records: existingDoc.coilIssueReturnRecords || [],
+            };
+          }
+
+          const dbCoil = await tx.physicalCoil.findFirst({
+            where: {
+              OR: [{ id: coilRef }, { coilId: coilRef }, { coilPackNumber: coilRef }],
+            },
+          });
+          if (!dbCoil) {
+            throw new InventoryPostingError(
+              'COIL_NOT_FOUND',
+              404,
+              `رول ورق «${coilRef}» در انبار فیزیکی یافت نشد.`
+            );
+          }
+          if (
+            ['QUARANTINE', 'QUALITY_BLOCKED', 'REJECTED'].includes(dbCoil.qualityStatus) ||
+            dbCoil.physicalStatus === 'BLOCKED'
+          ) {
+            throw new InventoryPostingError(
+              'COIL_QUALITY_BLOCKED',
+              409,
+              `رول ورق «${dbCoil.coilPackNumber || dbCoil.coilId}» در وضعیت قرنطینه یا مسدود است و امکان صدور ندارد.`
+            );
+          }
+
+          const availableCoilKg = round6(Number(dbCoil.remainingWeightKg));
+          if (totalIssuedKg > availableCoilKg + EPS) {
+            throw new InventoryPostingError(
+              'INSUFFICIENT_COIL_WEIGHT',
+              409,
+              `وزن کل برش (${totalIssuedKg} kg) از مانده فعلی رول «${dbCoil.coilPackNumber || dbCoil.coilId}» (${availableCoilKg} kg) بیشتر است.`
+            );
+          }
+
+          const dbPart = dbCoil.partId
+            ? await tx.part.findUnique({ where: { id: dbCoil.partId } })
+            : await tx.part.findFirst({
+                where: { materialId: dbCoil.materialId, category: 'RAW_MATERIAL', active: true },
+              });
+          if (!dbPart) {
+            throw new InventoryPostingError(
+              'PART_NOT_FOUND',
+              404,
+              'کالای ماده اولیه مرتبط با این رول در کاتالوگ قطعات یافت نشد.'
+            );
+          }
+
+          let user: any = null;
+          if (params.createdByUserId) {
+            user = await tx.user.findFirst({
+              where: {
+                OR: [
+                  { id: params.createdByUserId },
+                  { username: params.createdByUserId },
+                  { personnelCode: params.createdByUserId },
+                ],
+              },
+            });
+          }
+          if (!user) user = await tx.user.findFirst({ where: { active: true } });
+          if (!user) {
+            user = await resolveOrCreateAuditUser(tx, {
+              uid: params.createdByUserId || 'USR-CUT-01',
+              displayName: 'اپراتور برشکاری و انبار',
+            });
+          }
+
+          const resolvedRows: Array<{
+            row: CuttingProgramCoilIssueRowInput;
+            mo: any | null;
+            operation: any | null;
+            targetPart: any | null;
+          }> = [];
+
+          for (const row of rows) {
+            let mo: any = null;
+            let operation: any = null;
+            if (row.manufacturingOrderRef) {
+              mo = await tx.manufacturingOrder.findFirst({
+                where: {
+                  OR: [
+                    { id: row.manufacturingOrderRef },
+                    { moNumber: row.manufacturingOrderRef },
+                  ],
+                },
+              });
+              if (!mo && typeof tx.wipManufacturingOrderLink?.findUnique === 'function') {
+                const link = await tx.wipManufacturingOrderLink.findUnique({
+                  where: { wipManufacturingOrderId: row.manufacturingOrderRef },
+                  select: { manufacturingOrderId: true },
+                });
+                if (link) {
+                  mo = await tx.manufacturingOrder.findUnique({
+                    where: { id: link.manufacturingOrderId },
+                  });
+                }
+              }
+              if (mo && !['CANCELLED', 'CLOSED'].includes(String(mo.status))) {
+                operation = await tx.productionOperation.findFirst({
+                  where: { manufacturingOrderId: mo.id },
+                  orderBy: [{ sequence: 'asc' }, { stepNumber: 'asc' }],
+                });
+                await consumeMoReservationsInTx(tx, {
+                  moId: mo.id,
+                  partId: dbPart.id,
+                  warehouseId: dbCoil.warehouseId,
+                  locationId: dbCoil.warehouseLocationId || null,
+                  materialLotId: dbCoil.materialLotId || null,
+                  physicalCoilId: dbCoil.id,
+                  consumeQuantity: row.issuedWeightKg,
+                  consumeWeightKg: row.issuedWeightKg,
+                  now: issuedAt,
+                });
+              }
+            }
+
+            let targetPart: any = null;
+            if (row.partRef || row.partCode) {
+              targetPart = await tx.part.findFirst({
+                where: {
+                  OR: [
+                    ...(row.partRef ? [{ id: row.partRef }, { partNumber: row.partRef }] : []),
+                    ...(row.partCode ? [{ partNumber: row.partCode }] : []),
+                  ],
+                },
+              });
+            } else if (mo?.partId) {
+              targetPart = await tx.part.findUnique({ where: { id: mo.partId } });
+            }
+
+            resolvedRows.push({ row, mo, operation, targetPart });
+          }
+
+          // Locate available StockBalance rows for this physical coil (or fallback to warehouse+part)
+          let balances = await tx.stockBalance.findMany({
+            where: {
+              physicalCoilId: dbCoil.id,
+              partId: dbPart.id,
+              qualityStatus: 'AVAILABLE',
+              weightKgAvailable: { gt: 0 },
+            },
+            orderBy: [{ contractNumber: 'asc' }, { updatedAt: 'asc' }],
+          });
+          if (balances.length === 0) {
+            balances = await tx.stockBalance.findMany({
+              where: {
+                warehouseId: dbCoil.warehouseId,
+                partId: dbPart.id,
+                qualityStatus: 'AVAILABLE',
+                weightKgAvailable: { gt: 0 },
+              },
+              orderBy: [{ contractNumber: 'asc' }, { updatedAt: 'asc' }],
+            });
+          }
+
+          const totalAvailableBalance = round6(
+            balances.reduce((sum: number, b: any) => sum + Number(b.weightKgAvailable || 0), 0)
+          );
+          if (totalAvailableBalance + EPS < totalIssuedKg) {
+            throw new InventoryPostingError(
+              'INSUFFICIENT_COIL_AVAILABLE_BALANCE',
+              409,
+              `مانده قابل صدور در کاردکس انبار برای رول «${dbCoil.coilPackNumber || dbCoil.coilId}» (${totalAvailableBalance} kg) از وزن برنامه برش (${totalIssuedKg} kg) کمتر است.`
+            );
+          }
+
+          const docNumber = `ISS-CUT-${cuttingNumber || Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+          const moRefsList = resolvedRows
+            .map(r => r.mo?.moNumber)
+            .filter(Boolean);
+          const referenceNumber = moRefsList.length > 0
+            ? `FR023-${cuttingNumber} | ${Array.from(new Set(moRefsList)).join(', ')}`
+            : `FR023-${cuttingNumber}`;
+
+          const doc = await tx.inventoryDocument.create({
+            data: {
+              documentNumber: docNumber,
+              documentType: 'ISSUE',
+              documentDate: issuedAt,
+              documentStatus: 'CONFIRMED',
+              postingStatus: 'POSTED',
+              warehouseId: dbCoil.warehouseId,
+              referenceType: 'MANUFACTURING_ORDER',
+              referenceNumber,
+              createdByUserId: user.id,
+              postedByUserId: user.id,
+              postedAt: issuedAt,
+              issueRequestKey,
+              issueRequestFingerprint,
+              notes: `حواله ۲۶۱ خروجی برشکاری شماره ${cuttingNumber} — کلاف ${dbCoil.coilPackNumber || dbCoil.coilId} (${totalIssuedKg} kg)`,
+            },
+          });
+
+          const balanceRemainders = balances.map((balance: any) => ({
+            balance,
+            initialOnHand: Number(balance.weightKgOnHand),
+            initialAvailable: Number(balance.weightKgAvailable),
+            remaining: Number(balance.weightKgAvailable),
+            version: balance.version,
+          }));
+
+          let lineNumber = 0;
+          const createdRecords: any[] = [];
+
+          for (const item of resolvedRows) {
+            const { row, mo, operation, targetPart } = item;
+            let requestRemaining = round6(Number(row.issuedWeightKg));
+
+            for (const source of balanceRemainders) {
+              if (requestRemaining <= EPS) break;
+              if (source.remaining <= EPS) continue;
+              const weight = Math.min(source.remaining, requestRemaining);
+              if (weight <= EPS) continue;
+
+              source.remaining = round6(source.remaining - weight);
+              requestRemaining = round6(requestRemaining - weight);
+              lineNumber += 1;
+
+              const balance = source.balance;
+              const nextOnHand = Math.max(
+                0,
+                round6(source.initialOnHand - (source.initialAvailable - source.remaining))
+              );
+
+              const sbWhereGuard: Record<string, any> = {
+                id: balance.id,
+                weightKgAvailable: { gte: round6(weight - EPS) },
+                weightKgOnHand: { gte: round6(weight - EPS) },
+              };
+              if (source.version != null) sbWhereGuard.version = source.version;
+              const balanceUpdate = await tx.stockBalance.updateMany({
+                where: sbWhereGuard,
+                data: {
+                  quantityOnHand: { decrement: weight },
+                  quantityAvailable: { decrement: weight },
+                  weightKgOnHand: { decrement: weight },
+                  weightKgAvailable: { decrement: weight },
+                  version: { increment: 1 },
+                  lastTransactionAt: issuedAt,
+                },
+              });
+              if (balanceUpdate.count !== 1) {
+                throw new InventoryPostingError(
+                  'STOCK_CONCURRENCY_CONFLICT',
+                  409,
+                  'مانده کاردکس رول هم‌زمان تغییر کرده است؛ لطفاً دوباره تلاش کنید.'
+                );
+              }
+              if (source.version != null) source.version += 1;
+
+              const lineNote = [
+                `برشکاری #${cuttingNumber}`,
+                row.partName || row.partCode ? `قطعه: ${row.partName || row.partCode}` : null,
+                row.cutDimensionMm ? `ابعاد برش ${row.cutDimensionMm}mm` : null,
+                row.sheetCount ? `${row.sheetCount} برگ` : null,
+                mo?.moNumber ? `MO: ${mo.moNumber}` : null,
+              ]
+                .filter(Boolean)
+                .join(' | ');
+
+              const line = await tx.inventoryDocumentLine.create({
+                data: {
+                  documentId: doc.id,
+                  lineNumber,
+                  partId: dbPart.id,
+                  physicalCoilId: dbCoil.id,
+                  productionOperationId: operation?.id || null,
+                  materialLotId: dbCoil.materialLotId || null,
+                  locationId: balance.locationId || null,
+                  quantity: weight,
+                  unitId: dbPart.unitId,
+                  weightKg: weight,
+                  ownership: balance.ownership,
+                  contractId: balance.contractId || null,
+                  contractNumber: balance.contractNumber || null,
+                  qualityStatus: balance.qualityStatus,
+                  notes: lineNote,
+                },
+              });
+
+              await tx.inventoryTransaction.create({
+                data: {
+                  transactionNumber: `TRX-CUT-${Date.now()}-${lineNumber}-${Math.floor(Math.random() * 10000)}`,
+                  documentId: doc.id,
+                  documentLineId: line.id,
+                  partId: dbPart.id,
+                  materialLotId: dbCoil.materialLotId || null,
+                  physicalCoilId: dbCoil.id,
+                  productionOperationId: operation?.id || null,
+                  warehouseId: dbCoil.warehouseId,
+                  locationId: balance.locationId || null,
+                  transactionType: 'OUTBOUND',
+                  quantity: weight,
+                  quantitySigned: -weight,
+                  unitId: dbPart.unitId,
+                  weightKg: weight,
+                  weightKgSigned: -weight,
+                  ownership: balance.ownership,
+                  contractId: balance.contractId || null,
+                  contractNumber: balance.contractNumber || null,
+                  qualityStatus: balance.qualityStatus,
+                  balanceAfter: nextOnHand,
+                  balanceKgAfter: nextOnHand,
+                  transactionDate: issuedAt,
+                  postingStatus: 'POSTED',
+                  createdByUserId: user.id,
+                  manufacturingOrderId: mo?.id || null,
+                },
+              });
+
+              const record = await tx.coilIssueReturnRecord.create({
+                data: {
+                  id: `CIR-CUT-${Date.now()}-${lineNumber}-${Math.floor(Math.random() * 10000)}`,
+                  coilId: dbCoil.id,
+                  inventoryDocumentId: doc.id,
+                  contractId: balance.contractId || null,
+                  partId: targetPart?.id || dbPart.id,
+                  productionOperationId: operation?.id || null,
+                  manufacturingOrderId: mo?.id || null,
+                  documentNumber: docNumber,
+                  issuedWeightKg: weight,
+                  consumedWeightKg: 0,
+                  returnedWeightKg: 0,
+                  outstandingWeightKg: weight,
+                  varianceWeightKg: 0,
+                  status: 'ISSUED',
+                  issuedAt,
+                  notes: lineNote,
+                },
+              });
+              createdRecords.push(record);
+            }
+
+            if (requestRemaining > 0.001) {
+              throw new InventoryPostingError(
+                'INSUFFICIENT_COIL_BALANCE',
+                409,
+                `موجودی کاردکس برای ردیف قطعه «${row.partName || row.partCode || row.rowId}» کافی نیست.`
+              );
+            }
+          }
+
+          if (dbCoil.materialLotId) {
+            const lot = await tx.materialLot.findUnique({ where: { id: dbCoil.materialLotId } });
+            if (lot) {
+              const nextLotWeight = Math.max(0, round6(Number(lot.remainingWeightKg) - totalIssuedKg));
+              const nextLotStatus = nextLotWeight <= EPS ? 'CONSUMED' : 'IN_USE';
+              await tx.materialLot.updateMany({
+                where: {
+                  id: dbCoil.materialLotId,
+                  remainingWeightKg: { gte: round6(totalIssuedKg - EPS) },
+                },
+                data: {
+                  remainingWeightKg: { decrement: totalIssuedKg },
+                  status: nextLotStatus,
+                  updatedAt: issuedAt,
+                },
+              });
+            }
+          }
+
+          const coilWhereGuard: Record<string, any> = {
+            id: dbCoil.id,
+            remainingWeightKg: { gte: round6(totalIssuedKg - EPS) },
+            qualityStatus: 'AVAILABLE',
+            physicalStatus: { not: 'BLOCKED' },
+          };
+          if (dbCoil.version != null) coilWhereGuard.version = dbCoil.version;
+
+          const nextCoilRemaining = Math.max(0, round6(availableCoilKg - totalIssuedKg));
+          const coilUpdate = await tx.physicalCoil.updateMany({
+            where: coilWhereGuard,
+            data: {
+              remainingWeightKg: { decrement: totalIssuedKg },
+              physicalStatus: nextCoilRemaining <= EPS ? 'CONSUMED' : 'PARTIALLY_ISSUED',
+              version: { increment: 1 },
+              updatedAt: issuedAt,
+            },
+          });
+          if (coilUpdate.count !== 1) {
+            throw new InventoryPostingError(
+              'COIL_CONCURRENCY_CONFLICT',
+              409,
+              'مانده کلاف هم‌زمان تغییر کرده است؛ لطفاً صفحه را تازه‌سازی و دوباره تلاش کنید.'
+            );
+          }
+
+          const updatedCoil = await tx.physicalCoil.findUnique({ where: { id: dbCoil.id } });
+          return {
+            duplicate: false,
+            documentId: doc.id,
+            documentNumber: docNumber,
+            coil: updatedCoil,
+            remainingWeightBeforeKg: availableCoilKg,
+            remainingWeightAfterKg: nextCoilRemaining,
+            records: createdRecords,
+          };
+        },
+        { isolationLevel: 'Serializable', maxWait: 10000, timeout: 30000 }
+      );
+
+      return {
+        success: true,
+        statusCode: 200,
+        duplicate: persisted.duplicate,
+        documentId: persisted.documentId,
+        documentNumber: persisted.documentNumber,
+        coil: persisted.coil,
+        remainingWeightBeforeKg: persisted.remainingWeightBeforeKg,
+        remainingWeightAfterKg: persisted.remainingWeightAfterKg,
+        issueRecords: persisted.records,
+        message: persisted.duplicate
+          ? `حواله ۲۶۱ شماره ${persisted.documentNumber} قبلاً برای این رول ثبت شده است.`
+          : `حواله ۲۶۱ شماره ${persisted.documentNumber} به وزن ${totalIssuedKg} kg از رول کسر شد (مانده جدید: ${persisted.remainingWeightAfterKg} kg).`,
+      };
+    } catch (error: any) {
+      if (attempt < maxRetries && isRetryableSerializationError(error)) {
+        const backoffMs = Math.min(250, 20 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 25);
+        await sleepMs(backoffMs);
+        continue;
+      }
+      if (error instanceof InventoryPostingError) {
+        return {
+          success: false,
+          statusCode: error.statusCode,
+          errorCode: error.code,
+          error: error.message,
+        };
+      }
+      return {
+        success: false,
+        statusCode: 409,
+        errorCode: 'CUTTING_COIL_ISSUE_FAILED',
+        error: error instanceof Error ? error.message : 'خطا در ثبت حواله خروجی برشکاری از انبار',
+      };
+    }
+  }
+
+  return {
+    success: false,
+    statusCode: 409,
+    errorCode: 'SERIALIZATION_RETRY_EXHAUSTED',
+    error: 'ثبت حواله برشکاری پس از چند تلاش به دلیل تداخل همزمانی متوقف شد.',
+  };
+}
+
+
 
 

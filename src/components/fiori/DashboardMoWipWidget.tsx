@@ -172,7 +172,7 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
 
   return (
     <section
-      className="fiori-horizon-card fiori-enter bg-white border border-[#d9dfe5] rounded-md overflow-hidden"
+      className="fiori-horizon-card fiori-enter bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] overflow-hidden"
       dir="rtl"
       aria-label="خلاصه فشرده وضعیت دستورات ساخت و WIP"
     >
@@ -270,7 +270,7 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
                 productionModuleTab: 'MANUFACTURING_ORDERS_LIST',
               })
             }
-            className="fiori-kpi-hover bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[#e3e8ee] hover:border-[#007cc0] rounded px-3 py-2 text-right cursor-pointer group"
+            className="fiori-kpi-hover bg-[var(--fiori-bg-subtle)]/75 hover:bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)] hover:border-[var(--fiori-brand)] rounded-[var(--fiori-radius-md)] px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">کل دستورات (MO)</span>
@@ -294,7 +294,7 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
               setStatusFilter('ACTIVE');
               setExpandedDetails(true);
             }}
-            className="fiori-kpi-hover bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[#e3e8ee] hover:border-[#007cc0] rounded px-3 py-2 text-right cursor-pointer group"
+            className="fiori-kpi-hover bg-[var(--fiori-bg-subtle)]/75 hover:bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)] hover:border-[var(--fiori-brand)] rounded-[var(--fiori-radius-md)] px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">در حال انجام</span>
@@ -315,7 +315,7 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
               setStatusFilter('STOPPED');
               setExpandedDetails(true);
             }}
-            className="fiori-kpi-hover bg-[#fafbfc] hover:bg-[#fff8ee] border border-[#e3e8ee] hover:border-[#e9730c] rounded px-3 py-2 text-right cursor-pointer group"
+            className="fiori-kpi-hover bg-[var(--fiori-bg-subtle)]/75 hover:bg-[#fffbf5] border border-[var(--fiori-border-subtle)] hover:border-[var(--fiori-critical)] rounded-[var(--fiori-radius-md)] px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">متوقف / منتظر</span>
@@ -346,7 +346,7 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
               setStatusFilter('COMPLETED');
               setExpandedDetails(true);
             }}
-            className="fiori-kpi-hover bg-[#fafbfc] hover:bg-[#f1f9f4] border border-[#e3e8ee] hover:border-[#107e3e] rounded px-3 py-2 text-right cursor-pointer group"
+            className="fiori-kpi-hover bg-[var(--fiori-bg-subtle)]/75 hover:bg-[#f5fbf7] border border-[var(--fiori-border-subtle)] hover:border-[var(--fiori-positive)] rounded-[var(--fiori-radius-md)] px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">تکمیل‌شده</span>
@@ -364,7 +364,7 @@ export const DashboardMoWipWidget: React.FC<DashboardMoWipWidgetProps> = ({
           <button
             type="button"
             onClick={() => router.navigate({ tab: 'wip', wipSubTab: 'ORDERS' })}
-            className="fiori-kpi-hover col-span-2 sm:col-span-1 bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[#e3e8ee] hover:border-[#007cc0] rounded px-3 py-2 text-right cursor-pointer group"
+            className="fiori-kpi-hover col-span-2 sm:col-span-1 bg-[var(--fiori-bg-subtle)]/75 hover:bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)] hover:border-[var(--fiori-brand)] rounded-[var(--fiori-radius-md)] px-3 py-2 text-right cursor-pointer group"
           >
             <div className="flex items-center justify-between text-[11px] text-[#556b82]">
               <span className="truncate font-medium">قطعات WIP · سالن‌ها</span>

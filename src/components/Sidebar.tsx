@@ -42,6 +42,7 @@ import {
   Settings2,
   Warehouse,
   Car,
+  Scissors,
 } from 'lucide-react';
 import { UserRoleProfile } from '../types/inventory';
 import {
@@ -237,6 +238,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
         keywords: 'رول ورق کویل پک کلاف برش برگشت از خط تسهیم',
         icon: Layers,
         badge: coilsCount > 0 ? toPersianDigits(coilsCount) : undefined,
+      },
+      {
+        id: 'sub-inv-cutting-report',
+        tab: 'inventory',
+        inventorySubTab: 'CUTTING_REPORT',
+        navParams: { inventorySubTab: 'CUTTING_REPORT' },
+        label: 'گزارش برشکاری و مصرف رول (FR-023)',
+        keywords: 'گزارش برش برشکاری ورق رول حواله ۲۶۱ مانده رول fr-023',
+        icon: Scissors,
       },
       {
         id: 'sub-inv-dashboard',

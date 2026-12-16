@@ -69,7 +69,7 @@ export const FioriKpiStrip: React.FC<FioriKpiStripProps> = ({
         const isInteractive = Boolean(item.onClick);
         const isOddLastOnMobile =
           columns >= 4 && items.length % 2 === 1 && idx === items.length - 1;
-        const baseClasses = `group text-right bg-[var(--fiori-bg-surface)] border rounded-[var(--fiori-radius-sm)] px-3 py-2.5 flex flex-col justify-between min-w-0 ${
+        const baseClasses = `group text-right bg-[var(--fiori-bg-surface)] border rounded-[var(--fiori-radius-md)] px-3 py-2.5 flex flex-col justify-between min-w-0 ${
           isOddLastOnMobile ? 'col-span-2 sm:col-span-1' : ''
         } ${
           item.active

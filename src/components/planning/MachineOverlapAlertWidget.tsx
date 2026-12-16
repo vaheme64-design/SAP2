@@ -80,10 +80,10 @@ export const MachineOverlapAlertWidget: React.FC<MachineOverlapAlertWidgetProps>
 
   return (
     <div
-      className={`rounded-md border transition ${
+      className={`fiori-horizon-card rounded-[var(--fiori-radius-lg)] border ${
         overlaps.length > 0
           ? 'bg-[#FFF4E5] border-[#F5CBA7]'
-          : 'bg-white border-[#D9DFE5]'
+          : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-default)]'
       }`}
       dir="rtl"
     >

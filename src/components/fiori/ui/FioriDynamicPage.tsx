@@ -56,10 +56,10 @@ export const FioriDynamicPage: React.FC<FioriDynamicPageProps> = ({
     (activeFiltersCount > 0 && Boolean(onResetFilters));
 
   return (
-    <div dir="rtl" className={`space-y-3 ${className}`}>
+    <div dir="rtl" className={`space-y-3 fiori-enter ${className}`}>
       {/* Dynamic Page Header + Snapping/Collapsible Header Content */}
       {(showTopBar || hasHeaderContent || tabs) && (
-        <section className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
+        <section className="sap-card overflow-hidden">
           {/* Title Bar (Full when standalone; compact contextual command bar when embedded) */}
           {showTopBar && (
             <div

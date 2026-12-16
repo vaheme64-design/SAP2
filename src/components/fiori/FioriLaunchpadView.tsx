@@ -743,7 +743,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
           }
         }}
         onDragEnd={() => setDragTile(null)}
-        className={`relative rounded-[var(--fiori-radius-md)] flex flex-col justify-between min-h-[88px] ${
+        className={`relative rounded-[var(--fiori-radius-lg)] flex flex-col justify-between min-h-[88px] ${
           customizing
             ? 'border border-dashed border-[var(--fiori-brand)]/60 bg-[var(--fiori-bg-surface)] transition-colors'
             : 'fiori-tile'
@@ -848,7 +848,7 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
   return (
     <div className="space-y-3">
       {/* SAP Fiori Launchpad Compact Top Strip */}
-      <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3 py-1.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] shadow-[var(--fiori-shadow-card)] px-3 py-1.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div className="flex items-center gap-1 overflow-x-auto">
           <button
             type="button"

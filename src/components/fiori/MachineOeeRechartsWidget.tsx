@@ -425,7 +425,7 @@ export const MachineOeeRechartsWidget: React.FC<MachineOeeRechartsWidgetProps> =
   return (
     <section
       dir="rtl"
-      className={`fiori-horizon-card fiori-enter bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] shadow-[var(--fiori-shadow-card)] overflow-hidden ${className}`}
+      className={`fiori-horizon-card fiori-enter bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] overflow-hidden ${className}`}
     >
       {/* Header Bar */}
       <div className="px-3.5 py-2.5 border-b border-[var(--fiori-border-subtle)] flex flex-col lg:flex-row lg:items-center justify-between gap-2 bg-[var(--fiori-bg-surface)]">
@@ -551,7 +551,7 @@ export const MachineOeeRechartsWidget: React.FC<MachineOeeRechartsWidgetProps> =
 
       {/* Compact 4-KPI Horizon Strip */}
       <div className="px-3.5 pt-2.5 pb-1 grid grid-cols-2 lg:grid-cols-4 gap-2 tabular-nums">
-        <div className="fiori-kpi-hover group bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[var(--fiori-border-subtle)] hover:border-[var(--fiori-brand)] rounded-[var(--fiori-radius-sm)] px-3 py-2">
+        <div className="fiori-kpi-hover group bg-[var(--fiori-bg-subtle)]/75 hover:bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)] hover:border-[var(--fiori-brand)] rounded-[var(--fiori-radius-md)] px-3 py-2">
           <div className="flex items-center justify-between text-[11px] text-[var(--fiori-text-secondary)]">
             <span>میانگین OEE</span>
             <Gauge className="w-3.5 h-3.5 text-[var(--fiori-brand)] transition-transform duration-150 group-hover:scale-110" />
@@ -567,7 +567,7 @@ export const MachineOeeRechartsWidget: React.FC<MachineOeeRechartsWidgetProps> =
           </div>
         </div>
 
-        <div className="fiori-kpi-hover group bg-[#fafbfc] hover:bg-[#f0f7fe] border border-[var(--fiori-border-subtle)] hover:border-[#0070f2] rounded-[var(--fiori-radius-sm)] px-3 py-2">
+        <div className="fiori-kpi-hover group bg-[var(--fiori-bg-subtle)]/75 hover:bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)] hover:border-[#0070f2] rounded-[var(--fiori-radius-md)] px-3 py-2">
           <div className="flex items-center justify-between text-[11px] text-[var(--fiori-text-secondary)]">
             <span>دسترس‌پذیری (A)</span>
             <Activity className="w-3.5 h-3.5 text-[#0070f2] transition-transform duration-150 group-hover:scale-110" />
@@ -580,7 +580,7 @@ export const MachineOeeRechartsWidget: React.FC<MachineOeeRechartsWidgetProps> =
           </div>
         </div>
 
-        <div className="fiori-kpi-hover group bg-[#fafbfc] hover:bg-[#fff8ee] border border-[var(--fiori-border-subtle)] hover:border-[#e76500] rounded-[var(--fiori-radius-sm)] px-3 py-2">
+        <div className="fiori-kpi-hover group bg-[var(--fiori-bg-subtle)]/75 hover:bg-[#fffbf5] border border-[var(--fiori-border-subtle)] hover:border-[#e76500] rounded-[var(--fiori-radius-md)] px-3 py-2">
           <div className="flex items-center justify-between text-[11px] text-[var(--fiori-text-secondary)]">
             <span>عملکرد و سرعت (P)</span>
             <Zap className="w-3.5 h-3.5 text-[#e76500] transition-transform duration-150 group-hover:scale-110" />
@@ -593,7 +593,7 @@ export const MachineOeeRechartsWidget: React.FC<MachineOeeRechartsWidgetProps> =
           </div>
         </div>
 
-        <div className="fiori-kpi-hover group bg-[#fafbfc] hover:bg-[#f1f9f4] border border-[var(--fiori-border-subtle)] hover:border-[#256f3a] rounded-[var(--fiori-radius-sm)] px-3 py-2">
+        <div className="fiori-kpi-hover group bg-[var(--fiori-bg-subtle)]/75 hover:bg-[#f5fbf7] border border-[var(--fiori-border-subtle)] hover:border-[#256f3a] rounded-[var(--fiori-radius-md)] px-3 py-2">
           <div className="flex items-center justify-between text-[11px] text-[var(--fiori-text-secondary)]">
             <span>نرخ کیفیت (Q)</span>
             <ShieldCheck className="w-3.5 h-3.5 text-[#256f3a] transition-transform duration-150 group-hover:scale-110" />

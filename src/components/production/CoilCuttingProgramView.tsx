@@ -19,6 +19,9 @@ import {
   X,
   Edit3,
   Layers,
+  Warehouse,
+  PackageCheck,
+  BarChart3,
 } from 'lucide-react';
 import type { Part } from '../../types/inventory';
 import {
@@ -37,6 +40,7 @@ import { SearchableSelect, type SearchableOption } from '../common/SearchableSel
 import { FioriMessageStrip } from '../fiori/ui';
 import { useErpRouter } from '../../context/RouterContext';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
+import { CuttingProgramPrintModal, mapRowsToPrintData } from './CuttingProgramPrintModal';
 
 export interface CoilCuttingProgramViewProps {
   parts: Part[];
@@ -45,6 +49,7 @@ export interface CoilCuttingProgramViewProps {
 
 interface WarehouseCoilOption {
   id: string;
+  coilCode?: string;
   coilNumber: string;
   heatNumber?: string;
   partId?: string;
@@ -53,8 +58,12 @@ interface WarehouseCoilOption {
   materialGrade?: string;
   thicknessMm?: number;
   widthMm?: number;
-  remainingWeightKg?: number;
-  initialWeightKg?: number;
+  remainingWeightKg: number;
+  initialWeightKg: number;
+  warehouseName?: string;
+  warehouseLocationCode?: string;
+  qualityStatus?: string;
+  physicalStatus?: string;
   status?: string;
 }
 
@@ -153,6 +162,7 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [startingMo, setStartingMo] = useState(false);
+  const [issuingWarehouse, setIssuingWarehouse] = useState(false);
 
   const [programs, setPrograms] = useState<CuttingProgramDocument[]>([]);
   const [partSpecs, setPartSpecs] = useState<Record<string, PartCuttingSpec>>({});
@@ -219,17 +229,23 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         setCoils(
           rawCoils.map((c: any) => ({
             id: c.id,
-            coilNumber: c.coilNumber || c.serialNumber || c.packNumber || c.code || '',
-            heatNumber: c.heatNumber,
-            partId: c.partId,
-            partCode: c.partCode || c.materialCode,
-            partName: c.partName,
+            coilCode: c.coilId || c.code || '',
+            coilNumber:
+              c.coilPackNumber || c.coilId || c.coilNumber || c.serialNumber || c.packNumber || c.code || '',
+            heatNumber: c.heatNumber || '',
+            partId: c.partId || '',
+            partCode: c.partCode || c.materialCode || '',
+            partName: c.partName || '',
             materialGrade: c.materialGrade || c.grade || c.alloy || '',
             thicknessMm: Number(c.thicknessMm ?? c.thickness ?? 0) || 0,
             widthMm: Number(c.widthMm ?? c.width ?? 0) || 0,
             remainingWeightKg: Number(c.remainingWeightKg ?? c.currentWeightKg ?? c.weightKg ?? 0) || 0,
-            initialWeightKg: Number(c.initialWeightKg ?? c.weightKg ?? 0) || 0,
-            status: c.status,
+            initialWeightKg: Number(c.originalWeightKg ?? c.initialWeightKg ?? c.weightKg ?? 0) || 0,
+            warehouseName: c.warehouseName || '',
+            warehouseLocationCode: c.warehouseLocationCode || c.locationCode || '',
+            qualityStatus: c.qualityStatus || 'AVAILABLE',
+            physicalStatus: c.physicalStatus || c.status || 'IN_STOCK',
+            status: c.physicalStatus || c.status,
           })),
         );
       }
@@ -308,15 +324,36 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     [parts],
   );
 
-  // Unified Coil/Sheet options (physical warehouse coils + raw material catalog sheets)
+  // Live active warehouse coils (remainingWeightKg > 0 & not consumed/scrapped)
+  const activeWarehouseCoils = useMemo(() => {
+    const selectedIds = new Set(rows.map(r => r.coilId).filter(Boolean));
+    return coils.filter(c => {
+      if (!c.coilNumber) return false;
+      if (selectedIds.has(c.id)) return true;
+      const phys = String(c.physicalStatus || '').toUpperCase();
+      return c.remainingWeightKg > 0.01 && phys !== 'CONSUMED' && phys !== 'DEPLETED' && phys !== 'SCRAPPED';
+    });
+  }, [coils, rows]);
+
+  const activeCoilsTotalRemainingKg = useMemo(
+    () =>
+      Math.round(
+        activeWarehouseCoils.reduce((sum, c) => sum + Math.max(0, Number(c.remainingWeightKg || 0)), 0)
+      ),
+    [activeWarehouseCoils],
+  );
+
+  // Unified Coil/Sheet options (live active physical warehouse coils first + raw material catalog sheets)
   const coilSelectOptions = useMemo<SearchableOption[]>(() => {
     const opts: SearchableOption[] = [];
-    for (const c of coils) {
-      if (!c.coilNumber) continue;
+    for (const c of activeWarehouseCoils) {
+      const qualWarn =
+        c.qualityStatus && c.qualityStatus !== 'AVAILABLE' ? ` · ⚠ ${c.qualityStatus}` : '';
+      const whLabel = c.warehouseName ? ` · ${c.warehouseName}` : '';
       opts.push({
         value: `COIL:${c.id}`,
-        label: `${c.coilNumber} · ${c.materialGrade || 'ورق'} (${toPersianDigits(c.thicknessMm || 0)}×${toPersianDigits(c.widthMm || 0)})`,
-        sublabel: `کد: ${c.partCode || '—'} · باقیمانده: ${formatNumber(Math.round(c.remainingWeightKg || 0))} kg`,
+        label: `[رول فعال] ${c.coilNumber} · ${c.materialGrade || 'ورق'} (${toPersianDigits(c.thicknessMm || 0)}×${toPersianDigits(c.widthMm || 0)})`,
+        sublabel: `مانده انبار: ${formatNumber(Math.round(c.remainingWeightKg))} از ${formatNumber(Math.round(c.initialWeightKg || c.remainingWeightKg))} kg · کد: ${c.partCode || '—'}${whLabel}${qualWarn}`,
       });
     }
     for (const rm of rawMaterialParts) {
@@ -329,12 +366,13 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
       });
     }
     return opts;
-  }, [coils, rawMaterialParts]);
+  }, [activeWarehouseCoils, rawMaterialParts]);
 
-  // Live exact total weight calculation (matches photo exact unrounded sum!)
+  // Live exact total weight calculation + per-coil remaining balance preview
   const liveWeightSummary = useMemo(() => {
     let exactSum = 0;
-    const weightByCoil = new Map<string, number>();
+    const unissuedWeightByCoil = new Map<string, number>();
+    const issuedWeightByCoil = new Map<string, number>();
 
     for (const r of rows) {
       const exactRow = calculateExactCuttingWeightKg(
@@ -345,18 +383,64 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
       );
       exactSum += exactRow;
       if (r.coilId) {
-        weightByCoil.set(r.coilId, (weightByCoil.get(r.coilId) || 0) + exactRow);
+        if (r.warehouseIssueDocNumber) {
+          issuedWeightByCoil.set(r.coilId, (issuedWeightByCoil.get(r.coilId) || 0) + exactRow);
+        } else {
+          unissuedWeightByCoil.set(r.coilId, (unissuedWeightByCoil.get(r.coilId) || 0) + exactRow);
+        }
       }
     }
 
+    const usedCoilIds = Array.from(
+      new Set([...unissuedWeightByCoil.keys(), ...issuedWeightByCoil.keys()]),
+    );
     const coilAlerts: Array<{ coilNumber: string; requestedKg: number; availableKg: number }> = [];
-    for (const [coilId, reqKg] of weightByCoil.entries()) {
+    const selectedCoilBalances: Array<{
+      coilId: string;
+      coilNumber: string;
+      coilCode?: string;
+      materialGrade?: string;
+      thicknessMm?: number;
+      widthMm?: number;
+      warehouseName?: string;
+      originalWeightKg: number;
+      currentRemainingKg: number;
+      unissuedCutKg: number;
+      alreadyIssuedKg: number;
+      projectedRemainingKg: number;
+      isOverAllocated: boolean;
+    }> = [];
+
+    for (const coilId of usedCoilIds) {
       const coil = coils.find(c => c.id === coilId);
-      if (coil && coil.remainingWeightKg && coil.remainingWeightKg > 0 && reqKg > coil.remainingWeightKg) {
+      if (!coil) continue;
+      const unissuedCutKg = Math.round((unissuedWeightByCoil.get(coilId) || 0) * 100) / 100;
+      const alreadyIssuedKg = Math.round((issuedWeightByCoil.get(coilId) || 0) * 100) / 100;
+      const currentRemainingKg = Math.round(Number(coil.remainingWeightKg || 0) * 100) / 100;
+      const projectedRemainingKg = Math.round((currentRemainingKg - unissuedCutKg) * 100) / 100;
+      const isOverAllocated = unissuedCutKg > 0 && unissuedCutKg > currentRemainingKg + 0.05;
+
+      selectedCoilBalances.push({
+        coilId: coil.id,
+        coilNumber: coil.coilNumber,
+        coilCode: coil.coilCode,
+        materialGrade: coil.materialGrade,
+        thicknessMm: coil.thicknessMm,
+        widthMm: coil.widthMm,
+        warehouseName: coil.warehouseName,
+        originalWeightKg: Math.round(Number(coil.initialWeightKg || coil.remainingWeightKg || 0) * 100) / 100,
+        currentRemainingKg,
+        unissuedCutKg,
+        alreadyIssuedKg,
+        projectedRemainingKg,
+        isOverAllocated,
+      });
+
+      if (isOverAllocated) {
         coilAlerts.push({
           coilNumber: coil.coilNumber,
-          requestedKg: Math.round(reqKg),
-          availableKg: Math.round(coil.remainingWeightKg),
+          requestedKg: Math.round(unissuedCutKg),
+          availableKg: Math.round(currentRemainingKg),
         });
       }
     }
@@ -366,6 +450,7 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
       roundedTotalKg: Math.round(exactSum),
       totalSheets: rows.reduce((s, r) => s + (Number(r.sheetCount) || 0), 0),
       coilAlerts,
+      selectedCoilBalances,
     };
   }, [rows, coils]);
 
@@ -406,6 +491,7 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
       updateRowField(rowId, prev => ({
         ...prev,
         coilId: coil.id,
+        coilCode: coil.coilCode || null,
         coilPackSerial: coil.coilNumber,
         thicknessMm: coil.thicknessMm || prev.thicknessMm,
         coilWidthMm: coil.widthMm || prev.coilWidthMm || 1000,
@@ -715,6 +801,78 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     }
   };
 
+  const handleIssueToWarehouse = async (targetRowIds?: string[]) => {
+    setIssuingWarehouse(true);
+    setNotice(null);
+    try {
+      const savedDoc = await handleSaveProgram();
+      if (!savedDoc) {
+        setIssuingWarehouse(false);
+        return;
+      }
+
+      const candidateIds = targetRowIds
+        ? targetRowIds
+        : savedDoc.rows
+            .filter(r => !r.warehouseIssueDocNumber && Number(r.cutWeightKg) > 0)
+            .map(r => r.id);
+
+      if (candidateIds.length === 0) {
+        setNotice({
+          tone: 'info',
+          title: 'حواله خروجی انبار (۲۶۱) قبلاً برای همه ردیف‌های دارای وزن ثبت شده است',
+        });
+        setIssuingWarehouse(false);
+        return;
+      }
+
+      const user = getActiveFactoryUser();
+      const res = await fetch(
+        `/api/cutting-programs/${encodeURIComponent(savedDoc.id)}/issue-warehouse`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rowIds: candidateIds,
+            createdByUserId: user?.uid || undefined,
+          }),
+        },
+      );
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json?.message || 'ثبت حواله خروجی انبار (۲۶۱) ناموفق بود');
+      }
+
+      const updatedDoc = json.data as CuttingProgramDocument;
+      setRows(updatedDoc.rows);
+      setStatus(updatedDoc.status);
+      setPrograms(prev => prev.map(p => (p.id === updatedDoc.id ? updatedDoc : p)));
+      setNotice({
+        tone: 'success',
+        title: json.message || 'حواله خروجی انبار (۲۶۱) با موفقیت ثبت و از مانده رول کسر شد',
+        detail:
+          Array.isArray(json.issuedDocs) && json.issuedDocs.length > 0
+            ? json.issuedDocs
+                .map(
+                  (d: any) =>
+                    `سند ${d.documentNumber} · رول ${d.coilSerial}: کسر ${formatNumber(Math.round(d.totalWeightKg))} kg (مانده جدید: ${formatNumber(Math.round(d.remainingWeightAfterKg ?? 0))} kg)`,
+                )
+                .join(' | ')
+            : undefined,
+      });
+      onRefreshData?.();
+      await loadAllData();
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        title: 'خطا در ثبت خروجی انبار (حواله ۲۶۱)',
+        detail: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setIssuingWarehouse(false);
+    }
+  };
+
   const handleDeleteProgram = async (doc: CuttingProgramDocument) => {
     try {
       const res = await fetch(`/api/cutting-programs/${encodeURIComponent(doc.id)}`, {
@@ -818,6 +976,19 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     [rows],
   );
 
+  const unissuedWarehouseRows = useMemo(
+    () => rows.filter(r => !r.warehouseIssueDocNumber && Number(r.cutWeightKg) > 0),
+    [rows],
+  );
+
+  const unissuedWarehouseWeightKg = useMemo(
+    () =>
+      Math.round(
+        unissuedWarehouseRows.reduce((sum, r) => sum + Number(r.cutWeightKg || 0), 0) * 100
+      ) / 100,
+    [unissuedWarehouseRows],
+  );
+
   return (
     <div dir="rtl" className="space-y-3 text-right">
       {/* Top SAP Fiori Horizon Header & Sub-Navigation */}
@@ -880,6 +1051,16 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
               <span>ابعاد برش پیش‌فرض ({toPersianDigits(Object.keys(partSpecs).length)})</span>
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => router.navigate({ tab: 'inventory', inventorySubTab: 'CUTTING_REPORT' })}
+            className="sap-btn-standard px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer"
+            title="مشاهده گزارش برشکاری، حواله‌های ۲۶۱ و مانده رول‌ها در انبار"
+          >
+            <BarChart3 className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+            <span>گزارش برش انبار</span>
+          </button>
 
           <button
             type="button"
@@ -990,6 +1171,110 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                 </select>
               </div>
             </div>
+          </div>
+
+          {/* Live Active Warehouse Coils Strip */}
+          <div className="fiori-horizon-card bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3.5 py-2.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs">
+                <Warehouse className="w-4 h-4 text-[var(--fiori-brand)] shrink-0" />
+                <span className="font-semibold text-[var(--fiori-text-primary)]">
+                  اتصال زنده به رول‌های فعال انبار ورق:
+                </span>
+                <span className="text-[var(--fiori-text-secondary)] tabular-nums">
+                  <strong className="font-mono text-[var(--fiori-brand)]">
+                    {formatNumber(activeWarehouseCoils.length)}
+                  </strong>{' '}
+                  رول فعال · مجموع مانده وزنی:{' '}
+                  <strong className="font-mono text-[var(--fiori-positive)]">
+                    {formatNumber(activeCoilsTotalRemainingKg)} kg
+                  </strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={loadAllData}
+                className="sap-btn-standard px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                title="به‌روزرسانی لحظه‌ای مانده وزنی رول‌ها از انبار"
+              >
+                <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                <span>به‌روزرسانی مانده رول‌ها</span>
+              </button>
+            </div>
+
+            {liveWeightSummary.selectedCoilBalances.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 pt-2 border-t border-[var(--fiori-border-subtle)]">
+                {liveWeightSummary.selectedCoilBalances.map(cb => {
+                  const pctRemainingAfter =
+                    cb.originalWeightKg > 0
+                      ? Math.max(0, Math.min(100, (Math.max(0, cb.projectedRemainingKg) / cb.originalWeightKg) * 100))
+                      : 0;
+                  return (
+                    <div
+                      key={cb.coilId}
+                      className={`rounded-[var(--fiori-radius-sm)] border p-2.5 text-[11px] space-y-1.5 transition-colors ${
+                        cb.isOverAllocated
+                          ? 'bg-[var(--fiori-negative-bg)] border-[var(--fiori-negative-border)]'
+                          : 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-subtle)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-mono font-semibold text-[var(--fiori-text-primary)] truncate" dir="ltr">
+                          {cb.coilNumber}
+                        </div>
+                        <span className="text-[10px] text-[var(--fiori-text-secondary)] shrink-0">
+                          {cb.materialGrade || 'ورق'} · {toPersianDigits(cb.thicknessMm || 0)}×{toPersianDigits(cb.widthMm || 0)}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5 text-center tabular-nums">
+                        <div className="bg-white rounded px-1.5 py-1 border border-[var(--fiori-border-subtle)]">
+                          <div className="text-[9px] text-[var(--fiori-text-muted)]">مانده فعلی انبار</div>
+                          <div className="font-mono font-bold text-[var(--fiori-text-primary)]">
+                            {formatNumber(Math.round(cb.currentRemainingKg))} kg
+                          </div>
+                        </div>
+                        <div className="bg-white rounded px-1.5 py-1 border border-[var(--fiori-border-subtle)]">
+                          <div className="text-[9px] text-[var(--fiori-text-muted)]">برش این فرم</div>
+                          <div className="font-mono font-bold text-[var(--fiori-brand)]">
+                            {formatNumber(Math.round(cb.unissuedCutKg + cb.alreadyIssuedKg))} kg
+                          </div>
+                        </div>
+                        <div
+                          className={`rounded px-1.5 py-1 border ${
+                            cb.isOverAllocated
+                              ? 'bg-[#ffe4e4] border-[var(--fiori-negative-border)] text-[var(--fiori-negative)]'
+                              : 'bg-[var(--fiori-positive-bg)] border-[var(--fiori-positive-border)] text-[var(--fiori-positive)]'
+                          }`}
+                        >
+                          <div className="text-[9px] opacity-80">مانده پس از کسر</div>
+                          <div className="font-mono font-bold">
+                            {formatNumber(Math.round(cb.projectedRemainingKg))} kg
+                          </div>
+                        </div>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-200 ${
+                            cb.isOverAllocated
+                              ? 'bg-[var(--fiori-negative)]'
+                              : pctRemainingAfter < 20
+                                ? 'bg-[var(--fiori-critical)]'
+                                : 'bg-[var(--fiori-positive)]'
+                          }`}
+                          style={{ width: `${pctRemainingAfter}%` }}
+                        />
+                      </div>
+                      {cb.warehouseName && (
+                        <div className="flex items-center justify-between text-[10px] text-[var(--fiori-text-muted)]">
+                          <span>محل: {cb.warehouseName}</span>
+                          <span>وزن اولیه: {formatNumber(Math.round(cb.originalWeightKg))} kg</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Coil Over-Allocation Warning */}
@@ -1131,13 +1416,13 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                           {toPersianDigits(idx + 1)}
                         </td>
 
-                        {/* Coil / Sheet Picker + Coil Pack Serial */}
+                        {/* Coil / Sheet Picker + Coil Pack Serial + Live Remaining Weight */}
                         <td className="px-2 py-2 border-l border-[var(--fiori-border-subtle)] space-y-1">
                           <SearchableSelect
                             options={coilSelectOptions}
                             value={selectedCoilKey}
                             onChange={val => handleSelectCoilOrSheet(row.id, val)}
-                            placeholder="انتخاب رول از انبار..."
+                            placeholder="انتخاب رول فعال انبار..."
                             allowClear
                           />
                           <input
@@ -1153,6 +1438,24 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                             placeholder="شماره سریال coil pack"
                             className="fiori-input w-full font-mono text-[11px] py-1 text-center"
                           />
+                          {row.coilId && (() => {
+                            const matchedCoil = coils.find(c => c.id === row.coilId);
+                            if (!matchedCoil) return null;
+                            return (
+                              <div className="flex items-center justify-between gap-1 text-[10px] px-1 py-0.5 rounded bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-subtle)] tabular-nums">
+                                <span className="text-[var(--fiori-text-muted)]">مانده انبار:</span>
+                                <span
+                                  className={`font-mono font-bold ${
+                                    matchedCoil.remainingWeightKg < row.cutWeightKg && !row.warehouseIssueDocNumber
+                                      ? 'text-[var(--fiori-negative)]'
+                                      : 'text-[var(--fiori-positive)]'
+                                  }`}
+                                >
+                                  {formatNumber(Math.round(matchedCoil.remainingWeightKg))} kg
+                                </span>
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         {/* Thickness */}
@@ -1461,6 +1764,36 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                               </button>
                             </div>
                           )}
+
+                          {/* Warehouse Goods Issue (MIGO 261) Linkage */}
+                          <div className="pt-1 border-t border-[var(--fiori-border-subtle)]">
+                            {row.warehouseIssueDocNumber ? (
+                              <button
+                                type="button"
+                                onClick={() => router.traceDocument(row.warehouseIssueDocNumber!)}
+                                className="w-full px-1.5 py-1 rounded bg-[var(--fiori-positive-bg)] border border-[var(--fiori-positive-border)] text-[var(--fiori-positive)] text-[10px] font-mono font-semibold inline-flex items-center justify-center gap-1 hover:bg-[#ddf3e4] cursor-pointer"
+                                title="مشاهده سند حواله خروج ۲۶۱ در کاردکس انبار"
+                              >
+                                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{row.warehouseIssueDocNumber}</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={!row.coilId || row.cutWeightKg <= 0 || issuingWarehouse || saving}
+                                onClick={() => handleIssueToWarehouse([row.id])}
+                                className="w-full px-1.5 py-1 rounded border border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] hover:bg-[#dceeff] disabled:opacity-40 text-[10px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                                title={
+                                  !row.coilId
+                                    ? 'ابتدا یک رول فعال از انبار انتخاب کنید'
+                                    : 'ثبت حواله خروج ۲۶۱ و کسر دقیق وزن این ردیف از مانده رول'
+                                }
+                              >
+                                <PackageCheck className="w-3 h-3 shrink-0" />
+                                <span>حواله ۲۶۱ انبار</span>
+                              </button>
+                            )}
+                          </div>
                         </td>
 
                         {/* Delete Row */}
@@ -1539,18 +1872,35 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                   <span>پیش‌نمایش و چاپ فرم (FR-023)</span>
                 </button>
 
+                {unissuedWarehouseRows.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={issuingWarehouse || saving || liveWeightSummary.coilAlerts.length > 0}
+                    onClick={() => handleIssueToWarehouse()}
+                    className="fiori-btn-positive px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    title="ثبت سند رسمی خروجی انبار (حواله ۲۶۱) به وزن دقیق برشکاری و کسر از مانده رول‌های انبار"
+                  >
+                    <PackageCheck className="w-3.5 h-3.5" />
+                    <span>
+                      {issuingWarehouse
+                        ? 'در حال ثبت حواله ۲۶۱...'
+                        : `ثبت خروجی انبار (حواله ۲۶۱ · ${formatNumber(Math.round(unissuedWarehouseWeightKg))} kg)`}
+                    </span>
+                  </button>
+                )}
+
                 {unlinkedRowsCount > 0 && (
                   <button
                     type="button"
                     disabled={startingMo || saving}
                     onClick={() => handleStartProductionForRows()}
-                    className="fiori-btn-positive px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    className="sap-btn-standard px-3 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
-                    <Play className="w-3.5 h-3.5" />
+                    <Play className="w-3.5 h-3.5 text-[var(--fiori-positive)]" />
                     <span>
                       {startingMo
                         ? 'در حال صدور MO...'
-                        : `ذخیره و شروع تولید همه ردیف‌ها (${toPersianDigits(unlinkedRowsCount)} MO)`}
+                        : `شروع تولید (${toPersianDigits(unlinkedRowsCount)} MO)`}
                     </span>
                   </button>
                 )}
@@ -1697,10 +2047,35 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                             <span className="text-[10px] text-[var(--fiori-text-muted)]">بدون MO</span>
                           )}
                         </td>
-                        <td className="px-3 py-2 text-center">
+                        <td className="px-3 py-2 text-center space-y-1">
                           <span className={`inline-block px-2 py-0.5 rounded border text-[10px] font-semibold ${st.cls}`}>
                             {st.label}
                           </span>
+                          {(() => {
+                            const issueNums = Array.from(
+                              new Set(
+                                doc.rows
+                                  .map(r => r.warehouseIssueDocNumber)
+                                  .filter((x): x is string => Boolean(x))
+                              )
+                            );
+                            if (issueNums.length === 0) return null;
+                            return (
+                              <div className="flex flex-wrap justify-center gap-1">
+                                {issueNums.map(num => (
+                                  <button
+                                    key={num}
+                                    type="button"
+                                    onClick={() => router.traceDocument(num)}
+                                    className="px-1.5 py-0.5 rounded bg-[var(--fiori-positive-bg)] border border-[var(--fiori-positive-border)] text-[var(--fiori-positive)] font-mono text-[9.5px] font-semibold cursor-pointer hover:underline"
+                                    title="مشاهده حواله خروجی ۲۶۱ در کاردکس انبار"
+                                  >
+                                    ۲۶۱: {num}
+                                  </button>
+                                ))}
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="px-3 py-2">
                           <div className="flex items-center justify-center gap-1">
@@ -1888,211 +2263,13 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
       )}
 
       {/* ================================================================== */}
-      {/* EXACT A4 PRINTABLE FACTORY SHEET MODAL (FR-023-01-1398/03/02)      */}
+      {/* EXACT A4 LANDSCAPE PRINTABLE FACTORY SHEET MODAL (FR-023)          */}
       {/* ================================================================== */}
-      {printDoc && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3 overflow-y-auto"
-          onClick={() => setPrintDoc(null)}
-        >
-          <div
-            className="bg-white rounded-[var(--fiori-radius-md)] shadow-2xl max-w-[1120px] w-full max-h-[92vh] overflow-y-auto p-4"
-            onClick={e => e.stopPropagation()}
-          >
-            {/* Modal Screen-only controls */}
-            <div className="no-print flex items-center justify-between gap-2 pb-3 mb-3 border-b border-[var(--fiori-border-subtle)]">
-              <div className="text-xs font-bold text-[var(--fiori-text-primary)]">
-                پیش‌نمایش رسمی چاپ فرم برنامه برشکاری ورق رول ({printDoc.formCode})
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="sap-btn-emphasized px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>چاپ فرم (A4 افقی)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPrintDoc(null)}
-                  className="sap-btn-standard p-1.5 cursor-pointer"
-                  title="بستن"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            {/* Official Printable FR-023 Factory Form Layout */}
-            <div dir="rtl" className="printable-area bg-white text-black border-2 border-black text-xs">
-              {/* Row 1: Title & Company Mark */}
-              <div className="grid grid-cols-12 border-b border-black bg-[#e8eaed]">
-                <div className="col-span-3 border-l border-black p-2.5 flex items-center justify-center">
-                  <div className="text-center leading-tight">
-                    <div className="font-extrabold text-sm tracking-tight">کوثر صنعت ابرار</div>
-                    <div className="text-[9px] font-mono text-gray-700">KOSAR SANAT ABRAR</div>
-                  </div>
-                </div>
-                <div className="col-span-9 p-2.5 flex items-center justify-center">
-                  <h1 className="text-lg font-extrabold">برنامه برشکاری ورق رول</h1>
-                </div>
-              </div>
-
-              {/* Row 2: Metadata Bar */}
-              <div className="grid grid-cols-12 border-b border-black text-center font-bold">
-                <div className="col-span-1 border-l border-black py-2 px-1 bg-[#f5f5f5]">روز</div>
-                <div className="col-span-2 border-l border-black py-2 px-1">
-                  {printDoc.dayOfWeekFa || '—'}
-                </div>
-                <div className="col-span-1 border-l border-black py-2 px-1 bg-[#f5f5f5]">تاریخ</div>
-                <div className="col-span-2 border-l border-black py-2 px-1 font-mono">
-                  {toPersianDigits(printDoc.programDateJalali)}
-                </div>
-                <div className="col-span-1 border-l border-black py-2 px-1 bg-[#f5f5f5]">کد اپراتور</div>
-                <div className="col-span-2 border-l border-black py-2 px-1 font-mono">
-                  {toPersianDigits(printDoc.operatorCode || '—')}
-                </div>
-                <div className="col-span-1 border-l border-black py-2 px-1 bg-[#f5f5f5]">شماره برش</div>
-                <div className="col-span-2 py-2 px-1 font-mono text-sm">
-                  {toPersianDigits(printDoc.cuttingNumber)}
-                </div>
-              </div>
-
-              {/* Main 12-Column Cutting Table */}
-              <table className="w-full border-collapse text-center tabular-nums">
-                <thead>
-                  <tr className="bg-[#f5f5f5] border-b border-black text-[11px] font-bold">
-                    <th rowSpan={2} className="border-l border-black py-1.5 px-1 w-10">
-                      ردیف
-                    </th>
-                    <th colSpan={5} className="border-l border-b border-black py-1 px-1">
-                      مشخصات رول ورق
-                    </th>
-                    <th rowSpan={2} className="border-l border-black py-1.5 px-2 min-w-[140px]">
-                      قطعه مرتبط
-                    </th>
-                    <th colSpan={4} className="border-l border-b border-black py-1 px-1">
-                      مشخصات برنامه برش
-                    </th>
-                    <th rowSpan={2} className="border-l border-black py-1.5 px-1 w-20">
-                      وضعیت تایید QC
-                    </th>
-                    <th rowSpan={2} className="py-1.5 px-1 w-20">
-                      تعداد برش شده
-                    </th>
-                  </tr>
-                  <tr className="bg-[#f5f5f5] border-b border-black text-[10px] font-bold">
-                    <th className="border-l border-black py-1 px-1">ضخامت</th>
-                    <th className="border-l border-black py-1 px-1">عرض رول</th>
-                    <th className="border-l border-black py-1 px-1">شماره سریال (coil pack)</th>
-                    <th className="border-l border-black py-1 px-1">جنس ورق</th>
-                    <th className="border-l border-black py-1 px-1">کد مواد اولیه</th>
-                    <th className="border-l border-black py-1 px-1">ابعاد برش</th>
-                    <th className="border-l border-black py-1 px-1">برش از کنار</th>
-                    <th className="border-l border-black py-1 px-1">تعداد برگ برش</th>
-                    <th className="border-l border-black py-1 px-1">وزن برش</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {Array.from({ length: Math.max(5, printDoc.rows.length) }).map((_, i) => {
-                    const r = printDoc.rows[i];
-                    return (
-                      <tr key={r?.id || `empty-${i}`} className="border-b border-black h-9">
-                        <td className="border-l border-black font-bold font-mono">
-                          {r ? toPersianDigits(i + 1) : ''}
-                        </td>
-                        <td className="border-l border-black font-bold font-mono">
-                          {r ? toPersianDigits(r.thicknessMm) : ''}
-                        </td>
-                        <td className="border-l border-black font-bold font-mono">
-                          {r ? toPersianDigits(r.coilWidthMm) : ''}
-                        </td>
-                        <td className="border-l border-black font-bold font-mono" dir="ltr">
-                          {r?.coilPackSerial || ''}
-                        </td>
-                        <td className="border-l border-black font-bold font-mono" dir="ltr">
-                          {r?.materialGrade || ''}
-                        </td>
-                        <td className="border-l border-black font-mono">
-                          {r?.rawMaterialCode ? toPersianDigits(r.rawMaterialCode) : ''}
-                        </td>
-                        <td className="border-l border-black font-bold px-1.5">
-                          <div>{r?.partName || r?.partCode || ''}</div>
-                          {r?.manufacturingOrderNumber && (
-                            <div className="text-[9px] font-mono text-gray-600">
-                              {r.manufacturingOrderNumber}
-                            </div>
-                          )}
-                        </td>
-                        <td className="border-l border-black font-bold font-mono">
-                          {r ? toPersianDigits(r.cutDimensionMm) : ''}
-                        </td>
-                        <td className="border-l border-black font-mono">
-                          {r?.sideCutMm != null ? toPersianDigits(r.sideCutMm) : ''}
-                        </td>
-                        <td className="border-l border-black font-bold font-mono">
-                          {r ? toPersianDigits(r.sheetCount) : ''}
-                        </td>
-                        <td className="border-l border-black font-bold font-mono">
-                          {r ? toPersianDigits(Math.round(r.cutWeightKg)) : '۰'}
-                        </td>
-                        <td className="border-l border-black text-[10px]">
-                          {r && r.qcStatus !== 'PENDING' ? QC_META[r.qcStatus].label : ''}
-                        </td>
-                        <td className="font-mono">
-                          {r?.actualCutSheets != null ? toPersianDigits(r.actualCutSheets) : ''}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {/* Total Row */}
-                  <tr className="border-b border-black font-extrabold text-sm">
-                    <td colSpan={10} className="border-l border-black py-2 px-3 bg-[#d5d8dc] text-center">
-                      وزن کل رول مصرفه {toPersianDigits(Math.round(printDoc.totalWeightKg))} (کیلوگرم)
-                    </td>
-                    <td className="border-l border-black py-2 px-2 font-mono">
-                      {toPersianDigits(Math.round(printDoc.totalWeightKg))}
-                    </td>
-                    <td className="border-l border-black" />
-                    <td />
-                  </tr>
-                </tbody>
-              </table>
-
-              {/* Notes Box */}
-              <div className="border-b border-black p-3 min-h-[82px] text-right">
-                <div className="font-bold mb-1">توضیحات:</div>
-                <div className="whitespace-pre-line text-xs leading-6 font-semibold">
-                  {printDoc.notes || '—'}
-                </div>
-              </div>
-
-              {/* 4 Signatures Row */}
-              <div className="grid grid-cols-4 border-b border-black text-center font-bold min-h-[78px]">
-                <div className="border-l border-black p-2.5 flex items-center justify-center">
-                  امضا مدیر برنامه ریزی
-                </div>
-                <div className="border-l border-black p-2.5 flex items-center justify-center">
-                  امضا مدیر انبار
-                </div>
-                <div className="border-l border-black p-2.5 flex items-center justify-center">
-                  امضا مدیر تولید
-                </div>
-                <div className="p-2.5 flex items-center justify-center">
-                  امضا اپراتور تولید
-                </div>
-              </div>
-
-              {/* Form Footer Code */}
-              <div className="px-3 py-1 flex items-center justify-between text-[10px] font-mono bg-white">
-                <span />
-                <span className="font-bold">{printDoc.formCode || 'FR-023-01-1398/03/02'}</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <CuttingProgramPrintModal
+        isOpen={Boolean(printDoc)}
+        onClose={() => setPrintDoc(null)}
+        data={printDoc ? mapRowsToPrintData(printDoc) : null}
+      />
     </div>
   );
 };

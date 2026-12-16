@@ -459,7 +459,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
 
   // Industrial SAP Fiori Horizon Analytical KPI Strip (compact, flat hairline dividers)
   const kpiStrip = (
-    <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden">
+    <div className="fiori-horizon-card bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] overflow-hidden">
       <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x lg:divide-x-reverse divide-[var(--fiori-border-subtle)]">
         <div className="fiori-facet-hover px-3.5 py-2.5 flex flex-col justify-between">
           <div className="text-[11px] font-medium text-[var(--fiori-text-secondary)]">
@@ -607,7 +607,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
     >
       <div className="space-y-3">
         {/* SAP Fiori Overview Collapsible Filter Bar */}
-        <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden">
+        <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] shadow-[var(--fiori-shadow-card)] overflow-hidden">
           <div className="px-3.5 py-2 flex items-center justify-between gap-2 bg-[var(--fiori-bg-subtle)]/40">
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fiori-text-primary)]">
               <Filter className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
@@ -723,7 +723,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
         {/* 4-Column SAP Fiori Inventory Overview Analytical Cards Row */}
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
           {/* Card 1: Ownership Split Donut */}
-          <div className="fiori-card-hover bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 flex flex-col justify-between">
+          <div className="fiori-card-hover bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] p-3 flex flex-col justify-between">
             <div className="flex items-start justify-between gap-2 pb-2 mb-2 border-b border-[var(--fiori-border-subtle)]">
               <div className="min-w-0">
                 <div className="text-xs font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
@@ -755,7 +755,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
           </div>
 
           {/* Card 2: Quality Status (QM) Donut */}
-          <div className="fiori-card-hover bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 flex flex-col justify-between">
+          <div className="fiori-card-hover bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] p-3 flex flex-col justify-between">
             <div className="flex items-start justify-between gap-2 pb-2 mb-2 border-b border-[var(--fiori-border-subtle)]">
               <div className="min-w-0">
                 <div className="text-xs font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
@@ -791,7 +791,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
           </div>
 
           {/* Card 3: Warehouse Throughput (Receipts 101 vs Issues 261) */}
-          <div className="fiori-card-hover bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 flex flex-col justify-between">
+          <div className="fiori-card-hover bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] p-3 flex flex-col justify-between">
             <div className="flex items-start justify-between gap-2 pb-2 mb-2 border-b border-[var(--fiori-border-subtle)]">
               <div className="min-w-0">
                 <div className="text-xs font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
@@ -822,7 +822,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
           </div>
 
           {/* Card 4: Critical ROP Shortages */}
-          <div className="fiori-card-hover bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 flex flex-col justify-between">
+          <div className="fiori-card-hover bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] p-3 flex flex-col justify-between">
             <div className="flex items-start justify-between gap-2 pb-2 mb-2 border-b border-[var(--fiori-border-subtle)]">
               <div className="min-w-0">
                 <div className="text-xs font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
@@ -870,7 +870,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
         {/* Dense Industrial 12-Column Grid: Warehouse Distribution Table (8 cols) + SAPCO Contracts Ledger (4 cols) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
           {/* Warehouses Distribution Table */}
-          <div className="lg:col-span-8 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden flex flex-col">
+          <div className="lg:col-span-8 fiori-horizon-card bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] overflow-hidden flex flex-col">
             <div className="px-3.5 py-2 border-b border-[var(--fiori-border-subtle)] bg-[var(--fiori-bg-subtle)]/50 flex items-center justify-between gap-2">
               <h3 className="text-xs font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
                 <Warehouse className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
@@ -972,7 +972,7 @@ export const InventoryDashboard: React.FC<InventoryDashboardProps> = ({
           </div>
 
           {/* SAPCO Active Contracts Compact Quota Panel */}
-          <div className="lg:col-span-4 bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] overflow-hidden flex flex-col justify-between">
+          <div className="lg:col-span-4 fiori-horizon-card bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-lg)] overflow-hidden flex flex-col justify-between">
             <div>
               <div className="px-3.5 py-2 border-b border-[var(--fiori-border-subtle)] bg-[var(--fiori-bg-subtle)]/50 flex items-center justify-between gap-2">
                 <h3 className="text-xs font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
