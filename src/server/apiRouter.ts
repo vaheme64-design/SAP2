@@ -31403,7 +31403,10 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
           listBomsFromDb({}),
         ]);
         if (dbRoutings.length > 0 || allRoutings.length === 0) allRoutings = dbRoutings;
-        if (dbBoms.length > 0 || allBoms.length === 0) allBoms = dbBoms;
+        if (dbBoms.length > 0 || allBoms.length === 0) {
+          allBoms = dbBoms;
+          if (dbBoms.length > 0) setAllBoms(dbBoms);
+        }
       } catch {
         // Fallback to in-memory stores
       }
@@ -31557,12 +31560,40 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
         }));
     }
 
+    const normKey = (v?: string | null) => String(v || '').trim().toLowerCase();
+
+    // Helper: AdvancedBomDefinition stores lines in `components` (with nested `children`),
+    // while raw Prisma/legacy objects may store lines in `items`.
+    const flattenBomComponents = (bomObj: any): any[] => {
+      if (!bomObj) return [];
+      const roots = Array.isArray(bomObj.components)
+        ? bomObj.components
+        : Array.isArray(bomObj.items)
+          ? bomObj.items
+          : [];
+      const flat: any[] = [];
+      const visit = (nodes: any[]) => {
+        for (const node of nodes) {
+          if (!node || typeof node !== 'object') continue;
+          flat.push(node);
+          if (Array.isArray(node.children) && node.children.length > 0) {
+            visit(node.children);
+          } else if (Array.isArray(node.subComponents) && node.subComponents.length > 0) {
+            visit(node.subComponents);
+          }
+        }
+      };
+      visit(roots);
+      return flat;
+    };
+
     // Index lookups
     const partById = new Map<string, (typeof allParts)[number]>();
     const partByCode = new Map<string, (typeof allParts)[number]>();
     for (const p of allParts) {
       partById.set(p.id, p);
-      if (p.code) partByCode.set(p.code, p);
+      const cKey = normKey(p.code);
+      if (cKey) partByCode.set(cKey, p);
     }
 
     const routingByPartKey = new Map<string, any>();
@@ -31572,34 +31603,44 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
         : Array.isArray(r.operations)
           ? r.operations
           : [];
-      const existing = (r.partId && routingByPartKey.get(r.partId)) || (r.partCode && routingByPartKey.get(r.partCode));
-      const existingSteps = existing ? (Array.isArray(existing.steps) ? existing.steps : existing.operations || []) : [];
+      const rCodeKey = normKey(r.partCode);
+      const existing =
+        (r.partId && routingByPartKey.get(r.partId)) ||
+        (rCodeKey && routingByPartKey.get(`code:${rCodeKey}`));
+      const existingSteps = existing
+        ? Array.isArray(existing.steps)
+          ? existing.steps
+          : existing.operations || []
+        : [];
       if (!existing || steps.length >= existingSteps.length) {
         if (r.partId) routingByPartKey.set(r.partId, r);
-        if (r.partCode) routingByPartKey.set(r.partCode, r);
+        if (rCodeKey) routingByPartKey.set(`code:${rCodeKey}`, r);
       }
     }
 
     const bomByPartKey = new Map<string, any>();
     for (const b of allBoms) {
-      const items = Array.isArray(b.items) ? b.items : [];
+      const flatItems = flattenBomComponents(b);
+      const bCodeKey = normKey(b.assemblyPartCode);
       const existing =
         (b.assemblyPartId && bomByPartKey.get(b.assemblyPartId)) ||
-        (b.assemblyPartCode && bomByPartKey.get(b.assemblyPartCode));
-      const existingItems = existing && Array.isArray(existing.items) ? existing.items : [];
-      if (!existing || (b.isActive && !existing.isActive) || items.length >= existingItems.length) {
+        (bCodeKey && bomByPartKey.get(`code:${bCodeKey}`));
+      const existingItems = existing ? flattenBomComponents(existing) : [];
+      if (!existing || (b.isActive && !existing.isActive) || flatItems.length >= existingItems.length) {
         if (b.assemblyPartId) bomByPartKey.set(b.assemblyPartId, b);
-        if (b.assemblyPartCode) bomByPartKey.set(b.assemblyPartCode, b);
+        if (bCodeKey) bomByPartKey.set(`code:${bCodeKey}`, b);
       }
     }
 
-    // Group active coils by raw-material partId & partCode
+    // Group active coils by raw-material partId & normalized partCode
     const activeCoils = liveCoils.filter(
       c => c.remainingWeightKg > 0.01 && c.physicalStatus !== 'CONSUMED' && c.physicalStatus !== 'SCRAPPED',
     );
     const coilStatsByPartKey = new Map<string, { count: number; totalRemainingKg: number }>();
     for (const c of activeCoils) {
-      const keys = Array.from(new Set([c.partId, c.partCode].filter(Boolean)));
+      const keys = Array.from(
+        new Set([c.partId, normKey(c.partCode) ? `code:${normKey(c.partCode)}` : ''].filter(Boolean)),
+      );
       for (const k of keys) {
         const cur = coilStatsByPartKey.get(k) || { count: 0, totalRemainingKg: 0 };
         cur.count += 1;
@@ -31610,7 +31651,10 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
 
     const openMosByPartKey = new Map<string, typeof openMos>();
     for (const mo of openMos) {
-      for (const k of Array.from(new Set([mo.partId, mo.partCode].filter(Boolean)))) {
+      const keys = Array.from(
+        new Set([mo.partId, normKey(mo.partCode) ? `code:${normKey(mo.partCode)}` : ''].filter(Boolean)),
+      );
+      for (const k of keys) {
         const list = openMosByPartKey.get(k) || [];
         list.push(mo);
         openMosByPartKey.set(k, list);
@@ -31623,7 +31667,11 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
     );
 
     const items = producibleParts.map(part => {
-      const routing = routingByPartKey.get(part.id) || (part.code ? routingByPartKey.get(part.code) : null) || null;
+      const pCodeKey = normKey(part.code);
+      const routing =
+        routingByPartKey.get(part.id) ||
+        (pCodeKey ? routingByPartKey.get(`code:${pCodeKey}`) : null) ||
+        null;
       const rawSteps = routing
         ? Array.isArray(routing.steps)
           ? routing.steps
@@ -31636,33 +31684,44 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
           (Number(a.sequence ?? a.stepNumber ?? 0) || 0) - (Number(b.sequence ?? b.stepNumber ?? 0) || 0),
       );
       const operationsPreview = sortedSteps.map((st: any, i: number) => ({
-        stepNumber: st.stepNumber || `OP-${(i + 1) * 10}`,
-        operationName: st.operationName || st.name || st.stepName || `مرحله ${i + 1}`,
+        stepNumber: st.stepCode || st.operationCode || (st.stepNumber ? `OP-${st.stepNumber}` : `OP-${(i + 1) * 10}`),
+        operationName: st.stepName || st.operationName || st.name || `مرحله ${i + 1}`,
         processType: st.processType || '',
         machineName: st.machineName || st.preferredMachineName || '',
         isCoProductSplit: Boolean(st.isCoProductSplit || st.coProductPartId),
       }));
       const hasRouting = operationsPreview.length > 0;
 
-      const bom = bomByPartKey.get(part.id) || (part.code ? bomByPartKey.get(part.code) : null) || null;
-      const rawBomItems = bom && Array.isArray(bom.items) ? bom.items : [];
+      const bom =
+        bomByPartKey.get(part.id) ||
+        (pCodeKey ? bomByPartKey.get(`code:${pCodeKey}`) : null) ||
+        null;
+      const rawBomItems = flattenBomComponents(bom);
       const mappedBomItems = rawBomItems.map((bi: any) => {
+        const biCodeKey = normKey(bi.componentPartCode || bi.componentCode);
         const compPart =
           (bi.componentPartId && partById.get(bi.componentPartId)) ||
-          (bi.componentPartCode && partByCode.get(bi.componentPartCode)) ||
+          (biCodeKey && partByCode.get(biCodeKey)) ||
           null;
         const compId = compPart?.id || bi.componentPartId || '';
-        const compCode = compPart?.code || bi.componentPartCode || '';
-        const compRouting = (compId && routingByPartKey.get(compId)) || (compCode && routingByPartKey.get(compCode));
+        const compCode = compPart?.code || bi.componentPartCode || bi.componentCode || '';
+        const compCodeNorm = normKey(compCode);
+        const compRouting =
+          (compId && routingByPartKey.get(compId)) ||
+          (compCodeNorm && routingByPartKey.get(`code:${compCodeNorm}`));
+        const compTypeUpper = String(bi.componentType || '').toUpperCase();
+        const compNameStr = compPart?.name || bi.componentPartName || bi.componentName || '—';
         const isRaw =
-          String(bi.componentType || '').toUpperCase() === 'MAIN_SHEET' ||
-          compPart?.category === 'RAW_MATERIAL';
+          ['RAW_SHEET', 'MAIN_SHEET', 'RAW_MATERIAL', 'RAW_COIL', 'COIL'].includes(compTypeUpper) ||
+          compPart?.category === 'RAW_MATERIAL' ||
+          String(compNameStr).includes('ورق') ||
+          String(compNameStr).includes('کویل');
         return {
           componentPartId: compId,
           componentPartCode: compCode,
-          componentPartName: compPart?.name || bi.componentPartName || '—',
+          componentPartName: compNameStr,
           componentCategory: compPart?.category || (isRaw ? 'RAW_MATERIAL' : 'WIP_PART'),
-          componentType: String(bi.componentType || (isRaw ? 'MAIN_SHEET' : 'SUB_COMPONENT')),
+          componentType: String(bi.componentType || (isRaw ? 'RAW_SHEET' : 'SUB_COMPONENT')),
           quantityPerAssembly: Number(bi.quantityPerAssembly ?? bi.quantity ?? 1) || 0,
           unit: bi.unit || compPart?.unit || 'PCS',
           grossWeightKg: Number(bi.grossWeightKg || 0) || 0,
@@ -31672,11 +31731,14 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
           isRawMaterial: isRaw,
         };
       });
-      const hasBom = mappedBomItems.length > 0;
+      const hasBom = Boolean(bom && mappedBomItems.length > 0);
 
-      // Resolve primary raw-material sheet from BOM (MAIN_SHEET first, then any RAW_MATERIAL)
+      // Resolve primary raw-material sheet from BOM (RAW_SHEET / MAIN_SHEET first, then RAW_MATERIAL category, then any raw)
       const sheetBomItem =
-        mappedBomItems.find((x: any) => x.componentType === 'MAIN_SHEET') ||
+        mappedBomItems.find((x: any) =>
+          ['RAW_SHEET', 'MAIN_SHEET', 'RAW_COIL'].includes(String(x.componentType || '').toUpperCase()),
+        ) ||
+        mappedBomItems.find((x: any) => x.componentCategory === 'RAW_MATERIAL') ||
         mappedBomItems.find((x: any) => x.isRawMaterial) ||
         null;
 
@@ -31693,12 +31755,13 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
       } | null = null;
 
       if (sheetBomItem) {
+        const sheetCodeNorm = normKey(sheetBomItem.componentPartCode);
         const rawPart =
           partById.get(sheetBomItem.componentPartId) ||
-          (sheetBomItem.componentPartCode ? partByCode.get(sheetBomItem.componentPartCode) : null);
+          (sheetCodeNorm ? partByCode.get(sheetCodeNorm) : null);
         const coilStats =
           coilStatsByPartKey.get(sheetBomItem.componentPartId) ||
-          (sheetBomItem.componentPartCode ? coilStatsByPartKey.get(sheetBomItem.componentPartCode) : null) || {
+          (sheetCodeNorm ? coilStatsByPartKey.get(`code:${sheetCodeNorm}`) : null) || {
             count: 0,
             totalRemainingKg: 0,
           };
@@ -31734,7 +31797,9 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
       if (!hasBom) missingReasons.push('درخت محصول (BOM) ثبت نشده است');
 
       const partMos =
-        openMosByPartKey.get(part.id) || (part.code ? openMosByPartKey.get(part.code) : []) || [];
+        openMosByPartKey.get(part.id) ||
+        (pCodeKey ? openMosByPartKey.get(`code:${pCodeKey}`) : []) ||
+        [];
       const cuttingSpec = partCuttingSpecsStore[part.id] || null;
 
       return {

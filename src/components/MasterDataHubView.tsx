@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Boxes,
   Disc,
@@ -268,23 +268,27 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
   onNavigateToPlanning,
 }) => {
   // View mode: 'CARDS_HUB' (Image 1 / ERPNext) vs 'SEGMENTED_TABS' (Image 2)
-  const [viewMode, setViewMode] = useState<'CARDS_HUB' | 'SEGMENTED_TABS'>(
-    layoutTemplate === 'HUB_WORKSPACE' || layoutTemplate === 'ODOO_ENTERPRISE'
+  const [viewMode, setViewMode] = useState<'CARDS_HUB' | 'SEGMENTED_TABS'>(() => {
+    if (initialSection && initialSection !== 'HUB') {
+      return 'SEGMENTED_TABS';
+    }
+    return layoutTemplate === 'HUB_WORKSPACE' || layoutTemplate === 'ODOO_ENTERPRISE'
       ? 'CARDS_HUB'
-      : 'SEGMENTED_TABS'
-  );
+      : 'SEGMENTED_TABS';
+  });
 
   const [activeSection, setActiveSection] = useState<MasterSubSection>(
     initialSection || (layoutTemplate === 'TABBED_WORKBENCH' ? 'RAW_MATERIALS' : 'HUB')
   );
 
-  // Sync section when initialSection prop changes from external navigation or URL
+  // Track previous layoutTemplate so template-switch effect NEVER overwrites initialSection on mount or Back navigation
+  const prevLayoutTemplateRef = useRef<ErpLayoutTemplate>(layoutTemplate);
+
+  // Sync section when initialSection prop changes from external navigation, Back button, or URL
   useEffect(() => {
     if (initialSection) {
       setActiveSection(initialSection);
-      if (initialSection !== 'HUB') {
-        setViewMode('SEGMENTED_TABS');
-      }
+      setViewMode(initialSection === 'HUB' ? 'CARDS_HUB' : 'SEGMENTED_TABS');
     }
   }, [initialSection]);
 
@@ -294,8 +298,10 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
     if (onSectionChange) onSectionChange(sec);
   };
 
-  // Sync automatically when user switches global template
+  // Sync automatically ONLY when user explicitly switches global template (never on initial mount/remount)
   useEffect(() => {
+    if (prevLayoutTemplateRef.current === layoutTemplate) return;
+    prevLayoutTemplateRef.current = layoutTemplate;
     if (layoutTemplate === 'HUB_WORKSPACE') {
       setViewMode('CARDS_HUB');
       setActiveSection('HUB');
