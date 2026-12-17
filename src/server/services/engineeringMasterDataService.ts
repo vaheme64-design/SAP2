@@ -103,26 +103,34 @@ export function resolveProcessType(input: {
   return ProcessType.PUNCH_FORM;
 }
 
-function inferCategoryFromProcessType(pt: ProcessType, storedCategory?: string | null): OperationDefinition['category'] {
-  const validCategories = new Set(['SHEARING', 'STAMPING', 'BENDING', 'WELDING', 'SURFACE_FINISH', 'QC_PACK']);
-  if (storedCategory && validCategories.has(storedCategory.toUpperCase())) {
-    return storedCategory.toUpperCase() as OperationDefinition['category'];
+const LEGACY_COARSE_OPERATION_CATEGORIES = new Set([
+  'STAMPING',
+  'WELDING',
+  'SURFACE_FINISH',
+  'QC_PACK',
+]);
+
+function normalizeExactProcessCode(raw?: string | null): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '_');
+}
+
+function resolveStoredOperationCategory(
+  pt: ProcessType,
+  explicitProcessType?: string | null,
+  storedCategory?: string | null,
+): string {
+  const exactPt = normalizeExactProcessCode(explicitProcessType);
+  if (exactPt && !LEGACY_COARSE_OPERATION_CATEGORIES.has(exactPt)) {
+    return exactPt;
   }
-  switch (pt) {
-    case ProcessType.SHEARING:
-      return 'SHEARING';
-    case ProcessType.BENDING:
-      return 'BENDING';
-    case ProcessType.SPOT_WELD:
-    case ProcessType.CO2_WELD:
-      return 'WELDING';
-    case ProcessType.PAINT:
-      return 'SURFACE_FINISH';
-    case ProcessType.ASSEMBLY:
-      return 'QC_PACK';
-    default:
-      return 'STAMPING';
+  const exactCat = normalizeExactProcessCode(storedCategory);
+  if (exactCat && !LEGACY_COARSE_OPERATION_CATEGORIES.has(exactCat)) {
+    return exactCat;
   }
+  return String(pt);
 }
 
 function inferStationTypeFromProcessType(pt: ProcessType, storedStation?: string | null): string {
@@ -143,16 +151,19 @@ function inferStationTypeFromProcessType(pt: ProcessType, storedStation?: string
 }
 
 export function mapDbOperationToDefinition(row: any): OperationDefinition {
-  const pt = (row.processType as ProcessType) || ProcessType.PUNCH_FORM;
+  const enumPt = (row.processType as ProcessType) || ProcessType.PUNCH_FORM;
+  const catCode = normalizeExactProcessCode(row.category);
+  const effectiveProcessCode =
+    catCode && !LEGACY_COARSE_OPERATION_CATEGORIES.has(catCode) ? catCode : String(enumPt);
   return {
     id: String(row.id),
     code: String(row.code),
     name: String(row.name),
-    processType: pt as unknown as OperationDefinition['processType'],
-    stationType: inferStationTypeFromProcessType(pt, row.stationType),
+    processType: effectiveProcessCode as unknown as OperationDefinition['processType'],
+    stationType: inferStationTypeFromProcessType(enumPt, row.stationType),
     cycleTimeSec: Number(row.defaultCycleTimeSec ?? 30),
     setupTimeMin: Number(row.defaultSetupTimeMin ?? 30),
-    category: inferCategoryFromProcessType(pt, row.category),
+    category: effectiveProcessCode,
     description: row.description ? String(row.description) : undefined,
     active: row.active !== undefined ? Boolean(row.active) : true,
   };
@@ -202,7 +213,11 @@ export async function upsertMasterOperationInDb(
     code,
     name,
   });
-  const category = inferCategoryFromProcessType(processType, payload.category);
+  const category = resolveStoredOperationCategory(
+    processType,
+    payload.processType ? String(payload.processType) : undefined,
+    payload.category ? String(payload.category) : undefined,
+  );
   const stationType = inferStationTypeFromProcessType(processType, payload.stationType);
   const active =
     payload.active !== undefined
@@ -445,6 +460,7 @@ export type PersistedRouting = Routing & {
 };
 
 export interface RouteStepExtendedMeta {
+  customProcessType?: string;
   description?: string;
   isSharedOperation?: boolean;
   sharedPartId?: string;
@@ -515,8 +531,14 @@ export function encodeStepMetaIntoRouteNotes(
     const desc = typeof step.description === 'string' ? step.description.trim() : '';
     const sharedNotes = typeof step.sharedOperationNotes === 'string' ? step.sharedOperationNotes.trim() : '';
     const autoReceiptNotes = typeof step.autoReceiptNotes === 'string' ? step.autoReceiptNotes.trim() : '';
-    if (isShared || isAutoReceipt || desc || sharedNotes || autoReceiptNotes) {
+    const rawStepPt = normalizeExactProcessCode(step.processType);
+    const customProcessType =
+      rawStepPt && !VALID_PROCESS_TYPES.has(rawStepPt) && !LEGACY_COARSE_OPERATION_CATEGORIES.has(rawStepPt)
+        ? rawStepPt
+        : '';
+    if (customProcessType || isShared || isAutoReceipt || desc || sharedNotes || autoReceiptNotes) {
       stepMeta[stepNum] = {
+        ...(customProcessType ? { customProcessType } : {}),
         ...(desc ? { description: desc } : {}),
         ...(isShared
           ? {
@@ -583,14 +605,19 @@ export function mapDbPartRouteToRouting(route: any): PersistedRouting {
     const die = ro.die || null;
     const stepNum = Number(ro.stepNumber);
     const prevStep = index > 0 ? Number(rawOps[index - 1].stepNumber) : undefined;
-    const processType = String(op.processType || 'PUNCH_FORM') as any;
+    const meta = stepMetaByNumber[stepNum] || {};
+    const opCatCode = normalizeExactProcessCode(op.category);
+    const processType = (
+      meta.customProcessType ||
+      (opCatCode && !LEGACY_COARSE_OPERATION_CATEGORIES.has(opCatCode) ? opCatCode : null) ||
+      String(op.processType || 'PUNCH_FORM')
+    ) as any;
     const stepCode = String(ro.stepCode || op.code || `OP${stepNum}`);
     const stepName = String(ro.stepName || op.name || `مرحله ${stepNum}`);
     const setupTimeMin = Number(ro.setupTimeMin ?? 30);
     const standardCycleTimeSec = Number(ro.standardCycleTimeSec ?? 45);
     const scrapNormPercent = Number(ro.scrapNormPercent ?? 1.5);
     const transferBatchQty = Number(ro.transferBatchQty ?? 100);
-    const meta = stepMetaByNumber[stepNum] || {};
 
     return {
       id: String(ro.id),
@@ -919,6 +946,10 @@ export async function upsertRoutingInDb(
           rawOpId && !rawOpId.includes(' ') && !opsList.some(o => o.id === rawOpId)
             ? rawOpId
             : `OP-MST-${part.partNumber}-${stepNumber}`;
+        const exactStepCategory = resolveStoredOperationCategory(
+          processType,
+          step.processType ? String(step.processType) : undefined,
+        );
         dbOp = await tx.operation.upsert({
           where: { code: opCodeToCreate },
           update: {
@@ -927,7 +958,7 @@ export async function upsertRoutingInDb(
             stationType: step.workstation || inferStationTypeFromProcessType(processType),
             defaultCycleTimeSec: Math.round(Number(step.standardCycleTimeSec ?? step.cycleTimeSec ?? 30)),
             defaultSetupTimeMin: Math.round(Number(step.setupTimeMin ?? 30)),
-            category: inferCategoryFromProcessType(processType),
+            category: exactStepCategory,
             active: true,
           },
           create: {
@@ -938,7 +969,7 @@ export async function upsertRoutingInDb(
             stationType: step.workstation || inferStationTypeFromProcessType(processType),
             defaultCycleTimeSec: Math.round(Number(step.standardCycleTimeSec ?? step.cycleTimeSec ?? 30)),
             defaultSetupTimeMin: Math.round(Number(step.setupTimeMin ?? 30)),
-            category: inferCategoryFromProcessType(processType),
+            category: exactStepCategory,
             active: true,
           },
         });

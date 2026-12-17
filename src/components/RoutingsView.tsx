@@ -62,6 +62,7 @@ interface RoutingsViewProps {
   processCategories?: Array<{ code: string; name: string; description?: string; category?: string }>;
   onProcessCategoriesChanged?: () => void;
   onManageProcessCategories?: () => void;
+  onManageOperations?: () => void;
   onSaveRouting: (routing: Partial<Routing>) => Promise<{ success: boolean; message?: string; error?: string }>;
   onDeleteRouting?: (id: string) => Promise<{ success: boolean; message?: string; error?: string }>;
   onDirectProduce?: (partId: string, stageId?: string, machineId?: string) => void;
@@ -78,6 +79,7 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
   processCategories,
   onProcessCategoriesChanged,
   onManageProcessCategories,
+  onManageOperations,
   onSaveRouting,
   onDeleteRouting,
   onDirectProduce,
@@ -147,20 +149,47 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
   );
   const [grantingMachineCap, setGrantingMachineCap] = useState(false);
 
+  const [loadingMasterOps, setLoadingMasterOps] = useState(false);
+
+  const refreshOperationsAndProcesses = async () => {
+    setLoadingMasterOps(true);
+    try {
+      const [opRes, procRes] = await Promise.all([
+        fetch('/api/operations?fresh=1').then(r => r.json()).catch(() => ({ success: false })),
+        fetch('/api/processes?fresh=1').then(r => r.json()).catch(() => ({ success: false })),
+      ]);
+      if (opRes.success && Array.isArray(opRes.data)) {
+        setOperationsLibrary(opRes.data);
+      }
+      if (procRes.success && Array.isArray(procRes.data) && procRes.data.length > 0) {
+        setAvailableProcesses(
+          procRes.data
+            .filter((p: any) => p?.code)
+            .map((p: any) => ({
+              code: String(p.code).toUpperCase(),
+              name: p.name || String(p.code),
+              description: p.description,
+              category: p.category,
+            })),
+        );
+      }
+      if (onProcessCategoriesChanged) {
+        onProcessCategoriesChanged();
+      }
+    } finally {
+      setLoadingMasterOps(false);
+    }
+  };
+
   useEffect(() => {
     if (operations && operations.length > 0) {
       setOperationsLibrary(operations);
-    } else {
-      fetch('/api/operations?fresh=1')
-        .then(r => r.json())
-        .then(data => {
-          if (data.success && Array.isArray(data.data)) {
-            setOperationsLibrary(data.data);
-          }
-        })
-        .catch(() => {});
     }
   }, [operations]);
+
+  useEffect(() => {
+    refreshOperationsAndProcesses();
+  }, []);
 
   // Keep 1:1 synchronized with MasterDataHubView's live processCategories catalog
   useEffect(() => {
@@ -173,51 +202,13 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
           category: p.category,
         })),
       );
-      return;
     }
-    fetch('/api/processes?fresh=1')
-      .then(r => r.json())
-      .then(data => {
-        if (data.success && Array.isArray(data.data) && data.data.length > 0) {
-          setAvailableProcesses(
-            data.data
-              .filter((p: any) => p?.code)
-              .map((p: any) => ({
-                code: String(p.code).toUpperCase(),
-                name: p.name || String(p.code),
-                description: p.description,
-                category: p.category,
-              })),
-          );
-        }
-      })
-      .catch(() => {});
   }, [processCategories]);
 
-  // Refresh latest processes whenever Step Modal opens
+  // Refresh latest operations & processes whenever Step Modal opens
   useEffect(() => {
     if (!isStepModalOpen) return;
-    if (onProcessCategoriesChanged) {
-      onProcessCategoriesChanged();
-    } else {
-      fetch('/api/processes?fresh=1')
-        .then(r => r.json())
-        .then(data => {
-          if (data.success && Array.isArray(data.data) && data.data.length > 0) {
-            setAvailableProcesses(
-              data.data
-                .filter((p: any) => p?.code)
-                .map((p: any) => ({
-                  code: String(p.code).toUpperCase(),
-                  name: p.name || String(p.code),
-                  description: p.description,
-                  category: p.category,
-                })),
-            );
-          }
-        })
-        .catch(() => {});
-    }
+    refreshOperationsAndProcesses();
   }, [isStepModalOpen]);
 
   const getProcessLabel = (code?: string): string => {
@@ -228,13 +219,13 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
   };
 
   const resolveOperationProcessType = (op: OperationDefinition): ProcessType => {
-    const knownCodes = new Set(availableProcesses.map(p => p.code.toUpperCase()));
-    const directPt = String(op.processType || '').trim().toUpperCase();
-    if (directPt && (knownCodes.has(directPt) || PROCESS_DEFINITIONS.some(p => p.code === directPt))) {
+    const legacyCoarse = new Set(['STAMPING', 'WELDING', 'SURFACE_FINISH', 'QC_PACK']);
+    const directPt = String(op.processType || '').trim().toUpperCase().replace(/\s+/g, '_');
+    if (directPt && !legacyCoarse.has(directPt)) {
       return directPt as ProcessType;
     }
-    const catUpper = String(op.category || '').trim().toUpperCase();
-    if (catUpper && (knownCodes.has(catUpper) || PROCESS_DEFINITIONS.some(p => p.code === catUpper))) {
+    const catUpper = String(op.category || '').trim().toUpperCase().replace(/\s+/g, '_');
+    if (catUpper && !legacyCoarse.has(catUpper)) {
       return catUpper as ProcessType;
     }
     const text = `${op.code || ''} ${op.name || ''} ${op.stationType || ''}`.toLowerCase();
@@ -285,7 +276,7 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
   const handleSelectMasterOperation = (opId: string) => {
     setSelectedMasterOpId(opId);
     if (!opId) return;
-    const op = operationsLibrary.find(o => o.id === opId);
+    const op = operationsLibrary.find(o => (o.id && o.id === opId) || o.code === opId);
     if (!op) return;
 
     const pType = resolveOperationProcessType(op);
@@ -1876,20 +1867,46 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
         <form id="rtg-step-form" onSubmit={handleSaveStep} className="space-y-3.5 text-xs">
           {/* MASTER OPERATION LIBRARY SELECTOR */}
           <div className="p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-info-bg)] border border-[var(--fiori-info-border)] space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <label className="text-xs font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
                 <span>اتصال به عملیات استاندارد مهندسی (Master Operations Library)</span>
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white border border-[var(--fiori-info-border)] text-[var(--fiori-brand)] tabular-nums">
+                  {toPersianDigits(operationsLibrary.length)} عملیات
+                </span>
               </label>
-              {selectedMasterOpId && (
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setSelectedMasterOpId('')}
-                  className="text-[10px] text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                  disabled={loadingMasterOps}
+                  onClick={refreshOperationsAndProcesses}
+                  className="text-[10px] font-semibold text-[var(--fiori-brand)] hover:underline cursor-pointer disabled:opacity-50"
+                  title="بارگذاری مجدد آخرین عملیات استاندارد و دسته‌های فرآیندی"
                 >
-                  قطع ارتباط
+                  {loadingMasterOps ? 'در حال بروزرسانی...' : 'بروزرسانی لیست'}
                 </button>
-              )}
+                {onManageOperations && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsStepModalOpen(false);
+                      onManageOperations();
+                    }}
+                    className="text-[10px] font-semibold text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                  >
+                    مدیریت عملیات استاندارد
+                  </button>
+                )}
+                {selectedMasterOpId && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedMasterOpId('')}
+                    className="text-[10px] text-[var(--fiori-negative)] hover:underline cursor-pointer"
+                  >
+                    قطع ارتباط
+                  </button>
+                )}
+              </div>
             </div>
             <SearchableSelect
               value={selectedMasterOpId}
@@ -1901,7 +1918,7 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                 const resolvedPt = resolveOperationProcessType(op);
                 const procName = getProcessLabel(resolvedPt);
                 return {
-                  value: op.id,
+                  value: op.id || op.code,
                   label: `[${op.code}] ${op.name}`,
                   sublabel: `فرآیند: ${procName} (${resolvedPt})${op.stationType ? ` · ایستگاه: ${op.stationType}` : ''} · سیکل: ${toPersianDigits(op.cycleTimeSec)}s · ستاپ: ${toPersianDigits(op.setupTimeMin)}min`,
                   badge: procName,

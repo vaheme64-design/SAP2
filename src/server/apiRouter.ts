@@ -6095,6 +6095,13 @@ apiRouter.delete('/car-models/:id', async (req: Request, res: Response) => {
  * 11.6. Standard Operations Master Data (عملیات و ایستگاه‌های استاندارد تولید)
  * Supports both /api/operations and /api/master-data/operations (PostgreSQL table: operations)
  */
+const LEGACY_COARSE_OPERATION_CATEGORIES = new Set([
+  'STAMPING',
+  'WELDING',
+  'SURFACE_FINISH',
+  'QC_PACK',
+]);
+
 const resolveDynamicOperationProcessCode = (input: {
   processType?: string;
   category?: string;
@@ -6102,15 +6109,12 @@ const resolveDynamicOperationProcessCode = (input: {
   code?: string;
   name?: string;
 }): string => {
-  const dynamicCodes = new Set(
-    processesStore.map(p => String(p.code || '').trim().toUpperCase()).filter(Boolean),
-  );
-  const rawPt = String(input.processType || '').trim().toUpperCase();
-  if (rawPt && dynamicCodes.has(rawPt)) {
+  const rawPt = String(input.processType || '').trim().toUpperCase().replace(/\s+/g, '_');
+  if (rawPt && !LEGACY_COARSE_OPERATION_CATEGORIES.has(rawPt)) {
     return rawPt;
   }
-  const rawCat = String(input.category || '').trim().toUpperCase();
-  if (rawCat && dynamicCodes.has(rawCat)) {
+  const rawCat = String(input.category || '').trim().toUpperCase().replace(/\s+/g, '_');
+  if (rawCat && !LEGACY_COARSE_OPERATION_CATEGORIES.has(rawCat)) {
     return rawCat;
   }
   return resolveProcessType(input);
@@ -6137,7 +6141,8 @@ const handleListMasterOperations = async (_req: Request, res: Response) => {
     const resolvedPt = resolveDynamicOperationProcessCode(op);
     return {
       ...op,
-      processType: (op.processType || resolvedPt) as any,
+      processType: resolvedPt as any,
+      category: resolvedPt as any,
     };
   });
   return res.json({ success: true, count: normalizedOps.length, data: normalizedOps });

@@ -828,13 +828,44 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
   const handleSaveOperation = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const res = await fetch('/api/operations', {
-        method: 'POST',
+      const selectedProc = String(
+        operationForm.processType || operationForm.category || processCategories[0]?.code || 'PUNCH_FORM',
+      )
+        .trim()
+        .toUpperCase()
+        .replace(/\s+/g, '_');
+
+      const payloadToSend = {
+        ...operationForm,
+        ...(editingOperation?.id ? { id: editingOperation.id } : {}),
+        processType: selectedProc,
+        category: selectedProc,
+      };
+
+      const targetUrl = editingOperation?.id
+        ? `/api/operations/${encodeURIComponent(editingOperation.id)}`
+        : '/api/operations';
+
+      const res = await fetch(targetUrl, {
+        method: editingOperation?.id ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(operationForm),
+        body: JSON.stringify(payloadToSend),
       });
       const data = await res.json();
       if (data.success) {
+        if (data.data) {
+          setOperationsList(prev => {
+            const idx = prev.findIndex(
+              o => (data.data.id && o.id === data.data.id) || (data.data.code && o.code === data.data.code),
+            );
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = data.data;
+              return next;
+            }
+            return [...prev, data.data];
+          });
+        }
         await loadDynamicMasterData();
         setIsOperationModalOpen(false);
         setEditingOperation(null);
@@ -1830,6 +1861,7 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
           processCategories={processCategories}
           onProcessCategoriesChanged={loadDynamicMasterData}
           onManageProcessCategories={() => setIsProcessCategoryModalOpen(true)}
+          onManageOperations={() => handleSelectSection('OPERATIONS')}
           onSaveRouting={onSaveRouting}
           onDeleteRouting={onDeleteRouting}
           onDirectProduce={onDirectProduce}
@@ -2061,9 +2093,11 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
       {/* 6. OPERATIONS (عملیات تولید استاندارد) */}
       {activeSection === 'OPERATIONS' && (() => {
         const resolveOpProcessCode = (op: OperationDefinition): string => {
-          if (op.processType) return String(op.processType).toUpperCase();
-          const catUpper = String(op.category || '').toUpperCase();
-          if (processCategories.some(p => p.code.toUpperCase() === catUpper)) return catUpper;
+          const legacyCoarse = new Set(['STAMPING', 'WELDING', 'SURFACE_FINISH', 'QC_PACK']);
+          const directPt = String(op.processType || '').trim().toUpperCase().replace(/\s+/g, '_');
+          if (directPt && !legacyCoarse.has(directPt)) return directPt;
+          const catUpper = String(op.category || '').trim().toUpperCase().replace(/\s+/g, '_');
+          if (catUpper && !legacyCoarse.has(catUpper)) return catUpper;
           const combined = `${op.code || ''} ${op.name || ''} ${op.stationType || ''}`.toUpperCase();
           if (combined.includes('پانچ') || combined.includes('سوراخ') || combined.includes('PUNCH') || combined.includes('PIERC')) return 'PUNCH_FORM';
           if (combined.includes('بلنک') || combined.includes('BLANK')) return 'BLANKING';
@@ -4466,27 +4500,42 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
           {processCategories.map(cat => (
             <div
               key={cat.code}
-              className="flex items-center justify-between p-2 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)] text-xs"
+              className="flex items-center justify-between gap-2 p-2 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-subtle)] text-xs"
             >
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 min-w-0">
                 <FioriObjectStatus tone="brand" label={cat.code} ltrCode size="sm" />
-                <span className="font-medium text-[var(--fiori-text-primary)]">{cat.name}</span>
+                <span className="font-medium text-[var(--fiori-text-primary)] truncate">{cat.name}</span>
               </div>
-              <button
-                type="button"
-                onClick={() => handleDeleteProcessCategory(cat.code)}
-                className="text-[var(--fiori-negative)] p-1 rounded-[var(--fiori-radius-sm)] hover:bg-[var(--fiori-negative-bg)] transition cursor-pointer"
-                title="حذف دسته فرآیندی"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewCategoryCode(cat.code);
+                    setNewCategoryName(cat.name);
+                  }}
+                  className="text-[var(--fiori-brand)] px-1.5 py-0.5 text-[10px] font-semibold rounded-[var(--fiori-radius-sm)] hover:bg-[var(--fiori-info-bg)] transition cursor-pointer"
+                  title="ویرایش عنوان این دسته فرآیندی"
+                >
+                  ویرایش
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteProcessCategory(cat.code)}
+                  className="text-[var(--fiori-negative)] p-1 rounded-[var(--fiori-radius-sm)] hover:bg-[var(--fiori-negative-bg)] transition cursor-pointer"
+                  title="حذف دسته فرآیندی"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           ))}
         </div>
 
-        {/* Add New Category Form */}
+        {/* Add / Edit Category Form */}
         <form id="master-process-category-form" onSubmit={handleAddProcessCategory} className="space-y-3 pt-2 border-t border-[var(--fiori-border-subtle)] text-xs">
-          <h4 className="font-bold text-[var(--fiori-text-primary)] text-[11px]">+ تعریف دسته فرآیندی جدید:</h4>
+          <h4 className="font-bold text-[var(--fiori-text-primary)] text-[11px]">
+            + تعریف یا ویرایش عنوان دسته فرآیندی (با وارد کردن کد تکراری، عنوان آن ویرایش می‌شود):
+          </h4>
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[var(--fiori-text-secondary)] font-medium mb-1">کد لاتین دسته *</label>
