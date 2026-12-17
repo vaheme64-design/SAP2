@@ -303,6 +303,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         icon: Hammer,
       },
       {
+        id: 'sub-prod-floor-gantt',
+        tab: 'production',
+        navParams: {
+          productionViewMode: 'ERP_WORKBENCH',
+          productionModuleTab: 'PRODUCTION_FLOOR_GANTT',
+        },
+        label: 'گانت‌چارت کارگاه و گلوگاه‌ها (WIP)',
+        keywords: 'گانت چارت gantt کارگاه تولید گلوگاه برش خم جوش ماشین آلات wip',
+        icon: Gauge,
+      },
+      {
         id: 'sub-prod-mo-list',
         tab: 'production',
         navParams: {

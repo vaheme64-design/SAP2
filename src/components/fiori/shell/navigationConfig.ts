@@ -458,6 +458,22 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
               route.productionModuleTab === 'SHOP_FLOOR_EXECUTION',
           },
           {
+            id: 'prod-floor-gantt',
+            label: 'گانت‌چارت کارگاه و گلوگاه‌ها (WIP)',
+            keywords: 'گانت چارت gantt کارگاه تولید گلوگاه bottleneck برش خم جوش ماشین آلات wip',
+            icon: Gauge,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'PRODUCTION_FLOOR_GANTT',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'PRODUCTION_FLOOR_GANTT',
+          },
+          {
             id: 'prod-orders',
             label: 'مدیریت دستورات ساخت (MO)',
             keywords: 'لیست دستورات ساخت mo فیلتر وضعیت پیشرفت سرکلاف',

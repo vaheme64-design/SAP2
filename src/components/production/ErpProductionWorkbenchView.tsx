@@ -92,6 +92,7 @@ import { ShopFloorExecutionView } from './ShopFloorExecutionView';
 import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
 import { CoilCuttingProgramView } from './CoilCuttingProgramView';
 import { EngineeringReadinessView } from './EngineeringReadinessView';
+import { ProductionFloorGanttView } from './ProductionFloorGanttView';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 
@@ -166,6 +167,7 @@ export interface MultiPartScheduleItem {
 
 export type ProductionWorkbenchSubTab =
   | 'SHOP_FLOOR_EXECUTION'
+  | 'PRODUCTION_FLOOR_GANTT'
   | 'MANUFACTURING_ORDERS_LIST'
   | 'COIL_CUTTING_PROGRAM'
   | 'ENGINEERING_READINESS'
@@ -3208,6 +3210,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
   const showCompactActionFilterBar =
     activeModuleTab !== 'SHOP_FLOOR_EXECUTION' &&
+    activeModuleTab !== 'PRODUCTION_FLOOR_GANTT' &&
     activeModuleTab !== 'MANUFACTURING_ORDERS_LIST' &&
     activeModuleTab !== 'COIL_CUTTING_PROGRAM' &&
     activeModuleTab !== 'ENGINEERING_READINESS';
@@ -3417,6 +3420,17 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       {/* ==================================================================== */}
       {activeModuleTab === 'SHOP_FLOOR_EXECUTION' && (
         <ShopFloorExecutionView onGlobalRefresh={handleUnifiedRefresh} />
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB -0.5: VISUAL PRODUCTION FLOOR WIP GANTT CHART & BOTTLENECKS      */}
+      {/* ==================================================================== */}
+      {activeModuleTab === 'PRODUCTION_FLOOR_GANTT' && (
+        <ProductionFloorGanttView
+          machines={machines}
+          onRefreshData={handleUnifiedRefresh}
+          onSelectMo={mo => onMoSelect?.(mo.id)}
+        />
       )}
 
       {/* ==================================================================== */}

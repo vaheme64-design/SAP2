@@ -131,6 +131,10 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
   const [editingStepIndex, setEditingStepIndex] = useState<number | null>(null);
   const [isGuideModalOpen, setIsGuideModalOpen] = useState(false);
   const [isTraceabilityModalOpen, setIsTraceabilityModalOpen] = useState(false);
+  const [actionNotice, setActionNotice] = useState<{
+    type: 'success' | 'error' | 'warning';
+    message: string;
+  } | null>(null);
 
   // Operations Library (from props or API)
   const [operationsLibrary, setOperationsLibrary] = useState<OperationDefinition[]>(operations);
@@ -730,45 +734,92 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
   };
 
   const handleDeleteStep = async (index: number) => {
-    if (!activeRouting) return;
+    if (!activeRouting || loading) return;
+    setActionNotice(null);
+    if (activeRouting.operations.length <= 1) {
+      setActionNotice({
+        type: 'warning',
+        message: 'مسیر تولید باید حداقل دارای یک مرحله عملیاتی باشد. برای حذف کامل این مسیر، از دکمه «حذف مسیر تولید» استفاده کنید.',
+      });
+      return;
+    }
+    const targetStep = activeRouting.operations[index];
     requestConfirm({
       title: 'حذف گام عملیاتی روتینگ',
-      message: 'آیا از حذف این گام عملیاتی از مسیر ساخت اطمینان دارید؟',
+      message: `آیا از حذف مرحله «${targetStep?.stepName || `OP${targetStep?.stepNumber || ''}`}» از مسیر ساخت اطمینان دارید؟`,
       variant: 'danger',
       confirmLabel: 'بله، حذف شود',
       onConfirm: async () => {
-        const updatedOps = activeRouting.operations.filter((_, i) => i !== index);
-        await onSaveRouting({
-          ...activeRouting,
-          operations: updatedOps,
-        });
+        setLoading(true);
+        try {
+          const updatedOps = activeRouting.operations.filter((_, i) => i !== index);
+          const res = await onSaveRouting({
+            ...activeRouting,
+            operations: updatedOps,
+          });
+          if (!res.success) {
+            setActionNotice({
+              type: 'error',
+              message: res.error || 'خطا در حذف مرحله عملیاتی از مسیر تولید.',
+            });
+          } else {
+            setActionNotice({
+              type: 'success',
+              message: `مرحله «${targetStep?.stepName || ''}» با موفقیت از مسیر تولید حذف شد.`,
+            });
+          }
+        } catch (err) {
+          setActionNotice({
+            type: 'error',
+            message: err instanceof Error ? err.message : 'خطای غیرمنتظره در حذف مرحله عملیاتی.',
+          });
+        } finally {
+          setLoading(false);
+        }
       },
     });
   };
 
   const handleMoveStep = async (index: number, direction: 'UP' | 'DOWN') => {
-    if (!activeRouting) return;
+    if (!activeRouting || loading) return;
     const targetIndex = direction === 'UP' ? index - 1 : index + 1;
     if (targetIndex < 0 || targetIndex >= activeRouting.operations.length) return;
 
-    const newOps = [...activeRouting.operations];
-    const temp = newOps[index];
-    newOps[index] = newOps[targetIndex];
-    newOps[targetIndex] = temp;
+    setActionNotice(null);
+    setLoading(true);
+    try {
+      const newOps = [...activeRouting.operations];
+      const temp = newOps[index];
+      newOps[index] = newOps[targetIndex];
+      newOps[targetIndex] = temp;
 
-    const renumberedOps = newOps.map((op, i) => {
-      const newStepNum = (i + 1) * 10;
-      return {
-        ...op,
-        stepNumber: newStepNum,
-        stepCode: op.stepCode.replace(/OP\d+/i, `OP${newStepNum}`),
-      };
-    });
+      const renumberedOps = newOps.map((op, i) => {
+        const newStepNum = (i + 1) * 10;
+        return {
+          ...op,
+          stepNumber: newStepNum,
+          stepCode: op.stepCode.replace(/OP\d+/i, `OP${newStepNum}`),
+        };
+      });
 
-    await onSaveRouting({
-      ...activeRouting,
-      operations: renumberedOps,
-    });
+      const res = await onSaveRouting({
+        ...activeRouting,
+        operations: renumberedOps,
+      });
+      if (!res.success) {
+        setActionNotice({
+          type: 'error',
+          message: res.error || 'خطا در تغییر ترتیب مراحل مسیر تولید.',
+        });
+      }
+    } catch (err) {
+      setActionNotice({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'خطا در جابه‌جایی مرحله.',
+      });
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleSaveStep = async (e: React.FormEvent) => {
@@ -1288,6 +1339,21 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
         </FioriMessageStrip>
       )}
 
+      {actionNotice && (
+        <FioriMessageStrip
+          tone={
+            actionNotice.type === 'error'
+              ? 'error'
+              : actionNotice.type === 'warning'
+                ? 'warning'
+                : 'success'
+          }
+          onClose={() => setActionNotice(null)}
+        >
+          {actionNotice.message}
+        </FioriMessageStrip>
+      )}
+
       {/* VIEW MODE 1: ALL PARTS DIRECTORY */}
       {viewMode === 'DIRECTORY' && (
         <div className="sap-card overflow-hidden">
@@ -1655,7 +1721,7 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                             <div className="flex items-center justify-center gap-1">
                               <button
                                 type="button"
-                                disabled={idx === 0}
+                                disabled={loading || idx === 0}
                                 onClick={() => handleMoveStep(idx, 'UP')}
                                 className="p-1 text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-brand-bg)] disabled:opacity-30 rounded-[var(--fiori-radius-sm)] transition cursor-pointer"
                                 title="انتقال به گام قبلی (تغییر توالی)"
@@ -1664,7 +1730,7 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                               </button>
                               <button
                                 type="button"
-                                disabled={idx === activeRouting.operations.length - 1}
+                                disabled={loading || idx === activeRouting.operations.length - 1}
                                 onClick={() => handleMoveStep(idx, 'DOWN')}
                                 className="p-1 text-[var(--fiori-text-secondary)] hover:text-[var(--fiori-text-primary)] hover:bg-[var(--fiori-brand-bg)] disabled:opacity-30 rounded-[var(--fiori-radius-sm)] transition cursor-pointer"
                                 title="انتقال به گام بعدی (تغییر توالی)"
@@ -1673,16 +1739,18 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                               </button>
                               <button
                                 type="button"
+                                disabled={loading}
                                 onClick={() => handleOpenEditStep(step, idx)}
-                                className="p-1.5 text-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-bg)] rounded-[var(--fiori-radius-sm)] transition cursor-pointer"
+                                className="p-1.5 text-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-bg)] disabled:opacity-30 rounded-[var(--fiori-radius-sm)] transition cursor-pointer"
                                 title="ویرایش گام"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
                               </button>
                               <button
                                 type="button"
+                                disabled={loading}
                                 onClick={() => handleDeleteStep(idx)}
-                                className="p-1.5 text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] rounded-[var(--fiori-radius-sm)] transition cursor-pointer"
+                                className="p-1.5 text-[var(--fiori-negative)] hover:bg-[var(--fiori-negative-bg)] disabled:opacity-30 rounded-[var(--fiori-radius-sm)] transition cursor-pointer"
                                 title="حذف گام"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />

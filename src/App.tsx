@@ -1857,6 +1857,7 @@ function AppContent() {
                         {(
                           [
                             { id: 'SHOP_FLOOR_EXECUTION', title: '۰. اجرای کارگاه و کنترل تولید (Shop Floor)' },
+                            { id: 'PRODUCTION_FLOOR_GANTT', title: 'گانت‌چارت کارگاه و گلوگاه‌ها (WIP Gantt)' },
                             { id: 'MANUFACTURING_ORDERS_LIST', title: 'مدیریت دستورات ساخت (MO) و سرکلاف' },
                             { id: 'MULTI_PART_SCHEDULER', title: '۱. برنامه مراحل تولید (OP)' },
                             { id: 'DAILY_DISPATCH_SHEET', title: '۲. برگه کار روزانه شیفت' },

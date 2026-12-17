@@ -13,7 +13,7 @@ import {
 } from '../utils/workbenchSessionStorage';
 
 export type ErpModalType = 'create-mo' | 'wip-check' | 'edit-mo' | 'timeline' | 'log-step' | null;
-export type WipSubTabKey = 'UNIFIED_DIRECTORY' | 'BOTTLENECK' | 'TRACEABILITY' | 'DASHBOARD' | 'ORDERS' | 'TRANSFERS' | 'STAGES';
+export type WipSubTabKey = 'UNIFIED_DIRECTORY' | 'GANTT' | 'BOTTLENECK' | 'TRACEABILITY' | 'DASHBOARD' | 'ORDERS' | 'TRANSFERS' | 'STAGES';
 
 export interface RouteState {
   tab: TabKey;
@@ -136,6 +136,8 @@ const RouterContext = createContext<RouterContextType | null>(null);
 const PROD_SLUG_TO_SUBTAB: Record<string, ProductionWorkbenchSubTab> = {
   shop_floor: 'SHOP_FLOOR_EXECUTION',
   shopfloor: 'SHOP_FLOOR_EXECUTION',
+  gantt: 'PRODUCTION_FLOOR_GANTT',
+  floor_gantt: 'PRODUCTION_FLOOR_GANTT',
   orders: 'MANUFACTURING_ORDERS_LIST',
   mo: 'MANUFACTURING_ORDERS_LIST',
   mos: 'MANUFACTURING_ORDERS_LIST',
@@ -162,6 +164,7 @@ const PROD_SLUG_TO_SUBTAB: Record<string, ProductionWorkbenchSubTab> = {
 
 const PROD_SUBTAB_TO_SLUG: Record<ProductionWorkbenchSubTab, string> = {
   SHOP_FLOOR_EXECUTION: 'shop_floor',
+  PRODUCTION_FLOOR_GANTT: 'gantt',
   MANUFACTURING_ORDERS_LIST: 'orders',
   COIL_CUTTING_PROGRAM: 'cutting',
   ENGINEERING_READINESS: 'readiness',
@@ -290,6 +293,7 @@ const MASTER_SECTION_TO_SLUG: Record<MasterSubSection, string> = {
 const WIP_SLUG_TO_SUBTAB: Record<string, WipSubTabKey> = {
   unified: 'UNIFIED_DIRECTORY',
   unified_directory: 'UNIFIED_DIRECTORY',
+  gantt: 'GANTT',
   bottleneck: 'BOTTLENECK',
   traceability: 'TRACEABILITY',
   dashboard: 'DASHBOARD',
@@ -300,6 +304,7 @@ const WIP_SLUG_TO_SUBTAB: Record<string, WipSubTabKey> = {
 
 const WIP_SUBTAB_TO_SLUG: Record<WipSubTabKey, string> = {
   UNIFIED_DIRECTORY: 'unified',
+  GANTT: 'gantt',
   BOTTLENECK: 'bottleneck',
   TRACEABILITY: 'traceability',
   DASHBOARD: 'dashboard',
@@ -660,6 +665,7 @@ const MASTER_SUB_LABELS: Record<string, string> = {
 
 const WIP_SUB_LABELS: Record<string, string> = {
   UNIFIED_DIRECTORY: 'میز کار یکپارچه کارگاه و WIP',
+  GANTT: 'گانت‌چارت زنده کارگاه و گلوگاه‌ها',
   BOTTLENECK: 'تحلیل گلوگاه‌های تولید',
   TRACEABILITY: 'رهگیری سری ساخت و کلاف',
   DASHBOARD: 'داشبورد شاخص‌های WIP',
@@ -687,6 +693,7 @@ const INV_SUB_LABELS: Record<string, string> = {
 
 const PROD_SUB_LABELS: Record<string, string> = {
   SHOP_FLOOR_EXECUTION: 'اجرای کارگاه و کنترل تولید (Shop Floor)',
+  PRODUCTION_FLOOR_GANTT: 'گانت‌چارت زنده کارگاه و گلوگاه‌ها (WIP Gantt)',
   MANUFACTURING_ORDERS_LIST: 'فهرست و مدیریت دستورات ساخت (MO) و سرکلاف',
   COIL_CUTTING_PROGRAM: 'برنامه برشکاری ورق رول (FR-023)',
   ENGINEERING_READINESS: 'آمادگی تولید (پایش مسیر تولید و BOM)',

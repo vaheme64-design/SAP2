@@ -1170,9 +1170,13 @@ export async function upsertRoutingInDb(
           },
         });
       } else {
+        const candidateStepId =
+          step.id && !String(step.id).startsWith('STEP-TMP') && !currentRouteStepsInDb.some((rs: any) => rs.id === String(step.id))
+            ? String(step.id)
+            : `ROP-${routeRecord.id}-${stepNumber}-${Date.now().toString(36)}`;
         await tx.routeOperation.create({
           data: {
-            id: step.id && !String(step.id).startsWith('STEP-TMP') ? String(step.id) : `ROP-${routeRecord.id}-${stepNumber}`,
+            id: candidateStepId,
             routeId: routeRecord.id,
             operationId: dbOp.id,
             stepNumber,
@@ -1189,18 +1193,39 @@ export async function upsertRoutingInDb(
       }
     }
 
-    // Remove obsolete steps that are no longer in the routing (avoiding orphaned route_operations)
+    // Remove obsolete steps that are no longer in the routing.
+    // ProductionOperation rows already carry their own snapshot (stepNumber, stepCode, stepName,
+    // operationId, standardCycleTimeSec, plannedMachineId, plannedDieId) and routeOperationId is nullable
+    // (ON DELETE SET NULL). Preserve missing snapshot fields and detach cleanly so engineering edits
+    // never dead-end with 409 Conflict while keeping existing shop-floor history 100% intact.
     for (const oldStep of (Array.isArray(currentRouteStepsInDb) ? currentRouteStepsInDb : [])) {
       if (!keptStepNumbers.includes(Number(oldStep.stepNumber))) {
-        const prodRef = await tx.productionOperation.count({
+        const referencingOps = await tx.productionOperation.findMany({
           where: { routeOperationId: oldStep.id },
+          select: {
+            id: true,
+            stepCode: true,
+            stepName: true,
+            standardCycleTimeSec: true,
+            plannedMachineId: true,
+            plannedDieId: true,
+          },
         });
-        if (prodRef > 0) {
-          throw new EngineeringMasterDataError(
-            `مرحله ${oldStep.stepNumber} (${oldStep.stepName}) دارای سابقه عملیات تولید در کارگاه است و نمی‌توان آن را از مسیر تولید حذف کرد.`,
-            409,
-            'ROUTE_STEP_REFERENCED_IN_PRODUCTION'
-          );
+        if (referencingOps.length > 0) {
+          for (const refOp of referencingOps) {
+            const patch: Record<string, any> = { routeOperationId: null };
+            if (!refOp.stepCode && oldStep.stepCode) patch.stepCode = oldStep.stepCode;
+            if (!refOp.stepName && oldStep.stepName) patch.stepName = oldStep.stepName;
+            if ((!refOp.standardCycleTimeSec || refOp.standardCycleTimeSec <= 0) && oldStep.standardCycleTimeSec) {
+              patch.standardCycleTimeSec = oldStep.standardCycleTimeSec;
+            }
+            if (!refOp.plannedMachineId && oldStep.machineId) patch.plannedMachineId = oldStep.machineId;
+            if (!refOp.plannedDieId && oldStep.dieId) patch.plannedDieId = oldStep.dieId;
+            await tx.productionOperation.update({
+              where: { id: refOp.id },
+              data: patch,
+            });
+          }
         }
         await tx.routeOperation.delete({
           where: { id: oldStep.id },

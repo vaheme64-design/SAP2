@@ -17,6 +17,7 @@ import {
   Disc,
   FileSignature,
   FileSpreadsheet,
+  Gauge,
   GitBranch,
   GitCommit,
   GripVertical,
@@ -306,6 +307,23 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
           onNavigateSubModule('production', {
             productionViewMode: 'ERP_WORKBENCH',
             productionModuleTab: 'SHOP_FLOOR_EXECUTION',
+          }),
+      },
+      {
+        id: 'tile-floor-gantt',
+        category: 'تولید و کارگاه (PP)',
+        title: 'گانت‌چارت کارگاه و گلوگاه‌ها',
+        subtitle: 'پایش بصری WIP روی ماشین‌آلات',
+        kpiValue: wipLoading ? '' : toPersianDigits(liveWipStats?.totalWipQty ?? 0),
+        kpiUnit: 'WIP فعال',
+        kpiTone: 'brand',
+        isLoading: wipLoading,
+        footerMeta: 'برش، پرس، خم، جوش و تشخیص گلوگاه',
+        icon: Gauge,
+        onClick: () =>
+          onNavigateSubModule('production', {
+            productionViewMode: 'ERP_WORKBENCH',
+            productionModuleTab: 'PRODUCTION_FLOOR_GANTT',
           }),
       },
       {

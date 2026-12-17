@@ -69,6 +69,7 @@ import {
   updateActivityFilters,
 } from '../../utils/activityTrackBridge';
 import { WipHallMoDistributionChart } from './WipHallMoDistributionChart';
+import { ProductionFloorGanttView } from '../production/ProductionFloorGanttView';
 import { usePersistedOpen, usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 import {
   FioriDataTable,
@@ -86,6 +87,7 @@ import { EmptyState } from '../common/EmptyState';
 
 export type WipViewMode =
   | 'UNIFIED_DIRECTORY'
+  | 'GANTT'
   | 'TRACEABILITY'
   | 'DASHBOARD'
   | 'BOTTLENECK'
@@ -1140,6 +1142,13 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
               icon: <Boxes className="w-3.5 h-3.5" />,
               count: orders.length,
               badgeTone: 'brand',
+            },
+            {
+              id: 'GANTT',
+              label: 'گانت‌چارت کارگاه',
+              icon: <Clock className="w-3.5 h-3.5" />,
+              count: bottleneckAnalysis.criticalCount > 0 ? bottleneckAnalysis.criticalCount : undefined,
+              badgeTone: bottleneckAnalysis.criticalCount > 0 ? 'negative' : 'brand',
             },
             {
               id: 'ORDERS',
@@ -2620,6 +2629,17 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
       )}
 
       {/* Specific Filtered Views when chosen from IconTabBar */}
+      {activeView === 'GANTT' && (
+        <ProductionFloorGanttView
+          orders={orders}
+          machines={machines}
+          halls={halls}
+          onRefreshData={loadWipData}
+          onSelectMo={mo => router.openMoDrawer(mo.id)}
+          embedded
+        />
+      )}
+
       {activeView === 'DASHBOARD' && (
         <WipDashboardView
           metrics={metrics}
