@@ -127,6 +127,10 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
   // Operations Library (from props or API)
   const [operationsLibrary, setOperationsLibrary] = useState<OperationDefinition[]>(operations);
   const [selectedMasterOpId, setSelectedMasterOpId] = useState<string>('');
+  const [availableProcesses, setAvailableProcesses] = useState<
+    Array<{ code: string; name: string; description?: string }>
+  >(PROCESS_DEFINITIONS.map(p => ({ code: p.code, name: p.name, description: p.description })));
+  const [grantingMachineCap, setGrantingMachineCap] = useState(false);
 
   useEffect(() => {
     if (operations && operations.length > 0) {
@@ -143,6 +147,91 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     }
   }, [operations]);
 
+  useEffect(() => {
+    fetch('/api/processes')
+      .then(r => r.json())
+      .then(data => {
+        if (data.success && Array.isArray(data.data) && data.data.length > 0) {
+          const map = new Map<string, { code: string; name: string; description?: string }>();
+          for (const p of PROCESS_DEFINITIONS) {
+            map.set(p.code.toUpperCase(), { code: p.code, name: p.name, description: p.description });
+          }
+          for (const p of data.data) {
+            if (p?.code) {
+              map.set(String(p.code).toUpperCase(), {
+                code: String(p.code).toUpperCase(),
+                name: p.name || String(p.code),
+                description: p.description,
+              });
+            }
+          }
+          setAvailableProcesses(Array.from(map.values()));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const getProcessLabel = (code?: string): string => {
+    if (!code) return 'نامشخص';
+    const upper = String(code).toUpperCase();
+    const found = availableProcesses.find(p => p.code.toUpperCase() === upper);
+    return found ? found.name : upper;
+  };
+
+  const resolveOperationProcessType = (op: OperationDefinition): ProcessType => {
+    const knownCodes = new Set(availableProcesses.map(p => p.code.toUpperCase()));
+    const directPt = String(op.processType || '').trim().toUpperCase();
+    if (directPt && (knownCodes.has(directPt) || PROCESS_DEFINITIONS.some(p => p.code === directPt))) {
+      return directPt as ProcessType;
+    }
+    const catUpper = String(op.category || '').trim().toUpperCase();
+    if (catUpper && (knownCodes.has(catUpper) || PROCESS_DEFINITIONS.some(p => p.code === catUpper))) {
+      return catUpper as ProcessType;
+    }
+    const text = `${op.code || ''} ${op.name || ''} ${op.stationType || ''}`.toLowerCase();
+    if (text.includes('پانچ') || text.includes('سوراخ') || text.includes('punch') || text.includes('pierc')) {
+      return 'PUNCH_FORM';
+    }
+    if (text.includes('بلنک') || text.includes('خالی') || text.includes('blank')) {
+      return 'BLANKING';
+    }
+    if (text.includes('کشش') || text.includes('draw')) {
+      return 'DRAWING';
+    }
+    if (text.includes('دوربر') || text.includes('لبه‌بر') || text.includes('لبه بر') || text.includes('trim')) {
+      return 'TRIMMING';
+    }
+    if (text.includes('خم') || text.includes('bend')) {
+      return 'BENDING';
+    }
+    if (text.includes('برش') || text.includes('گیوتین') || text.includes('رول') || text.includes('shear') || text.includes('slit')) {
+      return 'SHEARING';
+    }
+    if (text.includes('co2') || text.includes('میگ') || text.includes('mig')) {
+      return 'CO2_WELD';
+    }
+    if (text.includes('جوش') || text.includes('spot') || text.includes('weld')) {
+      return 'SPOT_WELD';
+    }
+    if (text.includes('رنگ') || text.includes('پوشش') || text.includes('آبکاری') || text.includes('paint')) {
+      return 'PAINT';
+    }
+    if (text.includes('مونتاژ') || text.includes('بسته‌بندی') || text.includes('کنترل') || text.includes('assem') || text.includes('qc') || text.includes('pack')) {
+      return 'ASSEMBLY';
+    }
+    if (catUpper === 'SHEARING') return 'SHEARING';
+    if (catUpper === 'BENDING') return 'BENDING';
+    if (catUpper === 'WELDING') return 'SPOT_WELD';
+    if (catUpper === 'SURFACE_FINISH') return 'PAINT';
+    if (catUpper === 'QC_PACK') return 'ASSEMBLY';
+    return 'PUNCH_FORM';
+  };
+
+  const getMachineCapabilities = (m: Machine): string[] => {
+    const raw = m.capabilities && m.capabilities.length > 0 ? m.capabilities : [m.processType];
+    return Array.from(new Set(raw.map(c => String(c || '').trim().toUpperCase()).filter(Boolean)));
+  };
+
   // Handle selecting a master operation from engineering library to auto-fill step fields
   const handleSelectMasterOperation = (opId: string) => {
     setSelectedMasterOpId(opId);
@@ -150,38 +239,69 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     const op = operationsLibrary.find(o => o.id === opId);
     if (!op) return;
 
-    // Map Master Operation category to Routing ProcessType
-    let pType: ProcessType = 'PUNCH_FORM';
-    if (op.category === 'SHEARING') pType = 'BLANKING';
-    else if (op.category === 'STAMPING') pType = 'DRAWING';
-    else if (op.category === 'BENDING') pType = 'BENDING';
-    else if (op.category === 'WELDING') pType = 'SPOT_WELD';
-    else if (op.category === 'SURFACE_FINISH') pType = 'PAINT';
-    else if (op.category === 'QC_PACK') pType = 'ASSEMBLY';
+    const pType = resolveOperationProcessType(op);
+    const compatibleActiveMachines = (machines || []).filter(m => {
+      if (m.status !== 'ACTIVE') return false;
+      const caps = getMachineCapabilities(m);
+      return caps.includes(String(pType).toUpperCase());
+    });
 
-    // Auto-match workstation/press from machines if stationType matches
-    let matchedMachineId = stepData.machineId;
-    if (op.stationType && machines && machines.length > 0) {
-      const foundM = machines.find(m =>
-        m.name.includes(op.stationType) ||
-        m.code.includes(op.stationType) ||
-        (op.stationType.includes('پرس') && (m.processType === 'DRAWING' || m.processType === 'BLANKING' || m.processType === 'PUNCH_FORM')) ||
-        (op.stationType.includes('برش') && (m.processType === 'BLANKING' || m.processType === 'SHEARING')) ||
-        (op.stationType.includes('جوش') && (m.processType === 'SPOT_WELD' || m.processType === 'CO2_WELD'))
-      );
-      if (foundM) matchedMachineId = foundM.id;
+    setStepData(prev => {
+      const currentMachine = machines.find(m => m.id === prev.machineId || m.code === prev.machineId);
+      const currentIsCompatible =
+        currentMachine &&
+        currentMachine.status === 'ACTIVE' &&
+        getMachineCapabilities(currentMachine).includes(String(pType).toUpperCase());
+
+      let nextMachineId = '';
+      let nextMachineName: string | undefined = undefined;
+      if (currentIsCompatible && currentMachine) {
+        nextMachineId = currentMachine.id;
+        nextMachineName = currentMachine.name;
+      } else if (compatibleActiveMachines.length === 1) {
+        nextMachineId = compatibleActiveMachines[0].id;
+        nextMachineName = compatibleActiveMachines[0].name;
+      }
+
+      return {
+        ...prev,
+        stepCode: op.code.startsWith('OP') ? op.code : `OP${prev.stepNumber || 10}_${op.code}`,
+        stepName: op.name,
+        processType: pType,
+        standardCycleTimeSec: op.cycleTimeSec || prev.standardCycleTimeSec || 12,
+        setupTimeMin: op.setupTimeMin || prev.setupTimeMin || 20,
+        description: op.description || prev.description || '',
+        machineId: nextMachineId,
+        machineName: nextMachineName,
+      };
+    });
+  };
+
+  const handleGrantCapabilityToMachine = async (machine: Machine, procType: ProcessType) => {
+    if (!machine || !procType) return;
+    setGrantingMachineCap(true);
+    try {
+      const nextCaps = Array.from(
+        new Set([...getMachineCapabilities(machine), String(procType).toUpperCase()])
+      ) as ProcessType[];
+      const payload: Partial<Machine> = {
+        ...machine,
+        capabilities: nextCaps,
+      };
+      if (onSaveMachine) {
+        await onSaveMachine(payload);
+      } else {
+        await fetch(`/api/machines/${encodeURIComponent(machine.id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      }
+    } catch (err) {
+      console.error('Failed to add capability to machine:', err);
+    } finally {
+      setGrantingMachineCap(false);
     }
-
-    setStepData(prev => ({
-      ...prev,
-      stepCode: op.code.startsWith('OP') ? op.code : `OP${prev.stepNumber || 10}_${op.code}`,
-      stepName: op.name,
-      processType: pType,
-      standardCycleTimeSec: op.cycleTimeSec || prev.standardCycleTimeSec || 12,
-      setupTimeMin: op.setupTimeMin || prev.setupTimeMin || 20,
-      description: op.description || prev.description || '',
-      machineId: matchedMachineId || prev.machineId,
-    }));
   };
 
   // Quick Add Machine / Press Modal State
@@ -479,9 +599,11 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
       stepCode: `OP${nextStepNum}_FORM`,
       stepName: '',
       processType: 'PUNCH_FORM',
-      machineId: machines[0]?.id || '',
-      dieMoldId: dies[0]?.id || '',
-      requiredTonnage: 250,
+      machineId: '',
+      machineName: undefined,
+      dieMoldId: '',
+      dieMoldName: undefined,
+      requiredTonnage: 0,
       setupTimeMin: 20,
       standardCycleTimeSec: 12,
       scrapNormPercent: 1.0,
@@ -1716,23 +1838,28 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
               placeholder="-- انتخاب از کاتالوگ عملیات تعریف‌شده در اطلاعات پایه (تکمیل خودکار) --"
               searchPlaceholder="جستجو بر اساس کد، عنوان عملیات، نوع ایستگاه یا دسته‌بندی..."
               allowClear
-              options={operationsLibrary.map(op => ({
-                value: op.id,
-                label: `[${op.code}] ${op.name}`,
-                sublabel: `${op.stationType || op.category} · سیکل: ${toPersianDigits(op.cycleTimeSec)}s · ستاپ: ${toPersianDigits(op.setupTimeMin)}min`,
-                badge: op.code,
-              }))}
+              options={operationsLibrary.map(op => {
+                const resolvedPt = resolveOperationProcessType(op);
+                const procName = getProcessLabel(resolvedPt);
+                return {
+                  value: op.id,
+                  label: `[${op.code}] ${op.name}`,
+                  sublabel: `فرآیند: ${procName} (${resolvedPt})${op.stationType ? ` · ایستگاه: ${op.stationType}` : ''} · سیکل: ${toPersianDigits(op.cycleTimeSec)}s · ستاپ: ${toPersianDigits(op.setupTimeMin)}min`,
+                  badge: procName,
+                  badgeColor: 'bg-[#ebf3fe] text-[#0070f2] border border-[#b9d6fc]',
+                };
+              })}
             />
             {selectedMasterOpId ? (
               <p className="text-[10px] text-[var(--fiori-positive)] flex items-center gap-1 tabular-nums">
                 <CheckCircle2 className="w-3 h-3 shrink-0" />
                 <span>
-                  عنوان، زمان چرخه ({toPersianDigits(stepData.standardCycleTimeSec || 0)} ثانیه)، زمان تعویض قالب ({toPersianDigits(stepData.setupTimeMin || 0)} دقیقه) و ایستگاه کاری خودکار از شناسنامه عملیات پایه بارگذاری شدند.
+                  عنوان، نوع فرآیند دقیق ({getProcessLabel(stepData.processType)})، زمان چرخه ({toPersianDigits(stepData.standardCycleTimeSec || 0)} ثانیه) و ستاپ ({toPersianDigits(stepData.setupTimeMin || 0)} دقیقه) بارگذاری شدند؛ اکنون دستگاه سازگار را از لیست زیر انتخاب کنید.
                 </span>
               </p>
             ) : (
               <p className="text-[10px] text-[var(--fiori-text-secondary)]">
-                با انتخاب یکی از عملیات استاندارد، فیلدهای فنی، زمان ستاپ و دستگاه منطبق به طور خودکار تکمیل می‌گردند.
+                با انتخاب عملیات استاندارد، نوع فرآیند و زمان‌های استاندارد بارگذاری شده و دستگاه‌های دارای قابلیت آن فرآیند در بالای لیست نمایش داده می‌شوند.
               </p>
             )}
           </div>
@@ -1777,17 +1904,24 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">نوع فرآیند *</label>
+              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">نوع فرآیند (دسته فرآیندی) *</label>
               <select
                 value={stepData.processType}
                 onChange={e => setStepData({ ...stepData, processType: e.target.value as ProcessType })}
                 className="fiori-input w-full px-3 py-1.5"
               >
-                {PROCESS_DEFINITIONS.map(p => (
-                  <option key={p.code} value={p.code}>
-                    {p.name} ({p.code})
-                  </option>
-                ))}
+                {(() => {
+                  const list = [...availableProcesses];
+                  const cur = String(stepData.processType || '').toUpperCase();
+                  if (cur && !list.some(p => p.code.toUpperCase() === cur)) {
+                    list.push({ code: cur, name: cur });
+                  }
+                  return list.map(p => (
+                    <option key={p.code} value={p.code}>
+                      {p.name} ({p.code})
+                    </option>
+                  ));
+                })()}
               </select>
             </div>
             <div>
@@ -1803,56 +1937,108 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                   <span>+ پرس جدید</span>
                 </button>
               </div>
-              <SearchableSelect
-                value={
-                  machines.find(
-                    m => m.id === stepData.machineId || m.code === stepData.machineId
-                  )?.id ||
-                  stepData.machineId ||
-                  ''
-                }
-                onChange={val => {
-                  const selectedMachine = machines.find(m => m.id === val || m.code === val);
-                  setStepData({
-                    ...stepData,
-                    machineId: val,
-                    machineName: selectedMachine?.name,
-                  });
-                }}
-                allowClear
-                placeholder="-- بدون انتساب / انتخاب دستگاه --"
-                searchPlaceholder="جستجوی کد، نام، تناژ یا سالن دستگاه..."
-                options={(() => {
-                  const pt = String(stepData.processType || '').toUpperCase();
-                  const reqTon = Number(stepData.requiredTonnage) || 0;
-                  const isRelated = (m: Machine) => {
-                    const caps = (m.capabilities && m.capabilities.length > 0 ? m.capabilities : [m.processType]).map(c =>
-                      String(c || '').toUpperCase()
-                    );
-                    const capOk = !pt || caps.includes(pt);
-                    const tonOk = !reqTon || !m.tonnage || m.tonnage >= reqTon;
-                    return m.status === 'ACTIVE' && capOk && tonOk;
-                  };
-                  const related = machines.filter(isRelated);
-                  const others = machines.filter(m => !isRelated(m));
-                  return [
-                    ...related.map(m => ({
-                      value: m.id,
-                      label: `[${m.code}] ${m.name}`,
-                      sublabel: `${m.tonnage ? `${toPersianDigits(m.tonnage)} تن` : m.processType}${m.location ? ` • ${m.location}` : ''}`,
-                      badge: 'مرتبط / سازگار',
-                      badgeColor: 'bg-[#eef8f2] text-[#107e3e] border border-[#b5e0c6]',
-                    })),
-                    ...others.map(m => ({
-                      value: m.id,
-                      label: `[${m.code}] ${m.name}`,
-                      sublabel: `${m.tonnage ? `${toPersianDigits(m.tonnage)} تن` : m.processType}${m.location ? ` • ${m.location}` : ''}`,
-                      badge: m.status !== 'ACTIVE' ? m.status : 'سایر دستگاه‌ها',
-                      badgeColor: 'bg-[#f3f4f6] text-[#4b5563] border border-[#d1d5db]',
-                    })),
-                  ];
-                })()}
-              />
+              {(() => {
+                const pt = String(stepData.processType || '').toUpperCase();
+                const procName = getProcessLabel(pt);
+                const reqTon = Number(stepData.requiredTonnage) || 0;
+                const evalMachine = (m: Machine) => {
+                  const caps = getMachineCapabilities(m);
+                  const capOk = !pt || caps.includes(pt);
+                  const tonOk = !reqTon || !m.tonnage || m.tonnage >= reqTon;
+                  const activeOk = m.status === 'ACTIVE';
+                  return { caps, capOk, tonOk, activeOk, isRelated: activeOk && capOk && tonOk };
+                };
+                const related = machines.filter(m => evalMachine(m).isRelated);
+                const others = machines.filter(m => !evalMachine(m).isRelated);
+                const selectedMachine = machines.find(
+                  m => m.id === stepData.machineId || m.code === stepData.machineId
+                );
+                const selectedEval = selectedMachine ? evalMachine(selectedMachine) : null;
+
+                return (
+                  <div className="space-y-1.5">
+                    <SearchableSelect
+                      value={selectedMachine?.id || stepData.machineId || ''}
+                      onChange={val => {
+                        const chosen = machines.find(m => m.id === val || m.code === val);
+                        setStepData({
+                          ...stepData,
+                          machineId: val,
+                          machineName: chosen?.name,
+                        });
+                      }}
+                      allowClear
+                      placeholder="-- بدون انتساب / انتخاب دستگاه --"
+                      searchPlaceholder="جستجوی کد، نام، تناژ یا سالن دستگاه..."
+                      options={[
+                        ...related.map(m => {
+                          const capsNames = getMachineCapabilities(m).map(c => getProcessLabel(c)).join('، ');
+                          return {
+                            value: m.id,
+                            label: `[${m.code}] ${m.name}`,
+                            sublabel: `${m.tonnage ? `${toPersianDigits(m.tonnage)} تن` : procName}${m.location ? ` • ${m.location}` : ''}${capsNames ? ` • قابلیت‌ها: ${capsNames}` : ''}`,
+                            badge: 'سازگار با فرآیند',
+                            badgeColor: 'bg-[#eef8f2] text-[#107e3e] border border-[#b5e0c6]',
+                          };
+                        }),
+                        ...others.map(m => {
+                          const ev = evalMachine(m);
+                          const capsNames = ev.caps.map(c => getProcessLabel(c)).join('، ');
+                          let reasonBadge = 'سایر دستگاه‌ها';
+                          let reasonColor = 'bg-[#f3f4f6] text-[#4b5563] border border-[#d1d5db]';
+                          if (!ev.activeOk) {
+                            reasonBadge = `غیرفعال (${m.status})`;
+                            reasonColor = 'bg-[#fef2f2] text-[#b91c1c] border border-[#fecaca]';
+                          } else if (!ev.capOk) {
+                            reasonBadge = `فاقد قابلیت ${procName}`;
+                            reasonColor = 'bg-[#fffbeb] text-[#92400e] border border-[#fde68a]';
+                          } else if (!ev.tonOk) {
+                            reasonBadge = `تناژ کمتر از ${toPersianDigits(reqTon)} تن`;
+                            reasonColor = 'bg-[#fff7ed] text-[#c2410c] border border-[#fed7aa]';
+                          }
+                          return {
+                            value: m.id,
+                            label: `[${m.code}] ${m.name}`,
+                            sublabel: `${m.tonnage ? `${toPersianDigits(m.tonnage)} تن` : '—'}${m.location ? ` • ${m.location}` : ''}${capsNames ? ` • قابلیت فعلی: ${capsNames}` : ''}`,
+                            badge: reasonBadge,
+                            badgeColor: reasonColor,
+                          };
+                        }),
+                      ]}
+                    />
+
+                    {/* Transparent compatibility status & 1-click capability linking */}
+                    {selectedMachine && selectedEval && !selectedEval.capOk ? (
+                      <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#fffbeb] border border-[#fde68a] text-[10px] text-[#92400e]">
+                        <span className="truncate">
+                          تیک قابلیت «{procName}» روی «{selectedMachine.name}» فعال نیست.
+                        </span>
+                        <button
+                          type="button"
+                          disabled={grantingMachineCap}
+                          onClick={() => handleGrantCapabilityToMachine(selectedMachine, stepData.processType as ProcessType)}
+                          className="shrink-0 px-2 py-0.5 rounded bg-[#0070f2] text-white font-bold hover:bg-[#0058c4] disabled:opacity-50 cursor-pointer"
+                        >
+                          {grantingMachineCap ? 'در حال ثبت...' : `+ افزودن قابلیت به دستگاه`}
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-[10px] text-[var(--fiori-text-secondary)]">
+                        {related.length > 0 ? (
+                          <span>
+                            <strong className="text-[#107e3e]">{toPersianDigits(related.length)} دستگاه</strong> با قابلیت «{procName}»
+                            {reqTon > 0 ? ` (و تناژ ≥ ${toPersianDigits(reqTon)} تن)` : ''} سازگار است؛ همه دستگاه‌ها قابل انتخاب‌اند.
+                          </span>
+                        ) : (
+                          <span className="text-[#92400e]">
+                            هیچ دستگاه فعالی تیک قابلیت «{procName}»{reqTon > 0 ? ` با تناژ ≥ ${toPersianDigits(reqTon)} تن` : ''} ندارد — هر دستگاهی را انتخاب کنید تا با یک کلیک به این فرآیند وصل شود.
+                          </span>
+                        )}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
 

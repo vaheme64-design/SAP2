@@ -449,6 +449,7 @@ import {
 import {
   EngineeringMasterDataError,
   isEngineeringPostgresActive,
+  resolveProcessType,
   listMasterOperationsFromDb,
   upsertMasterOperationInDb,
   deleteMasterOperationInDb,
@@ -6129,11 +6130,20 @@ const handleUpsertMasterOperation = async (req: Request, res: Response, explicit
   const existingIndex = operationsStore.findIndex(
     o => (targetId && o.id === targetId) || (payload.code && o.code === payload.code)
   );
+  const resolvedPt = resolveProcessType({
+    processType: payload.processType,
+    category: payload.category,
+    stationType: payload.stationType,
+    code: payload.code,
+    name: payload.name,
+  });
+
   if (existingIndex >= 0) {
     operationsStore[existingIndex] = {
       ...operationsStore[existingIndex],
       ...payload,
       id: operationsStore[existingIndex].id,
+      processType: resolvedPt as any,
       cycleTimeSec:
         payload.cycleTimeSec !== undefined
           ? Number(payload.cycleTimeSec)
@@ -6154,6 +6164,7 @@ const handleUpsertMasterOperation = async (req: Request, res: Response, explicit
       id: targetId || `OP-${Date.now().toString().slice(-4)}`,
       code: payload.code || `OP-${Date.now().toString().slice(-3)}`,
       name: payload.name,
+      processType: resolvedPt as any,
       stationType: payload.stationType || 'پرس یا ایستگاه مونتاژ',
       cycleTimeSec: Number(payload.cycleTimeSec) || 5.0,
       setupTimeMin: Number(payload.setupTimeMin) || 15,

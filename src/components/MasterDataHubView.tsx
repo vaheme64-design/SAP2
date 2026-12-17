@@ -48,6 +48,8 @@ import {
   CarModel,
   OperationDefinition,
   UnitOfMeasure,
+  ProcessType,
+  PROCESS_DEFINITIONS,
 } from '../types/inventory';
 import { normalizeUomCode } from '../utils/uomConversion';
 import { ErpColorTheme, ErpLayoutTemplate } from '../types/theme';
@@ -526,16 +528,10 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
     active: true,
   });
 
-  // Dynamic Process Categories (دسته‌های فرآیندی پویا)
-  const [processCategories, setProcessCategories] = useState<Array<{ code: string; name: string; category?: string }>>([
-    { code: 'SHEARING', name: 'برشکاری و نواربری (Shearing)' },
-    { code: 'STAMPING', name: 'پرسکاری و کشش (Stamping / Drawing)' },
-    { code: 'BENDING', name: 'خم‌کاری و لبه‌زنی (Bending / Flanging)' },
-    { code: 'WELDING', name: 'جوش مقاومتی و CO2 (Welding)' },
-    { code: 'SURFACE_FINISH', name: 'رنگ و پوشش کاتافورز (ED Paint)' },
-    { code: 'QC_PACK', name: 'کنترل کیفی و بسته‌بندی (QC & Pack)' },
-    { code: 'ASSEMBLY', name: 'مونتاژ و هِمینگ مجموعه‌ها (Assembly)' },
-  ]);
+  // Dynamic Process Categories / Process Types (دسته‌های فرآیندی یکپارچه با ماشین‌آلات و مسیر تولید)
+  const [processCategories, setProcessCategories] = useState<Array<{ code: string; name: string; category?: string }>>(() =>
+    PROCESS_DEFINITIONS.map(p => ({ code: p.code, name: p.name, category: p.category })),
+  );
   const [isProcessCategoryModalOpen, setIsProcessCategoryModalOpen] = useState(false);
   const [newCategoryCode, setNewCategoryCode] = useState('');
   const [newCategoryName, setNewCategoryName] = useState('');
@@ -550,10 +546,11 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
   const [operationForm, setOperationForm] = useState<Partial<OperationDefinition>>({
     code: '',
     name: '',
+    processType: 'PUNCH_FORM',
     stationType: '',
     cycleTimeSec: 4.5,
     setupTimeMin: 20,
-    category: 'STAMPING',
+    category: 'PUNCH_FORM',
     description: '',
     active: true,
   });
@@ -2051,101 +2048,182 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
 
       {/* 6. OPERATIONS (عملیات تولید استاندارد) */}
       {activeSection === 'OPERATIONS' && (() => {
+        const resolveOpProcessCode = (op: OperationDefinition): string => {
+          if (op.processType) return String(op.processType).toUpperCase();
+          const catUpper = String(op.category || '').toUpperCase();
+          if (processCategories.some(p => p.code.toUpperCase() === catUpper)) return catUpper;
+          const combined = `${op.code || ''} ${op.name || ''} ${op.stationType || ''}`.toUpperCase();
+          if (combined.includes('پانچ') || combined.includes('سوراخ') || combined.includes('PUNCH') || combined.includes('PIERC')) return 'PUNCH_FORM';
+          if (combined.includes('بلنک') || combined.includes('BLANK')) return 'BLANKING';
+          if (combined.includes('کشش') || combined.includes('DRAW')) return 'DRAWING';
+          if (combined.includes('دوربری') || combined.includes('TRIM')) return 'TRIMMING';
+          if (combined.includes('خم') || combined.includes('BEND')) return 'BENDING';
+          if (combined.includes('برش') || combined.includes('SHEAR')) return 'SHEARING';
+          if (combined.includes('CO2')) return 'CO2_WELD';
+          if (combined.includes('جوش') || combined.includes('WELD')) return 'SPOT_WELD';
+          if (combined.includes('رنگ') || combined.includes('کاتافورز') || combined.includes('PAINT')) return 'PAINT';
+          if (combined.includes('مونتاژ') || combined.includes('کیفی') || combined.includes('بسته') || combined.includes('ASSEM')) return 'ASSEMBLY';
+          return catUpper || 'PUNCH_FORM';
+        };
+
+        const getCompatibleMachinesForProcess = (procCode: string) => {
+          const target = String(procCode || '').toUpperCase();
+          return machines.filter(m => {
+            const caps = (
+              m.capabilities && m.capabilities.length > 0 ? m.capabilities : [m.processType]
+            ).map(c => String(c || '').toUpperCase());
+            return caps.includes(target);
+          });
+        };
+
         const filteredOps = operationsList.filter(op => {
+          const opProc = resolveOpProcessCode(op);
           const matchCat =
-            operationCategoryFilter === 'ALL' || op.category === operationCategoryFilter;
+            operationCategoryFilter === 'ALL' ||
+            opProc === operationCategoryFilter ||
+            String(op.category || '').toUpperCase() === operationCategoryFilter;
           const q = operationSearch.trim().toLowerCase();
+          const procLabel =
+            processCategories.find(p => p.code.toUpperCase() === opProc)?.name || opProc;
           const matchSearch =
             !q ||
             op.code.toLowerCase().includes(q) ||
             op.name.toLowerCase().includes(q) ||
             op.stationType.toLowerCase().includes(q) ||
+            opProc.toLowerCase().includes(q) ||
+            procLabel.toLowerCase().includes(q) ||
             (op.description && op.description.toLowerCase().includes(q));
           return matchCat && matchSearch;
         });
 
         return (
           <div className="sap-card p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-3 border-b border-[var(--fiori-border-subtle)]">
+            <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 pb-3 border-b border-[var(--fiori-border-subtle)]">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="text-sm font-semibold text-[var(--fiori-text-primary)]">
                     ایستگاه‌ها و عملیات استاندارد تولید (Standard Operations)
                   </h3>
                   <FioriObjectStatus tone="info" size="sm" label={`${toPersianDigits(operationsList.length)} عملیات تعریف‌شده`} />
+                  <FioriObjectStatus tone="neutral" size="sm" label={`${toPersianDigits(processCategories.length)} دسته فرآیندی`} />
                 </div>
                 <p className="text-xs text-[var(--fiori-text-secondary)] mt-0.5">
-                  بانک اطلاعاتی عملیات استاندارد برش رول، بلنکینگ، کشش، خم، پرس‌جوش مهره، جوش CO2، پوشش الکتروفورز (ED) و بازرسی نهایی
+                  ارتباط سه‌گانه: هر عملیات استاندارد به یک «دسته فرآیندی» (مثلاً پانچ `PUNCH_FORM`) متصل است و در «مسیر تولید» دقیقاً با ماشین‌آلاتی که همان قابلیت فرآیندی را دارند تطبیق می‌یابد.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingOperation(null);
-                  setOperationForm({
-                    code: `OP-${(operationsList.length + 1) * 10}`,
-                    name: '',
-                    stationType: '',
-                    cycleTimeSec: 4.5,
-                    setupTimeMin: 20,
-                    category: 'STAMPING',
-                    description: '',
-                    active: true,
-                  });
-                  setIsOperationModalOpen(true);
-                }}
-                className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                <span>تعریف عملیات جدید</span>
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setIsProcessCategoryModalOpen(true)}
+                  className="sap-btn-standard flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+                  title="مشاهده، تعریف و ویرایش دسته‌های فرآیندی کارخانه (مشترک با ماشین‌آلات و مسیر تولید)"
+                >
+                  <Settings2 className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                  <span>مدیریت دسته‌های فرآیندی ({toPersianDigits(processCategories.length)})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectSection('MACHINES')}
+                  className="sap-btn-standard flex items-center gap-1.5 px-2.5 py-1.5 text-xs cursor-pointer"
+                  title="تنظیم قابلیت‌های فرآیندی هر دستگاه در بخش ماشین‌آلات"
+                >
+                  <Cpu className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                  <span>قابلیت ماشین‌آلات</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingOperation(null);
+                    const defaultProc =
+                      operationCategoryFilter !== 'ALL' ? operationCategoryFilter : 'PUNCH_FORM';
+                    setOperationForm({
+                      code: `OP-${(operationsList.length + 1) * 10}`,
+                      name: '',
+                      processType: defaultProc as ProcessType,
+                      stationType: '',
+                      cycleTimeSec: 4.5,
+                      setupTimeMin: 20,
+                      category: defaultProc,
+                      description: '',
+                      active: true,
+                    });
+                    setIsOperationModalOpen(true);
+                  }}
+                  className="sap-btn-emphasized flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>تعریف عملیات جدید</span>
+                </button>
+              </div>
             </div>
 
-            {/* Search & Filter Bar */}
-            <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
-              <div className="relative flex-1 max-w-md">
-                <Search className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 text-[var(--fiori-text-muted)]" />
-                <input
-                  type="text"
-                  placeholder="جستجو در کد، نام عملیات، ایستگاه یا توضیحات..."
-                  value={operationSearch}
-                  onChange={e => setOperationSearch(e.target.value)}
-                  className="fiori-input w-full pr-9 pl-3 py-1.5 text-xs"
-                />
-                {operationSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setOperationSearch('')}
-                    className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--fiori-text-muted)] hover:text-[var(--fiori-text-primary)] cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
+            {/* Unified Process Categories Filter Strip (Directly linked to /api/processes & Machines) */}
+            <div className="rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)] bg-[var(--fiori-bg-subtle)] p-3 space-y-2.5">
+              <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-2.5">
+                <div className="relative flex-1 max-w-md">
+                  <Search className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 text-[var(--fiori-text-muted)]" />
+                  <input
+                    type="text"
+                    placeholder="جستجو در کد، نام عملیات، نوع فرآیند (مثلاً پانچ یا PUNCH_FORM) یا ایستگاه..."
+                    value={operationSearch}
+                    onChange={e => setOperationSearch(e.target.value)}
+                    className="fiori-input w-full pr-9 pl-3 py-1.5 text-xs bg-white"
+                  />
+                  {operationSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setOperationSearch('')}
+                      className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--fiori-text-muted)] hover:text-[var(--fiori-text-primary)] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                <div className="text-[11px] text-[var(--fiori-text-secondary)]">
+                  فیلتر بر اساس دسته فرآیندی (عدد داخل پرانتز: عملیات / دستگاه‌های سازگار):
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                {[
-                  { id: 'ALL', label: 'همه دسته‌ها' },
-                  { id: 'SHEARING', label: 'برش و نواربری' },
-                  { id: 'STAMPING', label: 'پرسکاری و کشش' },
-                  { id: 'BENDING', label: 'خم‌کاری' },
-                  { id: 'WELDING', label: 'جوش مقاومتی و CO2' },
-                  { id: 'SURFACE_FINISH', label: 'رنگ و فسفاته' },
-                  { id: 'QC_PACK', label: 'کنترل کیفی و پکینگ' },
-                ].map(cat => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => setOperationCategoryFilter(cat.id)}
-                    className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold transition-colors cursor-pointer border ${
-                      operationCategoryFilter === cat.id
-                        ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
-                        : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-secondary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
+                <button
+                  type="button"
+                  onClick={() => setOperationCategoryFilter('ALL')}
+                  className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold transition-colors cursor-pointer border ${
+                    operationCategoryFilter === 'ALL'
+                      ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
+                      : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-secondary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
+                  }`}
+                >
+                  همه دسته‌ها ({toPersianDigits(operationsList.length)})
+                </button>
+                {processCategories.map(cat => {
+                  const procCode = cat.code.toUpperCase();
+                  const opsCount = operationsList.filter(o => resolveOpProcessCode(o) === procCode).length;
+                  const compatMachinesCount = getCompatibleMachinesForProcess(procCode).length;
+                  const active = operationCategoryFilter === procCode;
+                  return (
+                    <button
+                      key={cat.code}
+                      type="button"
+                      onClick={() => setOperationCategoryFilter(procCode)}
+                      title={`${cat.name} (${cat.code}) — ${opsCount} عملیات استاندارد، ${compatMachinesCount} دستگاه سازگار در کارخانه`}
+                      className={`px-2.5 py-1 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold transition-colors cursor-pointer border inline-flex items-center gap-1.5 tabular-nums ${
+                        active
+                          ? 'bg-[var(--fiori-brand)] text-white border-[var(--fiori-brand)]'
+                          : 'bg-[var(--fiori-bg-surface)] text-[var(--fiori-text-secondary)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
+                      }`}
+                    >
+                      <span>{cat.name}</span>
+                      <span
+                        className={`text-[10px] font-mono ${
+                          active ? 'text-white/85' : 'text-[var(--fiori-text-muted)]'
+                        }`}
+                      >
+                        ({toPersianDigits(opsCount)} / {toPersianDigits(compatMachinesCount)} دستگاه)
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -2180,25 +2258,20 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
                       <tr>
                         <th>کد عملیات</th>
                         <th>عنوان عملیات</th>
+                        <th>دسته / نوع فرآیند (متصل به مسیر و دستگاه)</th>
+                        <th>دستگاه‌های سازگار در کارخانه</th>
                         <th>نوع ایستگاه / تجهیزات</th>
-                        <th>دسته فرآیندی</th>
-                        <th>زمان چرخه (ثانیه)</th>
-                        <th>زمان تعویض قالب (دقیقه)</th>
+                        <th>زمان چرخه</th>
+                        <th>ستاپ قالب</th>
                         <th>وضعیت</th>
                         <th className="text-center">اقدامات</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--fiori-border-subtle)] bg-[var(--fiori-bg-surface)]">
                       {filteredOps.map(op => {
-                        const categoryMeta: Record<string, { label: string; tone: 'info' | 'critical' | 'neutral' | 'positive' }> = {
-                          SHEARING: { label: 'برشکاری', tone: 'critical' },
-                          STAMPING: { label: 'پرسکاری', tone: 'info' },
-                          BENDING: { label: 'خم‌کاری', tone: 'info' },
-                          WELDING: { label: 'جوشکاری', tone: 'critical' },
-                          SURFACE_FINISH: { label: 'رنگ و پوشش', tone: 'neutral' },
-                          QC_PACK: { label: 'کنترل و بسته‌بندی', tone: 'positive' },
-                        };
-                        const catMeta = categoryMeta[op.category] || { label: op.category, tone: 'neutral' as const };
+                        const opProc = resolveOpProcessCode(op);
+                        const procObj = processCategories.find(p => p.code.toUpperCase() === opProc);
+                        const compatMachines = getCompatibleMachinesForProcess(opProc);
 
                         return (
                           <tr key={op.id || op.code} className="hover:bg-[var(--fiori-bg-hover)] transition-colors">
@@ -2209,10 +2282,47 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
                                 <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 line-clamp-1">{op.description}</div>
                               )}
                             </td>
-                            <td className="text-[var(--fiori-text-primary)] font-medium">{op.stationType}</td>
                             <td>
-                              <FioriObjectStatus tone={catMeta.tone} size="sm" label={catMeta.label} />
+                              <div className="flex flex-col gap-0.5">
+                                <span className="font-semibold text-[var(--fiori-text-primary)]">
+                                  {procObj?.name || opProc}
+                                </span>
+                                <span className="fiori-ltr-code font-mono text-[10px] text-[var(--fiori-brand)]">
+                                  {opProc}
+                                </span>
+                              </div>
                             </td>
+                            <td>
+                              {compatMachines.length > 0 ? (
+                                <div
+                                  className="space-y-0.5"
+                                  title={compatMachines.map(m => `[${m.code}] ${m.name}`).join(' ، ')}
+                                >
+                                  <FioriObjectStatus
+                                    tone="positive"
+                                    size="sm"
+                                    label={`${toPersianDigits(compatMachines.length)} دستگاه سازگار`}
+                                  />
+                                  <div className="text-[10px] text-[var(--fiori-text-muted)] truncate max-w-[190px]">
+                                    {compatMachines.slice(0, 2).map(m => m.name).join('، ')}
+                                    {compatMachines.length > 2 ? ` +${toPersianDigits(compatMachines.length - 2)}` : ''}
+                                  </div>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectSection('MACHINES')}
+                                  className="text-right cursor-pointer group"
+                                  title="هیچ دستگاهی در بخش ماشین‌آلات تیک این فرآیند را ندارد — برای تنظیم کلیک کنید"
+                                >
+                                  <FioriObjectStatus tone="critical" size="sm" label="۰ دستگاه سازگار" />
+                                  <div className="text-[10px] text-[var(--fiori-brand)] group-hover:underline mt-0.5">
+                                    تنظیم در ماشین‌آلات ←
+                                  </div>
+                                </button>
+                              )}
+                            </td>
+                            <td className="text-[var(--fiori-text-primary)] font-medium">{op.stationType}</td>
                             <td className="tabular-nums font-bold text-[var(--fiori-text-primary)]">
                               {toPersianDigits(op.cycleTimeSec)} ثانیه
                             </td>
@@ -2232,7 +2342,11 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
                                   type="button"
                                   onClick={() => {
                                     setEditingOperation(op);
-                                    setOperationForm({ ...op });
+                                    setOperationForm({
+                                      ...op,
+                                      processType: opProc as ProcessType,
+                                      category: opProc,
+                                    });
                                     setIsOperationModalOpen(true);
                                   }}
                                   className="px-2 py-0.5 rounded-[var(--fiori-radius-sm)] text-[11px] font-semibold text-[var(--fiori-brand)] bg-[var(--fiori-info-bg)] hover:bg-[var(--fiori-bg-selected)] transition-colors cursor-pointer"
@@ -2248,6 +2362,8 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
                                       id: undefined,
                                       code: `${op.code}-COPY`,
                                       name: `${op.name} (کپی)`,
+                                      processType: opProc as ProcessType,
+                                      category: opProc,
                                     });
                                     setIsOperationModalOpen(true);
                                   }}
@@ -3965,7 +4081,7 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
             </div>
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-[var(--fiori-text-primary)] font-semibold">دسته فرآیندی *</label>
+                <label className="text-[var(--fiori-text-primary)] font-semibold">دسته / نوع فرآیند *</label>
                 <button
                   type="button"
                   onClick={() => setIsProcessCategoryModalOpen(true)}
@@ -3977,11 +4093,12 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
                 </button>
               </div>
               <select
-                value={operationForm.category || 'STAMPING'}
+                value={operationForm.processType || operationForm.category || 'PUNCH_FORM'}
                 onChange={e =>
                   setOperationForm({
                     ...operationForm,
-                    category: e.target.value as any,
+                    processType: e.target.value as ProcessType,
+                    category: e.target.value,
                   })
                 }
                 className="fiori-input w-full px-3 py-1.5 font-medium"
@@ -3994,6 +4111,47 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
               </select>
             </div>
           </div>
+
+          {/* Live Preview of Compatible Machines for Selected Process Type */}
+          {(() => {
+            const selectedProc = String(
+              operationForm.processType || operationForm.category || 'PUNCH_FORM',
+            ).toUpperCase();
+            const matchingMachines = machines.filter(m => {
+              const caps = (
+                m.capabilities && m.capabilities.length > 0 ? m.capabilities : [m.processType]
+              ).map(c => String(c || '').toUpperCase());
+              return caps.includes(selectedProc);
+            });
+            return (
+              <div
+                className={`rounded-[var(--fiori-radius-sm)] border px-3 py-2 text-[11px] ${
+                  matchingMachines.length > 0
+                    ? 'bg-[var(--fiori-positive-bg)] border-[var(--fiori-positive-border)]'
+                    : 'bg-[var(--fiori-critical-bg)] border-[var(--fiori-critical-border)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 font-semibold text-[var(--fiori-text-primary)]">
+                  <span>
+                    دستگاه‌های سازگار با فرآیند{' '}
+                    <span className="fiori-ltr-code font-mono text-[var(--fiori-brand)]">{selectedProc}</span>:
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {toPersianDigits(matchingMachines.length)} دستگاه
+                  </span>
+                </div>
+                {matchingMachines.length > 0 ? (
+                  <div className="mt-1 text-[10px] text-[var(--fiori-text-secondary)]">
+                    {matchingMachines.map(m => `[${m.code}] ${m.name}`).join(' ، ')}
+                  </div>
+                ) : (
+                  <div className="mt-1 text-[10px] text-[var(--fiori-critical)]">
+                    فعلاً هیچ دستگاهی در بخش «ماشین‌آلات» تیک قابلیت {selectedProc} را ندارد. در مسیر تولید هم می‌توانید دستگاه را انتخاب کرده و با یک کلیک این قابلیت را به آن اضافه کنید.
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <div>
             <label className="block text-[var(--fiori-text-primary)] font-semibold mb-1">عنوان کامل عملیات *</label>

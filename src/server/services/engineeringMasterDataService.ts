@@ -74,6 +74,10 @@ export function resolveProcessType(input: {
   if (VALID_PROCESS_TYPES.has(rawPt)) {
     return rawPt as ProcessType;
   }
+  const rawCat = String(input.category || '').trim().toUpperCase();
+  if (VALID_PROCESS_TYPES.has(rawCat)) {
+    return rawCat as ProcessType;
+  }
 
   const combined = `${input.code || ''} ${input.name || ''} ${input.category || ''} ${input.stationType || ''}`.toUpperCase();
 
@@ -144,6 +148,7 @@ export function mapDbOperationToDefinition(row: any): OperationDefinition {
     id: String(row.id),
     code: String(row.code),
     name: String(row.name),
+    processType: pt as unknown as OperationDefinition['processType'],
     stationType: inferStationTypeFromProcessType(pt, row.stationType),
     cycleTimeSec: Number(row.defaultCycleTimeSec ?? 30),
     setupTimeMin: Number(row.defaultSetupTimeMin ?? 30),

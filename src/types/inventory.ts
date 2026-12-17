@@ -44,10 +44,11 @@ export interface OperationDefinition {
   id: string;
   code: string;                // e.g. OP-10, OP-WELD-NUT, OP-BEND-3
   name: string;                // عنوان عملیات
+  processType?: ProcessType;   // نوع فرآیند دقیق متصل به ماشین‌آلات و مسیر تولید (مثلاً PUNCH_FORM, BLANKING, DRAWING)
   stationType: string;         // نوع ایستگاه کاری (خط برش، پرس ضربه‌ای، پرس هیدرولیک، پرس‌جوش، جوش CO2، خط رنگ)
   cycleTimeSec: number;        // زمان چرخه استاندارد (ثانیه)
   setupTimeMin: number;        // زمان ستاپ / تعویض قالب (دقیقه)
-  category: 'SHEARING' | 'STAMPING' | 'BENDING' | 'WELDING' | 'SURFACE_FINISH' | 'QC_PACK';
+  category: 'SHEARING' | 'STAMPING' | 'BENDING' | 'WELDING' | 'SURFACE_FINISH' | 'QC_PACK' | string;
   description?: string;
   active: boolean;
 }
