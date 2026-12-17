@@ -570,8 +570,8 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
         fetch('/api/customers').then(r => r.json()).catch(() => ({ success: false })),
         fetch('/api/shifts').then(r => r.json()).catch(() => ({ success: false })),
         fetch('/api/car-models').then(r => r.json()).catch(() => ({ success: false })),
-        fetch('/api/operations').then(r => r.json()).catch(() => ({ success: false })),
-        fetch('/api/processes').then(r => r.json()).catch(() => ({ success: false })),
+        fetch('/api/operations?fresh=1').then(r => r.json()).catch(() => ({ success: false })),
+        fetch('/api/processes?fresh=1').then(r => r.json()).catch(() => ({ success: false })),
         fetch('/api/halls').then(r => r.json()).catch(() => ({ success: false })),
       ]);
       if (wRes.success && wRes.data) setWarehousesList(wRes.data);
@@ -580,7 +580,7 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
       if (sRes.success && sRes.data) setShiftsList(sRes.data);
       if (cmRes.success && cmRes.data) setCarModelsList(cmRes.data);
       if (opRes.success && opRes.data) setOperationsList(opRes.data);
-      if (procRes.success && procRes.data && procRes.data.length > 0) {
+      if (procRes.success && Array.isArray(procRes.data) && procRes.data.length > 0) {
         setProcessCategories(procRes.data);
       }
       if (hallRes.success && hallRes.data && hallRes.data.length > 0) {
@@ -955,17 +955,22 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
       const data = await res.json();
       if (data.success) {
         setProcessCategories(prev => {
-          const exists = prev.some(p => p.code === cleanCode);
+          const exists = prev.some(p => p.code.toUpperCase() === cleanCode);
           if (exists) {
-            return prev.map(p => (p.code === cleanCode ? { code: cleanCode, name: newCategoryName.trim() } : p));
+            return prev.map(p => (p.code.toUpperCase() === cleanCode ? { code: cleanCode, name: newCategoryName.trim(), category: cleanCode } : p));
           }
-          return [...prev, { code: cleanCode, name: newCategoryName.trim() }];
+          return [...prev, { code: cleanCode, name: newCategoryName.trim(), category: cleanCode }];
         });
-        setOperationForm(prev => ({ ...prev, category: cleanCode as any }));
+        setOperationForm(prev => ({
+          ...prev,
+          processType: cleanCode as ProcessType,
+          category: cleanCode,
+        }));
         setNewCategoryCode('');
         setNewCategoryName('');
         setIsProcessCategoryModalOpen(false);
-        notifyMaster('success', `دسته فرآیندی «${newCategoryName.trim()}» با موفقیت ثبت شد.`);
+        await loadDynamicMasterData();
+        notifyMaster('success', `دسته فرآیندی «${newCategoryName.trim()}» در عملیات استاندارد، مسیر تولید و ماشین‌آلات همگام‌سازی شد.`);
       } else {
         notifyMaster('error', data.error || 'خطا در ثبت دسته فرآیندی');
       }
@@ -983,10 +988,11 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
       variant: 'danger',
       onConfirm: async () => {
         try {
-          const res = await fetch(`/api/processes/${code}`, { method: 'DELETE' });
+          const res = await fetch(`/api/processes/${encodeURIComponent(code)}`, { method: 'DELETE' });
           const data = await res.json();
           if (data.success) {
-            setProcessCategories(prev => prev.filter(p => p.code !== code));
+            setProcessCategories(prev => prev.filter(p => p.code.toUpperCase() !== code.toUpperCase()));
+            await loadDynamicMasterData();
             notifyMaster('success', 'دسته فرآیندی حذف شد.');
           } else {
             notifyMaster('error', data.error || 'خطا در حذف دسته فرآیندی');
@@ -1821,6 +1827,9 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
           machines={machines}
           dies={dies}
           operations={operationsList}
+          processCategories={processCategories}
+          onProcessCategoriesChanged={loadDynamicMasterData}
+          onManageProcessCategories={() => setIsProcessCategoryModalOpen(true)}
           onSaveRouting={onSaveRouting}
           onDeleteRouting={onDeleteRouting}
           onDirectProduce={onDirectProduce}
@@ -1837,6 +1846,9 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
           operators={operators}
           halls={hallsList}
           parts={parts}
+          processCategories={processCategories}
+          onProcessCategoriesChanged={loadDynamicMasterData}
+          onManageProcessCategories={() => setIsProcessCategoryModalOpen(true)}
           initialSubTab={activeSection === 'DIES' ? 'dies' : 'machines'}
           onSaveMachine={onSaveMachine}
           onSaveDie={onSaveDie}
@@ -4093,7 +4105,7 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
                 </button>
               </div>
               <select
-                value={operationForm.processType || operationForm.category || 'PUNCH_FORM'}
+                value={String(operationForm.processType || operationForm.category || processCategories[0]?.code || 'PUNCH_FORM').toUpperCase()}
                 onChange={e =>
                   setOperationForm({
                     ...operationForm,
@@ -4103,11 +4115,18 @@ export const MasterDataHubView: React.FC<MasterDataHubViewProps> = ({
                 }
                 className="fiori-input w-full px-3 py-1.5 font-medium"
               >
-                {processCategories.map(cat => (
-                  <option key={cat.code} value={cat.code}>
-                    {cat.name} ({cat.code})
-                  </option>
-                ))}
+                {(() => {
+                  const list = [...processCategories];
+                  const cur = String(operationForm.processType || operationForm.category || '').toUpperCase();
+                  if (cur && !list.some(c => c.code.toUpperCase() === cur)) {
+                    list.push({ code: cur, name: cur });
+                  }
+                  return list.map(cat => (
+                    <option key={cat.code} value={cat.code.toUpperCase()}>
+                      {cat.name} ({cat.code.toUpperCase()})
+                    </option>
+                  ));
+                })()}
               </select>
             </div>
           </div>

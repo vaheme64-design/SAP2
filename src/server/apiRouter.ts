@@ -4122,12 +4122,22 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
 
   const inferredLine = inferFactoryLineFromMachine(payload);
   const lineStandard = getFactoryLineStandard(inferredLine);
-  const normalizedCapabilities =
-    inferredLine === 'PRESS'
-      ? Array.from(new Set([...(payload.capabilities || []), payload.processType, ...PRESS_PROCESS_TYPES].filter(Boolean))) as any
-      : (payload.capabilities && payload.capabilities.length > 0)
-        ? payload.capabilities
-        : lineStandard.defaultCapabilities;
+  const explicitCaps = Array.isArray(payload.capabilities)
+    ? Array.from(
+        new Set(
+          payload.capabilities
+            .map(c => String(c || '').trim().toUpperCase())
+            .filter(Boolean),
+        ),
+      )
+    : [];
+  const normalizedCapabilities = (
+    explicitCaps.length > 0
+      ? explicitCaps
+      : inferredLine === 'PRESS'
+        ? Array.from(new Set([String(payload.processType || '').trim().toUpperCase(), ...PRESS_PROCESS_TYPES].filter(Boolean)))
+        : lineStandard.defaultCapabilities
+  ) as any;
 
   const existingIndex = machinesStore.findIndex(m => m.id === payload.id || m.code === payload.code);
   if (existingIndex >= 0) {
@@ -4145,6 +4155,7 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
     machinesStore[existingIndex] = merged;
     await syncMachineToPostgres(merged);
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     return res.json({ success: true, message: 'مشخصات ماشین و قابلیت‌های فنی در پایگاه داده به‌روز شد.', data: merged });
   } else {
     const newMachine: Machine = {
@@ -4172,6 +4183,7 @@ apiRouter.post('/machines', async (req: Request, res: Response) => {
     machinesStore.unshift(newMachine);
     await syncMachineToPostgres(newMachine);
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     return res.status(201).json({ success: true, message: 'ماشین جدید ثبت گردید.', data: newMachine });
   }
 });
@@ -5717,36 +5729,49 @@ apiRouter.get('/processes', (_req: Request, res: Response) => {
 });
 
 apiRouter.post('/processes', async (req: Request, res: Response) => {
-  const payload = req.body;
+  const payload = req.body || {};
   if (!payload.code || !payload.name) {
     return res.status(400).json({ success: false, error: 'کد و عنوان فرایند الزامی است.' });
   }
-  const existingIndex = processesStore.findIndex(p => p.code === payload.code);
+  const normalizedCode = String(payload.code).trim().toUpperCase().replace(/\s+/g, '_');
+  const existingIndex = processesStore.findIndex(
+    p => String(p.code || '').trim().toUpperCase() === normalizedCode,
+  );
   if (existingIndex >= 0) {
-    processesStore[existingIndex] = { ...processesStore[existingIndex], ...payload };
+    processesStore[existingIndex] = {
+      ...processesStore[existingIndex],
+      ...payload,
+      code: normalizedCode,
+      name: String(payload.name).trim(),
+    };
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     return res.json({ success: true, message: 'فرایند به‌روز شد.', data: processesStore[existingIndex] });
   } else {
     const newProc = {
       id: `PROC-${Date.now()}`,
-      code: payload.code.toUpperCase().replace(/\s+/g, '_'),
-      name: payload.name,
-      category: payload.category || 'STAMPING',
+      code: normalizedCode as any,
+      name: String(payload.name).trim(),
+      category: payload.category || normalizedCode,
       description: payload.description || '',
     };
     processesStore.push(newProc);
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     return res.status(201).json({ success: true, message: 'فرایند جدید تعریف شد.', data: newProc });
   }
 });
 
 apiRouter.delete('/processes/:code', async (req: Request, res: Response) => {
   if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER'], 'حذف فرآیند تولید')) return;
-  const { code } = req.params;
+  const normalizedCode = String(req.params.code || '').trim().toUpperCase();
   const initialCount = processesStore.length;
-  processesStore = processesStore.filter(p => p.code !== code);
+  processesStore = processesStore.filter(
+    p => String(p.code || '').trim().toUpperCase() !== normalizedCode,
+  );
   if (processesStore.length < initialCount) {
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     res.json({ success: true, message: 'قابلیت فرآیندی حذف گردید.' });
   } else {
     res.status(404).json({ success: false, error: 'قابلیت فرآیندی یافت نشد.' });
@@ -6070,6 +6095,27 @@ apiRouter.delete('/car-models/:id', async (req: Request, res: Response) => {
  * 11.6. Standard Operations Master Data (عملیات و ایستگاه‌های استاندارد تولید)
  * Supports both /api/operations and /api/master-data/operations (PostgreSQL table: operations)
  */
+const resolveDynamicOperationProcessCode = (input: {
+  processType?: string;
+  category?: string;
+  stationType?: string;
+  code?: string;
+  name?: string;
+}): string => {
+  const dynamicCodes = new Set(
+    processesStore.map(p => String(p.code || '').trim().toUpperCase()).filter(Boolean),
+  );
+  const rawPt = String(input.processType || '').trim().toUpperCase();
+  if (rawPt && dynamicCodes.has(rawPt)) {
+    return rawPt;
+  }
+  const rawCat = String(input.category || '').trim().toUpperCase();
+  if (rawCat && dynamicCodes.has(rawCat)) {
+    return rawCat;
+  }
+  return resolveProcessType(input);
+};
+
 const handleListMasterOperations = async (_req: Request, res: Response) => {
   if (isEngineeringPostgresActive()) {
     try {
@@ -6087,7 +6133,14 @@ const handleListMasterOperations = async (_req: Request, res: Response) => {
       });
     }
   }
-  return res.json({ success: true, count: operationsStore.length, data: operationsStore });
+  const normalizedOps = operationsStore.map(op => {
+    const resolvedPt = resolveDynamicOperationProcessCode(op);
+    return {
+      ...op,
+      processType: (op.processType || resolvedPt) as any,
+    };
+  });
+  return res.json({ success: true, count: normalizedOps.length, data: normalizedOps });
 };
 
 const handleUpsertMasterOperation = async (req: Request, res: Response, explicitId?: string) => {
@@ -6108,6 +6161,7 @@ const handleUpsertMasterOperation = async (req: Request, res: Response, explicit
       const updatedOps = await listMasterOperationsFromDb();
       operationsStore = [...updatedOps];
       await persistInventoryAppState().catch(() => {});
+      invalidateAllApiReadCache();
 
       return res.status(existedBefore ? 200 : 201).json({
         success: true,
@@ -6130,7 +6184,7 @@ const handleUpsertMasterOperation = async (req: Request, res: Response, explicit
   const existingIndex = operationsStore.findIndex(
     o => (targetId && o.id === targetId) || (payload.code && o.code === payload.code)
   );
-  const resolvedPt = resolveProcessType({
+  const resolvedPt = resolveDynamicOperationProcessCode({
     processType: payload.processType,
     category: payload.category,
     stationType: payload.stationType,
@@ -6144,6 +6198,7 @@ const handleUpsertMasterOperation = async (req: Request, res: Response, explicit
       ...payload,
       id: operationsStore[existingIndex].id,
       processType: resolvedPt as any,
+      category: resolvedPt as any,
       cycleTimeSec:
         payload.cycleTimeSec !== undefined
           ? Number(payload.cycleTimeSec)
@@ -6154,6 +6209,7 @@ const handleUpsertMasterOperation = async (req: Request, res: Response, explicit
           : operationsStore[existingIndex].setupTimeMin,
     };
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     return res.json({
       success: true,
       message: 'مشخصات عملیات با موفقیت به‌روزرسانی شد.',
@@ -6168,12 +6224,13 @@ const handleUpsertMasterOperation = async (req: Request, res: Response, explicit
       stationType: payload.stationType || 'پرس یا ایستگاه مونتاژ',
       cycleTimeSec: Number(payload.cycleTimeSec) || 5.0,
       setupTimeMin: Number(payload.setupTimeMin) || 15,
-      category: payload.category || 'STAMPING',
+      category: resolvedPt as any,
       description: payload.description || '',
       active: payload.active ?? true,
     };
     operationsStore.push(newOperation);
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     return res.status(201).json({
       success: true,
       message: 'عملیات استاندارد جدید با موفقیت ثبت شد.',
@@ -6194,6 +6251,7 @@ const handleDeleteMasterOperation = async (req: Request, res: Response, rawId?: 
       const deleted = await deleteMasterOperationInDb(id);
       operationsStore = operationsStore.filter(o => o.id !== deleted.deletedId && o.code !== deleted.code);
       await persistInventoryAppState().catch(() => {});
+      invalidateAllApiReadCache();
       return res.json({
         success: true,
         message: 'عملیات استاندارد با موفقیت از پایگاه داده PostgreSQL حذف گردید.',
@@ -6213,6 +6271,7 @@ const handleDeleteMasterOperation = async (req: Request, res: Response, rawId?: 
   operationsStore = operationsStore.filter(o => o.id !== id && o.code !== id);
   if (operationsStore.length < initialCount) {
     await persistInventoryAppState();
+    invalidateAllApiReadCache();
     return res.json({ success: true, message: 'عملیات استاندارد با موفقیت حذف گردید.' });
   } else {
     return res.status(404).json({ success: false, error: 'عملیات مورد نظر یافت نشد.' });

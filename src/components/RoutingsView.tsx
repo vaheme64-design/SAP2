@@ -59,6 +59,9 @@ interface RoutingsViewProps {
   machines: Machine[];
   dies?: DieMold[];
   operations?: OperationDefinition[];
+  processCategories?: Array<{ code: string; name: string; description?: string; category?: string }>;
+  onProcessCategoriesChanged?: () => void;
+  onManageProcessCategories?: () => void;
   onSaveRouting: (routing: Partial<Routing>) => Promise<{ success: boolean; message?: string; error?: string }>;
   onDeleteRouting?: (id: string) => Promise<{ success: boolean; message?: string; error?: string }>;
   onDirectProduce?: (partId: string, stageId?: string, machineId?: string) => void;
@@ -72,6 +75,9 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
   machines,
   dies = [],
   operations = [],
+  processCategories,
+  onProcessCategoriesChanged,
+  onManageProcessCategories,
   onSaveRouting,
   onDeleteRouting,
   onDirectProduce,
@@ -128,15 +134,24 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
   const [operationsLibrary, setOperationsLibrary] = useState<OperationDefinition[]>(operations);
   const [selectedMasterOpId, setSelectedMasterOpId] = useState<string>('');
   const [availableProcesses, setAvailableProcesses] = useState<
-    Array<{ code: string; name: string; description?: string }>
-  >(PROCESS_DEFINITIONS.map(p => ({ code: p.code, name: p.name, description: p.description })));
+    Array<{ code: string; name: string; description?: string; category?: string }>
+  >(() =>
+    processCategories && processCategories.length > 0
+      ? processCategories.map(p => ({
+          code: String(p.code).toUpperCase(),
+          name: p.name,
+          description: p.description,
+          category: p.category,
+        }))
+      : PROCESS_DEFINITIONS.map(p => ({ code: p.code, name: p.name, description: p.description })),
+  );
   const [grantingMachineCap, setGrantingMachineCap] = useState(false);
 
   useEffect(() => {
     if (operations && operations.length > 0) {
       setOperationsLibrary(operations);
     } else {
-      fetch('/api/operations')
+      fetch('/api/operations?fresh=1')
         .then(r => r.json())
         .then(data => {
           if (data.success && Array.isArray(data.data)) {
@@ -147,29 +162,63 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     }
   }, [operations]);
 
+  // Keep 1:1 synchronized with MasterDataHubView's live processCategories catalog
   useEffect(() => {
-    fetch('/api/processes')
+    if (processCategories && processCategories.length > 0) {
+      setAvailableProcesses(
+        processCategories.map(p => ({
+          code: String(p.code).toUpperCase(),
+          name: p.name || String(p.code),
+          description: p.description,
+          category: p.category,
+        })),
+      );
+      return;
+    }
+    fetch('/api/processes?fresh=1')
       .then(r => r.json())
       .then(data => {
         if (data.success && Array.isArray(data.data) && data.data.length > 0) {
-          const map = new Map<string, { code: string; name: string; description?: string }>();
-          for (const p of PROCESS_DEFINITIONS) {
-            map.set(p.code.toUpperCase(), { code: p.code, name: p.name, description: p.description });
-          }
-          for (const p of data.data) {
-            if (p?.code) {
-              map.set(String(p.code).toUpperCase(), {
+          setAvailableProcesses(
+            data.data
+              .filter((p: any) => p?.code)
+              .map((p: any) => ({
                 code: String(p.code).toUpperCase(),
                 name: p.name || String(p.code),
                 description: p.description,
-              });
-            }
-          }
-          setAvailableProcesses(Array.from(map.values()));
+                category: p.category,
+              })),
+          );
         }
       })
       .catch(() => {});
-  }, []);
+  }, [processCategories]);
+
+  // Refresh latest processes whenever Step Modal opens
+  useEffect(() => {
+    if (!isStepModalOpen) return;
+    if (onProcessCategoriesChanged) {
+      onProcessCategoriesChanged();
+    } else {
+      fetch('/api/processes?fresh=1')
+        .then(r => r.json())
+        .then(data => {
+          if (data.success && Array.isArray(data.data) && data.data.length > 0) {
+            setAvailableProcesses(
+              data.data
+                .filter((p: any) => p?.code)
+                .map((p: any) => ({
+                  code: String(p.code).toUpperCase(),
+                  name: p.name || String(p.code),
+                  description: p.description,
+                  category: p.category,
+                })),
+            );
+          }
+        })
+        .catch(() => {});
+    }
+  }, [isStepModalOpen]);
 
   const getProcessLabel = (code?: string): string => {
     if (!code) return 'نامشخص';
@@ -594,11 +643,16 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     setSelectedMasterOpId('');
     setSharedPartSearch('');
     setSharedPartDropdownOpen(false);
+    const defaultProc = (
+      availableProcesses.find(p => p.code.toUpperCase() === 'PUNCH_FORM')?.code ||
+      availableProcesses[0]?.code ||
+      'PUNCH_FORM'
+    ) as ProcessType;
     setStepData({
       stepNumber: nextStepNum,
       stepCode: `OP${nextStepNum}_FORM`,
       stepName: '',
-      processType: 'PUNCH_FORM',
+      processType: defaultProc,
       machineId: '',
       machineName: undefined,
       dieMoldId: '',
@@ -1581,7 +1635,12 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                             )}
                           </td>
                           <td>
-                            <FioriObjectStatus tone="neutral" ltrCode label={step.processType} />
+                            <div className="flex flex-col gap-0.5">
+                              <span className="text-[11px] font-semibold text-[var(--fiori-text-primary)]">
+                                {getProcessLabel(step.processType)}
+                              </span>
+                              <FioriObjectStatus tone="neutral" ltrCode size="sm" label={step.processType} />
+                            </div>
                           </td>
                           <td className="text-[var(--fiori-text-primary)] font-medium">
                             {step.machineName || 'پرس مشترک سالن'}
@@ -1904,11 +1963,24 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block font-medium text-[var(--fiori-text-primary)] mb-1">نوع فرآیند (دسته فرآیندی) *</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="font-medium text-[var(--fiori-text-primary)]">نوع فرآیند (دسته فرآیندی) *</label>
+                {onManageProcessCategories && (
+                  <button
+                    type="button"
+                    onClick={onManageProcessCategories}
+                    className="text-[10px] font-bold text-[var(--fiori-brand)] hover:underline flex items-center gap-0.5 cursor-pointer bg-[var(--fiori-brand-bg)] px-1.5 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)]"
+                    title="مدیریت دسته‌های فرآیندی یکپارچه با عملیات استاندارد و ماشین‌آلات"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>مدیریت دسته‌ها</span>
+                  </button>
+                )}
+              </div>
               <select
-                value={stepData.processType}
+                value={String(stepData.processType || availableProcesses[0]?.code || 'PUNCH_FORM').toUpperCase()}
                 onChange={e => setStepData({ ...stepData, processType: e.target.value as ProcessType })}
-                className="fiori-input w-full px-3 py-1.5"
+                className="fiori-input w-full px-3 py-1.5 font-medium"
               >
                 {(() => {
                   const list = [...availableProcesses];
@@ -1917,8 +1989,8 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                     list.push({ code: cur, name: cur });
                   }
                   return list.map(p => (
-                    <option key={p.code} value={p.code}>
-                      {p.name} ({p.code})
+                    <option key={p.code} value={p.code.toUpperCase()}>
+                      {p.name} ({p.code.toUpperCase()})
                     </option>
                   ));
                 })()}

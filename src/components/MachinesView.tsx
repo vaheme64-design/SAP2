@@ -68,6 +68,9 @@ interface MachinesViewProps {
   operators?: Operator[];
   halls?: FactoryHall[];
   parts?: Part[];
+  processCategories?: Array<{ code: string; name: string; description?: string; category?: string }>;
+  onProcessCategoriesChanged?: () => void;
+  onManageProcessCategories?: () => void;
   onSaveMachine: (machine: Partial<Machine>) => Promise<{ success: boolean; message?: string; error?: string }>;
   onSaveDie?: (die: Partial<DieMold>) => Promise<{ success: boolean; message?: string; error?: string }>;
   onDeleteDie?: (id: string) => Promise<{ success: boolean; message?: string; error?: string }>;
@@ -84,6 +87,9 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
   operators = [],
   halls = FACTORY_HALLS,
   parts = [],
+  processCategories,
+  onProcessCategoriesChanged,
+  onManageProcessCategories,
   onSaveMachine,
   onSaveDie,
   onDeleteDie,
@@ -327,20 +333,36 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
     }
   };
 
-  // Dynamic Machine Process Capabilities
-  const [availableProcesses, setAvailableProcesses] = useState<Array<{ code: string; name: string; category?: string; description?: string }>>([
-    ...PROCESS_DEFINITIONS,
-  ]);
+  // Dynamic Machine Process Capabilities (1:1 synchronized with Standard Operations & Routings)
+  const [availableProcesses, setAvailableProcesses] = useState<
+    Array<{ code: string; name: string; category?: string; description?: string }>
+  >(() =>
+    processCategories && processCategories.length > 0
+      ? processCategories.map(p => ({
+          code: String(p.code).toUpperCase(),
+          name: p.name,
+          category: p.category,
+          description: p.description,
+        }))
+      : [...PROCESS_DEFINITIONS],
+  );
   const [isNewProcessModalOpen, setIsNewProcessModalOpen] = useState(false);
   const [newProcCode, setNewProcCode] = useState('');
   const [newProcName, setNewProcName] = useState('');
 
   const loadProcesses = async () => {
     try {
-      const res = await fetch('/api/processes');
+      const res = await fetch('/api/processes?fresh=1');
       const json = await res.json();
-      if (json.success && json.data) {
-        setAvailableProcesses(json.data);
+      if (json.success && Array.isArray(json.data) && json.data.length > 0) {
+        setAvailableProcesses(
+          json.data.map((p: any) => ({
+            code: String(p.code).toUpperCase(),
+            name: p.name || String(p.code),
+            category: p.category,
+            description: p.description,
+          })),
+        );
       }
     } catch (err) {
       console.warn('Using default processes', err);
@@ -348,31 +370,45 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
   };
 
   useEffect(() => {
+    if (processCategories && processCategories.length > 0) {
+      setAvailableProcesses(
+        processCategories.map(p => ({
+          code: String(p.code).toUpperCase(),
+          name: p.name || String(p.code),
+          category: p.category,
+          description: p.description,
+        })),
+      );
+      return;
+    }
     loadProcesses();
-  }, []);
+  }, [processCategories]);
 
   const handleCreateProcess = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newProcCode.trim() || !newProcName.trim()) return;
+    const cleanCode = newProcCode.trim().toUpperCase().replace(/\s+/g, '_');
     try {
       const res = await fetch('/api/processes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          code: newProcCode.trim(),
+          code: cleanCode,
           name: newProcName.trim(),
+          category: cleanCode,
         }),
       });
       const json = await res.json();
       if (json.success) {
         setMachineFormData(prev => ({
           ...prev,
-          capabilities: [...(prev.capabilities || []), newProcCode.trim().toUpperCase() as ProcessType],
+          capabilities: Array.from(new Set([...(prev.capabilities || []), cleanCode as ProcessType])),
         }));
         setNewProcCode('');
         setNewProcName('');
         setIsNewProcessModalOpen(false);
         await loadProcesses();
+        onProcessCategoriesChanged?.();
       }
     } catch (err) {
       console.error(err);
@@ -380,12 +416,12 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
   };
 
   const handleDeleteProcess = (code: string) => {
-    const procItem = availableProcesses.find(p => p.code === code);
+    const procItem = availableProcesses.find(p => p.code.toUpperCase() === code.toUpperCase());
     requestConfirm({
       title: `حذف منطقی قابلیت فرآیندی «${code}»`,
       description: `آیا از حذف قابلیت فرآیندی «${procItem?.name || code}» از کاتالوگ قابلیت‌های پرس اطمینان دارید؟`,
       consequences: [
-        'این قابلیت از لیست انتخاب فرآیندهای جدید پرس‌ها حذف می‌شود.',
+        'این قابلیت از لیست انتخاب فرآیندهای جدید پرس‌ها، عملیات استاندارد و مسیر تولید حذف می‌شود.',
         'ماشین‌آلاتی که قبلاً این قابلیت را داشته‌اند بدون تغییر باقی می‌مانند.',
         'امکان بازگردانی فوری با دکمه «لغو (Undo)» وجود دارد.',
       ],
@@ -393,9 +429,10 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
       variant: 'danger',
       onConfirm: async () => {
         const prevList = [...availableProcesses];
-        setAvailableProcesses(prev => prev.filter(p => p.code !== code));
+        setAvailableProcesses(prev => prev.filter(p => p.code.toUpperCase() !== code.toUpperCase()));
         try {
-          await fetch(`/api/processes/${code}`, { method: 'DELETE' });
+          await fetch(`/api/processes/${encodeURIComponent(code)}`, { method: 'DELETE' });
+          onProcessCategoriesChanged?.();
         } catch (err) {
           console.error(err);
         }
@@ -494,14 +531,17 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
     return <MasterDataSkeleton />;
   }
 
-  // Toggle machine capability checkbox
+  // Toggle machine capability checkbox (case-insensitive)
   const toggleCapability = (proc: string) => {
-    const current = (machineFormData.capabilities || []) as string[];
-    if (current.includes(proc)) {
+    const target = String(proc || '').trim().toUpperCase();
+    const current = Array.from(
+      new Set(((machineFormData.capabilities || []) as string[]).map(c => String(c || '').trim().toUpperCase()).filter(Boolean)),
+    );
+    if (current.includes(target)) {
       if (current.length === 1) return; // Keep at least one
-      setMachineFormData({ ...machineFormData, capabilities: current.filter(c => c !== proc) as ProcessType[] });
+      setMachineFormData({ ...machineFormData, capabilities: current.filter(c => c !== target) as ProcessType[] });
     } else {
-      setMachineFormData({ ...machineFormData, capabilities: [...current, proc] as ProcessType[] });
+      setMachineFormData({ ...machineFormData, capabilities: [...current, target] as ProcessType[] });
     }
   };
 
@@ -555,6 +595,9 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
     setEditingMachine(m);
     const line = inferFactoryLineFromMachine(m);
     const std = getFactoryLineStandard(line);
+    const storedCaps = (m.capabilities || [])
+      .map(c => String(c || '').trim().toUpperCase())
+      .filter(Boolean);
     setMachineFormData({
       ...m,
       productionLine: m.productionLine || line,
@@ -562,10 +605,13 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
       toolingHeads: line === 'SPOT_WELD' ? (m.toolingHeads && m.toolingHeads.length > 0 ? m.toolingHeads : [...SPOT_WELD_DEFAULT_HEADS]) : undefined,
       executionMode: m.executionMode || std.executionMode,
       maxConcurrentParts: m.maxConcurrentParts || std.defaultMaxConcurrentParts,
-      capabilities:
-        line === 'PRESS'
-          ? Array.from(new Set([...(m.capabilities || []), ...PRESS_PROCESS_TYPES]))
-          : (m.capabilities && m.capabilities.length > 0 ? m.capabilities : [...std.defaultCapabilities]),
+      capabilities: (
+        storedCaps.length > 0
+          ? Array.from(new Set(storedCaps))
+          : line === 'PRESS'
+            ? [...PRESS_PROCESS_TYPES]
+            : [...std.defaultCapabilities]
+      ) as ProcessType[],
     });
     setFormError(null);
     setIsMachineModalOpen(true);
@@ -1694,32 +1740,35 @@ export const MachinesView: React.FC<MachinesViewProps> = ({
               <div className="space-y-1.5 p-3 rounded-[var(--fiori-radius-sm)] bg-[var(--fiori-bg-subtle)] border border-[var(--fiori-border-default)]">
                 <div className="flex items-center justify-between mb-1.5">
                   <label className="text-[var(--fiori-text-primary)] font-bold">
-                    قابلیت‌های فرآیندی همگام‌سازی‌شده در پایگاه داده:
+                    قابلیت‌های فرآیندی (یکپارچه با عملیات استاندارد و مسیر تولید):
                   </label>
                   <button
                     type="button"
-                    onClick={() => setIsNewProcessModalOpen(true)}
+                    onClick={() => (onManageProcessCategories ? onManageProcessCategories() : setIsNewProcessModalOpen(true))}
                     className="text-[11px] font-bold text-[var(--fiori-brand)] hover:text-[var(--fiori-brand-hover)] flex items-center gap-1 cursor-pointer bg-[var(--fiori-info-bg)] px-2 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-info-border)]"
                   >
                     <Plus className="w-3 h-3" />
-                    <span>+ قابلیت جدید</span>
+                    <span>+ مدیریت دسته‌های فرآیندی</span>
                   </button>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 bg-[var(--fiori-bg-surface)] p-2.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)]">
                   {availableProcesses.map(p => {
-                    const isChecked = (machineFormData.capabilities || []).includes(p.code as any);
+                    const codeUpper = String(p.code).toUpperCase();
+                    const isChecked = (machineFormData.capabilities || [])
+                      .map(c => String(c || '').toUpperCase())
+                      .includes(codeUpper);
                     return (
-                      <label key={p.code} className="flex items-center justify-between gap-1 cursor-pointer text-[11px] text-[var(--fiori-text-primary)] hover:text-[var(--fiori-brand)] bg-[var(--fiori-bg-subtle)] px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
+                      <label key={codeUpper} className="flex items-center justify-between gap-1 cursor-pointer text-[11px] text-[var(--fiori-text-primary)] hover:text-[var(--fiori-brand)] bg-[var(--fiori-bg-subtle)] px-2 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)]">
                         <div className="flex items-center gap-1.5 truncate">
                           <input
                             type="checkbox"
                             checked={isChecked}
-                            onChange={() => toggleCapability(p.code)}
+                            onChange={() => toggleCapability(codeUpper)}
                             className="rounded accent-[var(--fiori-brand)] cursor-pointer"
                           />
                           <span className="truncate">{p.name}</span>
                         </div>
-                        <span className="fiori-ltr-code text-[9px] text-[var(--fiori-text-muted)]">{p.code}</span>
+                        <span className="fiori-ltr-code text-[9px] text-[var(--fiori-text-muted)]">{codeUpper}</span>
                       </label>
                     );
                   })}
