@@ -89,6 +89,14 @@ export interface CuttingProgramRow {
   manufacturingOrderId?: string | null;
   manufacturingOrderNumber?: string | null;
   manufacturingOrderStatus?: string | null;
+  // اتصال به گام برشکاری در مسیر تولید (Routing) و تفکیک برش اولیه (مصرف مواد) از برش ثانویه (تقسیم سایز)
+  routingStepNumber?: number | null;
+  routingStepCode?: string | null;
+  routingStepName?: string | null;
+  cuttingRole?: 'PRIMARY_MATERIAL_CUT' | 'SECONDARY_SUB_CUT';
+  consumesRawMaterial?: boolean;
+  // در صورتی که رول/مواد قبلاً در بخش «بارگذاری مواد» برای همین MO صادر شده باشد (جلوگیری از کسر مجدد انبار)
+  materialAlreadyIssuedOnMo?: boolean;
   // اتصال به سند خروجی انبار (حواله ۲۶۱ / کسر از رول و بارگذاری مواد)
   warehouseIssueDocId?: string | null;
   warehouseIssueDocNumber?: string | null;

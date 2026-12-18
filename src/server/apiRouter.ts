@@ -30308,13 +30308,25 @@ function normalizeCuttingProgramRows(
     const coilWidthMm = Number(raw?.coilWidthMm) || 0;
     const cutDimensionMm = Number(raw?.cutDimensionMm) || 0;
     const sheetCount = Math.max(0, Math.round(Number(raw?.sheetCount) || 0));
+    const cuttingRole: 'PRIMARY_MATERIAL_CUT' | 'SECONDARY_SUB_CUT' =
+      raw?.cuttingRole === 'SECONDARY_SUB_CUT' ? 'SECONDARY_SUB_CUT' : 'PRIMARY_MATERIAL_CUT';
+    const consumesRawMaterial =
+      cuttingRole === 'SECONDARY_SUB_CUT'
+        ? false
+        : typeof raw?.consumesRawMaterial === 'boolean'
+          ? raw.consumesRawMaterial
+          : true;
+    const materialAlreadyIssuedOnMo = Boolean(raw?.materialAlreadyIssuedOnMo);
+
     const exactRowKg = calculateExactCuttingWeightKg(
       thicknessMm,
       coilWidthMm,
       cutDimensionMm,
       sheetCount,
     );
-    exactTotalKg += exactRowKg;
+    if (consumesRawMaterial) {
+      exactTotalKg += exactRowKg;
+    }
 
     const piecesPerStripRaw =
       raw?.piecesPerStrip != null && raw?.piecesPerStrip !== ''
@@ -30387,6 +30399,15 @@ function normalizeCuttingProgramRows(
       manufacturingOrderStatus: raw?.manufacturingOrderStatus
         ? String(raw.manufacturingOrderStatus).trim()
         : null,
+      routingStepNumber:
+        raw?.routingStepNumber != null && raw?.routingStepNumber !== '' && Number.isFinite(Number(raw.routingStepNumber))
+          ? Number(raw.routingStepNumber)
+          : null,
+      routingStepCode: raw?.routingStepCode ? String(raw.routingStepCode).trim() : null,
+      routingStepName: raw?.routingStepName ? String(raw.routingStepName).trim() : null,
+      cuttingRole,
+      consumesRawMaterial,
+      materialAlreadyIssuedOnMo,
       warehouseIssueDocId: raw?.warehouseIssueDocId ? String(raw.warehouseIssueDocId).trim() : null,
       warehouseIssueDocNumber: raw?.warehouseIssueDocNumber
         ? String(raw.warehouseIssueDocNumber).trim()
@@ -30438,27 +30459,301 @@ function generateNextCuttingNumber(): string {
   return String(maxNum + 1);
 }
 
+interface MoIssuedMaterialSummaryItem {
+  documentId: string;
+  documentNumber: string;
+  postedAt: string | null;
+  partId: string;
+  partCode: string;
+  partName: string;
+  quantity: number;
+  weightKg: number;
+  unitCode: string;
+  coilId: string | null;
+  coilCode: string | null;
+  coilPackSerial: string | null;
+  thicknessMm: number | null;
+  widthMm: number | null;
+  materialGrade: string | null;
+}
+
+interface MoMaterialLoadOverview {
+  moId: string;
+  moNumber: string;
+  partId: string;
+  partCode: string;
+  partName: string;
+  targetQuantity: number;
+  status: string;
+  totalIssuedWeightKg: number;
+  issuedItems: MoIssuedMaterialSummaryItem[];
+}
+
+async function buildLiveMoMaterialLoadsOverview(): Promise<MoMaterialLoadOverview[]> {
+  const dbActive = isDatabaseUrlConfigured();
+  const orders: any[] = dbActive
+    ? await listManufacturingOrdersDb().catch(() => getManufacturingOrdersList())
+    : getManufacturingOrdersList();
+
+  const moList = (orders || []).filter(
+    (m: any) => String(m.status || '').toUpperCase() !== 'CANCELLED',
+  );
+  if (moList.length === 0) return [];
+
+  const moIds = moList.map((m: any) => String(m.id));
+  const moNumbers = moList.map((m: any) => String(m.moNumber)).filter(Boolean);
+  const itemsByMoKey = new Map<string, MoIssuedMaterialSummaryItem[]>();
+
+  const pushItem = (moKey: string, item: MoIssuedMaterialSummaryItem) => {
+    if (!moKey) return;
+    const list = itemsByMoKey.get(moKey) || [];
+    const dup = list.some(
+      x =>
+        x.documentNumber === item.documentNumber &&
+        x.partCode === item.partCode &&
+        (x.coilId || '') === (item.coilId || ''),
+    );
+    if (!dup) {
+      list.push(item);
+      itemsByMoKey.set(moKey, list);
+    }
+  };
+
+  if (dbActive) {
+    try {
+      const prisma = getPrismaClient();
+      const orClauses: any[] = [];
+      if (moNumbers.length > 0) orClauses.push({ referenceNumber: { in: moNumbers } });
+      if (moIds.length > 0) {
+        orClauses.push({ referenceNumber: { in: moIds } });
+        orClauses.push({
+          lines: { some: { productionOperation: { manufacturingOrderId: { in: moIds } } } },
+        });
+      }
+      const [dbDocs, dbCoilIssues] = await Promise.all([
+        orClauses.length > 0
+          ? prisma.inventoryDocument.findMany({
+              where: {
+                postingStatus: 'POSTED',
+                documentType: { in: ['ISSUE_RAW_MATERIAL', 'ISSUE_FINISHED_GOODS', 'TRANSFER'] as any },
+                OR: orClauses,
+              },
+              include: {
+                lines: {
+                  include: {
+                    part: { select: { id: true, partNumber: true, name: true } },
+                    unit: { select: { code: true } },
+                    productionOperation: { select: { manufacturingOrderId: true } },
+                    physicalCoil: {
+                      include: { material: { select: { grade: true } } },
+                    },
+                    materialLot: {
+                      select: {
+                        id: true,
+                        lotNumber: true,
+                        coilSerialNumber: true,
+                        thicknessMm: true,
+                        widthMm: true,
+                      },
+                    },
+                  },
+                },
+              },
+              orderBy: { createdAt: 'desc' },
+              take: 400,
+            })
+          : Promise.resolve([]),
+        prisma.coilIssueReturnRecord.findMany({
+          where: { manufacturingOrderId: { in: moIds } },
+          include: {
+            coil: {
+              include: {
+                material: { select: { grade: true } },
+                part: { select: { id: true, partNumber: true, name: true } },
+              },
+            },
+          },
+          orderBy: { issuedAt: 'desc' },
+          take: 400,
+        }),
+      ]);
+
+      for (const doc of dbDocs) {
+        for (const line of doc.lines || []) {
+          const targetMoKey =
+            line.productionOperation?.manufacturingOrderId ||
+            (doc.referenceNumber && moNumbers.includes(doc.referenceNumber) ? doc.referenceNumber : '') ||
+            (doc.referenceNumber && moIds.includes(doc.referenceNumber) ? doc.referenceNumber : '');
+          if (!targetMoKey) continue;
+          const coil = line.physicalCoil;
+          const unitCode = String(line.unit?.code || 'KG').toUpperCase();
+          const qty = Number(line.quantity || 0);
+          const weightKg = Number(line.weightKg || (unitCode === 'KG' ? qty : 0) || 0);
+          pushItem(targetMoKey, {
+            documentId: doc.id,
+            documentNumber: doc.documentNumber,
+            postedAt: doc.postedAt ? doc.postedAt.toISOString() : doc.documentDate?.toISOString() || null,
+            partId: line.part?.id || line.partId || '',
+            partCode: line.part?.partNumber || '',
+            partName: line.part?.name || '',
+            quantity: qty,
+            weightKg,
+            unitCode,
+            coilId: coil?.id || line.physicalCoilId || null,
+            coilCode: coil?.coilId || null,
+            coilPackSerial:
+              coil?.coilPackNumber ||
+              coil?.coilId ||
+              line.materialLot?.coilSerialNumber ||
+              line.materialLot?.lotNumber ||
+              null,
+            thicknessMm:
+              coil?.thicknessMm != null
+                ? Number(coil.thicknessMm)
+                : line.materialLot?.thicknessMm != null
+                  ? Number(line.materialLot.thicknessMm)
+                  : null,
+            widthMm:
+              coil?.widthMm != null
+                ? Number(coil.widthMm)
+                : line.materialLot?.widthMm != null
+                  ? Number(line.materialLot.widthMm)
+                  : null,
+            materialGrade: coil?.material?.grade || null,
+          });
+        }
+      }
+
+      for (const rec of dbCoilIssues) {
+        const moKey = rec.manufacturingOrderId || '';
+        if (!moKey) continue;
+        const coil = rec.coil;
+        const issuedKg = Number(rec.issuedWeightKg || 0);
+        pushItem(moKey, {
+          documentId: rec.inventoryDocumentId || rec.id,
+          documentNumber: rec.documentNumber || `COIL-${rec.id.slice(0, 8)}`,
+          postedAt: rec.issuedAt ? rec.issuedAt.toISOString() : null,
+          partId: coil?.part?.id || rec.partId || '',
+          partCode: coil?.part?.partNumber || '',
+          partName: coil?.part?.name || '',
+          quantity: issuedKg,
+          weightKg: issuedKg,
+          unitCode: 'KG',
+          coilId: coil?.id || rec.coilId || null,
+          coilCode: coil?.coilId || null,
+          coilPackSerial: coil?.coilPackNumber || coil?.coilId || null,
+          thicknessMm: coil?.thicknessMm != null ? Number(coil.thicknessMm) : null,
+          widthMm: coil?.widthMm != null ? Number(coil.widthMm) : null,
+          materialGrade: coil?.material?.grade || null,
+        });
+      }
+    } catch {
+      // Fall through to memory enrichment below
+    }
+  }
+
+  // Always supplement with in-memory stores (covers both memory mode & instant caches)
+  for (const mo of moList) {
+    const fallbackIssued = getFallbackIssuedMaterialsForMo(
+      mo.moNumber,
+      mo.id,
+      (mo.operations || []).map((o: any) => o.id),
+    );
+    for (const item of fallbackIssued) {
+      const memDoc = inventoryDocsStore.find(d => d.id === item.documentId || d.documentNumber === item.documentNumber);
+      const memLine = memDoc?.lines?.find((l: any) => l.id === item.id || l.partId === item.partId);
+      const coilRefId = (memLine as any)?.physicalCoilId || null;
+      const coil = coilRefId
+        ? physicalCoilsStore.find(c => c.id === coilRefId || c.coilId === coilRefId)
+        : undefined;
+      pushItem(mo.id, {
+        documentId: item.documentId,
+        documentNumber: item.documentNumber,
+        postedAt: item.postedAt,
+        partId: item.partId,
+        partCode: item.partCode,
+        partName: item.partName,
+        quantity: item.quantity,
+        weightKg: item.weightKg > 0 ? item.weightKg : item.unitCode === 'KG' ? item.quantity : 0,
+        unitCode: item.unitCode,
+        coilId: coil?.id || coilRefId || null,
+        coilCode: coil?.coilId || null,
+        coilPackSerial: (coil as any)?.coilPackNumber || coil?.coilId || (memLine as any)?.lotCode || null,
+        thicknessMm: coil?.thicknessMm != null ? Number(coil.thicknessMm) : null,
+        widthMm: coil?.widthMm != null ? Number(coil.widthMm) : null,
+        materialGrade: (coil as any)?.materialGrade || (coil as any)?.grade || null,
+      });
+    }
+  }
+
+  for (const rec of coilIssueRecordsStore) {
+    const moKey = (rec as any).manufacturingOrderId || '';
+    if (!moKey) continue;
+    const coil = physicalCoilsStore.find(c => c.id === rec.coilId || c.coilId === rec.coilId);
+    const part = partsStore.find(p => p.id === (coil?.partId || (rec as any).partId));
+    pushItem(moKey, {
+      documentId: (rec as any).inventoryDocumentId || rec.id,
+      documentNumber: (rec as any).documentNumber || `COIL-${rec.id.slice(0, 8)}`,
+      postedAt: rec.issuedAt || null,
+      partId: part?.id || (rec as any).partId || '',
+      partCode: part?.code || '',
+      partName: part?.name || '',
+      quantity: Number(rec.issuedWeightKg || 0),
+      weightKg: Number(rec.issuedWeightKg || 0),
+      unitCode: 'KG',
+      coilId: coil?.id || rec.coilId || null,
+      coilCode: coil?.coilId || null,
+      coilPackSerial: (coil as any)?.coilPackNumber || coil?.coilId || null,
+      thicknessMm: coil?.thicknessMm != null ? Number(coil.thicknessMm) : null,
+      widthMm: coil?.widthMm != null ? Number(coil.widthMm) : null,
+      materialGrade: (coil as any)?.materialGrade || (coil as any)?.grade || null,
+    });
+  }
+
+  return moList.map((mo: any) => {
+    const byId = itemsByMoKey.get(String(mo.id)) || [];
+    const byNum = mo.moNumber ? itemsByMoKey.get(String(mo.moNumber)) || [] : [];
+    const merged: MoIssuedMaterialSummaryItem[] = [];
+    for (const item of [...byId, ...byNum]) {
+      const dup = merged.some(
+        x =>
+          x.documentNumber === item.documentNumber &&
+          x.partCode === item.partCode &&
+          (x.coilId || '') === (item.coilId || ''),
+      );
+      if (!dup) merged.push(item);
+    }
+    const totalIssuedWeightKg =
+      Math.round(merged.reduce((sum, x) => sum + Number(x.weightKg || 0), 0) * 100) / 100;
+    return {
+      moId: String(mo.id),
+      moNumber: String(mo.moNumber),
+      partId: String(mo.partId || ''),
+      partCode: String(mo.partCode || ''),
+      partName: String(mo.partName || ''),
+      targetQuantity: Number(mo.targetQuantity || mo.plannedQty || 0),
+      status: String(mo.status || 'PLANNED'),
+      totalIssuedWeightKg,
+      issuedItems: merged,
+    };
+  });
+}
+
 apiRouter.get('/cutting-programs', async (_req: Request, res: Response) => {
   try {
-    // Enrich rows with live Manufacturing Order status if connected
+    // Enrich rows with live Manufacturing Order status + material load overview
+    const moMaterialLoads = await buildLiveMoMaterialLoadsOverview();
     const moStatusById = new Map<string, { moNumber: string; status: string }>();
-    for (const mo of manufacturingOrdersStore) {
-      moStatusById.set(mo.id, { moNumber: mo.moNumber, status: mo.status });
+    for (const mo of moMaterialLoads) {
+      moStatusById.set(mo.moId, { moNumber: mo.moNumber, status: mo.status });
       moStatusById.set(mo.moNumber, { moNumber: mo.moNumber, status: mo.status });
     }
-    if (isDatabaseUrlConfigured()) {
-      try {
-        const dbMos = await getPrismaClient().manufacturingOrder.findMany({
-          select: { id: true, moNumber: true, status: true },
-          take: 500,
-          orderBy: { createdAt: 'desc' },
-        });
-        for (const m of dbMos) {
-          moStatusById.set(m.id, { moNumber: m.moNumber, status: String(m.status) });
-          moStatusById.set(m.moNumber, { moNumber: m.moNumber, status: String(m.status) });
-        }
-      } catch {
-        // fallback to memory store
+    for (const mo of manufacturingOrdersStore) {
+      if (!moStatusById.has(mo.id)) {
+        moStatusById.set(mo.id, { moNumber: mo.moNumber, status: mo.status });
+      }
+      if (!moStatusById.has(mo.moNumber)) {
+        moStatusById.set(mo.moNumber, { moNumber: mo.moNumber, status: mo.status });
       }
     }
 
@@ -30486,6 +30781,7 @@ apiRouter.get('/cutting-programs', async (_req: Request, res: Response) => {
         programs: enriched,
         partSpecs: partCuttingSpecsStore,
         nextCuttingNumber: generateNextCuttingNumber(),
+        moMaterialLoads,
       },
     });
   } catch (err) {
@@ -30917,20 +31213,27 @@ apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res
     const createdByUserId =
       typeof req.body?.createdByUserId === 'string' ? req.body.createdByUserId : undefined;
 
-    const targetRows = doc.rows.filter(
+    const candidateRows = doc.rows.filter(
+      r => (!requestedRowIds || requestedRowIds.includes(r.id)) && !r.warehouseIssueDocNumber,
+    );
+
+    const secondarySubCutRows = candidateRows.filter(
+      r => r.consumesRawMaterial === false || r.cuttingRole === 'SECONDARY_SUB_CUT',
+    );
+    const primaryRows = candidateRows.filter(
       r =>
-        (!requestedRowIds || requestedRowIds.includes(r.id)) &&
-        !r.warehouseIssueDocNumber &&
+        r.consumesRawMaterial !== false &&
+        r.cuttingRole !== 'SECONDARY_SUB_CUT' &&
         Number(r.cutWeightKg) > 0,
     );
 
-    if (targetRows.length === 0) {
+    if (primaryRows.length === 0 && secondarySubCutRows.length === 0) {
       const alreadyIssuedCount = doc.rows.filter(r => Boolean(r.warehouseIssueDocNumber)).length;
       return res.status(400).json({
         success: false,
         message:
           alreadyIssuedCount > 0
-            ? 'حواله خروجی انبار (۲۶۱) قبلاً برای تمام ردیف‌های دارای وزن این برنامه ثبت شده است.'
+            ? 'حواله خروجی انبار (۲۶۱) قبلاً برای تمام ردیف‌های دارای مصرف مواد ثبت شده است.'
             : 'ردیف دارای وزن مثبت برای صدور حواله انبار (۲۶۱) یافت نشد.',
       });
     }
@@ -30938,7 +31241,69 @@ apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res
     const dbActive = isDatabaseUrlConfigured();
     const prisma = dbActive ? getPrismaClient() : null;
 
-    // Group rows by resolved PhysicalCoil ID (falling back to coilPackSerial lookup)
+    // Detect MOs that ALREADY had their coil/material issued via "بارگذاری مواد" so we NEVER double-deduct
+    const moLoadsOverview = await buildLiveMoMaterialLoadsOverview();
+    const moLoadsByKey = new Map<string, MoMaterialLoadOverview>();
+    for (const m of moLoadsOverview) {
+      moLoadsByKey.set(m.moId, m);
+      moLoadsByKey.set(m.moNumber, m);
+    }
+
+    const linkedExistingDocs: Array<{
+      documentId: string;
+      documentNumber: string;
+      moNumber: string;
+      totalWeightKg: number;
+      rowIds: string[];
+    }> = [];
+    const targetRows: CuttingProgramRow[] = [];
+    const linkedAtIso = new Date().toISOString();
+
+    for (const row of primaryRows) {
+      const moLoad =
+        (row.manufacturingOrderId && moLoadsByKey.get(row.manufacturingOrderId)) ||
+        (row.manufacturingOrderNumber && moLoadsByKey.get(row.manufacturingOrderNumber)) ||
+        null;
+
+      const matchedExistingIssue = moLoad?.issuedItems.find(item => {
+        if (row.coilId && item.coilId && item.coilId === row.coilId) return true;
+        if (
+          row.coilPackSerial &&
+          item.coilPackSerial &&
+          item.coilPackSerial.toLowerCase() === row.coilPackSerial.toLowerCase()
+        ) {
+          return true;
+        }
+        if (
+          row.materialAlreadyIssuedOnMo &&
+          row.rawMaterialCode &&
+          item.partCode &&
+          item.partCode.toLowerCase() === row.rawMaterialCode.toLowerCase()
+        ) {
+          return true;
+        }
+        return false;
+      }) || (row.materialAlreadyIssuedOnMo && moLoad?.issuedItems[0] ? moLoad.issuedItems[0] : null);
+
+      if (matchedExistingIssue) {
+        row.materialAlreadyIssuedOnMo = true;
+        row.warehouseIssueDocId = matchedExistingIssue.documentId;
+        row.warehouseIssueDocNumber = matchedExistingIssue.documentNumber;
+        row.warehouseIssuedWeightKg = Number(row.cutWeightKg || matchedExistingIssue.weightKg || 0);
+        row.warehouseIssuedAt = matchedExistingIssue.postedAt || linkedAtIso;
+        linkedExistingDocs.push({
+          documentId: matchedExistingIssue.documentId,
+          documentNumber: matchedExistingIssue.documentNumber,
+          moNumber: moLoad?.moNumber || row.manufacturingOrderNumber || '',
+          totalWeightKg: Number(row.cutWeightKg || 0),
+          rowIds: [row.id],
+        });
+      } else {
+        targetRows.push(row);
+      }
+    }
+
+    // Group remaining fresh-issue rows by resolved PhysicalCoil ID (falling back to coilPackSerial lookup)
     const rowsByCoil = new Map<string, CuttingProgramRow[]>();
     const nonCoilRows: CuttingProgramRow[] = [];
 
@@ -31222,8 +31587,10 @@ apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res
     doc.warehouseIssueDocNumbers = Array.from(
       new Set(doc.rows.map(r => r.warehouseIssueDocNumber).filter((x): x is string => Boolean(x)))
     );
-    if (issuedDocs.length > 0) {
-      doc.warehouseIssuedAt = issuedAtIso;
+    if (issuedDocs.length > 0 || linkedExistingDocs.length > 0 || secondarySubCutRows.length > 0) {
+      if (issuedDocs.length > 0 || linkedExistingDocs.length > 0) {
+        doc.warehouseIssuedAt = issuedAtIso;
+      }
       if (doc.status === 'DRAFT' || doc.status === 'ISSUED') {
         doc.status = 'IN_CUTTING';
       }
@@ -31236,17 +31603,38 @@ apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res
 
     const totalPostedKg =
       Math.round(issuedDocs.reduce((sum, d) => sum + d.totalWeightKg, 0) * 100) / 100;
+    const anyHandled =
+      issuedDocs.length > 0 || linkedExistingDocs.length > 0 || secondarySubCutRows.length > 0;
 
-    return res.status(issuedDocs.length > 0 ? 200 : 400).json({
-      success: issuedDocs.length > 0,
-      message:
-        issuedDocs.length > 0
-          ? `حواله خروجی انبار (۲۶۱) به وزن ${totalPostedKg} کیلوگرم در ${issuedDocs.length} سند (${issuedDocs.map(d => d.documentNumber).join('، ')}) ثبت و از مانده رول کسر شد.${
-              errors.length > 0 ? ` (${errors.length} مورد خطا)` : ''
-            }`
-          : errors[0]?.error || 'ثبت حواله خروجی انبار ناموفق بود.',
+    const msgParts: string[] = [];
+    if (issuedDocs.length > 0) {
+      msgParts.push(
+        `حواله خروجی انبار (۲۶۱) به وزن ${totalPostedKg} کیلوگرم در ${issuedDocs.length} سند (${issuedDocs.map(d => d.documentNumber).join('، ')}) ثبت و از مانده رول کسر شد`,
+      );
+    }
+    if (linkedExistingDocs.length > 0) {
+      msgParts.push(
+        `${linkedExistingDocs.length} ردیف به حواله ۲۶۱ قبلی بارگذاری مواد MO (${Array.from(new Set(linkedExistingDocs.map(d => d.documentNumber))).join('، ')}) متصل شد (بدون کسر مجدد از انبار)`,
+      );
+    }
+    if (secondarySubCutRows.length > 0) {
+      msgParts.push(
+        `${secondarySubCutRows.length} ردیف «برش ثانویه / تقسیم سایز» بدون مصرف مجدد مواد انبار تایید شد`,
+      );
+    }
+    if (errors.length > 0 && msgParts.length > 0) {
+      msgParts.push(`(${errors.length} مورد خطا)`);
+    }
+
+    return res.status(anyHandled ? 200 : 400).json({
+      success: anyHandled,
+      message: anyHandled
+        ? `${msgParts.join(' · ')}.`
+        : errors[0]?.error || 'ثبت حواله خروجی انبار ناموفق بود.',
       data: doc,
       issuedDocs,
+      linkedExistingDocs,
+      secondarySubCutCount: secondarySubCutRows.length,
       errors,
     });
   } catch (err) {

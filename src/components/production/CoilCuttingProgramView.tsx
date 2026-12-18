@@ -24,7 +24,7 @@ import {
   BarChart3,
   ClipboardCheck,
 } from 'lucide-react';
-import type { Part } from '../../types/inventory';
+import type { Part, Routing, OperationStep } from '../../types/inventory';
 import {
   type CuttingProgramDocument,
   type CuttingProgramRow,
@@ -56,12 +56,32 @@ export interface CuttingProgramPrefillPayload {
   coilWidthMm?: number;
   materialGrade?: string;
   cutDimensionMm?: number | null;
+  sideCutMm?: number | null;
   piecesPerStrip?: number | null;
   targetQty?: number | null;
+  // Universal MO & Pre-Loaded Coil linkage
+  manufacturingOrderId?: string | null;
+  manufacturingOrderNumber?: string | null;
+  manufacturingOrderStatus?: string | null;
+  coilId?: string | null;
+  coilCode?: string | null;
+  coilPackSerial?: string | null;
+  warehouseIssueDocId?: string | null;
+  warehouseIssueDocNumber?: string | null;
+  warehouseIssuedWeightKg?: number | null;
+  materialAlreadyIssuedOnMo?: boolean;
+  // Routing Cutting Process linkage
+  routingStepNumber?: number | null;
+  routingStepCode?: string | null;
+  routingStepName?: string | null;
+  cuttingRole?: 'PRIMARY_MATERIAL_CUT' | 'SECONDARY_SUB_CUT';
+  consumesRawMaterial?: boolean;
+  sourceLabel?: string;
 }
 
 export interface CoilCuttingProgramViewProps {
   parts: Part[];
+  routings?: Routing[];
   onRefreshData?: () => void;
 }
 
@@ -93,6 +113,36 @@ interface OpenMoOption {
   partName: string;
   targetQuantity: number;
   status: string;
+}
+
+interface MoIssuedMaterialSummaryItem {
+  documentId: string;
+  documentNumber: string;
+  postedAt: string | null;
+  partId: string;
+  partCode: string;
+  partName: string;
+  quantity: number;
+  weightKg: number;
+  unitCode: string;
+  coilId: string | null;
+  coilCode: string | null;
+  coilPackSerial: string | null;
+  thicknessMm: number | null;
+  widthMm: number | null;
+  materialGrade: string | null;
+}
+
+interface MoMaterialLoadOverview {
+  moId: string;
+  moNumber: string;
+  partId: string;
+  partCode: string;
+  partName: string;
+  targetQuantity: number;
+  status: string;
+  totalIssuedWeightKg: number;
+  issuedItems: MoIssuedMaterialSummaryItem[];
 }
 
 type CuttingSubView = 'EDITOR' | 'ARCHIVE' | 'SPECS';
@@ -168,11 +218,18 @@ function createEmptyRow(rowNo: number, seedFrom?: Partial<CuttingProgramRow>): C
     manufacturingOrderId: null,
     manufacturingOrderNumber: null,
     manufacturingOrderStatus: null,
+    routingStepNumber: null,
+    routingStepCode: null,
+    routingStepName: null,
+    cuttingRole: 'PRIMARY_MATERIAL_CUT',
+    consumesRawMaterial: true,
+    materialAlreadyIssuedOnMo: false,
   };
 }
 
 export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
   parts,
+  routings: propRoutings,
   onRefreshData,
 }) => {
   const router = useErpRouter();
@@ -186,6 +243,8 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
   const [partSpecs, setPartSpecs] = useState<Record<string, PartCuttingSpec>>({});
   const [coils, setCoils] = useState<WarehouseCoilOption[]>([]);
   const [openMos, setOpenMos] = useState<OpenMoOption[]>([]);
+  const [moMaterialLoads, setMoMaterialLoads] = useState<MoMaterialLoadOverview[]>([]);
+  const [fetchedRoutings, setFetchedRoutings] = useState<Routing[]>([]);
   const [operators, setOperators] = useState<Array<{ id: string; code?: string; name: string }>>([]);
   const [bomSheetByPartId, setBomSheetByPartId] = useState<
     Record<
@@ -200,6 +259,11 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
       }
     >
   >({});
+
+  const effectiveRoutings = useMemo(
+    () => (propRoutings && propRoutings.length > 0 ? propRoutings : fetchedRoutings),
+    [propRoutings, fetchedRoutings],
+  );
 
   // Editor state
   const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
@@ -237,12 +301,13 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
   const loadAllData = useCallback(async () => {
     setLoading(true);
     try {
-      const [progRes, coilsRes, mosRes, opsRes, readinessRes] = await Promise.all([
+      const [progRes, coilsRes, mosRes, opsRes, readinessRes, routingsRes] = await Promise.all([
         fetch('/api/cutting-programs'),
         fetch('/api/inventory/coils').catch(() => null),
         fetch('/api/wip/manufacturing-orders').catch(() => null),
         fetch('/api/operators').catch(() => null),
         fetch('/api/engineering/readiness').catch(() => null),
+        propRoutings && propRoutings.length > 0 ? Promise.resolve(null) : fetch('/api/routings').catch(() => null),
       ]);
 
       if (progRes.ok) {
@@ -250,9 +315,16 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         const payload = json?.data || {};
         setPrograms(Array.isArray(payload.programs) ? payload.programs : []);
         setPartSpecs(payload.partSpecs && typeof payload.partSpecs === 'object' ? payload.partSpecs : {});
+        setMoMaterialLoads(Array.isArray(payload.moMaterialLoads) ? payload.moMaterialLoads : []);
         if (!editingId && payload.nextCuttingNumber) {
           setCuttingNumber(String(payload.nextCuttingNumber));
         }
+      }
+
+      if (routingsRes && routingsRes.ok) {
+        const rtJson = await routingsRes.json();
+        const rawRt = Array.isArray(rtJson) ? rtJson : Array.isArray(rtJson?.data) ? rtJson.data : [];
+        setFetchedRoutings(rawRt);
       }
 
       if (coilsRes && coilsRes.ok) {
@@ -385,16 +457,83 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     [parts],
   );
 
-  // Live active warehouse coils (remainingWeightKg > 0 & not consumed/scrapped)
+  // Map of coils already allocated/loaded onto open MOs (so fully-allocated coils stay visible for cutting!)
+  const moAllocatedCoilMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { moId: string; moNumber: string; documentId: string; documentNumber: string; weightKg: number }
+    >();
+    for (const mo of moMaterialLoads) {
+      for (const item of mo.issuedItems || []) {
+        if (item.coilId) {
+          map.set(item.coilId, {
+            moId: mo.moId,
+            moNumber: mo.moNumber,
+            documentId: item.documentId,
+            documentNumber: item.documentNumber,
+            weightKg: item.weightKg,
+          });
+        }
+        if (item.coilPackSerial) {
+          map.set(`SERIAL:${item.coilPackSerial.toLowerCase()}`, {
+            moId: mo.moId,
+            moNumber: mo.moNumber,
+            documentId: item.documentId,
+            documentNumber: item.documentNumber,
+            weightKg: item.weightKg,
+          });
+        }
+      }
+    }
+    return map;
+  }, [moMaterialLoads]);
+
+  const moLoadByKey = useMemo(() => {
+    const map = new Map<string, MoMaterialLoadOverview>();
+    for (const m of moMaterialLoads) {
+      map.set(m.moId, m);
+      map.set(m.moNumber, m);
+    }
+    return map;
+  }, [moMaterialLoads]);
+
+  const getCuttingStepsForPart = useCallback(
+    (partId?: string, partCode?: string): OperationStep[] => {
+      if (!partId && !partCode) return [];
+      const codeNorm = String(partCode || '').trim().toLowerCase();
+      const rt = effectiveRoutings.find(
+        r =>
+          (partId && r.partId === partId) ||
+          (codeNorm && String(r.partCode || '').trim().toLowerCase() === codeNorm),
+      );
+      if (!rt || !Array.isArray(rt.operations)) return [];
+      const explicit = rt.operations.filter(op => Boolean(op.isCuttingOperation));
+      if (explicit.length > 0) return explicit;
+      return rt.operations.filter(
+        op =>
+          String(op.processType || '').toUpperCase() === 'SHEARING' ||
+          String(op.processType || '').toUpperCase() === 'BLANKING',
+      );
+    },
+    [effectiveRoutings],
+  );
+
+  // Live active warehouse coils + any coil already allocated/loaded onto an active MO (even if remainingWeightKg = 0!)
   const activeWarehouseCoils = useMemo(() => {
     const selectedIds = new Set(rows.map(r => r.coilId).filter(Boolean));
     return coils.filter(c => {
       if (!c.coilNumber) return false;
       if (selectedIds.has(c.id)) return true;
+      if (
+        moAllocatedCoilMap.has(c.id) ||
+        moAllocatedCoilMap.has(`SERIAL:${c.coilNumber.toLowerCase()}`)
+      ) {
+        return true;
+      }
       const phys = String(c.physicalStatus || '').toUpperCase();
       return c.remainingWeightKg > 0.01 && phys !== 'CONSUMED' && phys !== 'DEPLETED' && phys !== 'SCRAPPED';
     });
-  }, [coils, rows]);
+  }, [coils, rows, moAllocatedCoilMap]);
 
   const activeCoilsTotalRemainingKg = useMemo(
     () =>
@@ -532,7 +671,7 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     [sheetMaterialCatalog],
   );
 
-  // Step 2: Coil Pack options filtered strictly to the selected Sheet on this row
+  // Step 2: Coil Pack options filtered strictly to the selected Sheet on this row (+ allocated coils for linked MO)
   const getCoilOptionsForRow = useCallback(
     (row: CuttingProgramRow): { options: SearchableOption[]; matchedSheetCount: number; filteredBySheet: boolean } => {
       const sheet = resolveSheetForRow(row);
@@ -540,36 +679,209 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         ? sheet.activeCoils
         : activeWarehouseCoils;
 
-      // Ensure currently selected coil on this row stays visible even if remaining weight reached 0 after issue
+      // Ensure currently selected coil AND any coil loaded onto row's linked MO stay visible even if remainingWeightKg = 0
       const list = [...sourceCoils];
+      const linkedMoLoad =
+        (row.manufacturingOrderId && moLoadByKey.get(row.manufacturingOrderId)) ||
+        (row.manufacturingOrderNumber && moLoadByKey.get(row.manufacturingOrderNumber)) ||
+        null;
+      if (linkedMoLoad) {
+        for (const item of linkedMoLoad.issuedItems || []) {
+          if (!item.coilId) continue;
+          if (!list.some(c => c.id === item.coilId)) {
+            const loadedCoil = coils.find(c => c.id === item.coilId);
+            if (loadedCoil) list.unshift(loadedCoil);
+          }
+        }
+      }
       if (row.coilId && !list.some(c => c.id === row.coilId)) {
         const current = coils.find(c => c.id === row.coilId);
         if (current) list.unshift(current);
       }
 
       const options: SearchableOption[] = list.map(c => {
+        const alloc =
+          moAllocatedCoilMap.get(c.id) ||
+          moAllocatedCoilMap.get(`SERIAL:${c.coilNumber.toLowerCase()}`);
         const qualWarn =
           c.qualityStatus && c.qualityStatus !== 'AVAILABLE' ? ` · ⚠ ${c.qualityStatus}` : '';
         const whLabel = c.warehouseName ? ` · ${c.warehouseName}` : '';
         const heatLabel = c.heatNumber ? ` · ذوب ${c.heatNumber}` : '';
         const sheetTag = !sheet && c.partCode ? ` · کد ${c.partCode}` : '';
+        const allocTag = alloc
+          ? ` · تخصیص‌یافته به ${alloc.moNumber} (${formatNumber(Math.round(alloc.weightKg))} kg · ${alloc.documentNumber})`
+          : '';
         return {
           value: c.id,
-          label: `${c.coilNumber} · مانده ${formatNumber(Math.round(c.remainingWeightKg))} kg`,
-          sublabel: `از ${formatNumber(Math.round(c.initialWeightKg || c.remainingWeightKg))} kg · ${c.materialGrade || 'ورق'} (${toPersianDigits(c.thicknessMm || 0)}×${toPersianDigits(c.widthMm || 0)})${sheetTag}${heatLabel}${whLabel}${qualWarn}`,
+          label:
+            c.remainingWeightKg <= 0.05 && alloc
+              ? `${c.coilNumber} · تخصیص کامل به ${alloc.moNumber} (بدون کسر مجدد)`
+              : `${c.coilNumber} · مانده ${formatNumber(Math.round(c.remainingWeightKg))} kg`,
+          sublabel: `از ${formatNumber(Math.round(c.initialWeightKg || c.remainingWeightKg))} kg · ${c.materialGrade || 'ورق'} (${toPersianDigits(c.thicknessMm || 0)}×${toPersianDigits(c.widthMm || 0)})${sheetTag}${allocTag}${heatLabel}${whLabel}${qualWarn}`,
         };
       });
 
       return {
         options,
-        matchedSheetCount: sheet ? sheet.activeCoils.length : activeWarehouseCoils.length,
+        matchedSheetCount: list.length,
         filteredBySheet: Boolean(sheet),
       };
     },
-    [resolveSheetForRow, activeWarehouseCoils, coils],
+    [resolveSheetForRow, activeWarehouseCoils, coils, moAllocatedCoilMap, moLoadByKey],
   );
 
-  // Consume optional handoff prefill from Engineering Readiness view
+  // Build a cutting row directly from a live Manufacturing Order (with its pre-loaded coil & routing cutting step)
+  const buildRowFromMoOverview = useCallback(
+    (moLoad: MoMaterialLoadOverview, rowNo: number): CuttingProgramRow => {
+      const part =
+        parts.find(p => p.id === moLoad.partId) ||
+        parts.find(p => p.code && moLoad.partCode && p.code.toLowerCase() === moLoad.partCode.toLowerCase()) ||
+        null;
+      const savedSpec = part ? partSpecs[part.id] : undefined;
+      const bomSheet = part ? bomSheetByPartId[part.id] : undefined;
+      const cutSteps = getCuttingStepsForPart(part?.id || moLoad.partId, part?.code || moLoad.partCode);
+      const primaryStep = cutSteps[0] || null;
+
+      // Prefer a coil/sheet already issued onto this MO via Material Load
+      const firstIssuedCoilItem =
+        moLoad.issuedItems.find(i => Boolean(i.coilId || i.coilPackSerial)) ||
+        moLoad.issuedItems[0] ||
+        null;
+      const matchedCoil =
+        (firstIssuedCoilItem?.coilId && coils.find(c => c.id === firstIssuedCoilItem.coilId)) ||
+        (firstIssuedCoilItem?.coilPackSerial &&
+          coils.find(
+            c =>
+              c.coilNumber.toLowerCase() === firstIssuedCoilItem.coilPackSerial!.toLowerCase() ||
+              (c.coilCode && c.coilCode.toLowerCase() === firstIssuedCoilItem.coilPackSerial!.toLowerCase()),
+          )) ||
+        null;
+
+      const candidateSheetCode =
+        matchedCoil?.partCode ||
+        firstIssuedCoilItem?.partCode ||
+        bomSheet?.partCode ||
+        savedSpec?.defaultRawMaterialCode ||
+        '';
+      const matchedSheet =
+        (matchedCoil?.partId && sheetMaterialCatalog.find(s => s.partId === matchedCoil.partId)) ||
+        (firstIssuedCoilItem?.partId && sheetMaterialCatalog.find(s => s.partId === firstIssuedCoilItem.partId)) ||
+        (candidateSheetCode &&
+          sheetMaterialCatalog.find(
+            s => s.partCode.trim().toLowerCase() === candidateSheetCode.trim().toLowerCase(),
+          )) ||
+        null;
+
+      const autoCoil =
+        matchedCoil ||
+        (matchedSheet && matchedSheet.activeCoils.length === 1 ? matchedSheet.activeCoils[0] : null);
+
+      const thicknessMm =
+        autoCoil?.thicknessMm ||
+        firstIssuedCoilItem?.thicknessMm ||
+        matchedSheet?.thicknessMm ||
+        bomSheet?.thicknessMm ||
+        0;
+      const coilWidthMm =
+        autoCoil?.widthMm ||
+        firstIssuedCoilItem?.widthMm ||
+        matchedSheet?.widthMm ||
+        bomSheet?.widthMm ||
+        1000;
+      const cutDimensionMm =
+        primaryStep?.cuttingDimensionMm || savedSpec?.defaultCutDimensionMm || 0;
+      const sideCutMm =
+        primaryStep?.cuttingSideCutMm ?? savedSpec?.defaultSideCutMm ?? null;
+      const piecesPerStrip =
+        primaryStep?.cuttingPiecesPerStrip ?? savedSpec?.piecesPerStrip ?? null;
+      const sheetCount =
+        moLoad.targetQuantity > 0 && piecesPerStrip && piecesPerStrip > 0
+          ? Math.ceil(moLoad.targetQuantity / piecesPerStrip)
+          : 0;
+      const exactKg = calculateExactCuttingWeightKg(thicknessMm, coilWidthMm, cutDimensionMm, sheetCount);
+      const cuttingRole: 'PRIMARY_MATERIAL_CUT' | 'SECONDARY_SUB_CUT' =
+        primaryStep?.cuttingRole === 'SECONDARY_SUB_CUT' ? 'SECONDARY_SUB_CUT' : 'PRIMARY_MATERIAL_CUT';
+      const consumesRawMaterial =
+        cuttingRole === 'SECONDARY_SUB_CUT' ? false : primaryStep?.consumesRawMaterial !== false;
+
+      const hasAlreadyIssued = Boolean(firstIssuedCoilItem?.documentNumber);
+
+      return {
+        ...createEmptyRow(rowNo),
+        partId: part?.id || moLoad.partId,
+        partCode: part?.code || moLoad.partCode,
+        partName: part?.name || moLoad.partName,
+        rawMaterialPartId: matchedCoil?.partId || matchedSheet?.partId || firstIssuedCoilItem?.partId || null,
+        rawMaterialCode: matchedCoil?.partCode || matchedSheet?.partCode || candidateSheetCode || '',
+        materialGrade:
+          autoCoil?.materialGrade ||
+          firstIssuedCoilItem?.materialGrade ||
+          matchedSheet?.materialGrade ||
+          bomSheet?.materialGrade ||
+          '',
+        thicknessMm,
+        coilWidthMm,
+        coilId: autoCoil?.id || firstIssuedCoilItem?.coilId || null,
+        coilCode: autoCoil?.coilCode || firstIssuedCoilItem?.coilCode || null,
+        coilPackSerial: autoCoil?.coilNumber || firstIssuedCoilItem?.coilPackSerial || '',
+        cutDimensionMm,
+        sideCutMm,
+        piecesPerStrip,
+        sheetCount,
+        cutWeightKg: roundCuttingWeightKg(exactKg),
+        estimatedPartsQty:
+          piecesPerStrip && sheetCount > 0 ? Math.round(piecesPerStrip * sheetCount) : null,
+        manufacturingOrderId: moLoad.moId,
+        manufacturingOrderNumber: moLoad.moNumber,
+        manufacturingOrderStatus: moLoad.status,
+        routingStepNumber: primaryStep?.stepNumber ?? null,
+        routingStepCode: primaryStep?.stepCode ?? null,
+        routingStepName: primaryStep?.stepName ?? null,
+        cuttingRole,
+        consumesRawMaterial,
+        materialAlreadyIssuedOnMo: hasAlreadyIssued,
+        warehouseIssueDocId: hasAlreadyIssued ? firstIssuedCoilItem?.documentId || null : null,
+        warehouseIssueDocNumber: hasAlreadyIssued ? firstIssuedCoilItem?.documentNumber || null : null,
+        warehouseIssuedWeightKg: hasAlreadyIssued
+          ? Number(firstIssuedCoilItem?.weightKg || roundCuttingWeightKg(exactKg) || 0)
+          : null,
+        warehouseIssuedAt: hasAlreadyIssued ? firstIssuedCoilItem?.postedAt || null : null,
+      };
+    },
+    [parts, partSpecs, bomSheetByPartId, getCuttingStepsForPart, coils, sheetMaterialCatalog],
+  );
+
+  const handleAddMoToEditor = useCallback(
+    (moLoad: MoMaterialLoadOverview) => {
+      // If already in editor rows, notify instead of duplicating
+      if (rows.some(r => r.manufacturingOrderId === moLoad.moId || r.manufacturingOrderNumber === moLoad.moNumber)) {
+        setNotice({
+          tone: 'info',
+          title: `دستور ساخت ${moLoad.moNumber} هم‌اکنون در جدول برشکاری زیر موجود است`,
+        });
+        return;
+      }
+      setRows(prev => {
+        const onlyEmptyPlaceholder =
+          prev.length === 1 && !prev[0].partId && !prev[0].coilId && !prev[0].manufacturingOrderId;
+        const nextRowNo = onlyEmptyPlaceholder ? 1 : prev.length + 1;
+        const seeded = buildRowFromMoOverview(moLoad, nextRowNo);
+        return onlyEmptyPlaceholder ? [seeded] : [...prev, seeded];
+      });
+      setSubView('EDITOR');
+      setNotice({
+        tone: 'success',
+        title: `دستور ساخت ${moLoad.moNumber} (${moLoad.partName || moLoad.partCode}) به فرم برشکاری اضافه شد`,
+        detail:
+          moLoad.issuedItems.length > 0
+            ? `رول/مواد قبلاً بارگذاری‌شده (${moLoad.issuedItems[0].coilPackSerial || moLoad.issuedItems[0].partCode} · حواله ${moLoad.issuedItems[0].documentNumber}) به‌صورت خودکار متصل شد و از کسر مجدد انبار جلوگیری می‌شود.`
+            : 'اکنون رول ورق و ابعاد برش را بررسی کرده و برنامه برش را ذخیره یا چاپ نمایید.',
+      });
+    },
+    [rows, buildRowFromMoOverview],
+  );
+
+  // Consume optional handoff prefill from Engineering Readiness, MO Management, Create MO, or Material Load
   useEffect(() => {
     if (loading || parts.length === 0) return;
     let raw: string | null = null;
@@ -582,15 +894,36 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     try {
       window.sessionStorage.removeItem(CUTTING_PREFILL_STORAGE_KEY);
       const prefill = JSON.parse(raw) as CuttingProgramPrefillPayload;
-      if (!prefill || (!prefill.partId && !prefill.partCode)) return;
+      if (!prefill || (!prefill.partId && !prefill.partCode && !prefill.manufacturingOrderId)) return;
+
+      const moLoad =
+        (prefill.manufacturingOrderId && moLoadByKey.get(prefill.manufacturingOrderId)) ||
+        (prefill.manufacturingOrderNumber && moLoadByKey.get(prefill.manufacturingOrderNumber)) ||
+        null;
 
       const part =
         (prefill.partId && parts.find(p => p.id === prefill.partId)) ||
         (prefill.partCode && parts.find(p => p.code === prefill.partCode)) ||
+        (moLoad?.partId && parts.find(p => p.id === moLoad.partId)) ||
         null;
       const savedSpec = part ? partSpecs[part.id] : undefined;
+      const cutSteps = getCuttingStepsForPart(part?.id || prefill.partId, part?.code || prefill.partCode);
+      const primaryStep = cutSteps[0] || null;
+      const firstIssuedItem =
+        moLoad?.issuedItems.find(i => Boolean(i.coilId || i.coilPackSerial)) ||
+        moLoad?.issuedItems[0] ||
+        null;
+
+      const resolvedCoil =
+        (prefill.coilId && coils.find(c => c.id === prefill.coilId)) ||
+        (prefill.coilPackSerial &&
+          coils.find(c => c.coilNumber.toLowerCase() === prefill.coilPackSerial!.toLowerCase())) ||
+        (firstIssuedItem?.coilId && coils.find(c => c.id === firstIssuedItem.coilId)) ||
+        null;
 
       const matchedSheet =
+        (resolvedCoil?.partId &&
+          sheetMaterialCatalog.find(s => s.partId === resolvedCoil.partId || s.key === resolvedCoil.partId)) ||
         (prefill.rawMaterialPartId &&
           sheetMaterialCatalog.find(
             s => s.partId === prefill.rawMaterialPartId || s.key === prefill.rawMaterialPartId,
@@ -599,20 +932,37 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
           sheetMaterialCatalog.find(
             s => s.partCode.trim().toLowerCase() === prefill.rawMaterialCode!.trim().toLowerCase(),
           )) ||
+        (firstIssuedItem?.partCode &&
+          sheetMaterialCatalog.find(
+            s => s.partCode.trim().toLowerCase() === firstIssuedItem.partCode.trim().toLowerCase(),
+          )) ||
         null;
 
-      const autoCoil = matchedSheet && matchedSheet.activeCoils.length === 1 ? matchedSheet.activeCoils[0] : null;
+      const autoCoil =
+        resolvedCoil ||
+        (matchedSheet && matchedSheet.activeCoils.length === 1 ? matchedSheet.activeCoils[0] : null);
       const thicknessMm =
-        autoCoil?.thicknessMm || matchedSheet?.thicknessMm || prefill.thicknessMm || 0;
+        autoCoil?.thicknessMm ||
+        firstIssuedItem?.thicknessMm ||
+        matchedSheet?.thicknessMm ||
+        prefill.thicknessMm ||
+        0;
       const coilWidthMm =
-        autoCoil?.widthMm || matchedSheet?.widthMm || prefill.coilWidthMm || 1000;
+        autoCoil?.widthMm ||
+        firstIssuedItem?.widthMm ||
+        matchedSheet?.widthMm ||
+        prefill.coilWidthMm ||
+        1000;
       const cutDimensionMm =
-        prefill.cutDimensionMm ?? savedSpec?.defaultCutDimensionMm ?? 0;
+        prefill.cutDimensionMm ?? primaryStep?.cuttingDimensionMm ?? savedSpec?.defaultCutDimensionMm ?? 0;
+      const sideCutMm =
+        prefill.sideCutMm ?? primaryStep?.cuttingSideCutMm ?? savedSpec?.defaultSideCutMm ?? null;
       const piecesPerStrip =
-        prefill.piecesPerStrip ?? savedSpec?.piecesPerStrip ?? null;
+        prefill.piecesPerStrip ?? primaryStep?.cuttingPiecesPerStrip ?? savedSpec?.piecesPerStrip ?? null;
+      const targetQty = prefill.targetQty ?? moLoad?.targetQuantity ?? null;
       const estimatedSheetCount =
-        prefill.targetQty && piecesPerStrip && piecesPerStrip > 0
-          ? Math.ceil(prefill.targetQty / piecesPerStrip)
+        targetQty && piecesPerStrip && piecesPerStrip > 0
+          ? Math.ceil(targetQty / piecesPerStrip)
           : 0;
       const exactKg = calculateExactCuttingWeightKg(
         thicknessMm,
@@ -621,44 +971,84 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         estimatedSheetCount,
       );
 
+      const resolvedCuttingRole: 'PRIMARY_MATERIAL_CUT' | 'SECONDARY_SUB_CUT' =
+        prefill.cuttingRole === 'SECONDARY_SUB_CUT' || primaryStep?.cuttingRole === 'SECONDARY_SUB_CUT'
+          ? 'SECONDARY_SUB_CUT'
+          : 'PRIMARY_MATERIAL_CUT';
+      const resolvedConsumesRaw =
+        resolvedCuttingRole === 'SECONDARY_SUB_CUT'
+          ? false
+          : typeof prefill.consumesRawMaterial === 'boolean'
+            ? prefill.consumesRawMaterial
+            : primaryStep?.consumesRawMaterial !== false;
+
+      const docNum = prefill.warehouseIssueDocNumber || firstIssuedItem?.documentNumber || null;
+      const alreadyLoaded = Boolean(prefill.materialAlreadyIssuedOnMo || docNum);
+
       const seededRow: CuttingProgramRow = {
         ...createEmptyRow(1),
-        partId: part?.id || prefill.partId || '',
-        partCode: part?.code || prefill.partCode || '',
-        partName: part?.name || prefill.partName || '',
-        rawMaterialPartId: matchedSheet?.partId || prefill.rawMaterialPartId || null,
+        partId: part?.id || prefill.partId || moLoad?.partId || '',
+        partCode: part?.code || prefill.partCode || moLoad?.partCode || '',
+        partName: part?.name || prefill.partName || moLoad?.partName || '',
+        rawMaterialPartId: resolvedCoil?.partId || matchedSheet?.partId || prefill.rawMaterialPartId || null,
         rawMaterialCode:
-          matchedSheet?.partCode || prefill.rawMaterialCode || savedSpec?.defaultRawMaterialCode || '',
+          resolvedCoil?.partCode ||
+          matchedSheet?.partCode ||
+          prefill.rawMaterialCode ||
+          firstIssuedItem?.partCode ||
+          savedSpec?.defaultRawMaterialCode ||
+          '',
         materialGrade:
-          autoCoil?.materialGrade || matchedSheet?.materialGrade || prefill.materialGrade || '',
+          autoCoil?.materialGrade ||
+          firstIssuedItem?.materialGrade ||
+          matchedSheet?.materialGrade ||
+          prefill.materialGrade ||
+          '',
         thicknessMm,
         coilWidthMm,
-        coilId: autoCoil?.id || null,
-        coilCode: autoCoil?.coilCode || null,
-        coilPackSerial: autoCoil?.coilNumber || '',
+        coilId: autoCoil?.id || prefill.coilId || firstIssuedItem?.coilId || null,
+        coilCode: autoCoil?.coilCode || prefill.coilCode || firstIssuedItem?.coilCode || null,
+        coilPackSerial:
+          autoCoil?.coilNumber || prefill.coilPackSerial || firstIssuedItem?.coilPackSerial || '',
         cutDimensionMm,
-        sideCutMm: savedSpec?.defaultSideCutMm ?? null,
+        sideCutMm,
         piecesPerStrip,
         sheetCount: estimatedSheetCount,
         cutWeightKg: roundCuttingWeightKg(exactKg),
         estimatedPartsQty:
           piecesPerStrip && estimatedSheetCount > 0 ? Math.round(piecesPerStrip * estimatedSheetCount) : null,
+        manufacturingOrderId: prefill.manufacturingOrderId || moLoad?.moId || null,
+        manufacturingOrderNumber: prefill.manufacturingOrderNumber || moLoad?.moNumber || null,
+        manufacturingOrderStatus: prefill.manufacturingOrderStatus || moLoad?.status || null,
+        routingStepNumber: prefill.routingStepNumber ?? primaryStep?.stepNumber ?? null,
+        routingStepCode: prefill.routingStepCode ?? primaryStep?.stepCode ?? null,
+        routingStepName: prefill.routingStepName ?? primaryStep?.stepName ?? null,
+        cuttingRole: resolvedCuttingRole,
+        consumesRawMaterial: resolvedConsumesRaw,
+        materialAlreadyIssuedOnMo: alreadyLoaded,
+        warehouseIssueDocId: prefill.warehouseIssueDocId || firstIssuedItem?.documentId || null,
+        warehouseIssueDocNumber: docNum,
+        warehouseIssuedWeightKg:
+          prefill.warehouseIssuedWeightKg ?? firstIssuedItem?.weightKg ?? null,
       };
 
       setEditingId(null);
       setSubView('EDITOR');
       setRows([seededRow]);
+      const sourceText = prefill.sourceLabel || (seededRow.manufacturingOrderNumber ? `دستور ساخت ${seededRow.manufacturingOrderNumber}` : 'صفحه آمادگی تولید');
       setNotice({
         tone: 'info',
-        title: `قطعه «${seededRow.partName || seededRow.partCode}» از صفحه آمادگی تولید بارگذاری شد`,
-        detail: matchedSheet
-          ? `ورق ماده اولیه BOM (${matchedSheet.partCode} — ${matchedSheet.partName}) با ${toPersianDigits(matchedSheet.activeCoils.length)} کویل‌پک فعال آماده انتخاب است.`
-          : 'اکنون جنس ورق و کویل‌پک مورد نظر را انتخاب و تعداد برگ برش را وارد کنید.',
+        title: `قطعه «${seededRow.partName || seededRow.partCode}» از ${sourceText} بارگذاری شد`,
+        detail: alreadyLoaded
+          ? `حواله بارگذاری مواد (${docNum || 'تخصیص MO'}) و رول (${seededRow.coilPackSerial || seededRow.rawMaterialCode}) به‌صورت خودکار متصل شدند و از کسر مجدد موجودی انبار جلوگیری می‌شود.`
+          : matchedSheet
+            ? `ورق ماده اولیه BOM (${matchedSheet.partCode} — ${matchedSheet.partName}) با ${toPersianDigits(matchedSheet.activeCoils.length)} کویل‌پک آماده انتخاب است.`
+            : 'اکنون جنس ورق و کویل‌پک مورد نظر را انتخاب و تعداد برگ برش را وارد کنید.',
       });
     } catch {
       // Ignore malformed prefill payload
     }
-  }, [loading, parts, partSpecs, sheetMaterialCatalog]);
+  }, [loading, parts, partSpecs, sheetMaterialCatalog, moLoadByKey, coils, getCuttingStepsForPart]);
 
   // Live exact total weight calculation + per-coil remaining balance preview
   const liveWeightSummary = useMemo(() => {
@@ -667,15 +1057,19 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     const issuedWeightByCoil = new Map<string, number>();
 
     for (const r of rows) {
+      const isSecondarySubCut =
+        r.consumesRawMaterial === false || r.cuttingRole === 'SECONDARY_SUB_CUT';
       const exactRow = calculateExactCuttingWeightKg(
         r.thicknessMm,
         r.coilWidthMm,
         r.cutDimensionMm,
         r.sheetCount,
       );
-      exactSum += exactRow;
-      if (r.coilId) {
-        if (r.warehouseIssueDocNumber) {
+      if (!isSecondarySubCut) {
+        exactSum += exactRow;
+      }
+      if (r.coilId && !isSecondarySubCut) {
+        if (r.warehouseIssueDocNumber || r.materialAlreadyIssuedOnMo) {
           issuedWeightByCoil.set(r.coilId, (issuedWeightByCoil.get(r.coilId) || 0) + exactRow);
         } else {
           unissuedWeightByCoil.set(r.coilId, (unissuedWeightByCoil.get(r.coilId) || 0) + exactRow);
@@ -830,23 +1224,46 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         coilId: null,
         coilCode: null,
         coilPackSerial: '',
+        materialAlreadyIssuedOnMo: false,
       }));
       return;
     }
     const coil = coils.find(c => c.id === coilId);
     if (!coil) return;
 
-    updateRowField(rowId, prev => ({
-      ...prev,
-      coilId: coil.id,
-      coilCode: coil.coilCode || null,
-      coilPackSerial: coil.coilNumber,
-      thicknessMm: coil.thicknessMm || prev.thicknessMm,
-      coilWidthMm: coil.widthMm || prev.coilWidthMm || 1000,
-      materialGrade: coil.materialGrade || prev.materialGrade,
-      rawMaterialCode: coil.partCode || prev.rawMaterialCode,
-      rawMaterialPartId: coil.partId || prev.rawMaterialPartId,
-    }));
+    const alloc =
+      moAllocatedCoilMap.get(coil.id) ||
+      moAllocatedCoilMap.get(`SERIAL:${coil.coilNumber.toLowerCase()}`);
+
+    updateRowField(rowId, prev => {
+      const allocMatchesMo =
+        Boolean(alloc) &&
+        (!prev.manufacturingOrderId ||
+          prev.manufacturingOrderId === alloc!.moId ||
+          prev.manufacturingOrderNumber === alloc!.moNumber);
+      const shouldLinkAlloc = Boolean(alloc) && allocMatchesMo && coil.remainingWeightKg <= 0.05;
+      return {
+        ...prev,
+        coilId: coil.id,
+        coilCode: coil.coilCode || null,
+        coilPackSerial: coil.coilNumber,
+        thicknessMm: coil.thicknessMm || prev.thicknessMm,
+        coilWidthMm: coil.widthMm || prev.coilWidthMm || 1000,
+        materialGrade: coil.materialGrade || prev.materialGrade,
+        rawMaterialCode: coil.partCode || prev.rawMaterialCode,
+        rawMaterialPartId: coil.partId || prev.rawMaterialPartId,
+        ...(shouldLinkAlloc && alloc
+          ? {
+              manufacturingOrderId: prev.manufacturingOrderId || alloc.moId,
+              manufacturingOrderNumber: prev.manufacturingOrderNumber || alloc.moNumber,
+              materialAlreadyIssuedOnMo: true,
+              warehouseIssueDocId: prev.warehouseIssueDocId || alloc.documentId,
+              warehouseIssueDocNumber: prev.warehouseIssueDocNumber || alloc.documentNumber,
+              warehouseIssuedWeightKg: prev.warehouseIssuedWeightKg || alloc.weightKg,
+            }
+          : {}),
+      };
+    });
   };
 
   const handleSelectPart = (rowId: string, partId: string) => {
@@ -854,6 +1271,8 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     if (!part) return;
     const savedSpec = partSpecs[part.id];
     const bomSheet = bomSheetByPartId[part.id];
+    const cutSteps = getCuttingStepsForPart(part.id, part.code);
+    const primaryStep = cutSteps[0] || null;
 
     // If the row has no sheet chosen yet, auto-link from BOM primary sheet or saved spec rawMaterialCode
     const candidateSheetCode =
@@ -872,15 +1291,24 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         shouldFillSheet && candidateSheet && candidateSheet.activeCoils.length === 1
           ? candidateSheet.activeCoils[0]
           : null;
+      const nextRole: 'PRIMARY_MATERIAL_CUT' | 'SECONDARY_SUB_CUT' =
+        primaryStep?.cuttingRole === 'SECONDARY_SUB_CUT'
+          ? 'SECONDARY_SUB_CUT'
+          : prev.cuttingRole || 'PRIMARY_MATERIAL_CUT';
 
       return {
         ...prev,
         partId: part.id,
         partCode: part.code,
         partName: part.name,
-        cutDimensionMm: savedSpec?.defaultCutDimensionMm ?? prev.cutDimensionMm,
-        sideCutMm: savedSpec?.defaultSideCutMm ?? prev.sideCutMm,
-        piecesPerStrip: savedSpec?.piecesPerStrip ?? prev.piecesPerStrip,
+        cutDimensionMm: primaryStep?.cuttingDimensionMm ?? savedSpec?.defaultCutDimensionMm ?? prev.cutDimensionMm,
+        sideCutMm: primaryStep?.cuttingSideCutMm ?? savedSpec?.defaultSideCutMm ?? prev.sideCutMm,
+        piecesPerStrip: primaryStep?.cuttingPiecesPerStrip ?? savedSpec?.piecesPerStrip ?? prev.piecesPerStrip,
+        routingStepNumber: primaryStep?.stepNumber ?? null,
+        routingStepCode: primaryStep?.stepCode ?? null,
+        routingStepName: primaryStep?.stepName ?? null,
+        cuttingRole: nextRole,
+        consumesRawMaterial: nextRole === 'SECONDARY_SUB_CUT' ? false : true,
         rawMaterialPartId: shouldFillSheet
           ? candidateSheet?.partId || bomSheet?.partId || prev.rawMaterialPartId
           : prev.rawMaterialPartId,
@@ -1563,6 +1991,105 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
             </div>
           </div>
 
+          {/* Active Manufacturing Orders (MO) ↔ Cutting Program Direct Bridge */}
+          {moMaterialLoads.length > 0 && (
+            <div className="fiori-horizon-card bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3.5 py-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs">
+                  <Scissors className="w-4 h-4 text-[var(--fiori-brand)] shrink-0" />
+                  <span className="font-bold text-[var(--fiori-text-primary)]">
+                    دستورات ساخت فعال (MO) آماده اتصال به برشکاری:
+                  </span>
+                  <span className="text-[var(--fiori-text-secondary)] tabular-nums">
+                    <strong className="font-mono text-[var(--fiori-brand)]">
+                      {formatNumber(moMaterialLoads.length)}
+                    </strong>{' '}
+                    دستور ساخت
+                  </span>
+                </div>
+                <span className="text-[11px] text-[var(--fiori-text-muted)]">
+                  با کلیک روی هر MO، قطعه، گام برشکاری مسیر تولید و رول بارگذاری‌شده (حتی در صورت مصرف کامل رول) بدون کسر مجدد انبار وارد فرم می‌شود.
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 pt-1.5 border-t border-[var(--fiori-border-subtle)]">
+                {moMaterialLoads.slice(0, 9).map(mo => {
+                  const linkedProgram = programs.find(p =>
+                    p.rows.some(
+                      r => r.manufacturingOrderId === mo.moId || r.manufacturingOrderNumber === mo.moNumber,
+                    ),
+                  );
+                  const alreadyInEditor = rows.some(
+                    r => r.manufacturingOrderId === mo.moId || r.manufacturingOrderNumber === mo.moNumber,
+                  );
+                  const firstIssued = mo.issuedItems[0];
+                  return (
+                    <div
+                      key={mo.moId}
+                      className={`rounded-[var(--fiori-radius-sm)] border p-2 text-[11px] flex flex-col justify-between gap-1.5 transition-colors ${
+                        alreadyInEditor
+                          ? 'bg-[#ebf5ff] border-[#9ecbff]'
+                          : 'bg-[var(--fiori-bg-subtle)] border-[var(--fiori-border-subtle)]'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono font-bold text-[var(--fiori-brand)] truncate" dir="ltr">
+                            {mo.moNumber}
+                          </div>
+                          <div className="font-semibold text-[var(--fiori-text-primary)] truncate">
+                            {mo.partName || mo.partCode}
+                          </div>
+                        </div>
+                        <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded bg-white border border-[var(--fiori-border-subtle)] text-[var(--fiori-text-secondary)] tabular-nums">
+                          {formatNumber(mo.targetQuantity)} عدد
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                        {mo.issuedItems.length > 0 ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#eef8f2] border border-[#b5e0c6] text-[#107e3e] font-semibold">
+                            <CheckCircle2 className="w-3 h-3 shrink-0" />
+                            <span>
+                              مواد بارگذاری‌شده: {formatNumber(Math.round(mo.totalIssuedWeightKg))} kg
+                              {firstIssued?.coilPackSerial ? ` · رول ${firstIssued.coilPackSerial}` : ''}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-[var(--fiori-border-subtle)] text-[var(--fiori-text-muted)]">
+                            بدون بارگذاری قبلی (کسر با حواله ۲۶۱)
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 pt-1 border-t border-[var(--fiori-border-subtle)]/70">
+                        <button
+                          type="button"
+                          onClick={() => handleAddMoToEditor(mo)}
+                          className={`flex-1 px-2 py-1 rounded text-[10px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                            alreadyInEditor
+                              ? 'bg-[var(--fiori-brand)] text-white'
+                              : 'bg-white border border-[var(--fiori-brand-border)] text-[var(--fiori-brand)] hover:bg-[#ebf5ff]'
+                          }`}
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>{alreadyInEditor ? 'در جدول فرم فعال است' : 'افزودن به فرم برشکاری'}</span>
+                        </button>
+                        {linkedProgram && (
+                          <button
+                            type="button"
+                            onClick={() => handleLoadProgramToEditor(linkedProgram)}
+                            className="px-2 py-1 rounded border border-[var(--fiori-positive-border)] bg-[var(--fiori-positive-bg)] text-[var(--fiori-positive)] text-[10px] font-mono font-bold hover:bg-[#ddf3e4] cursor-pointer"
+                            title="باز کردن برنامه برشکاری ثبت‌شده برای این دستور ساخت"
+                          >
+                            فرم #{linkedProgram.cuttingNumber}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Live Active Warehouse Coils Strip */}
           <div className="fiori-horizon-card bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] px-3.5 py-2.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1984,6 +2511,92 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                               )}
                             </div>
                           )}
+
+                          {/* Routing Cutting Operation & Material Consumption Role (Primary vs Secondary Sub-Cut) */}
+                          {(() => {
+                            const partCutSteps = getCuttingStepsForPart(row.partId, row.partCode);
+                            const isSubCut =
+                              row.consumesRawMaterial === false || row.cuttingRole === 'SECONDARY_SUB_CUT';
+                            return (
+                              <div className="pt-1 border-t border-[var(--fiori-border-subtle)] space-y-1">
+                                {partCutSteps.length > 0 && (
+                                  <select
+                                    value={row.routingStepNumber != null ? String(row.routingStepNumber) : ''}
+                                    onChange={e => {
+                                      const stepNum = Number(e.target.value);
+                                      const chosen = partCutSteps.find(s => s.stepNumber === stepNum);
+                                      if (!chosen) {
+                                        updateRowField(row.id, prev => ({
+                                          ...prev,
+                                          routingStepNumber: null,
+                                          routingStepCode: null,
+                                          routingStepName: null,
+                                        }));
+                                        return;
+                                      }
+                                      const role: 'PRIMARY_MATERIAL_CUT' | 'SECONDARY_SUB_CUT' =
+                                        chosen.cuttingRole === 'SECONDARY_SUB_CUT'
+                                          ? 'SECONDARY_SUB_CUT'
+                                          : 'PRIMARY_MATERIAL_CUT';
+                                      updateRowField(row.id, prev => ({
+                                        ...prev,
+                                        routingStepNumber: chosen.stepNumber,
+                                        routingStepCode: chosen.stepCode,
+                                        routingStepName: chosen.stepName,
+                                        cuttingRole: role,
+                                        consumesRawMaterial: role === 'SECONDARY_SUB_CUT' ? false : chosen.consumesRawMaterial !== false,
+                                        cutDimensionMm: chosen.cuttingDimensionMm || prev.cutDimensionMm,
+                                        sideCutMm: chosen.cuttingSideCutMm ?? prev.sideCutMm,
+                                        piecesPerStrip: chosen.cuttingPiecesPerStrip ?? prev.piecesPerStrip,
+                                      }));
+                                    }}
+                                    className="fiori-input w-full text-[10px] py-0.5 cursor-pointer"
+                                    title="انتخاب گام برشکاری از مسیر تولید (Routing)"
+                                  >
+                                    <option value="">گام برش مسیر تولید...</option>
+                                    {partCutSteps.map(st => (
+                                      <option key={st.stepNumber} value={String(st.stepNumber)}>
+                                        {st.stepCode} — {st.stepName} (
+                                        {st.cuttingRole === 'SECONDARY_SUB_CUT' || st.consumesRawMaterial === false
+                                          ? 'تقسیم سایز · بدون کسر'
+                                          : 'مصرف مواد'}
+                                        )
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateRowField(row.id, prev => {
+                                      const nextSubCut = !(
+                                        prev.consumesRawMaterial === false ||
+                                        prev.cuttingRole === 'SECONDARY_SUB_CUT'
+                                      );
+                                      return {
+                                        ...prev,
+                                        cuttingRole: nextSubCut ? 'SECONDARY_SUB_CUT' : 'PRIMARY_MATERIAL_CUT',
+                                        consumesRawMaterial: !nextSubCut,
+                                      };
+                                    })
+                                  }
+                                  className={`w-full px-1.5 py-0.5 rounded border text-[10px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                                    isSubCut
+                                      ? 'bg-[#ebf5ff] border-[#9ecbff] text-[#0a6ed1]'
+                                      : 'bg-[#fffbf2] border-[#f5d38c] text-[#92400e]'
+                                  }`}
+                                  title="کلیک برای تغییر بین برش اولیه (مصرف مواد از انبار) و برش ثانویه (تقسیم به سایز کوچکتر بدون کسر مجدد از انبار)"
+                                >
+                                  <Scissors className="w-3 h-3 shrink-0" />
+                                  <span>
+                                    {isSubCut
+                                      ? 'برش ثانویه (تقسیم سایز · بدون کسر انبار)'
+                                      : 'برش اولیه (مصرف مواد / رول انبار)'}
+                                  </span>
+                                </button>
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         {/* Cut Dimension (mm) */}
@@ -2163,14 +2776,54 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                             </div>
                           ) : (
                             <div className="space-y-1">
-                              {matchingMos.length > 0 && (
+                              {(matchingMos.length > 0 || openMos.length > 0) && (
                                 <select
                                   value=""
                                   onChange={e => {
-                                    const chosen = matchingMos.find(m => m.id === e.target.value);
+                                    const chosenId = e.target.value;
+                                    const moOverview = moLoadByKey.get(chosenId);
+                                    if (moOverview) {
+                                      const seeded = buildRowFromMoOverview(moOverview, row.rowNo);
+                                      updateRowField(row.id, prev => ({
+                                        ...prev,
+                                        partId: prev.partId || seeded.partId,
+                                        partCode: prev.partCode || seeded.partCode,
+                                        partName: prev.partName || seeded.partName,
+                                        manufacturingOrderId: moOverview.moId,
+                                        manufacturingOrderNumber: moOverview.moNumber,
+                                        manufacturingOrderStatus: moOverview.status,
+                                        coilId: prev.coilId || seeded.coilId,
+                                        coilCode: prev.coilCode || seeded.coilCode,
+                                        coilPackSerial: prev.coilPackSerial || seeded.coilPackSerial,
+                                        rawMaterialPartId: prev.rawMaterialPartId || seeded.rawMaterialPartId,
+                                        rawMaterialCode: prev.rawMaterialCode || seeded.rawMaterialCode,
+                                        materialGrade: prev.materialGrade || seeded.materialGrade,
+                                        thicknessMm: prev.thicknessMm || seeded.thicknessMm,
+                                        coilWidthMm: prev.coilWidthMm || seeded.coilWidthMm,
+                                        cutDimensionMm: prev.cutDimensionMm || seeded.cutDimensionMm,
+                                        sideCutMm: prev.sideCutMm ?? seeded.sideCutMm,
+                                        piecesPerStrip: prev.piecesPerStrip ?? seeded.piecesPerStrip,
+                                        sheetCount: prev.sheetCount || seeded.sheetCount,
+                                        routingStepNumber: prev.routingStepNumber ?? seeded.routingStepNumber,
+                                        routingStepCode: prev.routingStepCode ?? seeded.routingStepCode,
+                                        routingStepName: prev.routingStepName ?? seeded.routingStepName,
+                                        materialAlreadyIssuedOnMo:
+                                          prev.materialAlreadyIssuedOnMo || seeded.materialAlreadyIssuedOnMo,
+                                        warehouseIssueDocId: prev.warehouseIssueDocId || seeded.warehouseIssueDocId,
+                                        warehouseIssueDocNumber:
+                                          prev.warehouseIssueDocNumber || seeded.warehouseIssueDocNumber,
+                                        warehouseIssuedWeightKg:
+                                          prev.warehouseIssuedWeightKg ?? seeded.warehouseIssuedWeightKg,
+                                      }));
+                                      return;
+                                    }
+                                    const chosen = openMos.find(m => m.id === chosenId);
                                     if (!chosen) return;
                                     updateRowField(row.id, prev => ({
                                       ...prev,
+                                      partId: prev.partId || chosen.partId,
+                                      partCode: prev.partCode || chosen.partCode,
+                                      partName: prev.partName || chosen.partName,
                                       manufacturingOrderId: chosen.id,
                                       manufacturingOrderNumber: chosen.moNumber,
                                       manufacturingOrderStatus: chosen.status,
@@ -2179,11 +2832,15 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                                   className="fiori-input w-full text-[10px] py-1 cursor-pointer"
                                 >
                                   <option value="">اتصال به MO موجود...</option>
-                                  {matchingMos.map(m => (
-                                    <option key={m.id} value={m.id}>
-                                      {m.moNumber} ({formatNumber(m.targetQuantity)})
-                                    </option>
-                                  ))}
+                                  {(matchingMos.length > 0 ? matchingMos : openMos).map(m => {
+                                    const load = moLoadByKey.get(m.id);
+                                    return (
+                                      <option key={m.id} value={m.id}>
+                                        {m.moNumber} · {m.partName || m.partCode} ({formatNumber(m.targetQuantity)})
+                                        {load && load.issuedItems.length > 0 ? ' ✓ بارگذاری‌شده' : ''}
+                                      </option>
+                                    );
+                                  })}
                                 </select>
                               )}
                               <button
@@ -2199,14 +2856,22 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                             </div>
                           )}
 
-                          {/* Warehouse Goods Issue (MIGO 261) Linkage */}
+                          {/* Warehouse Goods Issue (MIGO 261) / Sub-Cut / Pre-Loaded MO Linkage */}
                           <div className="pt-1 border-t border-[var(--fiori-border-subtle)]">
-                            {row.warehouseIssueDocNumber ? (
+                            {row.consumesRawMaterial === false || row.cuttingRole === 'SECONDARY_SUB_CUT' ? (
+                              <div className="w-full px-1.5 py-1 rounded bg-[#ebf5ff] border border-[#9ecbff] text-[#0a6ed1] text-[10px] font-semibold text-center">
+                                برش ثانویه · بدون کسر انبار
+                              </div>
+                            ) : row.warehouseIssueDocNumber ? (
                               <button
                                 type="button"
                                 onClick={() => router.traceDocument(row.warehouseIssueDocNumber!)}
                                 className="w-full px-1.5 py-1 rounded bg-[var(--fiori-positive-bg)] border border-[var(--fiori-positive-border)] text-[var(--fiori-positive)] text-[10px] font-mono font-semibold inline-flex items-center justify-center gap-1 hover:bg-[#ddf3e4] cursor-pointer"
-                                title="مشاهده سند حواله خروج ۲۶۱ در کاردکس انبار"
+                                title={
+                                  row.materialAlreadyIssuedOnMo
+                                    ? 'متصل به حواله بارگذاری مواد دستور ساخت (بدون کسر مجدد از انبار)'
+                                    : 'مشاهده سند حواله خروج ۲۶۱ در کاردکس انبار'
+                                }
                               >
                                 <CheckCircle2 className="w-3 h-3 shrink-0" />
                                 <span className="truncate">{row.warehouseIssueDocNumber}</span>
@@ -2214,17 +2879,24 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                             ) : (
                               <button
                                 type="button"
-                                disabled={!row.coilId || row.cutWeightKg <= 0 || issuingWarehouse || saving}
+                                disabled={
+                                  (!row.coilId && !row.materialAlreadyIssuedOnMo) ||
+                                  row.cutWeightKg <= 0 ||
+                                  issuingWarehouse ||
+                                  saving
+                                }
                                 onClick={() => handleIssueToWarehouse([row.id])}
                                 className="w-full px-1.5 py-1 rounded border border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)] text-[var(--fiori-brand)] hover:bg-[#dceeff] disabled:opacity-40 text-[10px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
                                 title={
-                                  !row.coilId
-                                    ? 'ابتدا یک رول فعال از انبار انتخاب کنید'
-                                    : 'ثبت حواله خروج ۲۶۱ و کسر دقیق وزن این ردیف از مانده رول'
+                                  row.materialAlreadyIssuedOnMo
+                                    ? 'اتصال این ردیف به حواله ۲۶۱ قبلی دستور ساخت (بدون کسر مجدد از انبار)'
+                                    : !row.coilId
+                                      ? 'ابتدا یک رول فعال از انبار انتخاب کنید'
+                                      : 'ثبت حواله خروج ۲۶۱ و کسر دقیق وزن این ردیف از مانده رول'
                                 }
                               >
                                 <PackageCheck className="w-3 h-3 shrink-0" />
-                                <span>حواله ۲۶۱ انبار</span>
+                                <span>{row.materialAlreadyIssuedOnMo ? 'اتصال به حواله MO' : 'حواله ۲۶۱ انبار'}</span>
                               </button>
                             )}
                           </div>

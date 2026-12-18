@@ -26,6 +26,7 @@ import {
   Check,
   AlertCircle,
   FileText,
+  Scissors,
 } from 'lucide-react';
 import {
   Routing,
@@ -403,6 +404,13 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     autoReceiptCategory: 'AUTO',
     autoReceiptYieldRatio: 1,
     autoReceiptNotes: '',
+    isCuttingOperation: false,
+    cuttingRole: 'PRIMARY_MATERIAL_CUT',
+    consumesRawMaterial: true,
+    cuttingDimensionMm: null,
+    cuttingSideCutMm: null,
+    cuttingPiecesPerStrip: null,
+    cuttingNotes: '',
   });
   const [sharedPartSearch, setSharedPartSearch] = useState('');
   const [sharedPartDropdownOpen, setSharedPartDropdownOpen] = useState(false);
@@ -672,6 +680,13 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
       autoReceiptCategory: 'AUTO',
       autoReceiptYieldRatio: 1,
       autoReceiptNotes: '',
+      isCuttingOperation: false,
+      cuttingRole: 'PRIMARY_MATERIAL_CUT',
+      consumesRawMaterial: true,
+      cuttingDimensionMm: null,
+      cuttingSideCutMm: null,
+      cuttingPiecesPerStrip: null,
+      cuttingNotes: '',
     });
     setSharedPartSearch('');
     setSharedPartDropdownOpen(false);
@@ -722,6 +737,32 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
           : 'AUTO',
       autoReceiptYieldRatio: Number(step.autoReceiptYieldRatio) > 0 ? Number(step.autoReceiptYieldRatio) : 1,
       autoReceiptNotes: step.autoReceiptNotes || '',
+      isCuttingOperation: Boolean(
+        step.isCuttingOperation || step.processType === 'SHEARING',
+      ),
+      cuttingRole:
+        step.cuttingRole === 'SECONDARY_SUB_CUT'
+          ? 'SECONDARY_SUB_CUT'
+          : 'PRIMARY_MATERIAL_CUT',
+      consumesRawMaterial:
+        step.cuttingRole === 'SECONDARY_SUB_CUT'
+          ? false
+          : typeof step.consumesRawMaterial === 'boolean'
+            ? step.consumesRawMaterial
+            : true,
+      cuttingDimensionMm:
+        step.cuttingDimensionMm !== undefined && step.cuttingDimensionMm !== null && Number(step.cuttingDimensionMm) > 0
+          ? Number(step.cuttingDimensionMm)
+          : null,
+      cuttingSideCutMm:
+        step.cuttingSideCutMm !== undefined && step.cuttingSideCutMm !== null && Number(step.cuttingSideCutMm) > 0
+          ? Number(step.cuttingSideCutMm)
+          : null,
+      cuttingPiecesPerStrip:
+        step.cuttingPiecesPerStrip !== undefined && step.cuttingPiecesPerStrip !== null && Number(step.cuttingPiecesPerStrip) > 0
+          ? Number(step.cuttingPiecesPerStrip)
+          : null,
+      cuttingNotes: step.cuttingNotes || '',
     });
     setSharedPartSearch('');
     setSharedPartDropdownOpen(false);
@@ -933,6 +974,30 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
           ? Math.max(0.01, Number(stepData.autoReceiptYieldRatio) || 1)
           : 1,
         autoReceiptNotes: stepData.autoReceiptEnabled ? (stepData.autoReceiptNotes || '') : '',
+        isCuttingOperation: Boolean(stepData.isCuttingOperation),
+        cuttingRole: stepData.isCuttingOperation
+          ? stepData.cuttingRole === 'SECONDARY_SUB_CUT'
+            ? 'SECONDARY_SUB_CUT'
+            : 'PRIMARY_MATERIAL_CUT'
+          : undefined,
+        consumesRawMaterial: stepData.isCuttingOperation
+          ? stepData.cuttingRole === 'SECONDARY_SUB_CUT'
+            ? false
+            : stepData.consumesRawMaterial !== false
+          : undefined,
+        cuttingDimensionMm:
+          stepData.isCuttingOperation && Number(stepData.cuttingDimensionMm) > 0
+            ? Number(stepData.cuttingDimensionMm)
+            : null,
+        cuttingSideCutMm:
+          stepData.isCuttingOperation && Number(stepData.cuttingSideCutMm) > 0
+            ? Number(stepData.cuttingSideCutMm)
+            : null,
+        cuttingPiecesPerStrip:
+          stepData.isCuttingOperation && Number(stepData.cuttingPiecesPerStrip) > 0
+            ? Number(stepData.cuttingPiecesPerStrip)
+            : null,
+        cuttingNotes: stepData.isCuttingOperation ? (stepData.cuttingNotes || '').trim() : '',
       };
 
       let newOps = [...activeRouting.operations];
@@ -1601,6 +1666,17 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                           className="mt-1"
                         />
                       )}
+                      {op.isCuttingOperation && (
+                        <FioriObjectStatus
+                          tone={op.cuttingRole === 'SECONDARY_SUB_CUT' || op.consumesRawMaterial === false ? 'info' : 'critical'}
+                          label={
+                            op.cuttingRole === 'SECONDARY_SUB_CUT' || op.consumesRawMaterial === false
+                              ? `برش ثانویه · تقسیم سایز (بدون کسر انبار)`
+                              : `برش اولیه · مصرف مواد اولیه${op.cuttingDimensionMm ? ` (${toPersianDigits(op.cuttingDimensionMm)}mm)` : ''}`
+                          }
+                          className="mt-1"
+                        />
+                      )}
                       <div className="text-[11px] text-[var(--fiori-text-secondary)] line-clamp-1">{op.machineName || 'پرس دستی'}</div>
                     </div>
                     {idx < activeRouting.operations.length - 1 && (
@@ -1683,6 +1759,26 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                                 {step.autoReceiptTrigger === 'ON_STEP_COMPLETE'
                                   ? 'هنگام تأیید نهایی مرحله'
                                   : 'با ثبت تولید سالم'}
+                              </span>
+                            )}
+                            {step.isCuttingOperation && (
+                              <span
+                                className={`mt-1 inline-flex items-center gap-1 flex-wrap text-[10px] font-bold px-2 py-0.5 rounded-[var(--fiori-radius-sm)] w-fit tabular-nums border ${
+                                  step.cuttingRole === 'SECONDARY_SUB_CUT' || step.consumesRawMaterial === false
+                                    ? 'text-[#0a6ed1] bg-[#ebf5ff] border-[#b8dcff]'
+                                    : 'text-[#b45309] bg-[#fffbeb] border-[#fde68a]'
+                                }`}
+                              >
+                                <Scissors className="w-3 h-3 shrink-0" />
+                                {step.cuttingRole === 'SECONDARY_SUB_CUT' || step.consumesRawMaterial === false
+                                  ? 'فرآیند برشکاری ثانویه (تقسیم به سایز کوچکتر — بدون کسر مجدد مواد از انبار)'
+                                  : 'فرآیند برشکاری اولیه (دارای مصرف ورق/رول از انبار · حواله ۲۶۱)'}
+                                {step.cuttingDimensionMm
+                                  ? ` · ابعاد: ${toPersianDigits(step.cuttingDimensionMm)} mm`
+                                  : ''}
+                                {step.cuttingPiecesPerStrip
+                                  ? ` · ${toPersianDigits(step.cuttingPiecesPerStrip)} قطعه/نوار`
+                                  : ''}
                               </span>
                             )}
                             {step.description && (
@@ -2064,7 +2160,22 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
               </div>
               <select
                 value={String(stepData.processType || availableProcesses[0]?.code || 'PUNCH_FORM').toUpperCase()}
-                onChange={e => setStepData({ ...stepData, processType: e.target.value as ProcessType })}
+                onChange={e => {
+                  const nextType = e.target.value as ProcessType;
+                  const upper = String(nextType).toUpperCase();
+                  const isShearLike = upper === 'SHEARING' || upper === 'BLANKING';
+                  setStepData(prev => ({
+                    ...prev,
+                    processType: nextType,
+                    ...(isShearLike && !prev.isCuttingOperation
+                      ? {
+                          isCuttingOperation: true,
+                          cuttingRole: prev.cuttingRole || 'PRIMARY_MATERIAL_CUT',
+                          consumesRawMaterial: prev.cuttingRole === 'SECONDARY_SUB_CUT' ? false : true,
+                        }
+                      : {}),
+                  }));
+                }}
                 className="fiori-input w-full px-3 py-1.5 font-medium"
               >
                 {(() => {
@@ -2484,6 +2595,168 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                 <p className="text-[11px] text-[var(--fiori-text-secondary)] leading-relaxed bg-[var(--fiori-bg-surface)]/80 px-2.5 py-1.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-subtle)]">
                   با ثبت تولید (تعداد سالم) در این مرحله، قطعه دوم انتخاب‌شده به‌صورت خودکار به نسبت خروجی تولید شده و بر اساس دسته‌بندی خود در انبار محصول نهایی یا انبار نیمه‌ساخته (WIP) با حواله رسید تولید (MvT 101) رسید می‌شود — <strong>نیازی به فعال‌سازی «قانون رسید خودکار» برای این قطعه دوم نیست</strong>.
                 </p>
+              </div>
+            )}
+          </div>
+
+          {/* Cutting Process Configuration (اتصال فرآیند برشکاری در مسیر تولید به فرم FR-023 و منطق مصرف مواد) */}
+          <div className="p-3 bg-[#fffbf2] border border-[#f5d38c] rounded-[var(--fiori-radius-sm)] space-y-2.5">
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                id="isCuttingOperationCheck"
+                checked={Boolean(stepData.isCuttingOperation)}
+                onChange={e => {
+                  const checked = e.target.checked;
+                  setStepData({
+                    ...stepData,
+                    isCuttingOperation: checked,
+                    cuttingRole: stepData.cuttingRole || 'PRIMARY_MATERIAL_CUT',
+                    consumesRawMaterial:
+                      (stepData.cuttingRole || 'PRIMARY_MATERIAL_CUT') === 'SECONDARY_SUB_CUT'
+                        ? false
+                        : true,
+                  });
+                }}
+                className="w-4 h-4 accent-[#b45309] rounded-sm cursor-pointer"
+              />
+              <label
+                htmlFor="isCuttingOperationCheck"
+                className="font-bold text-xs text-[var(--fiori-text-primary)] cursor-pointer flex items-center gap-1.5"
+              >
+                <Scissors className="w-3.5 h-3.5 text-[#b45309]" />
+                <span>این مرحله فرآیند «برشکاری» است (متصل به برنامه برشکاری FR-023 و کنترل مصرف ورق/رول)</span>
+              </label>
+            </div>
+
+            {stepData.isCuttingOperation && (
+              <div className="space-y-3 pt-1 text-xs">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setStepData({
+                        ...stepData,
+                        cuttingRole: 'PRIMARY_MATERIAL_CUT',
+                        consumesRawMaterial: true,
+                      })
+                    }
+                    className={`p-2.5 rounded-[var(--fiori-radius-sm)] border text-right transition-colors cursor-pointer ${
+                      stepData.cuttingRole !== 'SECONDARY_SUB_CUT'
+                        ? 'bg-[#fffbeb] border-[#d97706] ring-1 ring-[#d97706]/30'
+                        : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
+                    }`}
+                  >
+                    <div className="font-bold text-[#92400e] flex items-center justify-between gap-2">
+                      <span>برش اولیه (دارای مصرف مواد از انبار)</span>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e]">
+                        حواله ۲۶۱
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 leading-relaxed">
+                      برش مستقیم از رول/ورق انبار مواد اولیه؛ وزن برش از مانده رول کسر یا به حواله بارگذاری MO متصل می‌شود.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setStepData({
+                        ...stepData,
+                        cuttingRole: 'SECONDARY_SUB_CUT',
+                        consumesRawMaterial: false,
+                      })
+                    }
+                    className={`p-2.5 rounded-[var(--fiori-radius-sm)] border text-right transition-colors cursor-pointer ${
+                      stepData.cuttingRole === 'SECONDARY_SUB_CUT'
+                        ? 'bg-[#ebf5ff] border-[#0a6ed1] ring-1 ring-[#0a6ed1]/30'
+                        : 'bg-[var(--fiori-bg-surface)] border-[var(--fiori-border-default)] hover:bg-[var(--fiori-bg-hover)]'
+                    }`}
+                  >
+                    <div className="font-bold text-[#0a6ed1] flex items-center justify-between gap-2">
+                      <span>برش ثانویه / تقسیم سایز (بدون مصرف مجدد)</span>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#dbeafe] text-[#0a6ed1]">
+                        Sub-Cut
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[var(--fiori-text-secondary)] mt-1 leading-relaxed">
+                      ورق/نوار قبلاً از انبار خارج شده و در این گام فقط به سایزهای کوچکتر تقسیم می‌شود؛ از موجودی انبار دوباره کسر نمی‌شود.
+                    </p>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                      ابعاد برش استاندارد (mm)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      placeholder="مثلاً 320"
+                      value={stepData.cuttingDimensionMm ?? ''}
+                      onChange={e =>
+                        setStepData({
+                          ...stepData,
+                          cuttingDimensionMm: e.target.value ? parseFloat(e.target.value) : null,
+                        })
+                      }
+                      className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                      برش از کنار / سایدکات (mm)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      placeholder="مثلاً 15"
+                      value={stepData.cuttingSideCutMm ?? ''}
+                      onChange={e =>
+                        setStepData({
+                          ...stepData,
+                          cuttingSideCutMm: e.target.value ? parseFloat(e.target.value) : null,
+                        })
+                      }
+                      className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                      تعداد قطعه در هر نوار/برگ
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      placeholder="مثلاً 6"
+                      value={stepData.cuttingPiecesPerStrip ?? ''}
+                      onChange={e =>
+                        setStepData({
+                          ...stepData,
+                          cuttingPiecesPerStrip: e.target.value ? parseFloat(e.target.value) : null,
+                        })
+                      }
+                      className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                    توضیحات فنی برش برای اپراتور (اختیاری)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="مثلاً تقسیم ورق ۱۰۰۰×۲۰۰۰ به ۴ نوار ۲۵۰ میلی‌متری پس از گام اول"
+                    value={stepData.cuttingNotes || ''}
+                    onChange={e => setStepData({ ...stepData, cuttingNotes: e.target.value })}
+                    className="fiori-input w-full px-3 py-1.5"
+                  />
+                </div>
               </div>
             )}
           </div>

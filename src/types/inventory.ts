@@ -198,6 +198,14 @@ export interface OperationStep {
   autoReceiptWarehouseCode?: string;
   autoReceiptYieldRatio?: number;
   autoReceiptNotes?: string;
+  // Cutting Process Configuration (فرآیند برشکاری در مسیر تولید — برش اولیه با مصرف مواد یا برش ثانویه تقسیم سایز)
+  isCuttingOperation?: boolean;
+  cuttingRole?: 'PRIMARY_MATERIAL_CUT' | 'SECONDARY_SUB_CUT';
+  consumesRawMaterial?: boolean;
+  cuttingDimensionMm?: number | null;
+  cuttingSideCutMm?: number | null;
+  cuttingPiecesPerStrip?: number | null;
+  cuttingNotes?: string;
 }
 
 export interface Routing {

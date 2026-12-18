@@ -1,11 +1,16 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { AlertTriangle, CheckCircle2, FilePlus, Plus, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, FilePlus, Plus, Scissors, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
 import { Machine, Part, Routing } from '../../types/inventory';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { QuickEntryModals, QuickCreateEntityType } from '../common/QuickEntryModals';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
 import { SearchableSelect } from '../common/SearchableSelect';
 import { FioriDialog, FioriMessageStrip } from '../fiori/ui';
+import { useErpRouter } from '../../context/RouterContext';
+import {
+  CUTTING_PREFILL_STORAGE_KEY,
+  type CuttingProgramPrefillPayload,
+} from '../production/CoilCuttingProgramView';
 
 interface MaterialSourceOption {
   id: string;
@@ -31,7 +36,7 @@ interface CreateMoModalProps {
   parts: Part[];
   routings: Routing[];
   initialPartId?: string | null;
-  onSubmit: (payload: any) => Promise<{ success: boolean; error?: string }>;
+  onSubmit: (payload: any) => Promise<{ success: boolean; error?: string; data?: any }>;
 }
 
 export const CreateMoModal: React.FC<CreateMoModalProps> = ({
@@ -42,8 +47,10 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
   initialPartId,
   onSubmit,
 }) => {
+  const router = useErpRouter();
   const [localParts, setLocalParts] = useState<Part[]>(initialParts);
   const [activeQuickModal, setActiveQuickModal] = useState<QuickCreateEntityType | null>(null);
+  const [openCuttingAfterCreate, setOpenCuttingAfterCreate] = useState(false);
 
   useEffect(() => {
     setLocalParts(initialParts);
@@ -99,6 +106,7 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
     setStepMachineOverrides({});
     setCompatReport(null);
     setErrorMsg(null);
+    setOpenCuttingAfterCreate(false);
     if (initialPartId) {
       const matched = localParts.find(p => p.id === initialPartId || p.code === initialPartId);
       setSelectedPartId(matched ? matched.id : '');
@@ -291,7 +299,56 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
       });
 
       if (res.success) {
-        onClose();
+        if (openCuttingAfterCreate) {
+          const createdMo = res.data || null;
+          const routingCutSteps = (matchingRouting?.operations || []).filter(
+            op =>
+              Boolean(op.isCuttingOperation) ||
+              String(op.processType || '').toUpperCase() === 'SHEARING' ||
+              String(op.processType || '').toUpperCase() === 'BLANKING',
+          );
+          const firstCut = routingCutSteps[0] || null;
+          const prefillPayload: CuttingProgramPrefillPayload = {
+            partId: selectedPart?.id || selectedPartId,
+            partCode: selectedPart?.code,
+            partName: selectedPart?.name,
+            targetQty,
+            manufacturingOrderId: createdMo?.id || null,
+            manufacturingOrderNumber: createdMo?.moNumber || null,
+            manufacturingOrderStatus: createdMo?.status || 'PLANNED',
+            coilId: inputQty > 0 ? selectedSource?.coilId || null : null,
+            rawMaterialPartId: inputQty > 0 ? selectedSource?.partId || null : null,
+            rawMaterialCode: inputQty > 0 ? selectedSource?.partCode || undefined : undefined,
+            materialAlreadyIssuedOnMo: Boolean(inputQty > 0 && selectedSource),
+            routingStepNumber: firstCut?.stepNumber ?? null,
+            routingStepCode: firstCut?.stepCode ?? null,
+            routingStepName: firstCut?.stepName ?? null,
+            cuttingRole: firstCut?.cuttingRole || 'PRIMARY_MATERIAL_CUT',
+            consumesRawMaterial:
+              firstCut?.cuttingRole === 'SECONDARY_SUB_CUT'
+                ? false
+                : firstCut?.consumesRawMaterial !== false,
+            cutDimensionMm: firstCut?.cuttingDimensionMm ?? null,
+            sideCutMm: firstCut?.cuttingSideCutMm ?? null,
+            piecesPerStrip: firstCut?.cuttingPiecesPerStrip ?? null,
+            sourceLabel: createdMo?.moNumber
+              ? `صدور دستور ساخت ${createdMo.moNumber}`
+              : 'فرم صدور دستور ساخت جدید',
+          };
+          try {
+            window.sessionStorage.setItem(CUTTING_PREFILL_STORAGE_KEY, JSON.stringify(prefillPayload));
+          } catch {
+            // ignore storage quota errors
+          }
+          onClose();
+          router.navigate({
+            tab: 'production',
+            productionViewMode: 'ERP_WORKBENCH',
+            productionModuleTab: 'COIL_CUTTING_PROGRAM',
+          });
+        } else {
+          onClose();
+        }
       } else {
         setErrorMsg(res.error || 'خطا در ثبت دستور تولید');
       }
@@ -720,6 +777,52 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
                 className="fiori-input w-full p-2"
               />
             </div>
+
+            {/* Direct Cutting Program (FR-023) linkage after MO creation */}
+            {(() => {
+              const cutSteps = (matchingRouting?.operations || []).filter(
+                op =>
+                  Boolean(op.isCuttingOperation) ||
+                  String(op.processType || '').toUpperCase() === 'SHEARING' ||
+                  String(op.processType || '').toUpperCase() === 'BLANKING',
+              );
+              return (
+                <div className="p-2.5 rounded-[var(--fiori-radius-sm)] bg-[#fffbf2] border border-[#f5d38c] space-y-1.5">
+                  <label className="flex items-center gap-2 cursor-pointer font-bold text-xs text-[var(--fiori-text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={openCuttingAfterCreate}
+                      onChange={e => setOpenCuttingAfterCreate(e.target.checked)}
+                      className="w-4 h-4 accent-[#b45309] rounded-sm cursor-pointer"
+                    />
+                    <Scissors className="w-3.5 h-3.5 text-[#b45309] shrink-0" />
+                    <span>
+                      پس از صدور دستور ساخت، فرم «برنامه برشکاری ورق رول (FR-023)» متصل به این MO باز شود
+                    </span>
+                  </label>
+                  {cutSteps.length > 0 && (
+                    <div className="text-[11px] text-[var(--fiori-text-secondary)] pr-6 flex flex-wrap items-center gap-1.5">
+                      <span>گام‌های برشکاری تعریف‌شده در مسیر تولید:</span>
+                      {cutSteps.map(cs => (
+                        <span
+                          key={cs.stepNumber}
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                            cs.cuttingRole === 'SECONDARY_SUB_CUT' || cs.consumesRawMaterial === false
+                              ? 'bg-[#ebf5ff] border-[#9ecbff] text-[#0a6ed1]'
+                              : 'bg-[#fffbeb] border-[#fde68a] text-[#92400e]'
+                          }`}
+                        >
+                          {cs.stepCode} ({cs.stepName}) ·{' '}
+                          {cs.cuttingRole === 'SECONDARY_SUB_CUT' || cs.consumesRawMaterial === false
+                            ? 'تقسیم سایز — بدون کسر انبار'
+                            : 'برش اولیه — مصرف مواد'}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </form>
       </FioriDialog>

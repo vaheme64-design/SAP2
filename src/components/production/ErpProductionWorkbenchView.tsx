@@ -2345,7 +2345,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
   const handleUnifiedWorkbenchCreateMo = async (
     payload: any,
-  ): Promise<{ success: boolean; error?: string }> => {
+  ): Promise<{ success: boolean; error?: string; data?: any }> => {
     setIsIssuingNewMo(true);
     try {
       const res = await fetch('/api/wip/manufacturing-orders', {
@@ -2379,7 +2379,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       });
       setIsAddPartModalOpen(false);
       router.closeModal();
-      return { success: true };
+      return { success: true, data: createdMo };
     } catch (err: any) {
       return {
         success: false,
@@ -3451,6 +3451,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       {activeModuleTab === 'COIL_CUTTING_PROGRAM' && (
         <CoilCuttingProgramView
           parts={parts}
+          routings={routings}
           onRefreshData={handleUnifiedRefresh}
         />
       )}

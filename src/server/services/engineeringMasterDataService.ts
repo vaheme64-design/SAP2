@@ -479,6 +479,13 @@ export interface RouteStepExtendedMeta {
   autoReceiptWarehouseCode?: string;
   autoReceiptYieldRatio?: number;
   autoReceiptNotes?: string;
+  isCuttingOperation?: boolean;
+  cuttingRole?: 'PRIMARY_MATERIAL_CUT' | 'SECONDARY_SUB_CUT';
+  consumesRawMaterial?: boolean;
+  cuttingDimensionMm?: number | null;
+  cuttingSideCutMm?: number | null;
+  cuttingPiecesPerStrip?: number | null;
+  cuttingNotes?: string;
 }
 
 const STEP_META_PREFIX = '\n<!--KPIMS_STEP_META:';
@@ -528,15 +535,17 @@ export function encodeStepMetaIntoRouteNotes(
     if (!Number.isFinite(stepNum) || stepNum <= 0) continue;
     const isShared = Boolean(step.isSharedOperation);
     const isAutoReceipt = Boolean(step.autoReceiptEnabled);
+    const isCutting = Boolean(step.isCuttingOperation);
     const desc = typeof step.description === 'string' ? step.description.trim() : '';
     const sharedNotes = typeof step.sharedOperationNotes === 'string' ? step.sharedOperationNotes.trim() : '';
     const autoReceiptNotes = typeof step.autoReceiptNotes === 'string' ? step.autoReceiptNotes.trim() : '';
+    const cuttingNotes = typeof step.cuttingNotes === 'string' ? step.cuttingNotes.trim() : '';
     const rawStepPt = normalizeExactProcessCode(step.processType);
     const customProcessType =
       rawStepPt && !VALID_PROCESS_TYPES.has(rawStepPt) && !LEGACY_COARSE_OPERATION_CATEGORIES.has(rawStepPt)
         ? rawStepPt
         : '';
-    if (customProcessType || isShared || isAutoReceipt || desc || sharedNotes || autoReceiptNotes) {
+    if (customProcessType || isShared || isAutoReceipt || isCutting || desc || sharedNotes || autoReceiptNotes || cuttingNotes) {
       stepMeta[stepNum] = {
         ...(customProcessType ? { customProcessType } : {}),
         ...(desc ? { description: desc } : {}),
@@ -581,6 +590,27 @@ export function encodeStepMetaIntoRouteNotes(
                   ? Number(step.autoReceiptYieldRatio)
                   : 1,
               ...(autoReceiptNotes ? { autoReceiptNotes } : {}),
+            }
+          : {}),
+        ...(isCutting
+          ? {
+              isCuttingOperation: true,
+              cuttingRole:
+                step.cuttingRole === 'SECONDARY_SUB_CUT' ? 'SECONDARY_SUB_CUT' : 'PRIMARY_MATERIAL_CUT',
+              consumesRawMaterial:
+                step.cuttingRole === 'SECONDARY_SUB_CUT'
+                  ? Boolean(step.consumesRawMaterial === true)
+                  : step.consumesRawMaterial !== false,
+              ...(Number.isFinite(Number(step.cuttingDimensionMm)) && Number(step.cuttingDimensionMm) > 0
+                ? { cuttingDimensionMm: Number(step.cuttingDimensionMm) }
+                : {}),
+              ...(Number.isFinite(Number(step.cuttingSideCutMm)) && Number(step.cuttingSideCutMm) >= 0
+                ? { cuttingSideCutMm: Number(step.cuttingSideCutMm) }
+                : {}),
+              ...(Number.isFinite(Number(step.cuttingPiecesPerStrip)) && Number(step.cuttingPiecesPerStrip) > 0
+                ? { cuttingPiecesPerStrip: Number(step.cuttingPiecesPerStrip) }
+                : {}),
+              ...(cuttingNotes ? { cuttingNotes } : {}),
             }
           : {}),
       };
@@ -663,6 +693,19 @@ export function mapDbPartRouteToRouting(route: any): PersistedRouting {
       autoReceiptWarehouseCode: meta.autoReceiptWarehouseCode || '',
       autoReceiptYieldRatio: meta.autoReceiptYieldRatio ?? 1,
       autoReceiptNotes: meta.autoReceiptNotes || '',
+      isCuttingOperation: Boolean(meta.isCuttingOperation),
+      cuttingRole:
+        meta.cuttingRole === 'SECONDARY_SUB_CUT' ? 'SECONDARY_SUB_CUT' : 'PRIMARY_MATERIAL_CUT',
+      consumesRawMaterial:
+        meta.isCuttingOperation
+          ? meta.consumesRawMaterial !== undefined
+            ? Boolean(meta.consumesRawMaterial)
+            : meta.cuttingRole !== 'SECONDARY_SUB_CUT'
+          : undefined,
+      cuttingDimensionMm: meta.cuttingDimensionMm ?? null,
+      cuttingSideCutMm: meta.cuttingSideCutMm ?? null,
+      cuttingPiecesPerStrip: meta.cuttingPiecesPerStrip ?? null,
+      cuttingNotes: meta.cuttingNotes || '',
     };
   });
 

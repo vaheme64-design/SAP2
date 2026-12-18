@@ -11,6 +11,7 @@ import {
   Loader2,
   PackageCheck,
   PackagePlus,
+  Scissors,
   SlidersHorizontal,
 } from 'lucide-react';
 import { AdvancedBomDefinition, BomComponentItem } from '../../types/bomAndParallelFlow';
@@ -26,6 +27,11 @@ import {
 } from '../../utils/uomConversion';
 import { SearchableOption, SearchableSelect } from '../common/SearchableSelect';
 import { FioriDialog, FioriMessageStrip, FioriObjectStatus } from '../fiori/ui';
+import { useErpRouter } from '../../context/RouterContext';
+import {
+  CUTTING_PREFILL_STORAGE_KEY,
+  type CuttingProgramPrefillPayload,
+} from './CoilCuttingProgramView';
 
 export interface UnifiedLoadOperationOption {
   id: string;
@@ -194,6 +200,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
   onNavigateToInventory,
   onSuccess,
 }) => {
+  const router = useErpRouter();
   const [loadingData, setLoadingData] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -988,6 +995,46 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
               : 'یک قلم از چک‌لیست BOM بالا انتخاب کنید و حواله آن را ثبت نمایید.'}
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {(issuedMaterials.length > 0 || Boolean(inlineSuccess)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const selIssued = selectedBomComponent ? getIssuedForComp(selectedBomComponent) : null;
+                  const firstDoc =
+                    selIssued?.documentNumbers[0] || issuedMaterials[0]?.documentNumber || null;
+                  const prefill: CuttingProgramPrefillPayload = {
+                    partId,
+                    partCode,
+                    partName,
+                    targetQty: plannedQty,
+                    manufacturingOrderId: moId,
+                    manufacturingOrderNumber: moNumber,
+                    rawMaterialPartId: selectedBomComponent?.componentPartId || issuedMaterials[0]?.partId || null,
+                    rawMaterialCode: selectedBomComponent?.componentPartCode || issuedMaterials[0]?.partCode || undefined,
+                    warehouseIssueDocNumber: firstDoc,
+                    warehouseIssuedWeightKg: selIssued?.weightKg || issuedMaterials[0]?.weightKg || null,
+                    materialAlreadyIssuedOnMo: true,
+                    sourceLabel: `بارگذاری مواد (${moNumber})`,
+                  };
+                  try {
+                    window.sessionStorage.setItem(CUTTING_PREFILL_STORAGE_KEY, JSON.stringify(prefill));
+                  } catch {
+                    // ignore
+                  }
+                  onClose();
+                  router.navigate({
+                    tab: 'production',
+                    productionViewMode: 'ERP_WORKBENCH',
+                    productionModuleTab: 'COIL_CUTTING_PROGRAM',
+                  });
+                }}
+                className="sap-btn-standard px-3 py-1.5 text-xs text-[#b45309] border-[#f5d38c] bg-[#fffbf2] hover:bg-[#fef3c7] inline-flex items-center gap-1.5 cursor-pointer"
+                title="صدور یا مشاهده برنامه برشکاری (FR-023) متصل به همین دستور ساخت و رول بارگذاری‌شده بدون کسر مجدد از انبار"
+              >
+                <Scissors className="w-3.5 h-3.5" />
+                <span>برنامه برشکاری (FR-023)</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -1326,6 +1373,42 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                 tone="success"
                 compact
                 title={`این قلم قبلاً به دستور ساخت ${moNumber} تخصیص داده شده است`}
+                actions={
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prefill: CuttingProgramPrefillPayload = {
+                        partId,
+                        partCode,
+                        partName,
+                        targetQty: plannedQty,
+                        manufacturingOrderId: moId,
+                        manufacturingOrderNumber: moNumber,
+                        rawMaterialPartId: selectedBomComponent.componentPartId,
+                        rawMaterialCode: selectedBomComponent.componentPartCode,
+                        warehouseIssueDocNumber: selIssued.documentNumbers[0] || null,
+                        warehouseIssuedWeightKg: selIssued.weightKg || null,
+                        materialAlreadyIssuedOnMo: true,
+                        sourceLabel: `بارگذاری مواد (${moNumber})`,
+                      };
+                      try {
+                        window.sessionStorage.setItem(CUTTING_PREFILL_STORAGE_KEY, JSON.stringify(prefill));
+                      } catch {
+                        // ignore
+                      }
+                      onClose();
+                      router.navigate({
+                        tab: 'production',
+                        productionViewMode: 'ERP_WORKBENCH',
+                        productionModuleTab: 'COIL_CUTTING_PROGRAM',
+                      });
+                    }}
+                    className="sap-btn-emphasized px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Scissors className="w-3 h-3" />
+                    <span>صدور برنامه برشکاری (FR-023) برای این MO</span>
+                  </button>
+                }
               >
                 مقدار{' '}
                 <strong className="font-mono tabular-nums">
@@ -1336,7 +1419,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                     طی سند انبار <span className="font-mono fiori-ltr-code font-semibold">{selIssued.documentNumbers.join('، ')}</span>{' '}
                   </>
                 ) : null}
-                در انبار حواله و همگام‌سازی شده است. نیازی به بارگذاری مجدد نیست؛ مگر آنکه قصد صدور حواله تکمیلی داشته باشید.
+                در انبار حواله و همگام‌سازی شده است. نیازی به بارگذاری مجدد نیست؛ می‌توانید مستقیماً برنامه برشکاری (FR-023) این دستور ساخت را بدون کسر مجدد انبار صادر کنید.
               </FioriMessageStrip>
             );
           })()}

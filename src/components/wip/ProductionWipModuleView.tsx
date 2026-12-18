@@ -608,7 +608,7 @@ export const ProductionWipModuleView: React.FC<ProductionWipModuleViewProps> = (
       });
       await loadWipData();
       if (onGlobalRefresh) await onGlobalRefresh();
-      return { success: true };
+      return { success: true, data: data.data };
     } catch (err: any) {
       return { success: false, error: err.message };
     }

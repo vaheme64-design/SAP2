@@ -22,6 +22,7 @@ import {
   SlidersHorizontal,
   Calculator,
   Flag,
+  Scissors,
 } from 'lucide-react';
 import { Part, Routing } from '../../types/inventory';
 import {
@@ -41,6 +42,10 @@ import {
 } from '../wip/CompleteOperationModal';
 import { MoRelationalGuideModal } from './MoRelationalGuideModal';
 import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
+import {
+  CUTTING_PREFILL_STORAGE_KEY,
+  type CuttingProgramPrefillPayload,
+} from './CoilCuttingProgramView';
 import { usePersistedOpen, usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 import {
   FioriDataTable,
@@ -351,7 +356,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   }, [loadMaterialOrder]);
 
   // Create MO handler
-  const handleCreateMo = async (payload: any): Promise<{ success: boolean; error?: string }> => {
+  const handleCreateMo = async (payload: any): Promise<{ success: boolean; error?: string; data?: any }> => {
     try {
       const res = await fetch('/api/wip/manufacturing-orders', {
         method: 'POST',
@@ -373,11 +378,56 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         title: `دستور ساخت جدید «${json.data?.moNumber || ''}» با موفقیت در دیتابیس ایجاد شد`,
         detail: `مراحل عملیاتی از روی مسیر فرآیند مصوب ساخته شد و آماده ثبت خروجی (OP10) است.`,
       });
-      return { success: true };
+      return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'خطا در ارتباط با سرور' };
     }
   };
+
+  const openCuttingProgramForMo = useCallback(
+    (mo: ManufacturingOrder) => {
+      const rt = routings.find(r => r.partId === mo.partId || r.partCode === mo.partCode);
+      const cutSteps = (rt?.operations || []).filter(
+        op =>
+          Boolean(op.isCuttingOperation) ||
+          String(op.processType || '').toUpperCase() === 'SHEARING' ||
+          String(op.processType || '').toUpperCase() === 'BLANKING',
+      );
+      const firstCut = cutSteps[0] || null;
+      const prefill: CuttingProgramPrefillPayload = {
+        partId: mo.partId,
+        partCode: mo.partCode,
+        partName: mo.partName,
+        targetQty: mo.targetQuantity,
+        manufacturingOrderId: mo.id,
+        manufacturingOrderNumber: mo.moNumber,
+        manufacturingOrderStatus: mo.status,
+        routingStepNumber: firstCut?.stepNumber ?? null,
+        routingStepCode: firstCut?.stepCode ?? null,
+        routingStepName: firstCut?.stepName ?? null,
+        cuttingRole: firstCut?.cuttingRole || 'PRIMARY_MATERIAL_CUT',
+        consumesRawMaterial:
+          firstCut?.cuttingRole === 'SECONDARY_SUB_CUT'
+            ? false
+            : firstCut?.consumesRawMaterial !== false,
+        cutDimensionMm: firstCut?.cuttingDimensionMm ?? null,
+        sideCutMm: firstCut?.cuttingSideCutMm ?? null,
+        piecesPerStrip: firstCut?.cuttingPiecesPerStrip ?? null,
+        sourceLabel: `مدیریت دستورات ساخت (${mo.moNumber})`,
+      };
+      try {
+        window.sessionStorage.setItem(CUTTING_PREFILL_STORAGE_KEY, JSON.stringify(prefill));
+      } catch {
+        // ignore storage errors
+      }
+      router.navigate({
+        tab: 'production',
+        productionViewMode: 'ERP_WORKBENCH',
+        productionModuleTab: 'COIL_CUTTING_PROGRAM',
+      });
+    },
+    [routings, router],
+  );
 
   // Register OP Production handler
   const handleRegisterOpProduction = async (
@@ -993,6 +1043,18 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
                 </button>
               )}
 
+              {mo.status !== 'CANCELLED' && (
+                <button
+                  type="button"
+                  onClick={() => openCuttingProgramForMo(mo)}
+                  className="sap-btn-standard p-1.5 text-[#b45309] hover:bg-[#fffbf2] cursor-pointer"
+                  title="صدور / مشاهده برنامه برشکاری (FR-023) متصل به این دستور ساخت و رول بارگذاری‌شده"
+                  aria-label="برنامه برشکاری FR-023"
+                >
+                  <Scissors className="w-3.5 h-3.5" />
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() =>
@@ -1067,7 +1129,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         },
       },
     ],
-    [isMoCardExpanded, toggleMoCard, openLoadMaterialDialog, openReviseDialog, router]
+    [isMoCardExpanded, toggleMoCard, openLoadMaterialDialog, openCuttingProgramForMo, openReviseDialog, router]
   );
 
   // Expanded Row Detail Renderer (Operation Flow Chain + Operations Table)
