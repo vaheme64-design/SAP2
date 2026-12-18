@@ -1751,6 +1751,134 @@ let wipExtrasSnapshot: {
 
 let cuttingProgramsStore: CuttingProgramDocument[] = [];
 let partCuttingSpecsStore: Record<string, PartCuttingSpec> = {};
+let cuttingSequenceMeta: {
+  lastCuttingNumber: number;
+  lastMoNumber?: string;
+  updatedAt: string;
+} = {
+  lastCuttingNumber: 405191,
+  updatedAt: '',
+};
+let partAliasesStore: Record<string, string> = {};
+let cuttingStateHydratedFromDb = false;
+let partAliasesHydratedFromDb = false;
+
+const CUTTING_PROGRAMS_SETTING_KEY = 'KPIMS_CUTTING_PROGRAMS_STATE_V1';
+const PART_ALIASES_SETTING_KEY = 'KPIMS_PART_ALIASES_V1';
+
+function resolveStoredPartAlias(partId?: string | null, partCode?: string | null, directAlias?: string | null): string | undefined {
+  const direct = String(directAlias || '').trim();
+  if (direct) return direct;
+  const idKey = String(partId || '').trim();
+  if (idKey && partAliasesStore[idKey]) return partAliasesStore[idKey];
+  const codeKey = String(partCode || '').trim().toUpperCase();
+  if (codeKey && partAliasesStore[codeKey]) return partAliasesStore[codeKey];
+  return undefined;
+}
+
+async function syncPartAliasesToSystemSetting(): Promise<void> {
+  if (!isDatabaseUrlConfigured()) return;
+  try {
+    const prisma = getPrismaClient();
+    await prisma.systemSetting.upsert({
+      where: { key: PART_ALIASES_SETTING_KEY },
+      create: {
+        key: PART_ALIASES_SETTING_KEY,
+        value: JSON.stringify(partAliasesStore),
+        category: 'MASTER_DATA',
+        description: 'Shop-floor part aliases (اسم مستعار کف کارخانه)',
+      },
+      update: {
+        value: JSON.stringify(partAliasesStore),
+        category: 'MASTER_DATA',
+      },
+    });
+  } catch (err) {
+    console.warn('[KPIMS] Failed to sync part aliases to SystemSetting:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function hydratePartAliasesFromSystemSetting(): Promise<void> {
+  if (partAliasesHydratedFromDb || !isDatabaseUrlConfigured()) return;
+  partAliasesHydratedFromDb = true;
+  try {
+    const prisma = getPrismaClient();
+    const row = await prisma.systemSetting.findUnique({ where: { key: PART_ALIASES_SETTING_KEY } });
+    if (row?.value) {
+      const parsed = JSON.parse(row.value);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        partAliasesStore = { ...parsed, ...partAliasesStore };
+      }
+    }
+  } catch (err) {
+    console.warn('[KPIMS] Failed to hydrate part aliases from SystemSetting:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function syncCuttingStateToSystemSetting(): Promise<void> {
+  if (!isDatabaseUrlConfigured()) return;
+  try {
+    const prisma = getPrismaClient();
+    const payload = {
+      cuttingPrograms: cuttingProgramsStore,
+      partCuttingSpecs: partCuttingSpecsStore,
+      cuttingSequenceMeta,
+      updatedAt: new Date().toISOString(),
+    };
+    await prisma.systemSetting.upsert({
+      where: { key: CUTTING_PROGRAMS_SETTING_KEY },
+      create: {
+        key: CUTTING_PROGRAMS_SETTING_KEY,
+        value: JSON.stringify(payload),
+        category: 'PRODUCTION',
+        description: 'Cutting programs (FR-023), per-part specs, and sequence counter',
+      },
+      update: {
+        value: JSON.stringify(payload),
+        category: 'PRODUCTION',
+      },
+    });
+  } catch (err) {
+    console.warn('[KPIMS] Failed to sync cutting state to SystemSetting:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function hydrateCuttingStateFromSystemSetting(): Promise<void> {
+  if (cuttingStateHydratedFromDb || !isDatabaseUrlConfigured()) return;
+  cuttingStateHydratedFromDb = true;
+  try {
+    const prisma = getPrismaClient();
+    const row = await prisma.systemSetting.findUnique({ where: { key: CUTTING_PROGRAMS_SETTING_KEY } });
+    if (!row?.value) return;
+    const parsed = JSON.parse(row.value);
+    if (!parsed || typeof parsed !== 'object') return;
+    if (Array.isArray(parsed.cuttingPrograms) && parsed.cuttingPrograms.length > 0) {
+      const mergedById = new Map<string, CuttingProgramDocument>();
+      for (const p of parsed.cuttingPrograms) {
+        if (p?.id) mergedById.set(p.id, p);
+      }
+      for (const p of cuttingProgramsStore) {
+        if (p?.id) mergedById.set(p.id, p);
+      }
+      cuttingProgramsStore = Array.from(mergedById.values());
+    }
+    if (parsed.partCuttingSpecs && typeof parsed.partCuttingSpecs === 'object' && !Array.isArray(parsed.partCuttingSpecs)) {
+      partCuttingSpecsStore = { ...parsed.partCuttingSpecs, ...partCuttingSpecsStore };
+    }
+    if (parsed.cuttingSequenceMeta && typeof parsed.cuttingSequenceMeta === 'object') {
+      const dbLast = Number(parsed.cuttingSequenceMeta.lastCuttingNumber || 0);
+      if (Number.isFinite(dbLast) && dbLast > cuttingSequenceMeta.lastCuttingNumber) {
+        cuttingSequenceMeta = {
+          lastCuttingNumber: dbLast,
+          lastMoNumber: parsed.cuttingSequenceMeta.lastMoNumber || cuttingSequenceMeta.lastMoNumber,
+          updatedAt: parsed.cuttingSequenceMeta.updatedAt || cuttingSequenceMeta.updatedAt,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('[KPIMS] Failed to hydrate cutting state from SystemSetting:', err instanceof Error ? err.message : err);
+  }
+}
 
 function applyHydratedInventoryPayload(payload: any): void {
   if (!payload || typeof payload !== 'object') return;
@@ -1926,6 +2054,19 @@ function applyHydratedInventoryPayload(payload: any): void {
   if (payload.partCuttingSpecs && typeof payload.partCuttingSpecs === 'object' && !Array.isArray(payload.partCuttingSpecs)) {
     partCuttingSpecsStore = { ...payload.partCuttingSpecs };
   }
+  if (payload.cuttingSequenceMeta && typeof payload.cuttingSequenceMeta === 'object') {
+    const numVal = Number(payload.cuttingSequenceMeta.lastCuttingNumber || 0);
+    if (Number.isFinite(numVal) && numVal > cuttingSequenceMeta.lastCuttingNumber) {
+      cuttingSequenceMeta = {
+        lastCuttingNumber: numVal,
+        lastMoNumber: payload.cuttingSequenceMeta.lastMoNumber || undefined,
+        updatedAt: payload.cuttingSequenceMeta.updatedAt || '',
+      };
+    }
+  }
+  if (payload.partAliases && typeof payload.partAliases === 'object' && !Array.isArray(payload.partAliases)) {
+    partAliasesStore = { ...payload.partAliases };
+  }
 }
 
 export function buildInventoryAppStatePayload(): any {
@@ -1998,6 +2139,8 @@ export function buildInventoryAppStatePayload(): any {
           : DEFAULT_MASTER_CATEGORIES,
       cuttingPrograms: cuttingProgramsStore,
       partCuttingSpecs: partCuttingSpecsStore,
+      cuttingSequenceMeta,
+      partAliases: partAliasesStore,
     })
   );
 }
@@ -3534,6 +3677,7 @@ apiRouter.post('/inventory/reverse', (_req: Request, res: Response) => {
 apiRouter.get('/parts', async (req: Request, res: Response) => {
   try {
     const { category, search, carModel } = req.query;
+    await hydratePartAliasesFromSystemSetting();
     if (!skipDbPartsMergeAfterPull && isDatabaseUrlConfigured()) {
       try {
         const prisma = getPrismaClient();
@@ -3601,6 +3745,7 @@ apiRouter.get('/parts', async (req: Request, res: Response) => {
               id: resolvedId,
               code: dbPart.partNumber,
               name: dbPart.name,
+              shopFloorAlias: resolveStoredPartAlias(resolvedId, dbPart.partNumber, existing?.shopFloorAlias),
               category: normalizePartCategory(dbPart.category, dbPart.partNumber),
               unit: normalizePartUnit(dbPart.unit?.code, normalizePartCategory(dbPart.category, dbPart.partNumber)),
               weightPerUnitKg: Number(dbPart.weightNetKg) || existing?.weightPerUnitKg || 1,
@@ -3637,7 +3782,8 @@ apiRouter.get('/parts', async (req: Request, res: Response) => {
 
     let result = uniqueParts(partsStore).map(p => {
       const vip = Boolean(p.isVIP ?? p.isPinned ?? serverVipPartsStore[p.id] ?? serverVipPartsStore[p.code]);
-      return { ...p, isVIP: vip, isPinned: vip };
+      const shopFloorAlias = resolveStoredPartAlias(p.id, p.code, p.shopFloorAlias);
+      return { ...p, shopFloorAlias, isVIP: vip, isPinned: vip };
     });
 
     if (category && typeof category === 'string') {
@@ -3651,7 +3797,8 @@ apiRouter.get('/parts', async (req: Request, res: Response) => {
       result = result.filter(p =>
         p.name.toLowerCase().includes(q) ||
         p.code.toLowerCase().includes(q) ||
-        (p.sapcoCode && p.sapcoCode.toLowerCase().includes(q))
+        (p.sapcoCode && p.sapcoCode.toLowerCase().includes(q)) ||
+        (p.shopFloorAlias && p.shopFloorAlias.toLowerCase().includes(q))
       );
     }
 
@@ -3714,9 +3861,22 @@ async function handleUpsertPart(req: Request, res: Response, forcedPartId?: stri
 
       if (oldCode && oldCode !== code) {
         delete serverVipPartsStore[oldCode];
+        delete partAliasesStore[oldCode.toUpperCase()];
       }
       serverVipPartsStore[prevSnapshot.id] = effectiveVip;
       serverVipPartsStore[code] = effectiveVip;
+
+      const nextAlias =
+        payload.shopFloorAlias !== undefined
+          ? String(payload.shopFloorAlias || '').trim()
+          : resolveStoredPartAlias(prevSnapshot.id, oldCode || code, prevSnapshot.shopFloorAlias) || '';
+      if (nextAlias) {
+        partAliasesStore[prevSnapshot.id] = nextAlias;
+        partAliasesStore[code.toUpperCase()] = nextAlias;
+      } else if (payload.shopFloorAlias !== undefined) {
+        delete partAliasesStore[prevSnapshot.id];
+        delete partAliasesStore[code.toUpperCase()];
+      }
 
       const updatedPart: Part = {
         ...prevSnapshot,
@@ -3724,6 +3884,7 @@ async function handleUpsertPart(req: Request, res: Response, forcedPartId?: stri
         id: prevSnapshot.id,
         code,
         name,
+        shopFloorAlias: nextAlias || undefined,
         category: normCategory,
         unit: normUnit,
         isVIP: effectiveVip,
@@ -3768,6 +3929,7 @@ async function handleUpsertPart(req: Request, res: Response, forcedPartId?: stri
 
       skipDbPartsMergeAfterPull = false;
       lastLocalPartMutationMs = Date.now();
+      await syncPartAliasesToSystemSetting();
       await persistInventoryAppState();
       await persistProductionWipState();
 
@@ -3791,10 +3953,16 @@ async function handleUpsertPart(req: Request, res: Response, forcedPartId?: stri
       const newId = payload.id || `PRT-${Date.now()}`;
       serverVipPartsStore[newId] = effectiveVip;
       serverVipPartsStore[code] = effectiveVip;
+      const newAlias = String(payload.shopFloorAlias || '').trim();
+      if (newAlias) {
+        partAliasesStore[newId] = newAlias;
+        partAliasesStore[code.toUpperCase()] = newAlias;
+      }
       const newPart: Part = {
         id: newId,
         code,
         name,
+        shopFloorAlias: newAlias || undefined,
         category: normCategory,
         unit: normUnit,
         weightPerUnitKg:
@@ -3827,6 +3995,7 @@ async function handleUpsertPart(req: Request, res: Response, forcedPartId?: stri
       }
       skipDbPartsMergeAfterPull = false;
       lastLocalPartMutationMs = Date.now();
+      await syncPartAliasesToSystemSetting();
       await persistInventoryAppState();
       const persistedTarget = pgSync.attempted && !pgSync.error ? 'POSTGRESQL' : 'HYBRID_DURABLE_DISK';
       return res.status(201).json({
@@ -3847,6 +4016,44 @@ async function handleUpsertPart(req: Request, res: Response, forcedPartId?: stri
 apiRouter.post('/parts', (req: Request, res: Response) => handleUpsertPart(req, res));
 apiRouter.put('/parts/:id', (req: Request, res: Response) => handleUpsertPart(req, res, req.params.id));
 apiRouter.patch('/parts/:id', (req: Request, res: Response) => handleUpsertPart(req, res, req.params.id));
+
+apiRouter.patch('/parts/:id/alias', async (req: Request, res: Response) => {
+  try {
+    const key = String(req.params.id || '').trim();
+    const alias = String(req.body?.shopFloorAlias ?? req.body?.alias ?? '').trim();
+    const idx = partsStore.findIndex(
+      p => p.id === key || p.code.toUpperCase() === key.toUpperCase(),
+    );
+    if (idx < 0) {
+      return res.status(404).json({ success: false, error: 'قطعه مورد نظر یافت نشد.' });
+    }
+    const target = partsStore[idx];
+    if (alias) {
+      partAliasesStore[target.id] = alias;
+      partAliasesStore[target.code.toUpperCase()] = alias;
+      partsStore[idx] = { ...target, shopFloorAlias: alias, updatedAt: new Date().toISOString() };
+    } else {
+      delete partAliasesStore[target.id];
+      delete partAliasesStore[target.code.toUpperCase()];
+      partsStore[idx] = { ...target, shopFloorAlias: undefined, updatedAt: new Date().toISOString() };
+    }
+    await syncPartAliasesToSystemSetting();
+    await persistInventoryAppState();
+    invalidateAllApiReadCache();
+    return res.json({
+      success: true,
+      message: alias
+        ? `اسم مستعار کف کارخانه «${alias}» برای قطعه ${target.code} ذخیره شد.`
+        : `اسم مستعار کف کارخانه قطعه ${target.code} حذف شد.`,
+      data: partsStore[idx],
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در ذخیره اسم مستعار قطعه',
+    });
+  }
+});
 
 function removePartFromProductStructureNodes(nodes: any[], partId: string, codeUpper: string): any[] {
   if (!Array.isArray(nodes)) return [];
@@ -21321,6 +21528,23 @@ apiRouter.post('/wip/manufacturing-orders/:id/load-material', async (req: Reques
         expectedVersion: req.body?.expectedVersion != null ? Number(req.body.expectedVersion) : undefined,
         idempotencyKey: String(req.header('idempotency-key') || req.body?.idempotencyKey || '').trim() || undefined,
       });
+      // Sync in-memory coil cache from DB so cutting program & reload modals see fresh remaining weights immediately
+      try {
+        const prisma = getPrismaClient();
+        const dbCoils = await prisma.physicalCoil.findMany({
+          select: { id: true, coilId: true, remainingWeightKg: true, physicalStatus: true, updatedAt: true },
+        });
+        for (const dbC of dbCoils) {
+          const memC = physicalCoilsStore.find(c => c.id === dbC.id || c.coilId === dbC.coilId);
+          if (memC) {
+            memC.remainingWeightKg = Number(dbC.remainingWeightKg);
+            memC.physicalStatus = dbC.physicalStatus as any;
+            memC.updatedAt = dbC.updatedAt ? new Date(dbC.updatedAt).toISOString() : memC.updatedAt;
+          }
+        }
+      } catch {
+        // Non-fatal: next live DB query reflects fresh weights
+      }
       invalidateAllApiReadCache();
       return res.json({
         success: true,
@@ -30449,7 +30673,7 @@ function normalizeCuttingProgramRows(
 }
 
 function generateNextCuttingNumber(): string {
-  let maxNum = 405191;
+  let maxNum = Math.max(405191, Number(cuttingSequenceMeta.lastCuttingNumber || 405191));
   for (const p of cuttingProgramsStore) {
     const parsed = Number(String(p.cuttingNumber || '').replace(/[^\d]/g, ''));
     if (Number.isFinite(parsed) && parsed > maxNum) {
@@ -30457,6 +30681,24 @@ function generateNextCuttingNumber(): string {
     }
   }
   return String(maxNum + 1);
+}
+
+function recordCuttingSequenceNumber(cuttingNumber: string, rows: CuttingProgramRow[]): void {
+  const parsed = Number(String(cuttingNumber || '').replace(/[^\d]/g, ''));
+  const linkedMo = rows.find(r => r.manufacturingOrderNumber)?.manufacturingOrderNumber || undefined;
+  if (Number.isFinite(parsed) && parsed >= cuttingSequenceMeta.lastCuttingNumber) {
+    cuttingSequenceMeta = {
+      lastCuttingNumber: parsed,
+      lastMoNumber: linkedMo || cuttingSequenceMeta.lastMoNumber,
+      updatedAt: new Date().toISOString(),
+    };
+  } else if (linkedMo && !cuttingSequenceMeta.lastMoNumber) {
+    cuttingSequenceMeta = {
+      ...cuttingSequenceMeta,
+      lastMoNumber: linkedMo,
+      updatedAt: new Date().toISOString(),
+    };
+  }
 }
 
 interface MoIssuedMaterialSummaryItem {
@@ -30535,7 +30777,7 @@ async function buildLiveMoMaterialLoadsOverview(): Promise<MoMaterialLoadOvervie
           ? prisma.inventoryDocument.findMany({
               where: {
                 postingStatus: 'POSTED',
-                documentType: { in: ['ISSUE_RAW_MATERIAL', 'ISSUE_FINISHED_GOODS', 'TRANSFER'] as any },
+                documentType: { in: ['ISSUE', 'TRANSFER'] as any },
                 OR: orClauses,
               },
               include: {
@@ -30741,7 +30983,12 @@ async function buildLiveMoMaterialLoadsOverview(): Promise<MoMaterialLoadOvervie
 
 apiRouter.get('/cutting-programs', async (_req: Request, res: Response) => {
   try {
-    // Enrich rows with live Manufacturing Order status + material load overview
+    await Promise.all([
+      hydrateCuttingStateFromSystemSetting(),
+      hydratePartAliasesFromSystemSetting(),
+    ]);
+
+    // Enrich rows with live Manufacturing Order status + material load overview + shop-floor part aliases
     const moMaterialLoads = await buildLiveMoMaterialLoadsOverview();
     const moStatusById = new Map<string, { moNumber: string; status: string }>();
     for (const mo of moMaterialLoads) {
@@ -30764,23 +31011,30 @@ apiRouter.get('/cutting-programs', async (_req: Request, res: Response) => {
           const liveMo =
             (row.manufacturingOrderId && moStatusById.get(row.manufacturingOrderId)) ||
             (row.manufacturingOrderNumber && moStatusById.get(row.manufacturingOrderNumber));
-          return liveMo
-            ? {
-                ...row,
-                manufacturingOrderNumber: liveMo.moNumber,
-                manufacturingOrderStatus: liveMo.status,
-              }
-            : row;
+          const partAlias = resolveStoredPartAlias(row.partId, row.partCode, row.partAlias);
+          return {
+            ...row,
+            ...(partAlias ? { partAlias } : {}),
+            ...(liveMo
+              ? {
+                  manufacturingOrderNumber: liveMo.moNumber,
+                  manufacturingOrderStatus: liveMo.status,
+                }
+              : {}),
+          };
         }),
       }))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
+    const nextCuttingNumber = generateNextCuttingNumber();
     return res.json({
       success: true,
       data: {
         programs: enriched,
         partSpecs: partCuttingSpecsStore,
-        nextCuttingNumber: generateNextCuttingNumber(),
+        nextCuttingNumber,
+        lastCuttingNumber: String(cuttingSequenceMeta.lastCuttingNumber),
+        sequenceMeta: cuttingSequenceMeta,
         moMaterialLoads,
       },
     });
@@ -30794,6 +31048,7 @@ apiRouter.get('/cutting-programs', async (_req: Request, res: Response) => {
 
 apiRouter.post('/cutting-programs', async (req: Request, res: Response) => {
   try {
+    await hydrateCuttingStateFromSystemSetting();
     const body = req.body || {};
     const saveDefaultSpecs = Boolean(body.saveDefaultSpecs);
     const { rows, totalWeightKg } = normalizeCuttingProgramRows(body.rows, saveDefaultSpecs);
@@ -30832,14 +31087,19 @@ apiRouter.post('/cutting-programs', async (req: Request, res: Response) => {
     };
 
     cuttingProgramsStore.unshift(newDoc);
+    recordCuttingSequenceNumber(newDoc.cuttingNumber, newDoc.rows);
     invalidateAllApiReadCache();
-    await persistInventoryAppState();
+    await Promise.all([persistInventoryAppState(), syncCuttingStateToSystemSetting()]);
 
+    const nextCuttingNumber = generateNextCuttingNumber();
     return res.status(201).json({
       success: true,
-      message: `برنامه برشکاری شماره ${newDoc.cuttingNumber} با وزن کل ${Math.round(totalWeightKg)} کیلوگرم ثبت شد.`,
+      message: `برنامه برشکاری شماره ${newDoc.cuttingNumber} با وزن کل ${Math.round(totalWeightKg)} کیلوگرم ثبت شد (شماره بعدی پیشنهادی: ${nextCuttingNumber}).`,
       data: newDoc,
       partSpecs: partCuttingSpecsStore,
+      nextCuttingNumber,
+      lastCuttingNumber: String(cuttingSequenceMeta.lastCuttingNumber),
+      sequenceMeta: cuttingSequenceMeta,
     });
   } catch (err) {
     return res.status(500).json({
@@ -30851,6 +31111,7 @@ apiRouter.post('/cutting-programs', async (req: Request, res: Response) => {
 
 apiRouter.put('/cutting-programs/:id', async (req: Request, res: Response) => {
   try {
+    await hydrateCuttingStateFromSystemSetting();
     const id = String(req.params.id || '').trim();
     const idx = cuttingProgramsStore.findIndex(p => p.id === id);
     if (idx < 0) {
@@ -30910,14 +31171,19 @@ apiRouter.put('/cutting-programs/:id', async (req: Request, res: Response) => {
     };
 
     cuttingProgramsStore[idx] = updated;
+    recordCuttingSequenceNumber(updated.cuttingNumber, updated.rows);
     invalidateAllApiReadCache();
-    await persistInventoryAppState();
+    await Promise.all([persistInventoryAppState(), syncCuttingStateToSystemSetting()]);
 
+    const nextCuttingNumber = generateNextCuttingNumber();
     return res.json({
       success: true,
       message: `برنامه برشکاری شماره ${updated.cuttingNumber} به‌روزرسانی شد.`,
       data: updated,
       partSpecs: partCuttingSpecsStore,
+      nextCuttingNumber,
+      lastCuttingNumber: String(cuttingSequenceMeta.lastCuttingNumber),
+      sequenceMeta: cuttingSequenceMeta,
     });
   } catch (err) {
     return res.status(500).json({
@@ -30929,6 +31195,7 @@ apiRouter.put('/cutting-programs/:id', async (req: Request, res: Response) => {
 
 apiRouter.delete('/cutting-programs/:id', async (req: Request, res: Response) => {
   try {
+    await hydrateCuttingStateFromSystemSetting();
     const id = String(req.params.id || '').trim();
     const idx = cuttingProgramsStore.findIndex(p => p.id === id);
     if (idx < 0) {
@@ -30936,8 +31203,14 @@ apiRouter.delete('/cutting-programs/:id', async (req: Request, res: Response) =>
     }
     cuttingProgramsStore.splice(idx, 1);
     invalidateAllApiReadCache();
-    await persistInventoryAppState();
-    return res.json({ success: true, message: 'برنامه برشکاری حذف شد.' });
+    await Promise.all([persistInventoryAppState(), syncCuttingStateToSystemSetting()]);
+    return res.json({
+      success: true,
+      message: 'برنامه برشکاری حذف شد.',
+      nextCuttingNumber: generateNextCuttingNumber(),
+      lastCuttingNumber: String(cuttingSequenceMeta.lastCuttingNumber),
+      sequenceMeta: cuttingSequenceMeta,
+    });
   } catch (err) {
     return res.status(500).json({
       success: false,
@@ -31164,8 +31437,9 @@ apiRouter.post('/cutting-programs/:id/start-production', async (req: Request, re
     }
     doc.updatedAt = new Date().toISOString();
     cuttingProgramsStore[docIdx] = doc;
+    recordCuttingSequenceNumber(doc.cuttingNumber, doc.rows);
     invalidateAllApiReadCache();
-    await persistInventoryAppState();
+    await Promise.all([persistInventoryAppState(), syncCuttingStateToSystemSetting()]);
 
     return res.status(createdOrders.length > 0 ? 201 : 400).json({
       success: createdOrders.length > 0,
@@ -31382,6 +31656,8 @@ apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res
             manufacturingOrderRef: r.manufacturingOrderId || r.manufacturingOrderNumber || null,
             issuedWeightKg: Number(r.cutWeightKg),
             sheetCount: Number(r.sheetCount || 0),
+            piecesPerStrip: r.piecesPerStrip ?? null,
+            estimatedPartsQty: r.estimatedPartsQty ?? null,
             cutDimensionMm: Number(r.cutDimensionMm || 0),
           })),
           createdByUserId,
@@ -31556,6 +31832,41 @@ apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res
           r.warehouseIssueDocNumber = docNumber;
           r.warehouseIssuedWeightKg = Number(r.cutWeightKg);
           r.warehouseIssuedAt = issuedAtIso;
+
+          // Sync linked MO OP10 waitingInputQty & status in fallback mode so production line reflects cut parts immediately
+          if (r.manufacturingOrderId || r.manufacturingOrderNumber) {
+            const memOrders = getManufacturingOrdersList();
+            const linkedMo = memOrders.find(
+              m =>
+                (r.manufacturingOrderId && m.id === r.manufacturingOrderId) ||
+                (r.manufacturingOrderNumber && m.moNumber === r.manufacturingOrderNumber),
+            );
+            if (linkedMo && !['CANCELLED', 'CLOSED'].includes(String(linkedMo.status))) {
+              const firstOp = (linkedMo.operations || []).sort(
+                (a: any, b: any) => Number(a.stepNumber || 10) - Number(b.stepNumber || 10),
+              )[0];
+              const creditQty = Math.max(
+                1,
+                Math.round(
+                  Number(r.estimatedPartsQty || 0) ||
+                    (Number(r.sheetCount || 0) * Math.max(1, Number(r.piecesPerStrip || 1))) ||
+                    Number(linkedMo.targetQuantity || 1),
+                ),
+              );
+              if (firstOp) {
+                firstOp.waitingInputQty = Number(firstOp.waitingInputQty || 0) + creditQty;
+                if (firstOp.status === 'PENDING' || firstOp.status === 'COMPLETED') {
+                  firstOp.status = 'READY';
+                }
+                firstOp.lastActivityAt = issuedAtIso;
+              }
+              linkedMo.initialInputQuantity = Number(linkedMo.initialInputQuantity || 0) + creditQty;
+              if (linkedMo.status === 'PLANNED') {
+                linkedMo.status = 'RELEASED';
+              }
+              linkedMo.updatedAt = issuedAtIso;
+            }
+          }
         }
 
         issuedDocs.push({
@@ -31598,8 +31909,15 @@ apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res
     doc.updatedAt = issuedAtIso;
     cuttingProgramsStore[docIdx] = doc;
 
+    if (dbActive && issuedDocs.length > 0) {
+      await syncWipReadCacheFromPostgres().catch(() => {});
+    }
     invalidateAllApiReadCache();
-    await persistInventoryAppState();
+    await Promise.all([
+      persistInventoryAppState(),
+      persistProductionWipState(),
+      syncCuttingStateToSystemSetting(),
+    ]);
 
     const totalPostedKg =
       Math.round(issuedDocs.reduce((sum, d) => sum + d.totalWeightKg, 0) * 100) / 100;

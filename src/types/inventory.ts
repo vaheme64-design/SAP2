@@ -147,6 +147,7 @@ export interface Part {
   id: string;
   code: string;               // e.g. IKCO-206-BRK01, SAPCO-COIL-ST14
   name: string;               // e.g. براکت دیاق سپر جلو ۲۰۶
+  shopFloorAlias?: string;    // اسم مستعار / نام رایج کف کارخانه (زبان مشترک برشکاری، تولید و گزارش‌ها)
   category: PartCategory;     // RAW_MATERIAL | WIP_PART | FINISHED_GOOD
   unit: UnitOfMeasure;        // KG | PCS
   weightPerUnitKg: number;    // وزن واحد به کیلوگرم

@@ -30,6 +30,11 @@ import {
   FioriToolbar,
   FioriMessageStrip,
 } from '../fiori/ui';
+import {
+  getPartShopFloorAlias,
+  resolvePartDisplayName,
+  usePartDisplayMode,
+} from '../../utils/partNameDisplay';
 
 export interface ProductionLogReportRow {
   id: string;
@@ -115,6 +120,7 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
   embedded = false,
 }) => {
   const { traceDocument, navigate } = useErpRouter();
+  const { mode: partDisplayMode } = usePartDisplayMode();
   const [rows, setRows] = useState<ProductionLogReportRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -243,7 +249,13 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
         machineMap.set(mKey, r.machineName && r.machineName !== mKey ? `${r.machineCode} — ${r.machineName}` : mKey);
       }
       if (r.hall && r.hall !== '—') hallSet.add(r.hall);
-      if (r.partCode) partMap.set(r.partCode, `${r.partCode} — ${r.partName}`);
+      if (r.partCode) {
+        const displayName = resolvePartDisplayName(
+          { partId: r.partId, partCode: r.partCode, partName: r.partName },
+          partDisplayMode,
+        );
+        partMap.set(r.partCode, `${r.partCode} — ${displayName}`);
+      }
       if (r.moNumber) moSet.add(r.moNumber);
       if (r.stepCode) stepSet.add(r.stepCode);
       if (r.shiftName && r.shiftName !== '—') shiftSet.add(r.shiftName);
@@ -259,7 +271,7 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
       shifts: [...shiftSet].sort((a, b) => a.localeCompare(b, 'fa')),
       operators: [...operatorSet].sort((a, b) => a.localeCompare(b, 'fa')),
     };
-  }, [rows]);
+  }, [rows, partDisplayMode]);
 
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -280,6 +292,7 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
           r.moNumber,
           r.partCode,
           r.partName,
+          getPartShopFloorAlias({ partId: r.partId, partCode: r.partCode }),
           r.carModel,
           r.stepCode,
           r.stepName,
@@ -586,7 +599,11 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
       g.netWeightKg += r.netWeightKg;
       g.runMin += r.runTimeMinutes;
       g.downtimeMin += r.downtimeMinutes;
-      if (r.partName) g.partsList.add(`${r.partCode} (${r.partName})`);
+      if (r.partName) {
+        g.partsList.add(
+          `${r.partCode} (${resolvePartDisplayName({ partId: r.partId, partCode: r.partCode, partName: r.partName }, partDisplayMode)})`,
+        );
+      }
       if (r.moNumber) g.mosList.add(r.moNumber);
       if (r.shiftName && r.shiftName !== '—') g.shiftsList.add(r.shiftName);
       g.items.push(r);
@@ -598,7 +615,7 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
       if (cmpDate !== 0) return cmpDate;
       return b.goodQty - a.goodQty;
     });
-  }, [filteredRows, sortBy]);
+  }, [filteredRows, sortBy, partDisplayMode]);
 
   const groupedByPartMo = useMemo(() => {
     const map = new Map<
@@ -824,7 +841,7 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
         r.reportNumber,
         r.moNumber,
         r.partCode,
-        r.partName,
+        resolvePartDisplayName({ partId: r.partId, partCode: r.partCode, partName: r.partName }, partDisplayMode),
         r.stepCode,
         r.stepName,
         r.machineCode,
@@ -1496,7 +1513,12 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
                       </button>
                     </td>
                     <td className="py-2.5 px-3">
-                      <div className="font-medium text-[var(--fiori-text-primary)]">{r.partName}</div>
+                      <div className="font-medium text-[var(--fiori-text-primary)]" title={r.partName}>
+                        {resolvePartDisplayName(
+                          { partId: r.partId, partCode: r.partCode, partName: r.partName },
+                          partDisplayMode,
+                        )}
+                      </div>
                       <div className="text-[11px] text-[var(--fiori-text-muted)] font-mono">
                         {r.partCode}
                         {r.carModel && r.carModel !== '—' ? ` · ${r.carModel}` : ''}
@@ -1620,7 +1642,13 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
                                   <div className="flex items-center gap-2 flex-wrap">
                                     <span className="font-mono text-[var(--fiori-text-muted)]">{toPersianDigits(item.timeStr)}</span>
                                     <span className="font-mono font-semibold text-[var(--fiori-brand)]">{item.moNumber}</span>
-                                    <span className="font-medium text-[var(--fiori-text-primary)]">{item.partName} ({item.partCode})</span>
+                                    <span className="font-medium text-[var(--fiori-text-primary)]">
+                                      {resolvePartDisplayName(
+                                        { partId: item.partId, partCode: item.partCode, partName: item.partName },
+                                        partDisplayMode,
+                                      )}{' '}
+                                      ({item.partCode})
+                                    </span>
                                     <span className="text-[var(--fiori-text-secondary)]">· {item.stepCode} · {item.machineCode !== '—' ? `${item.machineCode} (${item.machineName})` : 'بدون دستگاه'}</span>
                                     <span className="text-[var(--fiori-text-muted)]">· {item.operatorName} ({item.shiftName})</span>
                                   </div>
@@ -1781,7 +1809,12 @@ export const ProductionLogReportView: React.FC<ProductionLogReportViewProps> = (
                     <td className="py-2.5 px-3 font-mono tabular-nums">{toPersianDigits(g.lastJalaliDate)}</td>
                     <td className="py-2.5 px-3 font-mono font-semibold text-[var(--fiori-brand)]">{g.moNumber}</td>
                     <td className="py-2.5 px-3">
-                      <div className="font-semibold text-[var(--fiori-text-primary)]">{g.partName}</div>
+                      <div className="font-semibold text-[var(--fiori-text-primary)]" title={g.partName}>
+                        {resolvePartDisplayName(
+                          { partCode: g.partCode, partName: g.partName },
+                          partDisplayMode,
+                        )}
+                      </div>
                       <div className="text-[11px] font-mono text-[var(--fiori-text-muted)]">{g.partCode}</div>
                     </td>
                     <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--fiori-text-secondary)]">

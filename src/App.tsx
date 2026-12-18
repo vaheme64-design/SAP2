@@ -57,6 +57,7 @@ import { EnterpriseUxProvider } from './context/EnterpriseUxContext';
 import { ErpRouterProvider, useErpRouter } from './context/RouterContext';
 import { ActivityTrackProvider, useActivityTrack } from './context/ActivityTrackContext';
 import { ActivityTrackEntry, OPEN_COPILOT_WITH_ACTIVITY_EVENT } from './utils/activityTrackBridge';
+import { registerPartAliases } from './utils/partNameDisplay';
 
 import {
   Part,
@@ -234,6 +235,11 @@ function AppContent() {
 
   // Core Data (hydrated asynchronously from IndexedDB snapshot store on boot for fast, non-blocking offline startup)
   const [parts, setParts] = useState<Part[]>([]);
+  useEffect(() => {
+    if (parts.length > 0) {
+      registerPartAliases(parts);
+    }
+  }, [parts]);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [routings, setRoutings] = useState<Routing[]>([]);
   const [transactions, setTransactions] = useState<InventoryTransaction[]>([]);

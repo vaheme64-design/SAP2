@@ -24,6 +24,7 @@ import { GlobalSearchPaletteModal } from '../../common/GlobalSearchPaletteModal'
 import { SystemZeroPointModal } from '../../common/SystemZeroPointModal';
 import { SyncStatusWidget } from '../../common/SyncStatusWidget';
 import { ZoomControlBar } from '../../common/ZoomControlBar';
+import { PartDisplayModeToggle } from '../../common/PartDisplayModeToggle';
 import { PWAInstallButton } from '../../pwa/PWAInstallButton';
 import {
   CustomFactoryUser,
@@ -489,6 +490,8 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
 
         <PWAInstallButton />
 
+        <PartDisplayModeToggle compact size="xs" className="hidden xl:inline-flex" />
+
         {onPageZoomChange && (
           <ZoomControlBar
             zoom={pageZoom}
@@ -717,6 +720,13 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-semibold text-[var(--fiori-text-secondary)] block mb-1">
+                  نحوه نمایش نام قطعات در سراسر سامانه (چاپ، گزارش، MO):
+                </label>
+                <PartDisplayModeToggle size="xs" className="w-full justify-between" />
               </div>
 
               <button

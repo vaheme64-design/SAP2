@@ -22,6 +22,12 @@ import {
   CuttingProgramPrintModal,
   mapRowsToPrintData,
 } from '../production/CuttingProgramPrintModal';
+import { PartDisplayModeToggle } from '../common/PartDisplayModeToggle';
+import {
+  getPartShopFloorAlias,
+  resolvePartDisplayName,
+  usePartDisplayMode,
+} from '../../utils/partNameDisplay';
 
 interface WarehouseCuttingReportRow extends CuttingProgramRow {
   programId: string;
@@ -88,6 +94,7 @@ export const WarehouseCuttingReportView: React.FC<WarehouseCuttingReportViewProp
   onRefreshInventory,
 }) => {
   const router = useErpRouter();
+  const { mode: partDisplayMode } = usePartDisplayMode();
   const [loading, setLoading] = useState(true);
   const [report, setReport] = useState<WarehouseCuttingReportPayload | null>(null);
   const [activeTab, setActiveTab] = useState<'CUTTING_ROWS' | 'COIL_BALANCES'>('CUTTING_ROWS');
@@ -166,6 +173,11 @@ export const WarehouseCuttingReportView: React.FC<WarehouseCuttingReportViewProp
       if (issueFilter === 'ISSUED' && !row.warehouseIssueDocNumber) return false;
       if (issueFilter === 'PENDING' && row.warehouseIssueDocNumber) return false;
       if (!q) return true;
+      const alias = getPartShopFloorAlias({
+        partId: row.partId,
+        partCode: row.partCode,
+        shopFloorAlias: row.partAlias,
+      });
       const hay = [
         row.cuttingNumber,
         row.programDateJalali,
@@ -174,6 +186,7 @@ export const WarehouseCuttingReportView: React.FC<WarehouseCuttingReportViewProp
         row.rawMaterialCode,
         row.partCode,
         row.partName,
+        alias,
         row.manufacturingOrderNumber || '',
         row.warehouseIssueDocNumber || '',
       ]
@@ -221,6 +234,7 @@ export const WarehouseCuttingReportView: React.FC<WarehouseCuttingReportViewProp
       'کد مواد اولیه',
       'کد قطعه',
       'نام قطعه',
+      'اسم مستعار کف کارخانه',
       'ابعاد برش (mm)',
       'تعداد برگ',
       'وزن برش (kg)',
@@ -244,7 +258,11 @@ export const WarehouseCuttingReportView: React.FC<WarehouseCuttingReportViewProp
           r.coilWidthMm,
           r.rawMaterialCode,
           r.partCode,
-          r.partName,
+          resolvePartDisplayName(
+            { partId: r.partId, partCode: r.partCode, partName: r.partName, shopFloorAlias: r.partAlias },
+            partDisplayMode,
+          ),
+          getPartShopFloorAlias({ partId: r.partId, partCode: r.partCode, shopFloorAlias: r.partAlias }),
           r.cutDimensionMm,
           r.sheetCount,
           r.cutWeightKg,
@@ -286,6 +304,7 @@ export const WarehouseCuttingReportView: React.FC<WarehouseCuttingReportViewProp
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          <PartDisplayModeToggle compact size="xs" />
           <button
             type="button"
             onClick={() =>
@@ -529,8 +548,19 @@ export const WarehouseCuttingReportView: React.FC<WarehouseCuttingReportViewProp
                           </div>
                         </td>
                         <td>
-                          <div className="font-semibold text-[var(--fiori-text-primary)]">
-                            {row.partName || '—'}
+                          <div
+                            className="font-semibold text-[var(--fiori-text-primary)]"
+                            title={row.partName || ''}
+                          >
+                            {resolvePartDisplayName(
+                              {
+                                partId: row.partId,
+                                partCode: row.partCode,
+                                partName: row.partName,
+                                shopFloorAlias: row.partAlias,
+                              },
+                              partDisplayMode,
+                            ) || '—'}
                           </div>
                           <div className="text-[10px] text-[var(--fiori-text-muted)] font-mono">
                             {row.partCode || ''}

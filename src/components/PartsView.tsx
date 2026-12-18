@@ -29,6 +29,8 @@ import { FioriDialog, FioriMessageStrip, FioriObjectStatus, FioriToolbar } from 
 import { EmptyState } from './common/EmptyState';
 import { getUomFullLabelFa, getUomShortLabelFa } from '../utils/uomConversion';
 import { classifyMaterialFamily, isSteelSheetMaterial, MATERIAL_FAMILY_LABELS_FA } from '../utils/materialClassification';
+import { resolvePartDisplayName, usePartDisplayMode } from '../utils/partNameDisplay';
+import { PartDisplayModeToggle } from './common/PartDisplayModeToggle';
 
 interface PartsViewProps {
   parts: Part[];
@@ -57,9 +59,11 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
   }, []);
 
   // Form states
+  const { mode: partDisplayMode } = usePartDisplayMode();
   const [formData, setFormData] = useState<Partial<Part>>({
     code: '',
     name: '',
+    shopFloorAlias: '',
     category: 'WIP_PART',
     unit: 'PCS',
     weightPerUnitKg: 1,
@@ -183,7 +187,8 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
           const matchesName = p.name.toLowerCase().includes(q);
           const matchesCode = p.code.toLowerCase().includes(q);
           const matchesSapco = p.sapcoCode?.toLowerCase().includes(q) || false;
-          if (!matchesName && !matchesCode && !matchesSapco) return false;
+          const matchesAlias = p.shopFloorAlias?.toLowerCase().includes(q) || false;
+          if (!matchesName && !matchesCode && !matchesSapco && !matchesAlias) return false;
         }
         return true;
       })
@@ -214,6 +219,7 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
     setFormData({
       code: trimmed ? buildSuggestedPartCode(trimmed) : '',
       name: trimmed || '',
+      shopFloorAlias: '',
       category: trimmed ? 'FINISHED_GOOD' : 'WIP_PART',
       unit: 'PCS',
       weightPerUnitKg: 0,
@@ -390,6 +396,7 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
     const headers = [
       'کد قطعه',
       'عنوان فارسی قطعه',
+      'اسم مستعار کف کارخانه',
       'دسته‌بندی',
       'واحد اندازه‌گیری',
       'وزن واحد (کیلوگرم)',
@@ -410,6 +417,7 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
     const rows = filteredParts.map(p => [
       p.code,
       p.name,
+      p.shopFloorAlias || '',
       categoryFa[p.category],
       p.unit,
       p.weightPerUnitKg,
@@ -597,20 +605,23 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
           count={filteredParts.length}
           countLabel="قطعه"
           endContent={
-            (searchTerm || categoryFilter !== 'ALL' || carModelFilter !== 'ALL') ? (
-              <button
-                type="button"
-                onClick={() => {
-                  clearDocQuery();
-                  setSearchTerm('');
-                  setCategoryFilter('ALL');
-                  setCarModelFilter('ALL');
-                }}
-                className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer"
-              >
-                پاک کردن فیلترها
-              </button>
-            ) : undefined
+            <div className="flex items-center gap-2 flex-wrap">
+              <PartDisplayModeToggle compact size="xs" />
+              {(searchTerm || categoryFilter !== 'ALL' || carModelFilter !== 'ALL') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearDocQuery();
+                    setSearchTerm('');
+                    setCategoryFilter('ALL');
+                    setCarModelFilter('ALL');
+                  }}
+                  className="sap-btn-standard px-2.5 py-1 text-[11px] cursor-pointer"
+                >
+                  پاک کردن فیلترها
+                </button>
+              )}
+            </div>
           }
         />
 
@@ -687,9 +698,29 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
                       </td>
                       <td className="text-[var(--fiori-text-primary)] font-medium max-w-xs">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className={isVip ? 'font-bold text-[var(--fiori-text-primary)]' : ''}>{p.name}</span>
+                          <span className={isVip ? 'font-bold text-[var(--fiori-text-primary)]' : ''}>
+                            {resolvePartDisplayName(
+                              {
+                                partId: p.id,
+                                partCode: p.code,
+                                partName: p.name,
+                                shopFloorAlias: p.shopFloorAlias,
+                              },
+                              partDisplayMode,
+                            )}
+                          </span>
                           {isVip && <FioriObjectStatus tone="critical" label="VIP" size="sm" />}
                         </div>
+                        {p.shopFloorAlias && partDisplayMode === 'OFFICIAL' && (
+                          <div className="text-[10px] text-[var(--fiori-brand)] mt-0.5 font-medium">
+                            اسم مستعار کارگاهی: {p.shopFloorAlias}
+                          </div>
+                        )}
+                        {p.shopFloorAlias && partDisplayMode === 'ALIAS' && (
+                          <div className="text-[10px] text-[var(--fiori-text-muted)] mt-0.5">
+                            نام رسمی: {p.name}
+                          </div>
+                        )}
                       </td>
                       <td>
                         <FioriObjectStatus
@@ -879,16 +910,31 @@ export const PartsView: React.FC<PartsViewProps> = ({ parts, onSavePart, onRefre
                   </div>
                 </div>
 
-                <div className="space-y-1">
-                  <label className="text-[var(--fiori-text-primary)] font-medium block">عنوان کامل قطعه در خط تولید *</label>
-                  <input
-                    type="text"
-                    value={formData.name || ''}
-                    onChange={e => setFormData({ ...formData, name: e.target.value })}
-                    placeholder="مثال: لاستیک شیاردار کمربند ۱۰۰ لیتری یا ورق رول ST14"
-                    className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
-                    required
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1">
+                    <label className="text-[var(--fiori-text-primary)] font-medium block">عنوان کامل رسمی قطعه *</label>
+                    <input
+                      type="text"
+                      value={formData.name || ''}
+                      onChange={e => setFormData({ ...formData, name: e.target.value })}
+                      placeholder="مثال: مجموعه پایه وسط زیر اتاق بار راست"
+                      className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
+                      required
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[var(--fiori-text-primary)] font-medium block">
+                      اسم مستعار کف کارخانه (نام کارگاهی — اختیاری)
+                    </label>
+                    <input
+                      type="text"
+                      value={formData.shopFloorAlias || ''}
+                      onChange={e => setFormData({ ...formData, shopFloorAlias: e.target.value })}
+                      placeholder="مثال: پایه وسط راست بزرگ / براکت شیشه‌شوی"
+                      className="w-full bg-[var(--fiori-surface)] border border-[var(--fiori-border)] rounded-[var(--fiori-radius-sm)] px-3 py-1.5 text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-brand)]"
+                    />
+                  </div>
                 </div>
 
                 <div className={`grid grid-cols-1 ${isSteelForm ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-4`}>

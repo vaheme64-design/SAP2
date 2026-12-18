@@ -32,6 +32,7 @@ import {
   CUTTING_PREFILL_STORAGE_KEY,
   type CuttingProgramPrefillPayload,
 } from './CoilCuttingProgramView';
+import { resolvePartDisplayName, usePartDisplayMode } from '../../utils/partNameDisplay';
 
 export interface UnifiedLoadOperationOption {
   id: string;
@@ -202,6 +203,8 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
 }) => {
   const router = useErpRouter();
   const [loadingData, setLoadingData] = useState(false);
+  const { mode: partDisplayMode } = usePartDisplayMode();
+  const displayMoPartName = resolvePartDisplayName({ partId, partCode, partName }, partDisplayMode);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [inlineSuccess, setInlineSuccess] = useState('');
@@ -533,12 +536,18 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
         const remainingNeed = discreteStock
           ? Math.max(0, Math.ceil(req.stockQty - alreadyIssued - 1e-6))
           : Math.max(0, Math.round((req.stockQty - alreadyIssued) * 1000) / 1000);
-        const suggested = remainingNeed > 0 ? remainingNeed : req.stockQty;
-        const capped = bestSource ? Math.min(suggested, bestSource.quantityAvailable) : suggested;
-        const formatted = discreteStock
-          ? Math.max(0, Math.floor(capped + 1e-6))
-          : Math.round(capped * 1000) / 1000;
-        setSourceDeductQty(formatted > 0 ? String(formatted) : '');
+        // If this BOM item is already 100% allocated to this MO, leave qty empty so the user
+        // does not accidentally double-issue on reload; otherwise suggest only the remaining shortfall.
+        if (alreadyIssued > 0 && remainingNeed <= 0) {
+          setSourceDeductQty('');
+        } else {
+          const suggested = remainingNeed > 0 ? remainingNeed : req.stockQty;
+          const capped = bestSource ? Math.min(suggested, bestSource.quantityAvailable) : suggested;
+          const formatted = discreteStock
+            ? Math.max(0, Math.floor(capped + 1e-6))
+            : Math.round(capped * 1000) / 1000;
+          setSourceDeductQty(formatted > 0 ? String(formatted) : '');
+        }
       } else {
         setSourceDeductQty('');
       }
@@ -694,8 +703,14 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
     setShowAdvancedRouting(false);
     setMoVersion(propMoVersion);
     setOperatorId(defaultOperatorId || propOperators?.[0]?.id || '');
+    requestKeyRef.current = '';
     fetchModalData(false);
   }, [isOpen, moId, partId, partCode]);
+
+  // Reset idempotency key whenever reload inputs change so supplementary loads always use a fresh key
+  useEffect(() => {
+    requestKeyRef.current = '';
+  }, [sourceBalanceId, sourceDeductQty, batchQty, selectedOperationId, issueMode, selectedBomCompId]);
 
   // Live requirement for currently selected BOM item
   const activeReqSummary = useMemo(() => {
@@ -928,6 +943,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
+        requestKeyRef.current = '';
         if (res.status === 409 || json.conflict) {
           await fetchModalData(true);
         }
@@ -974,7 +990,7 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
       isOpen={isOpen}
       onClose={onClose}
       title={`تخصیص و بارگذاری مواد اولیه (حواله ۲۶۱) — ${moNumber}`}
-      subtitle={`${partName} (${partCode}) · برنامه دستور کار: ${formatNumber(plannedQty)} عدد${
+      subtitle={`${displayMoPartName} (${partCode}) · برنامه دستور کار: ${formatNumber(plannedQty)} عدد${
         bomAllocationStats.total > 0
           ? ` · وضعیت BOM: ${toPersianDigits(bomAllocationStats.allocated)} از ${toPersianDigits(
               bomAllocationStats.total
@@ -989,7 +1005,14 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
         <div className="w-full flex flex-wrap items-center justify-between gap-2">
           <div className="text-[11px] text-[var(--fiori-text-secondary)]">
             {selectedBomComponent
-              ? `قلم فعال: ${selectedBomComponent.componentPartCode} — ${selectedBomComponent.componentPartName} (${
+              ? `قلم فعال: ${selectedBomComponent.componentPartCode} — ${resolvePartDisplayName(
+                  {
+                    partId: selectedBomComponent.componentPartId,
+                    partCode: selectedBomComponent.componentPartCode,
+                    partName: selectedBomComponent.componentPartName,
+                  },
+                  partDisplayMode,
+                )} (${
                   issueMode === 'PRIMARY_INPUT' ? 'ورودی اصلی خط + شارژ صف' : 'حواله مصرفی جزء BOM'
                 })`
               : 'یک قلم از چک‌لیست BOM بالا انتخاب کنید و حواله آن را ثبت نمایید.'}
@@ -1193,7 +1216,14 @@ export const UnifiedMaterialLoadModal: React.FC<UnifiedMaterialLoadModalProps> =
                                     {comp.componentPartCode}
                                   </span>
                                   <span className="font-semibold text-[var(--fiori-text-primary)]">
-                                    {comp.componentPartName}
+                                    {resolvePartDisplayName(
+                                      {
+                                        partId: comp.componentPartId,
+                                        partCode: comp.componentPartCode,
+                                        partName: comp.componentPartName,
+                                      },
+                                      partDisplayMode,
+                                    )}
                                   </span>
                                 </div>
                                 <div className="text-[11px] text-[var(--fiori-text-secondary)] mt-0.5 flex items-center gap-2 flex-wrap">

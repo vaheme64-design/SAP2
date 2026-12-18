@@ -33,6 +33,11 @@ import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
 import { useErpRouter } from '../../context/RouterContext';
 import { EmptyState } from '../common/EmptyState';
+import {
+  getPartShopFloorAlias,
+  resolvePartDisplayName,
+  usePartDisplayMode,
+} from '../../utils/partNameDisplay';
 
 export interface ProductionFloorGanttViewProps {
   /** Optional pre-loaded orders (when embedded inside WIP or Production Workbench). If omitted, fetched live from /api/wip/manufacturing-orders. */
@@ -330,6 +335,7 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
   embedded = false,
 }) => {
   const router = useErpRouter();
+  const { mode: partDisplayMode } = usePartDisplayMode();
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
 
   const [fetchedOrders, setFetchedOrders] = useState<ManufacturingOrder[]>([]);
@@ -610,7 +616,10 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
           moStatus: mo.status,
           partId: mo.partId,
           partCode: mo.partCode,
-          partName: mo.partName,
+          partName: resolvePartDisplayName(
+            { partId: mo.partId, partCode: mo.partCode, partName: mo.partName },
+            partDisplayMode,
+          ),
           op,
           stepNumber: op.stepNumber,
           stepCode: op.stepCode || `OP${op.stepNumber}`,
@@ -645,7 +654,7 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
     }
 
     return items;
-  }, [effectiveOrders, machineMap, nowMs, showCompleted]);
+  }, [effectiveOrders, machineMap, nowMs, showCompleted, partDisplayMode]);
 
   // Unique halls for filter dropdown
   const uniqueHalls = useMemo(() => {
@@ -690,7 +699,9 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
       if (stageFilter !== 'ALL' && bar.stageFamily !== stageFilter) return false;
       if (hallFilter !== 'ALL' && bar.machineHall !== hallFilter) return false;
       if (q) {
-        const hay = `${bar.partCode} ${bar.partName} ${bar.moNumber} ${bar.machineCode} ${bar.machineName} ${bar.stepCode} ${bar.stepName} ${bar.machineHall}`.toLowerCase();
+        const alias = getPartShopFloorAlias({ partId: bar.partId, partCode: bar.partCode });
+        const officialName = bar.moRef?.partName || '';
+        const hay = `${bar.partCode} ${bar.partName} ${officialName} ${alias} ${bar.moNumber} ${bar.machineCode} ${bar.machineName} ${bar.stepCode} ${bar.stepName} ${bar.machineHall}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;

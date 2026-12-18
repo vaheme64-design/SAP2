@@ -42,6 +42,12 @@ import { FioriMessageStrip } from '../fiori/ui';
 import { useErpRouter } from '../../context/RouterContext';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { CuttingProgramPrintModal, mapRowsToPrintData } from './CuttingProgramPrintModal';
+import {
+  getPartShopFloorAlias,
+  resolvePartDisplayName,
+  usePartDisplayMode,
+} from '../../utils/partNameDisplay';
+import { PartDisplayModeToggle } from '../common/PartDisplayModeToggle';
 
 export const CUTTING_PREFILL_STORAGE_KEY = 'kpims_cutting_prefill_v1';
 
@@ -266,9 +272,15 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
   );
 
   // Editor state
+  const { mode: partDisplayMode } = usePartDisplayMode();
   const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [cuttingNumber, setCuttingNumber] = useState<string>('405192');
+  const [suggestedNextCuttingNumber, setSuggestedNextCuttingNumber] = useState<string>('405192');
+  const [lastCuttingSequenceMeta, setLastCuttingSequenceMeta] = useState<{
+    lastCuttingNumber?: string;
+    lastMoNumber?: string;
+  } | null>(null);
   const [programDateIso, setProgramDateIso] = useState<string>(todayIso);
   const [dayOfWeekFa, setDayOfWeekFa] = useState<string>(() => getPersianWeekdayFromIso(todayIso));
   const [operatorCode, setOperatorCode] = useState<string>('');
@@ -316,8 +328,21 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         setPrograms(Array.isArray(payload.programs) ? payload.programs : []);
         setPartSpecs(payload.partSpecs && typeof payload.partSpecs === 'object' ? payload.partSpecs : {});
         setMoMaterialLoads(Array.isArray(payload.moMaterialLoads) ? payload.moMaterialLoads : []);
-        if (!editingId && payload.nextCuttingNumber) {
-          setCuttingNumber(String(payload.nextCuttingNumber));
+        if (payload.nextCuttingNumber) {
+          setSuggestedNextCuttingNumber(String(payload.nextCuttingNumber));
+          if (!editingId) {
+            setCuttingNumber(String(payload.nextCuttingNumber));
+          }
+        }
+        if (payload.lastCuttingNumber || payload.sequenceMeta) {
+          setLastCuttingSequenceMeta({
+            lastCuttingNumber: payload.lastCuttingNumber
+              ? String(payload.lastCuttingNumber)
+              : payload.sequenceMeta?.lastCuttingNumber
+                ? String(payload.sequenceMeta.lastCuttingNumber)
+                : undefined,
+            lastMoNumber: payload.sequenceMeta?.lastMoNumber || undefined,
+          });
         }
       }
 
@@ -433,17 +458,25 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
       .filter(p => p.category !== 'RAW_MATERIAL')
       .map(p => {
         const spec = partSpecs[p.id];
+        const displayTitle = resolvePartDisplayName(
+          { partId: p.id, partCode: p.code, partName: p.name, shopFloorAlias: p.shopFloorAlias },
+          partDisplayMode,
+        );
+        const alias = getPartShopFloorAlias({ partId: p.id, partCode: p.code, shopFloorAlias: p.shopFloorAlias });
+        const aliasSub = alias && partDisplayMode === 'OFFICIAL' ? `مستعار کارگاهی: ${alias}` : '';
+        const officialSub = alias && partDisplayMode === 'ALIAS' ? `نام رسمی: ${p.name}` : '';
+        const specSub = spec
+          ? `ابعاد برش پیش‌فرض: ${toPersianDigits(spec.defaultCutDimensionMm)}mm${
+              spec.piecesPerStrip ? ` · ${toPersianDigits(spec.piecesPerStrip)} قطعه/برگ` : ''
+            }`
+          : '';
         return {
           value: p.id,
-          label: `${p.name} (${p.code})`,
-          sublabel: spec
-            ? `ابعاد برش پیش‌فرض: ${toPersianDigits(spec.defaultCutDimensionMm)}mm${
-                spec.piecesPerStrip ? ` · ${toPersianDigits(spec.piecesPerStrip)} قطعه/برگ` : ''
-              }`
-            : p.category || undefined,
+          label: `${displayTitle} (${p.code})`,
+          sublabel: [aliasSub || officialSub, specSub || (!alias ? p.category : '')].filter(Boolean).join(' · ') || undefined,
         };
       });
-  }, [parts, partSpecs]);
+  }, [parts, partSpecs, partDisplayMode]);
 
   const rawMaterialParts = useMemo(
     () =>
@@ -1301,6 +1334,7 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         partId: part.id,
         partCode: part.code,
         partName: part.name,
+        partAlias: part.shopFloorAlias || getPartShopFloorAlias({ partId: part.id, partCode: part.code }) || undefined,
         cutDimensionMm: primaryStep?.cuttingDimensionMm ?? savedSpec?.defaultCutDimensionMm ?? prev.cutDimensionMm,
         sideCutMm: primaryStep?.cuttingSideCutMm ?? savedSpec?.defaultSideCutMm ?? prev.sideCutMm,
         piecesPerStrip: primaryStep?.cuttingPiecesPerStrip ?? savedSpec?.piecesPerStrip ?? prev.piecesPerStrip,
@@ -1364,11 +1398,14 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
 
   const handleResetNewForm = () => {
     setEditingId(null);
-    const maxNum = programs.reduce((acc, p) => {
+    const localMax = programs.reduce((acc, p) => {
       const n = Number(String(p.cuttingNumber || '').replace(/[^\d]/g, ''));
       return Number.isFinite(n) && n > acc ? n : acc;
     }, 405191);
-    setCuttingNumber(String(maxNum + 1));
+    const serverNext = Number(String(suggestedNextCuttingNumber || '').replace(/[^\d]/g, ''));
+    const nextNum = Math.max(localMax + 1, Number.isFinite(serverNext) && serverNext > 0 ? serverNext : 405192);
+    setCuttingNumber(String(nextNum));
+    setSuggestedNextCuttingNumber(String(nextNum));
     setProgramDateIso(todayIso);
     setDayOfWeekFa(getPersianWeekdayFromIso(todayIso));
     setOperatorCode('');
@@ -1436,14 +1473,18 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
     const lines: string[] = [];
     for (const r of rows) {
       if (!r.partName && !r.partCode) continue;
+      const label = resolvePartDisplayName(
+        { partId: r.partId, partCode: r.partCode, partName: r.partName, partAlias: r.partAlias },
+        partDisplayMode,
+      );
       if (r.piecesPerStrip && r.piecesPerStrip > 0 && r.sheetCount > 0) {
         const totalPcs = Math.round(r.piecesPerStrip * r.sheetCount);
         lines.push(
-          `هر باند ${r.partName || r.partCode} ${toPersianDigits(r.piecesPerStrip)} قطعه — جمعاً ${formatNumber(totalPcs)} قطعه (${formatNumber(r.sheetCount)} برگ)`,
+          `هر باند ${label} ${toPersianDigits(r.piecesPerStrip)} قطعه — جمعاً ${formatNumber(totalPcs)} قطعه (${formatNumber(r.sheetCount)} برگ)`,
         );
       } else if (r.sheetCount > 0) {
         lines.push(
-          `${r.partName || r.partCode}: ${formatNumber(r.sheetCount)} برگ برش (${formatNumber(Math.round(r.cutWeightKg))} کیلوگرم)`,
+          `${label}: ${formatNumber(r.sheetCount)} برگ برش (${formatNumber(Math.round(r.cutWeightKg))} کیلوگرم)`,
         );
       }
     }
@@ -1514,6 +1555,19 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
       setCuttingNumber(savedDoc.cuttingNumber);
       setRows(savedDoc.rows);
       if (json.partSpecs) setPartSpecs(json.partSpecs);
+      if (json.nextCuttingNumber) {
+        setSuggestedNextCuttingNumber(String(json.nextCuttingNumber));
+      }
+      if (json.lastCuttingNumber || json.sequenceMeta) {
+        setLastCuttingSequenceMeta({
+          lastCuttingNumber: json.lastCuttingNumber
+            ? String(json.lastCuttingNumber)
+            : json.sequenceMeta?.lastCuttingNumber
+              ? String(json.sequenceMeta.lastCuttingNumber)
+              : savedDoc.cuttingNumber,
+          lastMoNumber: json.sequenceMeta?.lastMoNumber || undefined,
+        });
+      }
       setPrograms(prev => {
         const exists = prev.some(p => p.id === savedDoc.id);
         return exists ? prev.map(p => (p.id === savedDoc.id ? savedDoc : p)) : [savedDoc, ...prev];
@@ -1521,7 +1575,7 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
       setNotice({
         tone: 'success',
         title: json.message || `برنامه برشکاری شماره ${savedDoc.cuttingNumber} ثبت شد`,
-        detail: 'در دیتابیس و همگام‌سازی ابری ذخیره شد. اکنون می‌توانید فرم را چاپ کنید یا برای ردیف‌ها دستور تولید (MO) صادر نمایید.',
+        detail: `ذخیره شد و شماره ترتیب برشکاری ثبت گردید${json.nextCuttingNumber ? ` · شماره پیشنهادی فرم بعدی: ${toPersianDigits(String(json.nextCuttingNumber))}` : ''}. اکنون می‌توانید فرم را چاپ کنید یا برای ردیف‌ها دستور تولید (MO) صادر نمایید.`,
       });
       return savedDoc;
     } catch (err) {
@@ -1764,7 +1818,7 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         p.notes,
         ...p.rows.map(
           r =>
-            `${r.partName} ${r.partCode} ${r.coilPackSerial} ${r.materialGrade} ${r.rawMaterialCode} ${r.manufacturingOrderNumber || ''}`,
+            `${r.partName} ${r.partCode} ${r.partAlias || getPartShopFloorAlias({ partId: r.partId, partCode: r.partCode })} ${r.coilPackSerial} ${r.materialGrade} ${r.rawMaterialCode} ${r.manufacturingOrderNumber || ''}`,
         ),
       ]
         .join(' ')
@@ -1880,6 +1934,8 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
             <span>گزارش برش انبار</span>
           </button>
 
+          <PartDisplayModeToggle compact size="xs" />
+
           <button
             type="button"
             onClick={handleResetNewForm}
@@ -1912,17 +1968,39 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
           <div className="bg-[var(--fiori-bg-surface)] border border-[var(--fiori-border-default)] rounded-[var(--fiori-radius-md)] p-3 shadow-[var(--fiori-shadow-card)]">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
               <div>
-                <label className="block text-[11px] font-semibold text-[var(--fiori-text-secondary)] mb-1">
-                  شماره برش
-                </label>
+                <div className="flex items-center justify-between gap-1 mb-1">
+                  <label className="text-[11px] font-semibold text-[var(--fiori-text-secondary)]">
+                    شماره برش
+                  </label>
+                  {suggestedNextCuttingNumber && cuttingNumber !== suggestedNextCuttingNumber && (
+                    <button
+                      type="button"
+                      onClick={() => setCuttingNumber(suggestedNextCuttingNumber)}
+                      className="text-[10px] font-semibold text-[var(--fiori-brand)] hover:underline cursor-pointer"
+                      title="اعمال خودکار شماره ترتیب بعدی برشکاری پیوسته با دستورات تولید"
+                    >
+                      پیشنهادی: {toPersianDigits(suggestedNextCuttingNumber)}
+                    </button>
+                  )}
+                </div>
                 <input
                   type="text"
                   dir="ltr"
                   value={cuttingNumber}
                   onChange={e => setCuttingNumber(e.target.value)}
-                  placeholder="405192"
+                  placeholder={suggestedNextCuttingNumber || '405192'}
                   className="fiori-input w-full font-mono font-bold text-center"
                 />
+                <div className="mt-1 text-[10px] text-[var(--fiori-text-muted)] flex items-center justify-between gap-1">
+                  <span>
+                    بعدی: <strong className="font-mono text-[var(--fiori-brand)]">{toPersianDigits(suggestedNextCuttingNumber)}</strong>
+                  </span>
+                  {lastCuttingSequenceMeta?.lastMoNumber && (
+                    <span className="truncate font-mono" title={`آخرین دستور ساخت متصل: ${lastCuttingSequenceMeta.lastMoNumber}`}>
+                      پیوستگی: {lastCuttingSequenceMeta.lastMoNumber}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div>
@@ -2037,7 +2115,10 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                             {mo.moNumber}
                           </div>
                           <div className="font-semibold text-[var(--fiori-text-primary)] truncate">
-                            {mo.partName || mo.partCode}
+                            {resolvePartDisplayName(
+                              { partId: mo.partId, partCode: mo.partCode, partName: mo.partName || mo.partCode },
+                              partDisplayMode,
+                            )}
                           </div>
                         </div>
                         <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded bg-white border border-[var(--fiori-border-subtle)] text-[var(--fiori-text-secondary)] tabular-nums">
@@ -3111,7 +3192,10 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
                             {doc.rows.slice(0, 3).map(r => (
                               <div key={r.id} className="text-[11px] flex items-center gap-1.5">
                                 <span className="font-semibold text-[var(--fiori-text-primary)]">
-                                  {r.partName || r.partCode || '—'}
+                                  {resolvePartDisplayName(
+                                    { partId: r.partId, partCode: r.partCode, partName: r.partName, partAlias: r.partAlias },
+                                    partDisplayMode,
+                                  )}
                                 </span>
                                 <span className="text-[10px] text-[var(--fiori-text-muted)] font-mono">
                                   ({toPersianDigits(r.thicknessMm)}×{toPersianDigits(r.coilWidthMm)}×{toPersianDigits(r.cutDimensionMm)} · {formatNumber(r.sheetCount)} برگ)

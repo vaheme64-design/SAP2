@@ -74,6 +74,7 @@ export interface CuttingProgramRow {
   partId: string;
   partCode: string;
   partName: string;
+  partAlias?: string;
   // مشخصات برنامه برش
   cutDimensionMm: number;
   sideCutMm?: number | null;

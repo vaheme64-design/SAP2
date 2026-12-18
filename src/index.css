@@ -725,15 +725,15 @@ input:focus-visible,
    OFFICIAL ISOLATED PRINT STYLES
    Ensures only the target report or sheet prints cleanly, hiding all UI chrome
    ========================================================================== */
+/* Hide direct-body FR-023 print portal on screen */
+.fr023-print-portal {
+  display: none;
+}
+
 @media print {
   @page {
     size: A4 portrait;
     margin: 10mm;
-  }
-
-  @page fr023-landscape {
-    size: A4 landscape;
-    margin: 7mm;
   }
 
   body {
@@ -741,6 +741,78 @@ input:focus-visible,
     color: #000000 !important;
     font-size: 11pt !important;
     line-height: 1.4 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  /* =========================================================================
+     DIRECT-TO-BODY FR-023 LANDSCAPE PRINT PORTAL (ZERO MODAL CLIPPING)
+     When CuttingProgramPrintModal is open, hide #root and every other sibling
+     completely and print ONLY .fr023-print-portal at full A4 landscape width.
+     ========================================================================= */
+  body:has(> .fr023-print-portal) > *:not(.fr023-print-portal) {
+    display: none !important;
+  }
+
+  body > .fr023-print-portal {
+    display: block !important;
+    visibility: visible !important;
+    position: static !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    print-color-adjust: exact !important;
+    -webkit-print-color-adjust: exact !important;
+  }
+
+  body > .fr023-print-portal * {
+    visibility: visible !important;
+    print-color-adjust: exact !important;
+    -webkit-print-color-adjust: exact !important;
+  }
+
+  body > .fr023-print-portal .fr023-sheet-root {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    box-shadow: none !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  body > .fr023-print-portal .fr023-shaded-header {
+    background-color: #e5e7eb !important;
+  }
+
+  body > .fr023-print-portal .fr023-shaded-meta {
+    background-color: #f8fafc !important;
+  }
+
+  body > .fr023-print-portal .fr023-shaded-total {
+    background-color: #d1d5db !important;
+  }
+
+  body > .fr023-print-portal table {
+    width: 100% !important;
+    margin-top: 0 !important;
+    border-collapse: collapse !important;
+  }
+
+  body > .fr023-print-portal table th,
+  body > .fr023-print-portal table td {
+    border: 1px solid #000000 !important;
+    color: #000000 !important;
+    background-color: #ffffff !important;
+  }
+
+  body > .fr023-print-portal table td.fr023-shaded-total {
+    background-color: #d1d5db !important;
   }
 
   /* Universal Chrome Hiding */
@@ -756,17 +828,17 @@ input:focus-visible,
     display: none !important;
   }
 
-  /* When an isolated printable document is rendered */
-  body:has(.printable-area) * {
+  /* When an isolated printable document is rendered (non-portal legacy sheets) */
+  body:not(:has(> .fr023-print-portal)):has(.printable-area) * {
     visibility: hidden !important;
   }
 
-  body:has(.printable-area) .printable-area,
-  body:has(.printable-area) .printable-area * {
+  body:not(:has(> .fr023-print-portal)):has(.printable-area) .printable-area,
+  body:not(:has(> .fr023-print-portal)):has(.printable-area) .printable-area * {
     visibility: visible !important;
   }
 
-  body:has(.printable-area) .printable-area {
+  body:not(:has(> .fr023-print-portal)):has(.printable-area) .printable-area {
     position: absolute !important;
     top: 0 !important;
     left: 0 !important;
@@ -778,27 +850,6 @@ input:focus-visible,
     box-shadow: none !important;
     border: none !important;
     z-index: 999999 !important;
-  }
-
-  /* Official FR-023 Cutting Program Landscape Sheet Print Preservation */
-  .printable-area.fr023-landscape {
-    page: fr023-landscape;
-    min-width: 0 !important;
-    max-width: 100% !important;
-    width: 100% !important;
-    print-color-adjust: exact !important;
-    -webkit-print-color-adjust: exact !important;
-  }
-
-  .printable-area.fr023-landscape * {
-    print-color-adjust: exact !important;
-    -webkit-print-color-adjust: exact !important;
-  }
-
-  .printable-area.fr023-landscape table th,
-  .printable-area.fr023-landscape table td {
-    border-color: #000000 !important;
-    background-color: inherit;
   }
 
   /* Preserve official A4 letterhead header & signature footer inside printable-area */

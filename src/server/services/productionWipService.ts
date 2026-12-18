@@ -1801,6 +1801,13 @@ async function fetchIssuedMaterialsForMo(prisma: any, moNumber: string, operatio
           referenceNumber: moNumber,
         },
       });
+      orFilters.push({
+        document: {
+          documentType: 'ISSUE',
+          postingStatus: 'POSTED',
+          referenceNumber: { contains: moNumber },
+        },
+      });
     }
     if (operationIds.length > 0) {
       orFilters.push({
@@ -2674,19 +2681,21 @@ async function performBackedMaterialLoadInTx(
     });
   }
 
-  if (num(source.quantityAvailable) + 1e-6 < deductQty) {
+  const WEIGHT_EPS = 0.01;
+  if (num(source.quantityAvailable) + WEIGHT_EPS < deductQty) {
     throw new WipServiceError(
       `موجودی آزاد در منبع انتخابی کافی نیست. موجودی آزاد: ${num(source.quantityAvailable)} ${source.part.unit.symbol}، مقدار درخواستی: ${deductQty}.`,
       409,
     );
   }
-  if (isWeightBasedSource && num(source.weightKgAvailable) + 1e-6 < deductWeightKg) {
+  if (isWeightBasedSource && num(source.weightKgAvailable) + WEIGHT_EPS < deductWeightKg) {
     throw new WipServiceError(
       `وزن آزاد در منبع انتخابی کافی نیست. وزن آزاد: ${num(source.weightKgAvailable)} kg، وزن مورد نیاز: ${deductWeightKg} kg.`,
       409,
     );
   }
 
+  const safeDeductQty = Math.min(num(source.quantityAvailable), deductQty);
   const safeDeductWeightKg = Math.min(num(source.weightKgAvailable), deductWeightKg);
   const srcAfter = await adjustStockBalance(tx, {
     partId: source.partId,
@@ -2698,26 +2707,37 @@ async function performBackedMaterialLoadInTx(
     contractId: source.contractId,
     contractNumber: source.contractNumber,
     qualityStatus: 'AVAILABLE',
-    quantity: deductQty,
+    quantity: safeDeductQty,
     weightKg: safeDeductWeightKg,
     direction: -1,
     now,
   });
 
   if (source.physicalCoilId) {
+    const liveCoil =
+      source.physicalCoil ||
+      (await tx.physicalCoil.findUnique({ where: { id: source.physicalCoilId } }));
+    const currentCoilRem = num(liveCoil?.remainingWeightKg);
+    if (liveCoil && currentCoilRem + WEIGHT_EPS < safeDeductWeightKg) {
+      throw new WipServiceError(
+        `مانده وزنی کویل انتخاب‌شده کافی نیست. مانده کویل: ${currentCoilRem} kg، وزن درخواستی: ${safeDeductWeightKg} kg.`,
+        409,
+      );
+    }
+    const nextCoilRemaining = Math.max(0, round6(currentCoilRem - safeDeductWeightKg));
     const coilWhereGuard: Record<string, any> = {
       id: source.physicalCoilId,
-      remainingWeightKg: { gte: safeDeductWeightKg },
+      remainingWeightKg: { gte: Math.max(0, round6(safeDeductWeightKg - WEIGHT_EPS)) },
       qualityStatus: 'AVAILABLE',
     };
-    if (source.physicalCoil?.version != null) {
-      coilWhereGuard.version = source.physicalCoil.version;
+    if (liveCoil?.version != null) {
+      coilWhereGuard.version = liveCoil.version;
     }
     const coilRes = await tx.physicalCoil.updateMany({
       where: coilWhereGuard,
       data: {
-        remainingWeightKg: { decrement: safeDeductWeightKg },
-        physicalStatus: num(source.physicalCoil?.remainingWeightKg) - safeDeductWeightKg <= 0.001 ? 'CONSUMED' : 'PARTIALLY_ISSUED',
+        remainingWeightKg: nextCoilRemaining,
+        physicalStatus: nextCoilRemaining <= 0.005 ? 'CONSUMED' : 'PARTIALLY_ISSUED',
         version: { increment: 1 },
       },
     });
@@ -2731,23 +2751,21 @@ async function performBackedMaterialLoadInTx(
       typeof tx.materialLot?.findUnique === 'function'
         ? await tx.materialLot.findUnique({ where: { id: source.materialLotId } })
         : null;
-    const nextLotWeight = dbLot ? Math.max(0, round6(num(dbLot.remainingWeightKg) - safeDeductWeightKg)) : 0;
-    const nextLotStatus = dbLot
-      ? nextLotWeight <= 1e-6
-        ? 'CONSUMED'
-        : source.physicalCoilId
-          ? 'IN_USE'
-          : dbLot.status
-      : undefined;
-    const lotRes = await tx.materialLot.updateMany({
-      where: { id: source.materialLotId, remainingWeightKg: { gte: safeDeductWeightKg } },
-      data: {
-        remainingWeightKg: { decrement: safeDeductWeightKg },
-        ...(nextLotStatus ? { status: nextLotStatus } : {}),
-      },
-    });
-    if (lotRes.count !== 1) {
-      throw new WipServiceError('مانده لات متریال انتخاب‌شده هم‌زمان تغییر کرده است.', 409, true);
+    if (dbLot) {
+      const nextLotWeight = Math.max(0, round6(num(dbLot.remainingWeightKg) - safeDeductWeightKg));
+      const nextLotStatus =
+        nextLotWeight <= 0.005
+          ? 'CONSUMED'
+          : source.physicalCoilId
+            ? 'IN_USE'
+            : dbLot.status;
+      await tx.materialLot.update({
+        where: { id: source.materialLotId },
+        data: {
+          remainingWeightKg: nextLotWeight,
+          ...(nextLotStatus ? { status: nextLotStatus } : {}),
+        },
+      });
     }
   }
 

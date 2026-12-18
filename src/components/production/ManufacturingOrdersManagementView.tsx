@@ -60,6 +60,11 @@ import {
   type FioriTableColumn,
 } from '../fiori/ui';
 import { EmptyState } from '../common/EmptyState';
+import {
+  getPartShopFloorAlias,
+  resolvePartDisplayName,
+  usePartDisplayMode,
+} from '../../utils/partNameDisplay';
 
 interface ManufacturingOrdersManagementViewProps {
   parts: Part[];
@@ -129,6 +134,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   onSyncWithMo,
 }) => {
   const router = useErpRouter();
+  const { mode: partDisplayMode } = usePartDisplayMode();
   const [orders, setOrders] = useState<ManufacturingOrder[]>([]);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -288,8 +294,11 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
           const q = searchQuery.trim().toLowerCase();
           const matchMo =
             order.moNumber.toLowerCase().includes(q) || order.id.toLowerCase().includes(q);
+          const alias = getPartShopFloorAlias({ partId: order.partId, partCode: order.partCode }).toLowerCase();
           const matchPart =
-            order.partCode.toLowerCase().includes(q) || order.partName.toLowerCase().includes(q);
+            order.partCode.toLowerCase().includes(q) ||
+            order.partName.toLowerCase().includes(q) ||
+            (alias && alias.includes(q));
           const matchParent = (order.parentMoNumber || '').toLowerCase().includes(q);
           if (!matchMo && !matchPart && !matchParent) return false;
         }
@@ -826,26 +835,42 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         key: 'partName',
         header: 'قطعه و کد فنی',
         sortable: true,
-        sortValue: mo => mo.partName,
-        render: mo => (
-          <div className="min-w-[130px] max-w-[195px]">
-            <div
-              className="font-semibold text-[var(--fiori-text-primary)] truncate"
-              title={mo.partName}
-            >
-              {mo.partName}
+        sortValue: mo =>
+          resolvePartDisplayName(
+            { partId: mo.partId, partCode: mo.partCode, partName: mo.partName },
+            partDisplayMode,
+          ),
+        render: mo => {
+          const displayName = resolvePartDisplayName(
+            { partId: mo.partId, partCode: mo.partCode, partName: mo.partName },
+            partDisplayMode,
+          );
+          const alias = getPartShopFloorAlias({ partId: mo.partId, partCode: mo.partCode });
+          return (
+            <div className="min-w-[130px] max-w-[215px]">
+              <div
+                className="font-semibold text-[var(--fiori-text-primary)] truncate"
+                title={alias ? `${mo.partName} — مستعار: ${alias}` : mo.partName}
+              >
+                {displayName}
+              </div>
+              <div className="text-[10px] text-[var(--fiori-text-secondary)] mt-0.5 flex items-center gap-1.5 flex-wrap">
+                <span className="fiori-ltr-code font-mono">{mo.partCode}</span>
+                {alias && partDisplayMode === 'OFFICIAL' && (
+                  <span className="text-[10px] text-[#0a6ed1] truncate max-w-[110px]" title={`اسم مستعار کارگاهی: ${alias}`}>
+                    ({alias})
+                  </span>
+                )}
+                {mo.routingVersion && (
+                  <>
+                    <span>·</span>
+                    <span>مسیر نسخه {mo.routingVersion}</span>
+                  </>
+                )}
+              </div>
             </div>
-            <div className="text-[10px] text-[var(--fiori-text-secondary)] mt-0.5 flex items-center gap-1.5">
-              <span className="fiori-ltr-code font-mono">{mo.partCode}</span>
-              {mo.routingVersion && (
-                <>
-                  <span>·</span>
-                  <span>مسیر نسخه {mo.routingVersion}</span>
-                </>
-              )}
-            </div>
-          </div>
-        ),
+          );
+        },
       },
       {
         key: 'status',
@@ -1129,7 +1154,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         },
       },
     ],
-    [isMoCardExpanded, toggleMoCard, openLoadMaterialDialog, openCuttingProgramForMo, openReviseDialog, router]
+    [isMoCardExpanded, toggleMoCard, openLoadMaterialDialog, openCuttingProgramForMo, openReviseDialog, router, partDisplayMode]
   );
 
   // Expanded Row Detail Renderer (Operation Flow Chain + Operations Table)
@@ -1711,7 +1736,16 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
             </span>
             {focusedMoOrder?.partName && (
               <span className="text-[var(--fiori-text-secondary)] truncate">
-                ({focusedMoOrder.partName})
+                (
+                {resolvePartDisplayName(
+                  {
+                    partId: focusedMoOrder.partId,
+                    partCode: focusedMoOrder.partCode,
+                    partName: focusedMoOrder.partName,
+                  },
+                  partDisplayMode,
+                )}
+                )
               </span>
             )}
           </div>
@@ -2072,7 +2106,14 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
         subtitle={
           deleteTargetOrder ? (
             <span>
-              {deleteTargetOrder.partName}{' '}
+              {resolvePartDisplayName(
+                {
+                  partId: deleteTargetOrder.partId,
+                  partCode: deleteTargetOrder.partCode,
+                  partName: deleteTargetOrder.partName,
+                },
+                partDisplayMode,
+              )}{' '}
               <span className="fiori-ltr-code font-mono">({deleteTargetOrder.partCode})</span>
             </span>
           ) : undefined
@@ -2189,7 +2230,15 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
               <span className="fiori-ltr-code font-mono font-bold">
                 {reviseTargetOrder.moNumber}
               </span>{' '}
-              — {reviseTargetOrder.partName}{' '}
+              —{' '}
+              {resolvePartDisplayName(
+                {
+                  partId: reviseTargetOrder.partId,
+                  partCode: reviseTargetOrder.partCode,
+                  partName: reviseTargetOrder.partName,
+                },
+                partDisplayMode,
+              )}{' '}
               <span className="fiori-ltr-code font-mono">({reviseTargetOrder.partCode})</span>
             </span>
           ) : undefined

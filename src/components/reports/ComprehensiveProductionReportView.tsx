@@ -25,6 +25,12 @@ import { useErpRouter } from '../../context/RouterContext';
 import { usePersistedExpandMap, usePersistedOpen } from '../../hooks/usePersistedCollapse';
 import { EmptyState } from '../common/EmptyState';
 import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { PartDisplayModeToggle } from '../common/PartDisplayModeToggle';
+import {
+  getPartShopFloorAlias,
+  resolvePartDisplayName,
+  usePartDisplayMode,
+} from '../../utils/partNameDisplay';
 import {
   FioriDynamicPage,
   FioriDataTable,
@@ -117,6 +123,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
 
   const [inspectedMachine] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const { mode: partDisplayMode } = usePartDisplayMode();
 
   // Real data fetched from backend
   const [realMachines, setRealMachines] = useState<Array<{ id: string; code: string; name: string; location?: string; type?: string }>>([]);
@@ -809,10 +816,12 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     return adherenceList.filter(item => {
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
+        const alias = getPartShopFloorAlias({ partCode: item.partCode }).toLowerCase();
         const match =
           item.orderCode.toLowerCase().includes(q) ||
           item.partCode.toLowerCase().includes(q) ||
           item.partName.toLowerCase().includes(q) ||
+          (alias && alias.includes(q)) ||
           item.carModel.toLowerCase().includes(q);
         if (!match) return false;
       }
@@ -947,19 +956,31 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       {
         key: 'part',
         header: 'نام و مشخصات قطعه',
-        render: item => (
-          <div>
-            <div className="font-semibold text-[var(--fiori-text-primary)]">{item.partName}</div>
-            <button
-              type="button"
-              onClick={() => traceDocument(item.partCode, 'INVENTORY_LEDGER')}
-              className="sap-doc-link fiori-ltr-code text-[10px]"
-              title="مشاهده کاردکس قطعه"
-            >
-              {item.partCode}
-            </button>
-          </div>
-        ),
+        render: item => {
+          const displayName = resolvePartDisplayName(
+            { partCode: item.partCode, partName: item.partName },
+            partDisplayMode,
+          );
+          const alias = getPartShopFloorAlias({ partCode: item.partCode });
+          return (
+            <div>
+              <div
+                className="font-semibold text-[var(--fiori-text-primary)]"
+                title={alias ? `${item.partName} — مستعار: ${alias}` : item.partName}
+              >
+                {displayName}
+              </div>
+              <button
+                type="button"
+                onClick={() => traceDocument(item.partCode, 'INVENTORY_LEDGER')}
+                className="sap-doc-link fiori-ltr-code text-[10px]"
+                title="مشاهده کاردکس قطعه"
+              >
+                {item.partCode}
+              </button>
+            </div>
+          );
+        },
       },
       {
         key: 'carModel',
@@ -1088,7 +1109,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
         ),
       },
     ],
-    [traceDocument, realMOs]
+    [traceDocument, realMOs, partDisplayMode]
   );
 
   const handlePrintReport = () => {
@@ -1114,7 +1135,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       <tr>
         <td>${toPersianDigits(idx + 1)}</td>
         <td style="font-family: monospace; font-weight: bold;">${r.orderCode}</td>
-        <td><strong>${r.partName}</strong><br/><span style="font-size:10px; color:#555;">${r.partCode} (${r.carModel})</span></td>
+        <td><strong>${resolvePartDisplayName({ partCode: r.partCode, partName: r.partName }, partDisplayMode)}</strong><br/><span style="font-size:10px; color:#555;">${r.partCode} (${r.carModel})</span></td>
         <td>${formatNumber(r.plannedQty)}</td>
         <td style="font-weight: bold; color: #047857;">${formatNumber(r.actualProducedQty)}</td>
         <td style="color: #dc2626;">${formatNumber(r.scrapQty)}</td>
@@ -1239,6 +1260,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       'شماره دستور کار',
       'کد قطعه',
       'نام قطعه',
+      'اسم مستعار کف کارخانه',
       'خودرو',
       'تیراژ برنامه‌ریزی‌شده',
       'تولید واقعی سالم',
@@ -1251,7 +1273,8 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
     const rows = adherenceList.map(r => [
       r.orderCode,
       r.partCode,
-      r.partName,
+      resolvePartDisplayName({ partCode: r.partCode, partName: r.partName }, partDisplayMode),
+      getPartShopFloorAlias({ partCode: r.partCode }),
       r.carModel,
       r.plannedQty,
       r.actualProducedQty,
@@ -1280,6 +1303,7 @@ export const ComprehensiveProductionReportView: React.FC<{ embedded?: boolean }>
       onResetFilters={() => setSelectedHall('ALL')}
       headerActions={
         <>
+          <PartDisplayModeToggle compact size="xs" />
           <button
             type="button"
             onClick={fetchAllReportData}

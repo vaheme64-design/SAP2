@@ -11,6 +11,7 @@ import {
   CUTTING_PREFILL_STORAGE_KEY,
   type CuttingProgramPrefillPayload,
 } from '../production/CoilCuttingProgramView';
+import { resolvePartDisplayName, usePartDisplayMode } from '../../utils/partNameDisplay';
 
 interface MaterialSourceOption {
   id: string;
@@ -48,6 +49,7 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
   onSubmit,
 }) => {
   const router = useErpRouter();
+  const { mode: partDisplayMode } = usePartDisplayMode();
   const [localParts, setLocalParts] = useState<Part[]>(initialParts);
   const [activeQuickModal, setActiveQuickModal] = useState<QuickCreateEntityType | null>(null);
   const [openCuttingAfterCreate, setOpenCuttingAfterCreate] = useState(false);
@@ -428,15 +430,18 @@ export const CreateMoModal: React.FC<CreateMoModalProps> = ({
                   setStepMachineOverrides({});
                 }}
                 placeholder="جستجو و انتخاب قطعه از فهرست قطعات فعال..."
-                searchPlaceholder="تایپ نام قطعه، کد قطعه یا مدل خودرو..."
+                searchPlaceholder="تایپ نام قطعه، اسم مستعار، کد قطعه یا مدل خودرو..."
                 allowClear
                 required
                 onAddNew={() => setActiveQuickModal('PART')}
                 addNewText="+ تعریف سریع قطعه جدید"
                 options={localParts.map(p => ({
                   value: p.id,
-                  label: `${p.name} (${p.code})`,
-                  sublabel: `${p.carModel || 'سازه بدنه'} • ${p.materialGrade || 'ST14'}${p.thicknessMm ? ` / ${p.thicknessMm}mm` : ''}`,
+                  label: `${resolvePartDisplayName(
+                    { partId: p.id, partCode: p.code, partName: p.name, shopFloorAlias: p.shopFloorAlias },
+                    partDisplayMode,
+                  )} (${p.code})`,
+                  sublabel: `${p.shopFloorAlias ? `مستعار: ${p.shopFloorAlias} • ` : ''}${p.carModel || 'سازه بدنه'} • ${p.materialGrade || 'ST14'}${p.thicknessMm ? ` / ${p.thicknessMm}mm` : ''}`,
                   badge: p.unit || 'PCS',
                 }))}
               />

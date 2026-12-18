@@ -10131,6 +10131,8 @@ export interface CuttingProgramCoilIssueRowInput {
   manufacturingOrderRef?: string | null;
   issuedWeightKg: number;
   sheetCount?: number;
+  piecesPerStrip?: number | null;
+  estimatedPartsQty?: number | null;
   cutDimensionMm?: number;
   notes?: string;
 }
@@ -10579,6 +10581,71 @@ export async function issueCuttingProgramCoilInDbTransaction(
                 `موجودی کاردکس برای ردیف قطعه «${row.partName || row.partCode || row.rowId}» کافی نیست.`
               );
             }
+
+            // Synchronize linked Manufacturing Order & its first production operation (OP10)
+            // so cutting-program coil allocations immediately feed the production line without requiring a second load.
+            if (mo && operation && !['CANCELLED', 'CLOSED'].includes(String(mo.status))) {
+              const explicitEst = Number(row.estimatedPartsQty || 0);
+              const fromSheets =
+                Number(row.sheetCount || 0) > 0
+                  ? Math.round(Number(row.sheetCount) * Math.max(1, Number(row.piecesPerStrip || 1)))
+                  : 0;
+              const unitGross = Number(targetPart?.weightGrossKg || targetPart?.weightNetKg || 0);
+              const fromWeight =
+                unitGross > 0 ? Math.max(1, Math.round(Number(row.issuedWeightKg || 0) / unitGross)) : 0;
+              const creditPartsQty = Math.max(
+                1,
+                Math.round(
+                  explicitEst > 0
+                    ? explicitEst
+                    : fromSheets > 0
+                      ? fromSheets
+                      : fromWeight > 0
+                        ? fromWeight
+                        : Number(mo.plannedQuantity || 1),
+                ),
+              );
+
+              await tx.productionOperation.update({
+                where: { id: operation.id },
+                data: {
+                  waitingInputQty: { increment: creditPartsQty },
+                  status:
+                    operation.status === 'PENDING' || operation.status === 'COMPLETED'
+                      ? 'READY'
+                      : operation.status,
+                  lastActivityAt: issuedAt,
+                  version: { increment: 1 },
+                },
+              });
+
+              await tx.manufacturingOrder.update({
+                where: { id: mo.id },
+                data: {
+                  initialInputQty: { increment: creditPartsQty },
+                  status: mo.status === 'PLANNED' ? 'RELEASED' : mo.status,
+                  version: { increment: 1 },
+                },
+              });
+
+              if (typeof tx.productionActivityLog?.create === 'function') {
+                await tx.productionActivityLog.create({
+                  data: {
+                    manufacturingOrderId: mo.id,
+                    moNumber: mo.moNumber,
+                    partId: targetPart?.id || mo.partId,
+                    productionOperationId: operation.id,
+                    stepNumber: operation.stepNumber,
+                    stepName: operation.stepName || `مرحله ${operation.stepNumber}`,
+                    activityType: 'INPUT_LOAD',
+                    quantity: creditPartsQty,
+                    operatorName: user.fullName || user.username || 'برنامه‌ریزی برشکاری',
+                    timestamp: issuedAt,
+                    notes: `بارگذاری خودکار از برنامه برشکاری #${cuttingNumber} (${docNumber} · ${row.issuedWeightKg} kg)`,
+                  },
+                });
+              }
+            }
           }
 
           if (dbCoil.materialLotId) {
@@ -10586,13 +10653,10 @@ export async function issueCuttingProgramCoilInDbTransaction(
             if (lot) {
               const nextLotWeight = Math.max(0, round6(Number(lot.remainingWeightKg) - totalIssuedKg));
               const nextLotStatus = nextLotWeight <= EPS ? 'CONSUMED' : 'IN_USE';
-              await tx.materialLot.updateMany({
-                where: {
-                  id: dbCoil.materialLotId,
-                  remainingWeightKg: { gte: round6(totalIssuedKg - EPS) },
-                },
+              await tx.materialLot.update({
+                where: { id: dbCoil.materialLotId },
                 data: {
-                  remainingWeightKg: { decrement: totalIssuedKg },
+                  remainingWeightKg: nextLotWeight,
                   status: nextLotStatus,
                   updatedAt: issuedAt,
                 },
@@ -10602,7 +10666,7 @@ export async function issueCuttingProgramCoilInDbTransaction(
 
           const coilWhereGuard: Record<string, any> = {
             id: dbCoil.id,
-            remainingWeightKg: { gte: round6(totalIssuedKg - EPS) },
+            remainingWeightKg: { gte: Math.max(0, round6(totalIssuedKg - EPS)) },
             qualityStatus: 'AVAILABLE',
             physicalStatus: { not: 'BLOCKED' },
           };
@@ -10612,7 +10676,7 @@ export async function issueCuttingProgramCoilInDbTransaction(
           const coilUpdate = await tx.physicalCoil.updateMany({
             where: coilWhereGuard,
             data: {
-              remainingWeightKg: { decrement: totalIssuedKg },
+              remainingWeightKg: nextCoilRemaining,
               physicalStatus: nextCoilRemaining <= EPS ? 'CONSUMED' : 'PARTIALLY_ISSUED',
               version: { increment: 1 },
               updatedAt: issuedAt,
