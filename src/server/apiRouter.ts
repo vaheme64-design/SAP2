@@ -11326,7 +11326,7 @@ function reverseDocumentSideEffects(targetDoc: InventoryDocument): void {
       const coil = findPhysicalCoilForLine(line, lotCode);
       if (coil) {
         coil.remainingWeightKg = Number((coil.remainingWeightKg - deductedKg).toFixed(3));
-        coil.physicalStatus = coil.remainingWeightKg <= 0.01 ? 'CONSUMED' : 'PARTIALLY_ISSUED';
+        coil.physicalStatus = coil.remainingWeightKg <= 0.01 ? 'RETURNED' : 'PARTIALLY_ISSUED';
       }
       const sapcoCoil = coilsStore.find(c => c.coilNumber === lotCode);
       if (sapcoCoil) {

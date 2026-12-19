@@ -161,6 +161,269 @@ function physicalStatusForCoil(
   return 'AVAILABLE';
 }
 
+function buildReversedKeySuffix(docNumber?: string | null): string {
+  const clean = String(docNumber || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(-18);
+  return clean || Date.now().toString(36).toUpperCase();
+}
+
+function isReversedReceiptDocumentHeader(doc: any): boolean {
+  if (!doc) return false;
+  const isReceiptLike = doc.documentType === 'RECEIPT' || doc.documentType === 'INITIAL_BALANCE';
+  const isReversed = Boolean(doc.isReversed) || doc.postingStatus === 'REVERSED';
+  return isReceiptLike && isReversed;
+}
+
+function isActiveNonReversalDocumentHeader(doc: any): boolean {
+  if (!doc) return false;
+  if (doc.reversalOfId) return false;
+  if (doc.isReversed) return false;
+  if (doc.postingStatus === 'REVERSED' || doc.documentStatus === 'CANCELLED') return false;
+  return true;
+}
+
+async function tryReleaseReversedReceiptCoilKeyInTx(
+  tx: any,
+  coil: any,
+  options: { now: Date; dbUserId: string; trigger: 'DOCUMENT_REVERSAL' | 'RERECEIPT_REUSE'; fallbackDocNumber?: string | null }
+): Promise<boolean> {
+  if (!coil) return false;
+  const currentCoilId = String(coil.coilId || '');
+  if (currentCoilId.includes('__REV_')) return true;
+
+  if (Math.abs(Number(coil.remainingWeightKg || 0)) > EPS) {
+    return false;
+  }
+
+  const docLines = await tx.inventoryDocumentLine.findMany({
+    where: { physicalCoilId: coil.id },
+    include: {
+      document: {
+        select: {
+          id: true,
+          documentNumber: true,
+          documentType: true,
+          documentStatus: true,
+          postingStatus: true,
+          isReversed: true,
+          reversalOfId: true,
+        },
+      },
+    },
+  });
+
+  const reversedReceiptDocs = docLines
+    .map((l: any) => l.document)
+    .filter((d: any) => isReversedReceiptDocumentHeader(d));
+  if (reversedReceiptDocs.length === 0) return false;
+
+  const hasActiveDoc = docLines.some((l: any) => isActiveNonReversalDocumentHeader(l.document));
+  if (hasActiveDoc) return false;
+
+  const balances = await tx.stockBalance.findMany({ where: { physicalCoilId: coil.id } });
+  const hasNonZeroBalance = balances.some(
+    (b: any) => Math.abs(Number(b.quantityOnHand || 0)) > EPS || Math.abs(Number(b.weightKgOnHand || 0)) > EPS
+  );
+  if (hasNonZeroBalance) return false;
+
+  if (typeof tx.inventoryReservation?.findMany === 'function') {
+    const activeRes = await tx.inventoryReservation.findMany({
+      where: { physicalCoilId: coil.id, status: 'ACTIVE' },
+      select: { id: true },
+    });
+    if (activeRes.length > 0) return false;
+  }
+
+  if (typeof tx.contractCoilAllocation?.findMany === 'function') {
+    const allocs = await tx.contractCoilAllocation.findMany({
+      where: { coilId: coil.id },
+      select: { id: true },
+    });
+    if (allocs.length > 0) return false;
+  }
+
+  if (typeof tx.physicalCoil?.findMany === 'function') {
+    const childCoils = await tx.physicalCoil.findMany({
+      where: { parentCoilId: coil.id },
+      select: { id: true },
+    });
+    if (childCoils.length > 0) return false;
+  }
+
+  if (typeof tx.coilIssueReturnRecord?.findMany === 'function') {
+    const issueRecs = await tx.coilIssueReturnRecord.findMany({
+      where: { coilId: coil.id },
+      select: { consumedWeightKg: true, outstandingWeightKg: true },
+    });
+    if (
+      issueRecs.some(
+        (r: any) => Number(r.consumedWeightKg || 0) > EPS || Number(r.outstandingWeightKg || 0) > EPS
+      )
+    ) {
+      return false;
+    }
+  }
+
+  const reversedDocNumbers: string[] = Array.from(
+    new Set(
+      reversedReceiptDocs
+        .map((d: any) => String(d.documentNumber || '').trim())
+        .filter((s: string): s is string => Boolean(s))
+    )
+  );
+  const suffix = buildReversedKeySuffix(reversedDocNumbers[0] || options.fallbackDocNumber);
+  let archivedCoilId = `${currentCoilId}__REV_${suffix}`;
+  const existingConflict = await tx.physicalCoil.findUnique({ where: { coilId: archivedCoilId } });
+  if (existingConflict) {
+    archivedCoilId = `${archivedCoilId}_${Date.now().toString(36).slice(-4).toUpperCase()}`;
+  }
+  const origPack = String(coil.coilPackNumber || currentCoilId);
+  const archivedPack = origPack.includes('(ابطال‌شده)') ? origPack : `${origPack} (ابطال‌شده)`;
+
+  const updated = await tx.physicalCoil.updateMany({
+    where: { id: coil.id, version: coil.version ?? 1 },
+    data: {
+      coilId: archivedCoilId,
+      coilPackNumber: archivedPack,
+      remainingWeightKg: 0,
+      physicalStatus: 'RETURNED',
+      version: { increment: 1 },
+      updatedAt: options.now,
+    },
+  });
+  if (updated.count !== 1) return false;
+
+  await tx.auditLog.create({
+    data: {
+      userId: options.dbUserId,
+      action: 'COIL_KEY_RELEASED_FROM_REVERSED_RECEIPT',
+      entityName: 'PhysicalCoil',
+      entityId: coil.id,
+      oldValues: {
+        coilId: currentCoilId,
+        coilPackNumber: origPack,
+        partId: coil.partId,
+      },
+      newValues: {
+        archivedCoilId,
+        archivedCoilPackNumber: archivedPack,
+        trigger: options.trigger,
+        reversedDocumentNumbers: reversedDocNumbers,
+      },
+    },
+  });
+  return true;
+}
+
+async function tryReleaseReversedReceiptLotKeyInTx(
+  tx: any,
+  lot: any,
+  options: { now: Date; dbUserId: string; trigger: 'DOCUMENT_REVERSAL' | 'RERECEIPT_REUSE'; fallbackDocNumber?: string | null }
+): Promise<boolean> {
+  if (!lot) return false;
+  const currentLotNumber = String(lot.lotNumber || '');
+  if (currentLotNumber.includes('__REV_')) return true;
+
+  const docLines = await tx.inventoryDocumentLine.findMany({
+    where: { materialLotId: lot.id },
+    include: {
+      document: {
+        select: {
+          id: true,
+          documentNumber: true,
+          documentType: true,
+          documentStatus: true,
+          postingStatus: true,
+          isReversed: true,
+          reversalOfId: true,
+        },
+      },
+    },
+  });
+
+  const reversedReceiptDocs = docLines
+    .map((l: any) => l.document)
+    .filter((d: any) => isReversedReceiptDocumentHeader(d));
+  if (reversedReceiptDocs.length === 0) return false;
+
+  const hasActiveDoc = docLines.some((l: any) => isActiveNonReversalDocumentHeader(l.document));
+  if (hasActiveDoc) return false;
+
+  const balances = await tx.stockBalance.findMany({ where: { materialLotId: lot.id } });
+  const hasNonZeroBalance = balances.some(
+    (b: any) => Math.abs(Number(b.quantityOnHand || 0)) > EPS || Math.abs(Number(b.weightKgOnHand || 0)) > EPS
+  );
+  if (hasNonZeroBalance) return false;
+
+  if (typeof tx.inventoryReservation?.findMany === 'function') {
+    const activeRes = await tx.inventoryReservation.findMany({
+      where: { materialLotId: lot.id, status: 'ACTIVE' },
+      select: { id: true },
+    });
+    if (activeRes.length > 0) return false;
+  }
+
+  if (typeof tx.physicalCoil?.findMany === 'function') {
+    const linkedCoils = await tx.physicalCoil.findMany({ where: { materialLotId: lot.id } });
+    for (const linkedCoil of linkedCoils) {
+      if (!String(linkedCoil.coilId || '').includes('__REV_')) {
+        const released = await tryReleaseReversedReceiptCoilKeyInTx(tx, linkedCoil, options);
+        if (!released) return false;
+      }
+    }
+  }
+
+  const reversedDocNumbers: string[] = Array.from(
+    new Set(
+      reversedReceiptDocs
+        .map((d: any) => String(d.documentNumber || '').trim())
+        .filter((s: string): s is string => Boolean(s))
+    )
+  );
+  const suffix = buildReversedKeySuffix(reversedDocNumbers[0] || options.fallbackDocNumber);
+  let archivedLotNumber = `${currentLotNumber}__REV_${suffix}`;
+  const existingConflict = await tx.materialLot.findUnique({ where: { lotNumber: archivedLotNumber } });
+  if (existingConflict) {
+    archivedLotNumber = `${archivedLotNumber}_${Date.now().toString(36).slice(-4).toUpperCase()}`;
+  }
+
+  await tx.materialLot.update({
+    where: { id: lot.id },
+    data: {
+      lotNumber: archivedLotNumber,
+      remainingWeightKg: 0,
+      status: 'REJECTED',
+      updatedAt: options.now,
+    },
+  });
+
+  await tx.auditLog.create({
+    data: {
+      userId: options.dbUserId,
+      action: 'LOT_KEY_RELEASED_FROM_REVERSED_RECEIPT',
+      entityName: 'MaterialLot',
+      entityId: lot.id,
+      oldValues: {
+        lotNumber: currentLotNumber,
+        partId: lot.partId,
+        previousRemainingWeightKg: Number(lot.remainingWeightKg || 0),
+        previousStatus: lot.status,
+      },
+      newValues: {
+        archivedLotNumber,
+        remainingWeightKg: 0,
+        status: 'REJECTED',
+        trigger: options.trigger,
+        reversedDocumentNumbers: reversedDocNumbers,
+      },
+    },
+  });
+  return true;
+}
+
 export function buildDocumentRequestFingerprint(
   document: InventoryDocument,
   options?: { includeDocumentNumber?: boolean }
@@ -1513,6 +1776,47 @@ export async function postInventoryDocumentInTransaction(
             }
           }
 
+          // Release unique coilId/lotNumber keys if this reversed receipt was the sole owner
+          // (so accidental receipts on a wrong part/coil can be cleanly corrected and re-received).
+          if (targetDoc.documentType === 'RECEIPT' || targetDoc.documentType === 'INITIAL_BALANCE') {
+            const uniqueRevCoilIds = Array.from(
+              new Set(
+                (targetDoc.lines || [])
+                  .map((l: any) => l.physicalCoilId)
+                  .filter((x: unknown): x is string => typeof x === 'string' && Boolean(x))
+              )
+            );
+            for (const revCoilId of uniqueRevCoilIds) {
+              const revCoil = await tx.physicalCoil.findUnique({ where: { id: revCoilId } });
+              if (revCoil) {
+                await tryReleaseReversedReceiptCoilKeyInTx(tx, revCoil, {
+                  now,
+                  dbUserId: dbUser.id,
+                  trigger: 'DOCUMENT_REVERSAL',
+                  fallbackDocNumber: targetDoc.documentNumber,
+                });
+              }
+            }
+            const uniqueRevLotIds = Array.from(
+              new Set(
+                (targetDoc.lines || [])
+                  .map((l: any) => l.materialLotId)
+                  .filter((x: unknown): x is string => typeof x === 'string' && Boolean(x))
+              )
+            );
+            for (const revLotId of uniqueRevLotIds) {
+              const revLot = await tx.materialLot.findUnique({ where: { id: revLotId } });
+              if (revLot) {
+                await tryReleaseReversedReceiptLotKeyInTx(tx, revLot, {
+                  now,
+                  dbUserId: dbUser.id,
+                  trigger: 'DOCUMENT_REVERSAL',
+                  fallbackDocNumber: targetDoc.documentNumber,
+                });
+              }
+            }
+          }
+
           // Mark PurchaseRequisitionReceiptLink rows reversed and re-sync any affected PRs
           // (handles direct receipt reversals, QM 321/322/344 reversals, and scrap/return reversals).
           if (typeof tx.purchaseRequisitionReceiptLink?.findMany === 'function') {
@@ -1943,19 +2247,35 @@ export async function postInventoryDocumentInTransaction(
 
             const existingCoilDup = await tx.physicalCoil.findUnique({ where: { coilId: coilCode } });
             if (existingCoilDup) {
-              throw new InventoryPostingError(
-                'DUPLICATE_COIL',
-                409,
-                `کلاف فیزیکی با شناسه «${coilCode}» قبلاً در پایگاه داده ثبت شده است؛ ثبت مجدد مجاز نیست.`
-              );
+              const releasedCoil = await tryReleaseReversedReceiptCoilKeyInTx(tx, existingCoilDup, {
+                now,
+                dbUserId: dbUser.id,
+                trigger: 'RERECEIPT_REUSE',
+                fallbackDocNumber: document.documentNumber,
+              });
+              if (!releasedCoil) {
+                throw new InventoryPostingError(
+                  'DUPLICATE_COIL',
+                  409,
+                  `کلاف فیزیکی با شناسه «${coilCode}» قبلاً در پایگاه داده ثبت شده است؛ ثبت مجدد مجاز نیست.`
+                );
+              }
             }
             const existingLotDup = await tx.materialLot.findUnique({ where: { lotNumber } });
             if (existingLotDup) {
-              throw new InventoryPostingError(
-                'DUPLICATE_LOT',
-                409,
-                `بچ/شماره ردیابی «${lotNumber}» قبلاً در پایگاه داده ثبت شده است؛ ثبت مجدد مجاز نیست.`
-              );
+              const releasedLot = await tryReleaseReversedReceiptLotKeyInTx(tx, existingLotDup, {
+                now,
+                dbUserId: dbUser.id,
+                trigger: 'RERECEIPT_REUSE',
+                fallbackDocNumber: document.documentNumber,
+              });
+              if (!releasedLot) {
+                throw new InventoryPostingError(
+                  'DUPLICATE_LOT',
+                  409,
+                  `بچ/شماره ردیابی «${lotNumber}» قبلاً در پایگاه داده ثبت شده است؛ ثبت مجدد مجاز نیست.`
+                );
+              }
             }
 
             const grade = line.materialGrade || undefined;
@@ -2311,6 +2631,19 @@ export async function postInventoryDocumentInTransaction(
             });
           } else if (line.lotNumber) {
             resolvedLot = await tx.materialLot.findUnique({ where: { lotNumber: line.lotNumber } });
+            // If this existing lot was solely created by a reversed receipt, release its key so
+            // a corrected receipt creates a clean MaterialLot instead of attaching to a dead row.
+            if (resolvedLot && isReceiptDoc && !line.materialLotId) {
+              const releasedAbandonedLot = await tryReleaseReversedReceiptLotKeyInTx(tx, resolvedLot, {
+                now,
+                dbUserId: dbUser.id,
+                trigger: 'RERECEIPT_REUSE',
+                fallbackDocNumber: document.documentNumber,
+              });
+              if (releasedAbandonedLot) {
+                resolvedLot = null;
+              }
+            }
           } else if (resolvedCoil?.materialLotId) {
             resolvedLot = await tx.materialLot.findUnique({ where: { id: resolvedCoil.materialLotId } });
           }
