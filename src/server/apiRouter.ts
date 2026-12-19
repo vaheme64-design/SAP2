@@ -8795,9 +8795,10 @@ async function refreshInMemoryStoresFromActivePostgres(): Promise<void> {
             include: {
               scraps: true,
               machine: { select: { code: true } },
+              die: { select: { code: true } },
               shift: { select: { code: true } },
               manufacturingOrder: { select: { moNumber: true } },
-              productionOperation: { select: { stepNumber: true } },
+              productionOperation: { select: { stepNumber: true, stepCode: true } },
             },
             orderBy: { reportDate: 'desc' },
             take: 1000,
@@ -8830,9 +8831,11 @@ async function refreshInMemoryStoresFromActivePostgres(): Promise<void> {
             moNumber: r.manufacturingOrder?.moNumber,
             productionOperationId: r.productionOperationId,
             stepNumber: r.productionOperation?.stepNumber,
+            stepCode: r.productionOperation?.stepCode,
             machineId: r.machineId,
             machineCode: r.machine?.code,
             dieId: r.dieId,
+            dieCode: r.die?.code,
             shiftId: r.shiftId,
             shiftCode: r.shift?.code,
             reportDate: r.reportDate.toISOString(),
@@ -10020,7 +10023,11 @@ export async function verifyRelationalTablesAfterPull(
     : 0;
   const expectedTx = Array.isArray(expectedInvPayload?.transactions) ? expectedInvPayload.transactions.length : 0;
   const expectedReports = Array.isArray(expectedWipPayload?.productionReports)
-    ? expectedWipPayload.productionReports.length
+    ? new Set(
+        expectedWipPayload.productionReports
+          .map((r: any) => String(r?.id || '').trim())
+          .filter(Boolean),
+      ).size
     : 0;
   const expectedQcInspections = Array.isArray(expectedInvPayload?.qualityManagementState?.inspections)
     ? expectedInvPayload.qualityManagementState.inspections.length

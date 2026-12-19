@@ -616,11 +616,24 @@ export async function syncSnapshotBundleToRelationalPostgres(
   };
 
   emitProgress('operations', 'همگام‌سازی عملیات استاندارد...', 0.32);
-  // 6. Standard Operations
-  const operations: any[] = Array.isArray(inventoryPayload.operations) ? inventoryPayload.operations : [];
+  // 6. Standard Operations (deduplicated by code; merge by code across DBs to prevent OP_10/OP_20 ID collisions)
+  const rawOperations: any[] = Array.isArray(inventoryPayload.operations) ? inventoryPayload.operations : [];
+  const dedupOpsMap = new Map<string, any>();
+  for (const op of rawOperations) {
+    const codeKey = String(op?.code || '').trim().toUpperCase();
+    if (!codeKey || !op?.name) continue;
+    dedupOpsMap.set(codeKey, op);
+  }
+  const operations = Array.from(dedupOpsMap.values());
+  const existingDbOpsStep6 = await prisma.operation.findMany({
+    select: { id: true, code: true },
+  });
+  const existingOpByCodeUpper = new Map(
+    existingDbOpsStep6.map(o => [o.code.trim().toUpperCase(), o])
+  );
   for (let opIdx = 0; opIdx < operations.length; opIdx++) {
     const op = operations[opIdx];
-    if (!op?.code || !op?.name) continue;
+    const codeKey = String(op.code).trim().toUpperCase();
     emitProgress(
       'operations',
       'همگام‌سازی عملیات استاندارد...',
@@ -630,7 +643,15 @@ export async function syncSnapshotBundleToRelationalPostgres(
       operations.length,
     );
     try {
-      await upsertMasterOperationInDb(op, op.id ? String(op.id) : undefined, prisma);
+      const matchedExisting = existingOpByCodeUpper.get(codeKey);
+      const targetOpId = matchedExisting?.id || (op.id ? String(op.id).trim() : undefined);
+      const saved = await upsertMasterOperationInDb(
+        { ...op, id: targetOpId },
+        targetOpId,
+        prisma,
+        { mergeOnCodeMatch: true }
+      );
+      existingOpByCodeUpper.set(codeKey, { id: saved.id, code: saved.code });
       summary.operationsSynced += 1;
     } catch (err) {
       summary.warnings.push(
@@ -2512,6 +2533,47 @@ export async function syncSnapshotBundleToRelationalPostgres(
         });
       }
     }
+    if (typeof prisma.systemSetting?.upsert === 'function') {
+      if (inventoryPayload?.partAliases && typeof inventoryPayload.partAliases === 'object' && !Array.isArray(inventoryPayload.partAliases)) {
+        await prisma.systemSetting.upsert({
+          where: { key: 'KPIMS_PART_ALIASES_V1' },
+          create: {
+            key: 'KPIMS_PART_ALIASES_V1',
+            value: JSON.stringify(inventoryPayload.partAliases),
+            category: 'MASTER_DATA',
+            description: 'Shop-floor part aliases synced via snapshot',
+          },
+          update: {
+            value: JSON.stringify(inventoryPayload.partAliases),
+            category: 'MASTER_DATA',
+          },
+        });
+      }
+      if (
+        Array.isArray(inventoryPayload?.cuttingPrograms) ||
+        inventoryPayload?.cuttingSequenceMeta ||
+        inventoryPayload?.partCuttingSpecs
+      ) {
+        const cuttingStatePayload = {
+          cuttingPrograms: Array.isArray(inventoryPayload.cuttingPrograms) ? inventoryPayload.cuttingPrograms : [],
+          partCuttingSpecs: inventoryPayload.partCuttingSpecs || {},
+          cuttingSequenceMeta: inventoryPayload.cuttingSequenceMeta || { lastCuttingNumber: 405191, updatedAt: '' },
+        };
+        await prisma.systemSetting.upsert({
+          where: { key: 'KPIMS_CUTTING_PROGRAMS_STATE_V1' },
+          create: {
+            key: 'KPIMS_CUTTING_PROGRAMS_STATE_V1',
+            value: JSON.stringify(cuttingStatePayload),
+            category: 'PRODUCTION',
+            description: 'Cutting programs and sequence state synced via snapshot',
+          },
+          update: {
+            value: JSON.stringify(cuttingStatePayload),
+            category: 'PRODUCTION',
+          },
+        });
+      }
+    }
   } catch (err) {
     summary.warnings.push(`SystemSetting sync warning: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -2585,47 +2647,102 @@ export async function syncSnapshotBundleToRelationalPostgres(
     const rawWorkOrderLogs: any[] = Array.isArray(wipExtras.workOrderLogs) ? wipExtras.workOrderLogs : [];
 
     if ((rawAssignments.length > 0 || rawReports.length > 0) && typeof prisma.productionOperation?.findMany === 'function') {
-      const [allShifts, allProdOps, allMachines] = await Promise.all([
+      const [allShifts, allProdOps, allMachines, allDbMos, existingReportsAll] = await Promise.all([
         prisma.shift.findMany({ select: { id: true, code: true } }),
-        prisma.productionOperation.findMany({ select: { id: true, manufacturingOrderId: true, stepNumber: true } }),
+        prisma.productionOperation.findMany({
+          select: { id: true, manufacturingOrderId: true, stepNumber: true, stepCode: true, plannedMachineId: true },
+          orderBy: [{ stepNumber: 'asc' }],
+        }),
         prisma.machine.findMany({ select: { id: true, code: true } }),
+        prisma.manufacturingOrder.findMany({ select: { id: true, moNumber: true, partId: true } }),
+        typeof prisma.productionReport?.findMany === 'function'
+          ? prisma.productionReport.findMany({
+              select: { id: true, reportNumber: true, wipIdempotencyKey: true },
+            })
+          : Promise.resolve([]),
       ]);
+
+      for (const m of allDbMos) {
+        const key = m.moNumber.trim().toUpperCase();
+        if (!syncedMoByNumber.has(key)) syncedMoByNumber.set(key, m);
+        if (!syncedMoBySnapshotId.has(m.id)) syncedMoBySnapshotId.set(m.id, m);
+      }
+
       const shiftById = new Map(allShifts.map(s => [s.id, s.id]));
       const shiftByCode = new Map(allShifts.map(s => [s.code.trim().toUpperCase(), s.id]));
       const defaultShiftId = allShifts[0]?.id;
-      const opById = new Map(allProdOps.map(o => [o.id, o.id]));
-      const opByMoStep = new Map(allProdOps.map(o => [`${o.manufacturingOrderId}::${o.stepNumber}`, o.id]));
+
+      const opById = new Map(allProdOps.map(o => [o.id, o]));
+      const opByMoStep = new Map(allProdOps.map(o => [`${o.manufacturingOrderId}::${o.stepNumber}`, o]));
+      const opByMoStepCode = new Map(
+        allProdOps
+          .filter(o => Boolean(o.stepCode))
+          .map(o => [`${o.manufacturingOrderId}::${String(o.stepCode).trim().toUpperCase()}`, o])
+      );
+      const firstOpByMoId = new Map<string, (typeof allProdOps)[number]>();
+      for (const o of allProdOps) {
+        if (!firstOpByMoId.has(o.manufacturingOrderId)) {
+          firstOpByMoId.set(o.manufacturingOrderId, o);
+        }
+      }
+
       const mById = new Map(allMachines.map(m => [m.id, m.id]));
       const mByCode = new Map(allMachines.map(m => [m.code.trim().toUpperCase(), m.id]));
+      const defaultMachineId = allMachines[0]?.id || null;
 
-      const resolveOpRef = (rec: any): string | null => {
+      const resolveMoHit = (rec: any) =>
+        (rec.moNumber && syncedMoByNumber.get(String(rec.moNumber).trim().toUpperCase())) ||
+        (rec.manufacturingOrderId && syncedMoBySnapshotId.get(String(rec.manufacturingOrderId))) ||
+        (rec.moId && syncedMoBySnapshotId.get(String(rec.moId))) ||
+        undefined;
+
+      const resolveOpObj = (rec: any, moHit?: { id: string }): (typeof allProdOps)[number] | null => {
         if (rec.productionOperationId) {
           const mapped = syncedOpBySnapshotId.get(String(rec.productionOperationId)) || String(rec.productionOperationId);
-          if (opById.has(mapped)) return mapped;
+          const hit = opById.get(mapped);
+          if (hit) return hit;
         }
-        const moHit =
-          (rec.moNumber && syncedMoByNumber.get(String(rec.moNumber).trim().toUpperCase())) ||
-          (rec.manufacturingOrderId && syncedMoBySnapshotId.get(String(rec.manufacturingOrderId)));
-        if (moHit && rec.stepNumber != null) {
-          return opByMoStep.get(`${moHit.id}::${Math.round(Number(rec.stepNumber))}`) || null;
+        const resolvedMo = moHit || resolveMoHit(rec);
+        if (resolvedMo) {
+          if (rec.stepNumber != null && Number.isFinite(Number(rec.stepNumber))) {
+            const byStep = opByMoStep.get(`${resolvedMo.id}::${Math.round(Number(rec.stepNumber))}`);
+            if (byStep) return byStep;
+          }
+          if (rec.stepCode) {
+            const byCode = opByMoStepCode.get(`${resolvedMo.id}::${String(rec.stepCode).trim().toUpperCase()}`);
+            if (byCode) return byCode;
+          }
+          const firstOp = firstOpByMoId.get(resolvedMo.id);
+          if (firstOp) return firstOp;
         }
         return null;
       };
 
-      const resolveMachineRef = (rec: any): string | null =>
+      const resolveMachineRef = (rec: any, opObj?: (typeof allProdOps)[number] | null): string | null =>
         (rec.machineId && mById.get(String(rec.machineId))) ||
         (rec.machineCode && mByCode.get(String(rec.machineCode).trim().toUpperCase())) ||
-        null;
+        (opObj?.plannedMachineId && mById.get(opObj.plannedMachineId)) ||
+        defaultMachineId;
 
       const resolveShiftRef = (rec: any): string | undefined =>
         (rec.shiftId && shiftById.get(String(rec.shiftId))) ||
         (rec.shiftCode && shiftByCode.get(String(rec.shiftCode).trim().toUpperCase())) ||
         defaultShiftId;
 
+      const resolveDieRef = (rec: any): string | null => {
+        if (rec.dieId && dieById.has(String(rec.dieId))) return dieById.get(String(rec.dieId))!.id;
+        if (rec.dieCode) {
+          const hit = dieByCodeUpper.get(String(rec.dieCode).trim().toUpperCase());
+          if (hit) return hit.id;
+        }
+        return null;
+      };
+
       for (const a of rawAssignments) {
         if (!a?.id) continue;
-        const machineId = resolveMachineRef(a);
-        const productionOperationId = resolveOpRef(a);
+        const opObj = resolveOpObj(a);
+        const productionOperationId = opObj?.id || null;
+        const machineId = resolveMachineRef(a, opObj);
         const shiftId = resolveShiftRef(a);
         if (!machineId || !productionOperationId || !shiftId) continue;
         try {
@@ -2654,58 +2771,136 @@ export async function syncSnapshotBundleToRelationalPostgres(
         }
       }
 
+      const VALID_DOC_STATUSES = new Set(['DRAFT', 'CONFIRMED', 'CANCELLED']);
+      const VALID_POSTING_STATUSES = new Set(['UNPOSTED', 'POSTED', 'REVERSED']);
+      const VALID_SCRAP_REASONS = new Set([
+        'DIE_WEAR',
+        'MATERIAL_DEFECT',
+        'OPERATOR_ERROR',
+        'SETUP_SCRAP',
+        'WRINKLE_CRACK',
+        'DIMENSIONAL_OUT',
+        'BURR_DEFECT',
+        'OTHER',
+      ]);
+
+      const repById = new Map(existingReportsAll.map(r => [r.id, r]));
+      const repByNumber = new Map(
+        existingReportsAll.map(r => [String(r.reportNumber || '').trim().toUpperCase(), r])
+      );
+      const repByIdempKey = new Map(
+        existingReportsAll
+          .filter(r => Boolean(r.wipIdempotencyKey))
+          .map(r => [String(r.wipIdempotencyKey).trim(), r])
+      );
+      const syncedReportDbIdsThisRun = new Set<string>();
+
       for (const rep of rawReports) {
         if (!rep?.id) continue;
-        const productionOperationId = resolveOpRef(rep);
-        const machineId = resolveMachineRef(rep);
+        const repId = String(rep.id).trim();
+        const moHit = resolveMoHit(rep);
+        const opObj = resolveOpObj(rep, moHit);
+        const productionOperationId = opObj?.id || null;
+        const machineId = resolveMachineRef(rep, opObj);
         const shiftId = resolveShiftRef(rep);
-        const moHit =
-          (rep.moNumber && syncedMoByNumber.get(String(rep.moNumber).trim().toUpperCase())) ||
-          (rep.manufacturingOrderId && syncedMoBySnapshotId.get(String(rep.manufacturingOrderId)));
-        if (!moHit || !productionOperationId || !machineId || !shiftId) continue;
+        if (!moHit || !productionOperationId || !machineId || !shiftId) {
+          summary.warnings.push(
+            `ProductionReport ${rep.reportNumber || repId}: ارجاع ناقص (${!moHit ? 'MO' : !productionOperationId ? 'Operation' : !machineId ? 'Machine' : 'Shift'})`
+          );
+          continue;
+        }
         try {
-          const dieHit = rep.dieId ? dieById.get(String(rep.dieId)) : undefined;
-          const existsRep = await prisma.productionReport.findUnique({ where: { id: String(rep.id) }, select: { id: true } });
-          if (!existsRep) {
-            const repNumber = rep.reportNumber
-              ? String(rep.reportNumber)
-              : `PR-SYNC-${String(rep.id).slice(0, 12)}`;
-            await prisma.productionReport.create({
-              data: {
-                id: String(rep.id),
-                reportNumber: repNumber,
-                manufacturingOrderId: moHit.id,
-                productionOperationId,
-                machineId,
-                dieId: dieHit?.id || null,
-                shiftId,
-                reportDate: parseDateSafe(rep.reportDate),
-                strokeCounterStart: rep.strokeCounterStart ?? null,
-                strokeCounterEnd: rep.strokeCounterEnd ?? null,
-                goodQuantity: toDec(rep.goodQuantity ?? 0),
-                scrapQuantity: toDec(rep.scrapQuantity ?? 0),
-                reworkQuantity: toDec(rep.reworkQuantity ?? 0),
-                rejectedQuantity: toDec(rep.rejectedQuantity ?? 0),
-                scrapReasonText: rep.scrapReasonText || null,
-                wipIdempotencyKey: rep.wipIdempotencyKey || null,
-                runTimeMinutes: rep.runTimeMinutes ?? 0,
-                downtimeMinutes: rep.downtimeMinutes ?? 0,
-                downtimeReason: rep.downtimeReason || null,
-                documentStatus: rep.documentStatus || 'CONFIRMED',
-                postingStatus: rep.postingStatus || 'POSTED',
-                notes: rep.notes || null,
-              },
+          const resolvedDieId = resolveDieRef(rep);
+          const rawRepNumber = rep.reportNumber
+            ? String(rep.reportNumber).trim()
+            : `PR-SYNC-${repId.slice(0, 12)}`;
+          const rawIdempKey =
+            rep.wipIdempotencyKey && String(rep.wipIdempotencyKey).trim()
+              ? String(rep.wipIdempotencyKey).trim()
+              : null;
+
+          const docStatusRaw = String(rep.documentStatus || 'CONFIRMED').trim().toUpperCase();
+          const documentStatus = (VALID_DOC_STATUSES.has(docStatusRaw) ? docStatusRaw : 'CONFIRMED') as any;
+          const postStatusRaw = String(rep.postingStatus || 'POSTED').trim().toUpperCase();
+          const postingStatus = (VALID_POSTING_STATUSES.has(postStatusRaw) ? postStatusRaw : 'POSTED') as any;
+
+          const existingById = repById.get(repId);
+          const existingByNum = repByNumber.get(rawRepNumber.toUpperCase());
+          const existingByIdemp = rawIdempKey ? repByIdempKey.get(rawIdempKey) : undefined;
+
+          // Match existing report by id, or by unique reportNumber / wipIdempotencyKey if not already claimed by a different snapshot row
+          const matchedExisting =
+            existingById ||
+            (existingByNum && !syncedReportDbIdsThisRun.has(existingByNum.id) ? existingByNum : undefined) ||
+            (existingByIdemp && !syncedReportDbIdsThisRun.has(existingByIdemp.id) ? existingByIdemp : undefined);
+
+          const baseFields = {
+            manufacturingOrderId: moHit.id,
+            productionOperationId,
+            machineId,
+            dieId: resolvedDieId,
+            shiftId,
+            reportDate: parseDateSafe(rep.reportDate),
+            strokeCounterStart: rep.strokeCounterStart ?? null,
+            strokeCounterEnd: rep.strokeCounterEnd ?? null,
+            goodQuantity: toDec(rep.goodQuantity ?? 0),
+            scrapQuantity: toDec(rep.scrapQuantity ?? 0),
+            reworkQuantity: toDec(rep.reworkQuantity ?? 0),
+            rejectedQuantity: toDec(rep.rejectedQuantity ?? 0),
+            scrapReasonText: rep.scrapReasonText || null,
+            runTimeMinutes: Number.isFinite(Number(rep.runTimeMinutes)) ? Math.round(Number(rep.runTimeMinutes)) : 0,
+            downtimeMinutes: Number.isFinite(Number(rep.downtimeMinutes)) ? Math.round(Number(rep.downtimeMinutes)) : 0,
+            downtimeReason: rep.downtimeReason || null,
+            documentStatus,
+            postingStatus,
+            notes: rep.notes || null,
+          };
+
+          let savedReportId: string;
+          if (matchedExisting) {
+            await prisma.productionReport.update({
+              where: { id: matchedExisting.id },
+              data: baseFields,
             });
-            const scraps: any[] = Array.isArray(rep.scraps) ? rep.scraps : [];
-            for (const sc of scraps) {
-              if (!sc?.id) continue;
+            savedReportId = matchedExisting.id;
+          } else {
+            // Avoid P2002 collision if a distinct snapshot row shares reportNumber or wipIdempotencyKey with another row
+            let safeRepNumber = rawRepNumber;
+            if (repByNumber.has(safeRepNumber.toUpperCase())) {
+              safeRepNumber = `${rawRepNumber}-S${repId.slice(-6).toUpperCase()}`;
+            }
+            const safeIdempKey = rawIdempKey && !repByIdempKey.has(rawIdempKey) ? rawIdempKey : null;
+            const createdRep = await prisma.productionReport.create({
+              data: {
+                id: repId,
+                reportNumber: safeRepNumber,
+                wipIdempotencyKey: safeIdempKey,
+                ...baseFields,
+              },
+              select: { id: true, reportNumber: true, wipIdempotencyKey: true },
+            });
+            savedReportId = createdRep.id;
+            repById.set(createdRep.id, createdRep);
+            repByNumber.set(createdRep.reportNumber.trim().toUpperCase(), createdRep);
+            if (createdRep.wipIdempotencyKey) {
+              repByIdempKey.set(createdRep.wipIdempotencyKey.trim(), createdRep);
+            }
+          }
+          syncedReportDbIdsThisRun.add(savedReportId);
+
+          const scraps: any[] = Array.isArray(rep.scraps) ? rep.scraps : [];
+          for (const sc of scraps) {
+            if (!sc?.id) continue;
+            try {
+              const reasonRaw = String(sc.scrapReason || 'OTHER').trim().toUpperCase();
+              const scrapReason = (VALID_SCRAP_REASONS.has(reasonRaw) ? reasonRaw : 'OTHER') as any;
               await prisma.productionScrap.upsert({
                 where: { id: String(sc.id) },
                 create: {
                   id: String(sc.id),
-                  productionReportId: String(rep.id),
+                  productionReportId: savedReportId,
                   productionOperationId,
-                  scrapReason: sc.scrapReason || 'OTHER',
+                  scrapReason,
                   quantity: toDec(sc.quantity ?? 0),
                   weightKg: toDec(sc.weightKg ?? 0),
                   isRecoverable: Boolean(sc.isRecoverable),
@@ -2713,10 +2908,14 @@ export async function syncSnapshotBundleToRelationalPostgres(
                 },
                 update: {},
               });
+            } catch {
+              // ignore individual duplicate scrap entry without affecting the parent report
             }
           }
-        } catch {
-          // ignore duplicate idempotencyKey or constraint issue
+        } catch (repErr) {
+          summary.warnings.push(
+            `ProductionReport ${rep.reportNumber || repId}: ${repErr instanceof Error ? repErr.message : String(repErr)}`
+          );
         }
       }
     }

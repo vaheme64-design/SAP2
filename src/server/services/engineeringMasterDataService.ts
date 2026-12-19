@@ -184,7 +184,8 @@ export async function listMasterOperationsFromDb(prismaClient?: PrismaClient): P
 export async function upsertMasterOperationInDb(
   payload: Partial<OperationDefinition> & { processType?: string; isActive?: boolean },
   existingId?: string,
-  prismaClient?: PrismaClient
+  prismaClient?: PrismaClient,
+  options?: { mergeOnCodeMatch?: boolean }
 ): Promise<OperationDefinition> {
   const prisma = prismaClient || getActivePrisma();
   const code = String(payload.code || '').trim();
@@ -226,12 +227,35 @@ export async function upsertMasterOperationInDb(
         ? Boolean(payload.isActive)
         : true;
 
-  return prisma.$transaction(async tx => {
+  const mergeOnCodeMatch = Boolean(options?.mergeOnCodeMatch);
+
+  const runUpsert = async (tx: Pick<PrismaClient, 'operation'>) => {
     const targetId = existingId || (payload.id ? String(payload.id).trim() : undefined);
 
-    const existingByCode = await tx.operation.findFirst({
-      where: { code },
-    });
+    const existingByCode =
+      (await tx.operation.findFirst({ where: { code } })) ||
+      (await tx.operation.findFirst({
+        where: { code: { equals: code, mode: 'insensitive' } },
+      }));
+
+    // In cross-DB sync mode, natural key `code` is authoritative: merge into the existing DB row
+    // even if its UUID differs from the source database (e.g. seeded OP_10 / OP_20).
+    if (mergeOnCodeMatch && existingByCode) {
+      const updated = await tx.operation.update({
+        where: { id: existingByCode.id },
+        data: {
+          name,
+          processType,
+          stationType,
+          defaultCycleTimeSec: Math.round(cycleTimeSec),
+          defaultSetupTimeMin: Math.round(setupTimeMin),
+          category,
+          description: payload.description ?? existingByCode.description ?? null,
+          active,
+        },
+      });
+      return mapDbOperationToDefinition(updated);
+    }
 
     if (targetId) {
       const existingById = await tx.operation.findFirst({
@@ -304,7 +328,12 @@ export async function upsertMasterOperationInDb(
       },
     });
     return mapDbOperationToDefinition(created);
-  }, ENGINEERING_TX_OPTIONS);
+  };
+
+  if (mergeOnCodeMatch) {
+    return runUpsert(prisma);
+  }
+  return prisma.$transaction(tx => runUpsert(tx), ENGINEERING_TX_OPTIONS);
 }
 
 export async function deleteMasterOperationInDb(
