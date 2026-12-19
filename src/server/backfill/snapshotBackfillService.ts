@@ -25,6 +25,7 @@ import {
   TransferStatus,
   WarehouseType,
 } from '@prisma/client';
+import crypto from 'crypto';
 import {
   DECIMAL_EPSILON,
   DECIMAL_ZERO,
@@ -680,7 +681,9 @@ async function executeBackfillCore(
   // Fast lookup indexes (updated as we simulate or apply writes)
   const roleByName = new Map(existingRoles.map((r) => [r.name, r]));
   const userByUsername = new Map(existingUsers.map((u) => [u.username, u]));
+  const userByUsernameLower = new Map(existingUsers.map((u) => [u.username.toLowerCase(), u]));
   const userById = new Map(existingUsers.map((u) => [u.id, u]));
+  const userByEmail = new Map(existingUsers.map((u) => [String(u.email || '').toLowerCase(), u]));
   const unitByCode = new Map(existingUnits.map((u) => [u.code.toUpperCase(), u]));
   const unitById = new Map(existingUnits.map((u) => [u.id, u]));
   const materialByCode = new Map(existingMaterials.map((m) => [m.code.toUpperCase(), m]));
@@ -817,7 +820,9 @@ async function executeBackfillCore(
   let roleInserts = 0;
   let roleSkips = 0;
   let legacyRole = roleByName.get('LEGACY_MIGRATION');
-  const needsAnyNewUser = [...requiredActors.keys()].some((uid) => !userByUsername.has(uid) && !userById.has(uid));
+  const needsAnyNewUser = [...requiredActors.keys()].some(
+    (uid) => !userByUsername.has(uid) && !userByUsernameLower.has(uid.toLowerCase()) && !userById.has(uid)
+  );
 
   if (needsAnyNewUser) {
     if (!legacyRole) {
@@ -868,19 +873,39 @@ async function executeBackfillCore(
   let userInserts = 0;
   let userSkips = 0;
   for (const [uid, displayName] of requiredActors.entries()) {
-    const existing = userByUsername.get(uid) || userById.get(uid);
+    const existing =
+      userByUsername.get(uid) ||
+      userByUsernameLower.get(uid.toLowerCase()) ||
+      userById.get(uid);
     if (existing) {
+      userByUsername.set(uid, existing);
+      userByUsernameLower.set(uid.toLowerCase(), existing);
       userSkips += 1;
       continue;
     }
     userInserts += 1;
-    const emailSlug = uid.toLowerCase().replace(/[^a-z0-9._-]/g, '-');
+    const rawSlug = uid
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    const uidHash = crypto.createHash('sha256').update(uid).digest('hex').slice(0, 8);
+    let candidateSlug = rawSlug || `actor-${uidHash}`;
+    let candidateEmail = `${candidateSlug}@legacy-migration.kpims.invalid`;
+    if (userByEmail.has(candidateEmail.toLowerCase())) {
+      candidateSlug = `${rawSlug || 'actor'}-${uidHash}`;
+      candidateEmail = `${candidateSlug}@legacy-migration.kpims.invalid`;
+    }
+    let attempt = 1;
+    while (userByEmail.has(candidateEmail.toLowerCase())) {
+      attempt += 1;
+      candidateEmail = `${candidateSlug}-${attempt}@legacy-migration.kpims.invalid`;
+    }
     const created = isApply
       ? await db.user.create({
           data: {
             id: uid,
             username: uid,
-            email: `${emailSlug}@legacy-migration.kpims.invalid`,
+            email: candidateEmail,
             fullName: displayName,
             passwordHash: null,
             roleId: legacyRole!.id,
@@ -890,7 +915,7 @@ async function executeBackfillCore(
       : {
           id: uid,
           username: uid,
-          email: `${emailSlug}@legacy-migration.kpims.invalid`,
+          email: candidateEmail,
           fullName: displayName,
           personnelCode: null,
           passwordHash: null,
@@ -901,7 +926,9 @@ async function executeBackfillCore(
           updatedAt: new Date(),
         };
     userByUsername.set(created.username, created);
+    userByUsernameLower.set(created.username.toLowerCase(), created);
     userById.set(created.id, created);
+    userByEmail.set(String(created.email || '').toLowerCase(), created);
   }
   recordStat({
     entity: 'AttributionUser',
