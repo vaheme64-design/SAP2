@@ -474,6 +474,22 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
               route.productionModuleTab === 'OPERATOR_KIOSK',
           },
           {
+            id: 'prod-factory-ops-control',
+            label: 'برون‌سپاری، کیفیت (NCR)، نوار مازاد و جلسه صبحگاهی',
+            keywords: 'برون سپاری پیمانکار آبکاری رنگ حواله پکینگ لیست عدم انطباق ncr قرنطینه دوباره‌کاری نوار مازاد سرکلاف تکه ورق جلسه صبحگاهی تحویل شیفت',
+            icon: Truck,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'FACTORY_OPS_CONTROL',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'FACTORY_OPS_CONTROL',
+          },
+          {
             id: 'prod-floor-gantt',
             label: 'گانت‌چارت کارگاه و گلوگاه‌ها (WIP)',
             keywords: 'گانت چارت gantt کارگاه تولید گلوگاه bottleneck برش خم جوش ماشین آلات wip',

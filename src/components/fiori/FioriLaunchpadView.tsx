@@ -344,6 +344,22 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
           }),
       },
       {
+        id: 'tile-factory-ops-control',
+        category: 'تولید و کارگاه (PP)',
+        title: 'برون‌سپاری، NCR و جلسه صبحگاهی',
+        subtitle: 'پیمانکار، قرنطینه، نوار مازاد و تحویل شیفت',
+        kpiValue: 'Ops',
+        kpiUnit: 'پیمانکار و QC',
+        kpiTone: 'brand',
+        footerMeta: 'حواله چاپی، کارت QR قرنطینه و تابلو صبحگاهی',
+        icon: ShieldAlert,
+        onClick: () =>
+          onNavigateSubModule('production', {
+            productionViewMode: 'ERP_WORKBENCH',
+            productionModuleTab: 'FACTORY_OPS_CONTROL',
+          }),
+      },
+      {
         id: 'tile-coil-traceability-scrap',
         category: 'تولید و کارگاه (PP)',
         title: 'ردیابی کلاف و زیان ضایعات',

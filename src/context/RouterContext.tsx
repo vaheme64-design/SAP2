@@ -140,6 +140,11 @@ const PROD_SLUG_TO_SUBTAB: Record<string, ProductionWorkbenchSubTab> = {
   operator_kiosk: 'OPERATOR_KIOSK',
   die_pm: 'OPERATOR_KIOSK',
   shift_scorecard: 'OPERATOR_KIOSK',
+  factory_ops: 'FACTORY_OPS_CONTROL',
+  subcontracting: 'FACTORY_OPS_CONTROL',
+  ncr: 'FACTORY_OPS_CONTROL',
+  offcuts: 'FACTORY_OPS_CONTROL',
+  morning_brief: 'FACTORY_OPS_CONTROL',
   gantt: 'PRODUCTION_FLOOR_GANTT',
   floor_gantt: 'PRODUCTION_FLOOR_GANTT',
   traceability: 'COIL_TRACEABILITY_SCRAP',
@@ -172,6 +177,7 @@ const PROD_SLUG_TO_SUBTAB: Record<string, ProductionWorkbenchSubTab> = {
 const PROD_SUBTAB_TO_SLUG: Record<ProductionWorkbenchSubTab, string> = {
   SHOP_FLOOR_EXECUTION: 'shop_floor',
   OPERATOR_KIOSK: 'kiosk',
+  FACTORY_OPS_CONTROL: 'factory_ops',
   PRODUCTION_FLOOR_GANTT: 'gantt',
   COIL_TRACEABILITY_SCRAP: 'traceability',
   MANUFACTURING_ORDERS_LIST: 'orders',
@@ -703,6 +709,7 @@ const INV_SUB_LABELS: Record<string, string> = {
 const PROD_SUB_LABELS: Record<string, string> = {
   SHOP_FLOOR_EXECUTION: 'اجرای کارگاه و کنترل تولید (Shop Floor)',
   OPERATOR_KIOSK: 'کیوسک اپراتور، عمر قالب (PM) و کارنامه شیفت',
+  FACTORY_OPS_CONTROL: 'برون‌سپاری، کیفیت (NCR)، نوار مازاد و جلسه صبحگاهی',
   PRODUCTION_FLOOR_GANTT: 'گانت‌چارت زنده کارگاه و گلوگاه‌ها (WIP Gantt)',
   COIL_TRACEABILITY_SCRAP: 'ردیابی کلاف به قطعه و زیان وزنی ضایعات',
   MANUFACTURING_ORDERS_LIST: 'فهرست و مدیریت دستورات ساخت (MO) و سرکلاف',

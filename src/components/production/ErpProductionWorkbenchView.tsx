@@ -95,6 +95,7 @@ import { EngineeringReadinessView } from './EngineeringReadinessView';
 import { ProductionFloorGanttView } from './ProductionFloorGanttView';
 import { CoilTraceabilityScrapView } from './CoilTraceabilityScrapView';
 import { OperatorKioskAndShiftView } from './OperatorKioskAndShiftView';
+import { FactoryOperationsControlView } from './FactoryOperationsControlView';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 
@@ -170,6 +171,7 @@ export interface MultiPartScheduleItem {
 export type ProductionWorkbenchSubTab =
   | 'SHOP_FLOOR_EXECUTION'
   | 'OPERATOR_KIOSK'
+  | 'FACTORY_OPS_CONTROL'
   | 'PRODUCTION_FLOOR_GANTT'
   | 'COIL_TRACEABILITY_SCRAP'
   | 'MANUFACTURING_ORDERS_LIST'
@@ -3215,6 +3217,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
   const showCompactActionFilterBar =
     activeModuleTab !== 'SHOP_FLOOR_EXECUTION' &&
     activeModuleTab !== 'OPERATOR_KIOSK' &&
+    activeModuleTab !== 'FACTORY_OPS_CONTROL' &&
     activeModuleTab !== 'PRODUCTION_FLOOR_GANTT' &&
     activeModuleTab !== 'COIL_TRACEABILITY_SCRAP' &&
     activeModuleTab !== 'MANUFACTURING_ORDERS_LIST' &&
@@ -3433,6 +3436,13 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       {/* ==================================================================== */}
       {activeModuleTab === 'OPERATOR_KIOSK' && (
         <OperatorKioskAndShiftView onRefreshData={handleUnifiedRefresh} />
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB -0.6: SUBCONTRACTING, NCR QUARANTINE, OFFCUTS & MORNING BRIEF   */}
+      {/* ==================================================================== */}
+      {activeModuleTab === 'FACTORY_OPS_CONTROL' && (
+        <FactoryOperationsControlView parts={parts} onRefreshData={handleUnifiedRefresh} />
       )}
 
       {/* ==================================================================== */}
