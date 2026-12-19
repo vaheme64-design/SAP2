@@ -725,8 +725,9 @@ input:focus-visible,
    OFFICIAL ISOLATED PRINT STYLES
    Ensures only the target report or sheet prints cleanly, hiding all UI chrome
    ========================================================================== */
-/* Hide direct-body FR-023 print portal on screen */
-.fr023-print-portal {
+/* Hide direct-body FR-023 and MO Traveler print portals on screen */
+.fr023-print-portal,
+.kpims-traveler-print-portal {
   display: none;
 }
 
@@ -746,15 +747,20 @@ input:focus-visible,
   }
 
   /* =========================================================================
-     DIRECT-TO-BODY FR-023 LANDSCAPE PRINT PORTAL (ZERO MODAL CLIPPING)
-     When CuttingProgramPrintModal is open, hide #root and every other sibling
-     completely and print ONLY .fr023-print-portal at full A4 landscape width.
+     DIRECT-TO-BODY FR-023 & MO TRAVELER PRINT PORTALS (ZERO MODAL CLIPPING)
+     When a portal print modal is open, hide #root and every other sibling
+     completely and print ONLY the portal sheet cleanly.
      ========================================================================= */
   body:has(> .fr023-print-portal) > *:not(.fr023-print-portal) {
     display: none !important;
   }
 
-  body > .fr023-print-portal {
+  body:has(> .kpims-traveler-print-portal) > *:not(.kpims-traveler-print-portal) {
+    display: none !important;
+  }
+
+  body > .fr023-print-portal,
+  body > .kpims-traveler-print-portal {
     display: block !important;
     visibility: visible !important;
     position: static !important;
@@ -770,13 +776,15 @@ input:focus-visible,
     -webkit-print-color-adjust: exact !important;
   }
 
-  body > .fr023-print-portal * {
+  body > .fr023-print-portal *,
+  body > .kpims-traveler-print-portal * {
     visibility: visible !important;
     print-color-adjust: exact !important;
     -webkit-print-color-adjust: exact !important;
   }
 
-  body > .fr023-print-portal .fr023-sheet-root {
+  body > .fr023-print-portal .fr023-sheet-root,
+  body > .kpims-traveler-print-portal .kpims-traveler-sheet-root {
     width: 100% !important;
     min-width: 0 !important;
     max-width: 100% !important;
@@ -786,11 +794,13 @@ input:focus-visible,
     page-break-inside: avoid !important;
   }
 
-  body > .fr023-print-portal .fr023-shaded-header {
+  body > .fr023-print-portal .fr023-shaded-header,
+  body > .kpims-traveler-print-portal .kpims-shaded-header {
     background-color: #e5e7eb !important;
   }
 
-  body > .fr023-print-portal .fr023-shaded-meta {
+  body > .fr023-print-portal .fr023-shaded-meta,
+  body > .kpims-traveler-print-portal .kpims-shaded-meta {
     background-color: #f8fafc !important;
   }
 
@@ -798,14 +808,17 @@ input:focus-visible,
     background-color: #d1d5db !important;
   }
 
-  body > .fr023-print-portal table {
+  body > .fr023-print-portal table,
+  body > .kpims-traveler-print-portal table {
     width: 100% !important;
     margin-top: 0 !important;
     border-collapse: collapse !important;
   }
 
   body > .fr023-print-portal table th,
-  body > .fr023-print-portal table td {
+  body > .fr023-print-portal table td,
+  body > .kpims-traveler-print-portal table th,
+  body > .kpims-traveler-print-portal table td {
     border: 1px solid #000000 !important;
     color: #000000 !important;
     background-color: #ffffff !important;
@@ -829,16 +842,16 @@ input:focus-visible,
   }
 
   /* When an isolated printable document is rendered (non-portal legacy sheets) */
-  body:not(:has(> .fr023-print-portal)):has(.printable-area) * {
+  body:not(:has(> .fr023-print-portal)):not(:has(> .kpims-traveler-print-portal)):has(.printable-area) * {
     visibility: hidden !important;
   }
 
-  body:not(:has(> .fr023-print-portal)):has(.printable-area) .printable-area,
-  body:not(:has(> .fr023-print-portal)):has(.printable-area) .printable-area * {
+  body:not(:has(> .fr023-print-portal)):not(:has(> .kpims-traveler-print-portal)):has(.printable-area) .printable-area,
+  body:not(:has(> .fr023-print-portal)):not(:has(> .kpims-traveler-print-portal)):has(.printable-area) .printable-area * {
     visibility: visible !important;
   }
 
-  body:not(:has(> .fr023-print-portal)):has(.printable-area) .printable-area {
+  body:not(:has(> .fr023-print-portal)):not(:has(> .kpims-traveler-print-portal)):has(.printable-area) .printable-area {
     position: absolute !important;
     top: 0 !important;
     left: 0 !important;

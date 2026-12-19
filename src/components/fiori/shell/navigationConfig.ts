@@ -458,6 +458,22 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
               route.productionModuleTab === 'SHOP_FLOOR_EXECUTION',
           },
           {
+            id: 'prod-operator-kiosk',
+            label: 'کیوسک اپراتور، عمر قالب (PM) و کارنامه شیفت',
+            keywords: 'کیوسک اپراتور تبلت ثبت سریع توقف قطعه اول fai ضرب قالب نت پیشگیرانه pm کارنامه شیفت',
+            icon: ClipboardCheck,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'OPERATOR_KIOSK',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'OPERATOR_KIOSK',
+          },
+          {
             id: 'prod-floor-gantt',
             label: 'گانت‌چارت کارگاه و گلوگاه‌ها (WIP)',
             keywords: 'گانت چارت gantt کارگاه تولید گلوگاه bottleneck برش خم جوش ماشین آلات wip',
@@ -472,6 +488,22 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
               route.tab === 'production' &&
               route.productionViewMode === 'ERP_WORKBENCH' &&
               route.productionModuleTab === 'PRODUCTION_FLOOR_GANTT',
+          },
+          {
+            id: 'prod-coil-traceability',
+            label: 'ردیابی کلاف و زیان وزنی ضایعات',
+            keywords: 'ردیابی کلاف رول ورق ضایعات زیان وزنی بهره ورق traceability scrap yield شجره نامه',
+            icon: Scale,
+            routeParams: {
+              tab: 'production',
+              productionViewMode: 'ERP_WORKBENCH',
+              productionModuleTab: 'COIL_TRACEABILITY_SCRAP',
+              moId: null,
+            },
+            isActive: route =>
+              route.tab === 'production' &&
+              route.productionViewMode === 'ERP_WORKBENCH' &&
+              route.productionModuleTab === 'COIL_TRACEABILITY_SCRAP',
           },
           {
             id: 'prod-orders',

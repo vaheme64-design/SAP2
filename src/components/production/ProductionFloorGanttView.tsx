@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRightLeft,
   Calendar,
   CheckCircle2,
   Clock,
@@ -14,10 +15,13 @@ import {
   Layers,
   PauseCircle,
   Play,
+  QrCode,
   RefreshCw,
+  Save,
   Scissors,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Wrench,
   X,
   ZoomIn,
@@ -33,6 +37,8 @@ import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
 import { useErpRouter } from '../../context/RouterContext';
 import { EmptyState } from '../common/EmptyState';
+import { JalaliDatePicker } from '../common/JalaliDatePicker';
+import { MoTravelerPrintModal } from './MoTravelerPrintModal';
 import {
   getPartShopFloorAlias,
   resolvePartDisplayName,
@@ -356,6 +362,27 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
   const [showCompleted, setShowCompleted] = useState<boolean>(false);
   const [selectedBarId, setSelectedBarId] = useState<string | null>(null);
   const [hoveredBarId, setHoveredBarId] = useState<string | null>(null);
+
+  // Interactive Rescheduling, Machine Reassignment & MO Traveler Print state
+  const [editMachineId, setEditMachineId] = useState<string>('');
+  const [editStartDateIso, setEditStartDateIso] = useState<string>('');
+  const [savingSchedule, setSavingSchedule] = useState<boolean>(false);
+  const [scheduleNotice, setScheduleNotice] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [travelerOrder, setTravelerOrder] = useState<ManufacturingOrder | null>(null);
+  const [dragState, setDragState] = useState<{
+    barId: string;
+    opId: string;
+    originStartMs: number;
+    originEndMs: number;
+    startClientX: number;
+    trackWidthPx: number;
+    deltaDays: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressNextClickRef = useRef<boolean>(false);
 
   const loadLiveFloorData = useCallback(async (force = false) => {
     setLoading(true);
@@ -851,6 +878,184 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
     return null;
   }, [swimlanes, selectedBarId]);
 
+  // Sync inspector reschedule controls whenever selected bar changes
+  useEffect(() => {
+    if (!selectedBar) {
+      setEditMachineId('');
+      setEditStartDateIso('');
+      return;
+    }
+    setEditMachineId(selectedBar.op.machineId || '');
+    setEditStartDateIso(new Date(selectedBar.startMs).toISOString().slice(0, 10));
+  }, [selectedBar?.id, selectedBar?.op.machineId, selectedBar?.startMs]);
+
+  // Compute live load hours & overlap status per machine for smart reassignment
+  const machineLoadIndex = useMemo(() => {
+    const stats = new Map<
+      string,
+      { backlogHours: number; activeBars: GanttBarItem[] }
+    >();
+    for (const b of allBars) {
+      if (b.op.status === 'COMPLETED') continue;
+      const mId = b.op.machineId || b.machineKey;
+      const entry = stats.get(mId) || { backlogHours: 0, activeBars: [] };
+      entry.backlogHours = Math.round((entry.backlogHours + b.remainingHours) * 10) / 10;
+      entry.activeBars.push(b);
+      stats.set(mId, entry);
+    }
+    return stats;
+  }, [allBars]);
+
+  // Compatible active machines ranked for the currently selected operation
+  const rankedMachinesForSelected = useMemo(() => {
+    if (!selectedBar) return [];
+    const targetStage = selectedBar.stageFamily;
+    const targetProcess = String(selectedBar.op.processType || '').toUpperCase();
+
+    return effectiveMachines
+      .map(m => {
+        const mStatus = String(m.status || 'ACTIVE').toUpperCase();
+        const isOperational = mStatus !== 'DOWN' && mStatus !== 'BREAKDOWN' && mStatus !== 'MAINTENANCE';
+        const mStage = classifyStageFamily(
+          Array.isArray((m as any).supportedProcesses) ? (m as any).supportedProcesses[0] : (m as any).type,
+          m.name,
+          m.code,
+          m.name,
+        );
+        const supportsExactProcess =
+          Array.isArray((m as any).supportedProcesses) &&
+          targetProcess &&
+          (m as any).supportedProcesses.some((p: string) => String(p).toUpperCase() === targetProcess);
+        const isStageCompatible = supportsExactProcess || mStage === targetStage;
+
+        const load = machineLoadIndex.get(m.id) || { backlogHours: 0, activeBars: [] };
+        const hasConflictInWindow = load.activeBars.some(
+          other =>
+            other.id !== selectedBar.id &&
+            other.startMs < selectedBar.endMs &&
+            other.endMs > selectedBar.startMs,
+        );
+
+        return {
+          machine: m,
+          isOperational,
+          isStageCompatible,
+          backlogHours: load.backlogHours,
+          hasConflictInWindow,
+          isCurrent: m.id === selectedBar.op.machineId,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isStageCompatible !== b.isStageCompatible) return a.isStageCompatible ? -1 : 1;
+        if (a.isOperational !== b.isOperational) return a.isOperational ? -1 : 1;
+        if (a.hasConflictInWindow !== b.hasConflictInWindow) return a.hasConflictInWindow ? 1 : -1;
+        return a.backlogHours - b.backlogHours;
+      });
+  }, [selectedBar, effectiveMachines, machineLoadIndex]);
+
+  // One-click smart recommendation when a bar has CRITICAL or WARNING bottleneck
+  const smartBottleneckSuggestion = useMemo(() => {
+    if (!selectedBar || selectedBar.op.status === 'COMPLETED') return null;
+    if (selectedBar.bottleneckLevel === 'NORMAL') return null;
+    const candidate = rankedMachinesForSelected.find(
+      item =>
+        !item.isCurrent &&
+        item.isOperational &&
+        item.isStageCompatible &&
+        !item.hasConflictInWindow,
+    ) || rankedMachinesForSelected.find(
+      item => !item.isCurrent && item.isOperational && item.isStageCompatible,
+    );
+    return candidate || null;
+  }, [selectedBar, rankedMachinesForSelected]);
+
+  const persistOperationSchedule = useCallback(
+    async (
+      operationId: string,
+      payload: { startDate?: string; endDate?: string; machineId?: string | null },
+      successMessage: string,
+    ) => {
+      setSavingSchedule(true);
+      setScheduleNotice(null);
+      try {
+        const res = await fetch(`/api/wip/operations/${encodeURIComponent(operationId)}/schedule`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.error || 'خطا در ذخیره تغییر زمان‌بندی عملیات');
+        }
+        setScheduleNotice({ tone: 'success', text: successMessage });
+        await Promise.all([
+          loadLiveFloorData(true),
+          onRefreshData ? Promise.resolve(onRefreshData()) : Promise.resolve(),
+        ]);
+      } catch (err) {
+        setScheduleNotice({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'خطا در ثبت تغییرات زمان‌بندی',
+        });
+      } finally {
+        setSavingSchedule(false);
+      }
+    },
+    [loadLiveFloorData, onRefreshData],
+  );
+
+  // Global pointer listeners for horizontal drag-to-reschedule on Gantt bars
+  useEffect(() => {
+    if (!dragState) return;
+    const handlePointerMove = (e: PointerEvent) => {
+      const dx = e.clientX - dragState.startClientX;
+      if (!dragState.moved && Math.abs(dx) < 6) return;
+      const msPerPx = windowSpanMs / Math.max(200, dragState.trackWidthPx);
+      const rawDeltaDays = Math.round((dx * msPerPx) / DAY_MS);
+      setDragState(prev =>
+        prev
+          ? {
+              ...prev,
+              moved: true,
+              deltaDays: rawDeltaDays,
+            }
+          : null,
+      );
+    };
+
+    const handlePointerUp = () => {
+      const finished = dragState;
+      setDragState(null);
+      if (finished.moved) {
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 120);
+        if (finished.deltaDays !== 0) {
+          const nextStartIso = new Date(finished.originStartMs + finished.deltaDays * DAY_MS)
+            .toISOString()
+            .slice(0, 10);
+          const nextEndIso = new Date(finished.originEndMs + finished.deltaDays * DAY_MS)
+            .toISOString()
+            .slice(0, 10);
+          const signLabel = finished.deltaDays > 0 ? `+${toPersianDigits(finished.deltaDays)}` : `${toPersianDigits(finished.deltaDays)}`;
+          void persistOperationSchedule(
+            finished.opId,
+            { startDate: nextStartIso, endDate: nextEndIso },
+            `عملیات به تاریخ ${formatToJalali(nextStartIso)} (${signLabel} روز) جابه‌جا و در پایگاه داده ذخیره شد.`,
+          );
+        }
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [dragState, windowSpanMs, persistOperationSchedule]);
+
   const hoveredBar = useMemo<GanttBarItem | null>(() => {
     if (!hoveredBarId) return null;
     for (const lane of swimlanes) {
@@ -1215,7 +1420,7 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
         </div>
       </div>
 
-      {/* Error State */}
+      {/* Error / Schedule Save Feedback Strip */}
       {error && (
         <div className="bg-[#FEF2F2] border border-[#FCA5A5] rounded-[var(--fiori-radius-md)] px-4 py-3 flex items-center justify-between gap-3 text-xs text-[#991B1B]">
           <span>{error}</span>
@@ -1225,6 +1430,26 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
             className="font-semibold underline cursor-pointer whitespace-nowrap"
           >
             تلاش مجدد
+          </button>
+        </div>
+      )}
+
+      {scheduleNotice && (
+        <div
+          className={`rounded-[var(--fiori-radius-md)] px-4 py-2.5 border flex items-center justify-between gap-3 text-xs ${
+            scheduleNotice.tone === 'success'
+              ? 'bg-[#F0FDF4] border-[#86EFAC] text-[#166534]'
+              : 'bg-[#FEF2F2] border-[#FCA5A5] text-[#991B1B]'
+          }`}
+        >
+          <span className="font-medium">{scheduleNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setScheduleNotice(null)}
+            className="p-0.5 hover:opacity-75 cursor-pointer"
+            aria-label="بستن پیام"
+          >
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
@@ -1492,7 +1717,14 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
 
                           {/* Gantt Operation Bars */}
                           {lane.bars.map(bar => {
-                            const geom = getBarGeometry(bar.startMs, bar.endMs);
+                            const isDraggingThis = dragState?.barId === bar.id;
+                            const previewStartMs = isDraggingThis
+                              ? bar.startMs + dragState.deltaDays * DAY_MS
+                              : bar.startMs;
+                            const previewEndMs = isDraggingThis
+                              ? bar.endMs + dragState.deltaDays * DAY_MS
+                              : bar.endMs;
+                            const geom = getBarGeometry(previewStartMs, previewEndMs);
                             if (!geom.isVisible) return null;
 
                             const stage = STAGE_META[bar.stageFamily];
@@ -1503,7 +1735,7 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
                             const isCompleted = bar.op.status === 'COMPLETED';
                             const topPx = 7 + bar.subLaneIndex * subLaneHeightPx;
 
-                            const borderColor = isSelected
+                            const borderColor = isSelected || isDraggingThis
                               ? 'var(--fiori-brand)'
                               : isBarCritical
                                 ? '#DC2626'
@@ -1529,7 +1761,25 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
                               <button
                                 key={bar.id}
                                 type="button"
-                                onClick={() => setSelectedBarId(isSelected ? null : bar.id)}
+                                onPointerDown={e => {
+                                  if (isCompleted || e.button !== 0) return;
+                                  const trackEl = e.currentTarget.parentElement;
+                                  const trackWidthPx = trackEl ? trackEl.getBoundingClientRect().width : 800;
+                                  setDragState({
+                                    barId: bar.id,
+                                    opId: bar.op.id,
+                                    originStartMs: bar.startMs,
+                                    originEndMs: bar.endMs,
+                                    startClientX: e.clientX,
+                                    trackWidthPx,
+                                    deltaDays: 0,
+                                    moved: false,
+                                  });
+                                }}
+                                onClick={() => {
+                                  if (suppressNextClickRef.current) return;
+                                  setSelectedBarId(isSelected ? null : bar.id);
+                                }}
                                 onMouseEnter={() => setHoveredBarId(bar.id)}
                                 onMouseLeave={() => setHoveredBarId(prev => (prev === bar.id ? null : prev))}
                                 style={{
@@ -1540,14 +1790,20 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
                                   backgroundColor: bgColor,
                                   borderColor,
                                 }}
-                                className={`absolute z-10 rounded-[5px] border text-right overflow-hidden cursor-pointer transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fiori-brand)] ${
+                                className={`absolute z-10 rounded-[5px] border text-right overflow-hidden select-none transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--fiori-brand)] ${
+                                  isCompleted ? 'cursor-pointer' : isDraggingThis ? 'cursor-grabbing ring-2 ring-[var(--fiori-brand)] shadow-lg z-30' : 'cursor-grab'
+                                } ${
                                   isSelected
                                     ? 'ring-2 ring-[var(--fiori-brand)] z-20'
                                     : isHovered
                                       ? 'z-20 shadow-md -translate-y-px'
                                       : ''
                                 }`}
-                                title={`${bar.partName} (${bar.moNumber}) · ${bar.stepCode} ${bar.stepName} · ${bar.machineName} · پیشرفت ${bar.progressPercent}%`}
+                                title={
+                                  isDraggingThis && dragState.deltaDays !== 0
+                                    ? `انتقال به ${formatToJalali(new Date(previewStartMs).toISOString().slice(0, 10))}`
+                                    : `${bar.partName} (${bar.moNumber}) · ${bar.stepCode} ${bar.stepName} · ${bar.machineName} · پیشرفت ${bar.progressPercent}% (برای جابه‌جایی تاریخ بکشید)`
+                                }
                               >
                                 {/* Progress Fill Underlay */}
                                 <div
@@ -1689,6 +1945,142 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
                 </div>
               )}
 
+              {/* Smart One-Click Bottleneck Reassignment Suggestion */}
+              {smartBottleneckSuggestion && (
+                <div className="p-3 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-brand-border)] bg-[var(--fiori-brand-bg)]/60 space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--fiori-brand)]">
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                    <span>پیشنهاد جابه‌جایی هوشمند به ماشین آزاد</span>
+                  </div>
+                  <div className="text-[11px] text-[var(--fiori-text-primary)] leading-relaxed">
+                    ماشین سازگار <span className="font-bold">{smartBottleneckSuggestion.machine.name}</span>{' '}
+                    (<span className="font-mono">{smartBottleneckSuggestion.machine.code}</span>) با بار صف فقط{' '}
+                    <span className="font-mono font-bold tabular-nums">
+                      {toPersianDigits(smartBottleneckSuggestion.backlogHours)} ساعت
+                    </span>{' '}
+                    {smartBottleneckSuggestion.hasConflictInWindow ? 'کمترین تراکم را دارد.' : 'در این بازه بدون تداخل آزاد است.'}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingSchedule}
+                    onClick={() =>
+                      persistOperationSchedule(
+                        selectedBar.op.id,
+                        { machineId: smartBottleneckSuggestion.machine.id },
+                        `عملیات OP${toPersianDigits(selectedBar.stepNumber)} با موفقیت به ماشین «${smartBottleneckSuggestion.machine.name}» منتقل شد.`,
+                      )
+                    }
+                    className="sap-btn-emphasized w-full py-1.5 px-3 text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <ArrowRightLeft className="w-3.5 h-3.5" />
+                    <span>
+                      {savingSchedule
+                        ? 'در حال انتقال برنامه...'
+                        : `انتقال فوری به ${smartBottleneckSuggestion.machine.name}`}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {/* Interactive Machine Reassignment & Date Reschedule Panel */}
+              {selectedBar.op.status !== 'COMPLETED' && (
+                <div className="p-3 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-default)] bg-[var(--fiori-bg-subtle)]/50 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[var(--fiori-text-primary)] inline-flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5 text-[var(--fiori-brand)]" />
+                      <span>تغییر برنامه روی ماشین و تاریخ اجرا</span>
+                    </span>
+                    <span className="text-[10px] text-[var(--fiori-text-secondary)]">
+                      یا نوار را افقی بکشید
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10.5px] font-medium text-[var(--fiori-text-secondary)] mb-1">
+                      ماشین تخصیص‌یافته (ماشین‌های سازگار در اولویت بالا)
+                    </label>
+                    <select
+                      value={editMachineId}
+                      onChange={e => setEditMachineId(e.target.value)}
+                      className="w-full bg-white border border-[var(--fiori-border-input)] rounded-[var(--fiori-radius-sm)] px-2.5 py-1.5 text-xs text-[var(--fiori-text-primary)] focus:outline-none focus:border-[var(--fiori-border-focus)] cursor-pointer"
+                    >
+                      <option value="">تخصیص آزاد (بدون ماشین مشخص)</option>
+                      {rankedMachinesForSelected.map(item => (
+                        <option key={item.machine.id} value={item.machine.id}>
+                          {item.isStageCompatible ? '★ ' : ''}
+                          {item.machine.name} ({item.machine.code}) — بار {toPersianDigits(item.backlogHours)}س
+                          {!item.isOperational ? ' [توقف/تعمیر]' : item.hasConflictInWindow ? ' [تداخل]' : ' [آزاد]'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-[10.5px] font-medium text-[var(--fiori-text-secondary)]">
+                      تاریخ شروع عملیات (شمسی)
+                    </label>
+                    <JalaliDatePicker
+                      value={editStartDateIso}
+                      onChange={(_jalali, iso) => {
+                        if (iso) setEditStartDateIso(iso);
+                      }}
+                      placeholder="انتخاب تاریخ شروع..."
+                      className="w-full"
+                    />
+                    <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                      {[
+                        { label: '۱ روز قبل', delta: -1 },
+                        { label: 'امروز', delta: 0 },
+                        { label: '+۱ روز', delta: 1 },
+                        { label: '+۲ روز', delta: 2 },
+                      ].map(btn => (
+                        <button
+                          key={btn.label}
+                          type="button"
+                          onClick={() => {
+                            if (btn.delta === 0) {
+                              setEditStartDateIso(new Date().toISOString().slice(0, 10));
+                            } else {
+                              const base = new Date(`${editStartDateIso || new Date().toISOString().slice(0, 10)}T08:00:00Z`);
+                              base.setUTCDate(base.getUTCDate() + btn.delta);
+                              setEditStartDateIso(base.toISOString().slice(0, 10));
+                            }
+                          }}
+                          className="px-2 py-0.5 rounded-[var(--fiori-radius-sm)] border border-[var(--fiori-border-input)] bg-white hover:bg-[var(--fiori-brand-bg)] hover:text-[var(--fiori-brand)] text-[10.5px] font-medium cursor-pointer"
+                        >
+                          {btn.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={savingSchedule}
+                    onClick={() => {
+                      const durationMs = Math.max(HOUR_MS * 4, selectedBar.endMs - selectedBar.startMs);
+                      const nextStartMs = editStartDateIso
+                        ? new Date(`${editStartDateIso}T08:00:00Z`).getTime()
+                        : selectedBar.startMs;
+                      const nextEndIso = new Date(nextStartMs + durationMs).toISOString().slice(0, 10);
+                      void persistOperationSchedule(
+                        selectedBar.op.id,
+                        {
+                          machineId: editMachineId || null,
+                          startDate: editStartDateIso || undefined,
+                          endDate: nextEndIso,
+                        },
+                        `برنامه OP${toPersianDigits(selectedBar.stepNumber)} (${selectedBar.moNumber}) با موفقیت بروزرسانی شد.`,
+                      );
+                    }}
+                    className="sap-btn-standard w-full py-1.5 px-3 text-xs inline-flex items-center justify-center gap-1.5 text-[var(--fiori-brand)] border-[var(--fiori-brand-border)] bg-white hover:bg-[var(--fiori-brand-bg)] cursor-pointer font-semibold"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{savingSchedule ? 'در حال ذخیره...' : 'ذخیره تغییر برنامه روی خط'}</span>
+                  </button>
+                </div>
+              )}
+
               {/* Machine & Schedule Metadata */}
               <div className="grid grid-cols-2 gap-3 pb-3 border-b border-[var(--fiori-border-subtle)]">
                 <div>
@@ -1819,7 +2211,16 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
                   className="sap-btn-emphasized flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs cursor-pointer whitespace-nowrap"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  <span>پرونده دستور ساخت (MO)</span>
+                  <span>پرونده دستور ساخت</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTravelerOrder(selectedBar.moRef)}
+                  className="sap-btn-standard inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs cursor-pointer whitespace-nowrap text-[var(--fiori-brand)]"
+                  title="چاپ کارت همراه دستور ساخت با بارکد و QR"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>کارت همراه</span>
                 </button>
                 <button
                   type="button"
@@ -1830,16 +2231,23 @@ export const ProductionFloorGanttView: React.FC<ProductionFloorGanttViewProps> =
                       docQuery: selectedBar.partCode,
                     })
                   }
-                  className="sap-btn-standard inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs cursor-pointer whitespace-nowrap"
+                  className="sap-btn-standard inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs cursor-pointer whitespace-nowrap"
                 >
                   <GitBranch className="w-3.5 h-3.5" />
-                  <span>مسیر تولید</span>
+                  <span>مسیر</span>
                 </button>
               </div>
             </div>
           </aside>
         )}
       </div>
+
+      {/* Printable MO Traveler Modal */}
+      <MoTravelerPrintModal
+        isOpen={Boolean(travelerOrder)}
+        onClose={() => setTravelerOrder(null)}
+        order={travelerOrder}
+      />
     </div>
   );
 };

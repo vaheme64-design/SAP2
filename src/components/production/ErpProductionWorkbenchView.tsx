@@ -93,6 +93,8 @@ import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
 import { CoilCuttingProgramView } from './CoilCuttingProgramView';
 import { EngineeringReadinessView } from './EngineeringReadinessView';
 import { ProductionFloorGanttView } from './ProductionFloorGanttView';
+import { CoilTraceabilityScrapView } from './CoilTraceabilityScrapView';
+import { OperatorKioskAndShiftView } from './OperatorKioskAndShiftView';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { usePersistedExpandMap } from '../../hooks/usePersistedCollapse';
 
@@ -167,7 +169,9 @@ export interface MultiPartScheduleItem {
 
 export type ProductionWorkbenchSubTab =
   | 'SHOP_FLOOR_EXECUTION'
+  | 'OPERATOR_KIOSK'
   | 'PRODUCTION_FLOOR_GANTT'
+  | 'COIL_TRACEABILITY_SCRAP'
   | 'MANUFACTURING_ORDERS_LIST'
   | 'COIL_CUTTING_PROGRAM'
   | 'ENGINEERING_READINESS'
@@ -3210,7 +3214,9 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
   const showCompactActionFilterBar =
     activeModuleTab !== 'SHOP_FLOOR_EXECUTION' &&
+    activeModuleTab !== 'OPERATOR_KIOSK' &&
     activeModuleTab !== 'PRODUCTION_FLOOR_GANTT' &&
+    activeModuleTab !== 'COIL_TRACEABILITY_SCRAP' &&
     activeModuleTab !== 'MANUFACTURING_ORDERS_LIST' &&
     activeModuleTab !== 'COIL_CUTTING_PROGRAM' &&
     activeModuleTab !== 'ENGINEERING_READINESS';
@@ -3423,6 +3429,13 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       )}
 
       {/* ==================================================================== */}
+      {/* TAB -0.75: OPERATOR TOUCH KIOSK, DIE PM STROKE COUNTER & SCORECARD   */}
+      {/* ==================================================================== */}
+      {activeModuleTab === 'OPERATOR_KIOSK' && (
+        <OperatorKioskAndShiftView onRefreshData={handleUnifiedRefresh} />
+      )}
+
+      {/* ==================================================================== */}
       {/* TAB -0.5: VISUAL PRODUCTION FLOOR WIP GANTT CHART & BOTTLENECKS      */}
       {/* ==================================================================== */}
       {activeModuleTab === 'PRODUCTION_FLOOR_GANTT' && (
@@ -3431,6 +3444,13 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           onRefreshData={handleUnifiedRefresh}
           onSelectMo={mo => onMoSelect?.(mo.id)}
         />
+      )}
+
+      {/* ==================================================================== */}
+      {/* TAB -0.25: COIL-TO-PART TRACEABILITY & SCRAP WEIGHT LOSS DASHBOARD   */}
+      {/* ==================================================================== */}
+      {activeModuleTab === 'COIL_TRACEABILITY_SCRAP' && (
+        <CoilTraceabilityScrapView onRefreshData={handleUnifiedRefresh} />
       )}
 
       {/* ==================================================================== */}

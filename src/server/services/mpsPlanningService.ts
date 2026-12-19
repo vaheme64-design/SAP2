@@ -60,6 +60,7 @@ export async function updateOperationScheduleDb(
     startDate?: string;
     endDate?: string;
     shiftName?: string;
+    machineId?: string | null;
     notes?: string;
   },
 ) {
@@ -87,6 +88,23 @@ export async function updateOperationScheduleDb(
     throw new Error('فرمت تاریخ پایان عملیات نامعتبر است.');
   }
 
+  let resolvedMachine: { id: string; code: string; name: string } | null | undefined = undefined;
+  if (payload.machineId !== undefined) {
+    const trimmedMachine = typeof payload.machineId === 'string' ? payload.machineId.trim() : '';
+    if (!trimmedMachine) {
+      resolvedMachine = null;
+    } else {
+      const foundMachine = await prisma.machine.findFirst({
+        where: { OR: [{ id: trimmedMachine }, { code: trimmedMachine }] },
+        select: { id: true, code: true, name: true },
+      });
+      if (!foundMachine) {
+        throw new Error(`ماشین با شناسه یا کد «${trimmedMachine}» در پایگاه داده یافت نشد.`);
+      }
+      resolvedMachine = foundMachine;
+    }
+  }
+
   const now = new Date();
   const updated = await prisma.$transaction(async (tx) => {
     const updatedOp = await tx.productionOperation.update({
@@ -94,13 +112,17 @@ export async function updateOperationScheduleDb(
       data: {
         ...(parsedStart ? { startDate: parsedStart } : {}),
         ...(parsedEnd ? { endDate: parsedEnd } : {}),
+        ...(resolvedMachine !== undefined ? { plannedMachineId: resolvedMachine ? resolvedMachine.id : null } : {}),
         lastActivityAt: now,
         version: { increment: 1 },
       },
+      include: {
+        plannedMachine: { select: { id: true, code: true, name: true } },
+      },
     });
 
-    // Also keep any active MachineAssignment aligned with the new scheduled date & shift
-    if (parsedStart && op.assignments.length > 0) {
+    // Keep any active MachineAssignment aligned with the new scheduled date, shift & machine
+    if ((parsedStart || resolvedMachine !== undefined || payload.shiftName || payload.notes) && op.assignments.length > 0) {
       let targetShiftId: string | undefined;
       if (payload.shiftName) {
         const shifts = await tx.shift.findMany({ where: { active: true } });
@@ -115,18 +137,21 @@ export async function updateOperationScheduleDb(
       await tx.machineAssignment.update({
         where: { id: op.assignments[0].id },
         data: {
-          assignedDate: parsedStart,
+          ...(parsedStart ? { assignedDate: parsedStart } : {}),
+          ...(resolvedMachine ? { machineId: resolvedMachine.id } : {}),
           ...(targetShiftId ? { shiftId: targetShiftId } : {}),
+          ...(payload.notes !== undefined ? { notes: payload.notes } : {}),
         },
       });
     }
 
     // Extend MO scheduledEndDate if operation was rolled forward beyond current MO due date
     if (parsedStart && op.manufacturingOrder?.scheduledEndDate) {
-      if (parsedStart.getTime() > new Date(op.manufacturingOrder.scheduledEndDate).getTime()) {
+      const candidateEnd = parsedEnd || parsedStart;
+      if (candidateEnd.getTime() > new Date(op.manufacturingOrder.scheduledEndDate).getTime()) {
         await tx.manufacturingOrder.update({
           where: { id: op.manufacturingOrder.id },
-          data: { scheduledEndDate: parsedEnd || parsedStart },
+          data: { scheduledEndDate: candidateEnd },
         });
       }
     }
@@ -139,6 +164,9 @@ export async function updateOperationScheduleDb(
     id: updated.id,
     moId: op.manufacturingOrderId,
     moNumber: op.manufacturingOrder?.moNumber,
+    machineId: updated.plannedMachineId || null,
+    machineCode: updated.plannedMachine?.code || null,
+    machineName: updated.plannedMachine?.name || null,
     startDate: updated.startDate ? toDateOnlyIso(updated.startDate) : null,
     endDate: updated.endDate ? toDateOnlyIso(updated.endDate) : null,
     version: updated.version,

@@ -11,6 +11,7 @@ import {
   Palette,
   PanelRightClose,
   PanelRightOpen,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Search,
@@ -21,6 +22,7 @@ import { CloudSyncCheckResult } from '../../../types/dbSync';
 import { RouteNavigateParams, RouteState, useErpRouter } from '../../../context/RouterContext';
 import { TabKey } from '../../Sidebar';
 import { GlobalSearchPaletteModal } from '../../common/GlobalSearchPaletteModal';
+import { ShopFloorScannerModal } from '../../common/ShopFloorScannerModal';
 import { SystemZeroPointModal } from '../../common/SystemZeroPointModal';
 import { SyncStatusWidget } from '../../common/SyncStatusWidget';
 import { ZoomControlBar } from '../../common/ZoomControlBar';
@@ -169,6 +171,7 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
   const [showAppMatrix, setShowAppMatrix] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [isSearchPaletteOpen, setIsSearchPaletteOpen] = useState(false);
+  const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [isZeroPointModalOpen, setIsZeroPointModalOpen] = useState(false);
 
   const [customUsers, setCustomUsers] = useState<CustomFactoryUser[]>(() => loadCustomUsers());
@@ -201,7 +204,10 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
   // Global keyboard shortcuts: Ctrl+K / F3 / Ctrl+/ for Search Palette, Ctrl+Space for AI, Escape for popovers
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key === '/')) {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        setIsScannerOpen(true);
+      } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key === '/')) {
         e.preventDefault();
         setIsSearchPaletteOpen(true);
       } else if (e.key === 'F3') {
@@ -489,6 +495,17 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
         </button>
 
         <PWAInstallButton />
+
+        <button
+          type="button"
+          onClick={() => setIsScannerOpen(true)}
+          className="px-2 py-1 rounded-[var(--fiori-radius-sm)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer text-[var(--fiori-text-primary)] bg-[var(--fiori-bg-subtle)] hover:bg-[var(--fiori-brand-bg)] hover:text-[var(--fiori-brand)] border border-[var(--fiori-border-default)] whitespace-nowrap shrink-0 transition-colors fiori-focus-ring"
+          title="اسکنر سریع QR و بارکد (رول ورق، کارت MO و تایید انتقال WIP) — Ctrl+Shift+S"
+          aria-label="اسکنر QR و بارکد کف کارخانه"
+        >
+          <QrCode className="w-3.5 h-3.5 text-[var(--fiori-brand)] shrink-0" />
+          <span className="hidden 2xl:inline">اسکن QR</span>
+        </button>
 
         <PartDisplayModeToggle compact size="xs" className="hidden xl:inline-flex" />
 
@@ -885,6 +902,13 @@ export const FioriShellBar: React.FC<FioriShellBarProps> = ({
             onNavigateRoute({ tab });
           }
         }}
+      />
+
+      {/* Shop-Floor QR & Barcode Scanner Modal (Ctrl+Shift+S) */}
+      <ShopFloorScannerModal
+        isOpen={isScannerOpen}
+        onClose={() => setIsScannerOpen(false)}
+        onNavigateRoute={onNavigateRoute}
       />
 
       {/* System Backup, Restore & Zero-Point Reset Modal (ADMIN Only) */}

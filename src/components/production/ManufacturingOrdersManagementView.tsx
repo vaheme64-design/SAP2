@@ -23,6 +23,7 @@ import {
   Calculator,
   Flag,
   Scissors,
+  QrCode,
 } from 'lucide-react';
 import { Part, Routing } from '../../types/inventory';
 import {
@@ -42,6 +43,7 @@ import {
 } from '../wip/CompleteOperationModal';
 import { MoRelationalGuideModal } from './MoRelationalGuideModal';
 import { UnifiedMaterialLoadModal } from './UnifiedMaterialLoadModal';
+import { MoTravelerPrintModal } from './MoTravelerPrintModal';
 import {
   CUTTING_PREFILL_STORAGE_KEY,
   type CuttingProgramPrefillPayload,
@@ -198,6 +200,7 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
   // Modals state
   const [isCreateMoOpen, setIsCreateMoOpen] = useState(false);
   const [activeProdOp, setActiveProdOp] = useState<ManufacturingOperation | null>(null);
+  const [travelerPrintOrder, setTravelerPrintOrder] = useState<ManufacturingOrder | null>(null);
 
   // Load Material (سرکلاف / ورق) Modal state
   const [loadMaterialOrder, setLoadMaterialOrder] = useState<ManufacturingOrder | null>(null);
@@ -1079,6 +1082,16 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
                   <Scissors className="w-3.5 h-3.5" />
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => setTravelerPrintOrder(mo)}
+                className="sap-btn-standard p-1.5 text-[var(--fiori-brand)] hover:bg-[var(--fiori-brand-bg)] cursor-pointer"
+                title="چاپ کارت همراه دستور ساخت (MO Traveler) با بارکد و QR"
+                aria-label="چاپ کارت همراه MO"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+              </button>
 
               <button
                 type="button"
@@ -2086,6 +2099,22 @@ export const ManufacturingOrdersManagementView: React.FC<ManufacturingOrdersMana
           }}
         />
       )}
+
+      {/* MODAL 3.5: PRINTABLE MO TRAVELER CARD WITH QR & BARCODE */}
+      <MoTravelerPrintModal
+        isOpen={Boolean(travelerPrintOrder)}
+        onClose={() => setTravelerPrintOrder(null)}
+        order={travelerPrintOrder}
+        carModel={
+          travelerPrintOrder
+            ? parts.find(
+                p =>
+                  p.id === travelerPrintOrder.partId ||
+                  p.code === travelerPrintOrder.partCode,
+              )?.carModel
+            : undefined
+        }
+      />
 
       {/* MODAL 4: DELETE MO & CASCADING INVENTORY ROLLBACK */}
       <FioriDialog

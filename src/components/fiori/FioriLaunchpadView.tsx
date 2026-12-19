@@ -26,6 +26,7 @@ import {
   ListTree,
   Plus,
   RotateCcw,
+  Scale,
   Scissors,
   ScrollText,
   ShieldAlert,
@@ -324,6 +325,38 @@ export const FioriLaunchpadView: React.FC<FioriLaunchpadViewProps> = ({
           onNavigateSubModule('production', {
             productionViewMode: 'ERP_WORKBENCH',
             productionModuleTab: 'PRODUCTION_FLOOR_GANTT',
+          }),
+      },
+      {
+        id: 'tile-operator-kiosk',
+        category: 'تولید و کارگاه (PP)',
+        title: 'کیوسک اپراتور، عمر قالب و شیفت',
+        subtitle: 'ثبت سریع، توقف، FAI و نت قالب (PM)',
+        kpiValue: 'Kiosk',
+        kpiUnit: 'FAI & PM',
+        kpiTone: 'positive',
+        footerMeta: 'شمارشگر خودکار ضرب قالب و کارنامه شیفت',
+        icon: ClipboardCheck,
+        onClick: () =>
+          onNavigateSubModule('production', {
+            productionViewMode: 'ERP_WORKBENCH',
+            productionModuleTab: 'OPERATOR_KIOSK',
+          }),
+      },
+      {
+        id: 'tile-coil-traceability-scrap',
+        category: 'تولید و کارگاه (PP)',
+        title: 'ردیابی کلاف و زیان ضایعات',
+        subtitle: 'بهره وزنی ورق از رول تا محصول',
+        kpiValue: 'Yield',
+        kpiUnit: 'ردیابی وزنی',
+        kpiTone: 'critical',
+        footerMeta: 'شجره‌نامه کلاف، MO و زیان مالی ضایعات',
+        icon: Scale,
+        onClick: () =>
+          onNavigateSubModule('production', {
+            productionViewMode: 'ERP_WORKBENCH',
+            productionModuleTab: 'COIL_TRACEABILITY_SCRAP',
           }),
       },
       {

@@ -158,6 +158,19 @@ import {
   cancelRelationalMachineAssignment,
 } from './relationalMachineSchedulingService';
 import {
+  DOWNTIME_REASONS,
+  DIE_SERVICE_LABELS,
+  listFirstArticleInspections,
+  createFirstArticleInspection,
+  listDowntimeEvents,
+  createDowntimeEvent,
+  getDiePmStatuses,
+  incrementDieStrokesFromProduction,
+  recordDiePmService,
+  updateDiePmConfig,
+  buildShiftScorecard,
+} from './services/shopFloorKioskService';
+import {
   getRelationalShopFloorBoard,
   startShopFloorOperation,
   pauseShopFloorOperation,
@@ -21669,10 +21682,28 @@ apiRouter.post('/wip/operations/production', async (req: Request, res: Response)
         applyPostedDocumentSideEffects,
         routingsStore,
       );
+      let dieStrokeUpdate: any = null;
+      if (!resp.duplicate) {
+        const strokesDelta =
+          (Number(body.goodQty) || 0) +
+          (Number(body.scrapQty) || 0) +
+          (Number(body.reworkQty) || 0) +
+          (Number(body.rejectedQty) || 0);
+        dieStrokeUpdate = await incrementDieStrokesFromProduction({
+          dieId: typeof body.dieId === 'string' ? body.dieId.trim() : undefined,
+          partId: typeof body.partId === 'string' ? body.partId.trim() : resp?.data?.partId,
+          operationId: typeof body.operationId === 'string' ? body.operationId.trim() : undefined,
+          strokesDelta,
+          diesStoreRef: diesStore,
+        }).catch(() => null);
+      }
       invalidateAllApiReadCache();
       await persistProductionWipState();
       await persistInventoryAppState();
-      return res.status(resp.duplicate ? 200 : 201).json(resp);
+      return res.status(resp.duplicate ? 200 : 201).json({
+        ...resp,
+        dieStrokeUpdate,
+      });
     }
 
     const posted = await postWipProductionDb({
@@ -21710,6 +21741,23 @@ apiRouter.post('/wip/operations/production', async (req: Request, res: Response)
       expectedVersion: body.expectedVersion != null ? Number(body.expectedVersion) : undefined,
     });
 
+    let dieStrokeUpdate: any = null;
+    if (!posted.duplicate) {
+      const strokesDelta =
+        (Number(body.goodQty) || 0) +
+        (Number(body.scrapQty) || 0) +
+        (Number(body.reworkQty) || 0) +
+        (Number(body.rejectedQty) || 0);
+      dieStrokeUpdate = await incrementDieStrokesFromProduction({
+        dieId: typeof body.dieId === 'string' ? body.dieId.trim() : undefined,
+        partId: typeof body.partId === 'string' ? body.partId.trim() : posted?.mo?.partId,
+        operationId: typeof body.operationId === 'string' ? body.operationId.trim() : undefined,
+        strokesDelta,
+        diesStoreRef: diesStore,
+      }).catch(() => null);
+      invalidateAllApiReadCache();
+    }
+
     return res.status(posted.duplicate ? 200 : 201).json({
       success: true,
       duplicate: posted.duplicate === true,
@@ -21718,6 +21766,7 @@ apiRouter.post('/wip/operations/production', async (req: Request, res: Response)
         : 'گزارش تولید، گردش کاردکس و موجودی به‌صورت اتمیک ثبت شدند؛ انتقال سالم به مرحله بعد خودکار است.',
       data: posted.mo,
       report: posted.report,
+      dieStrokeUpdate,
       inventoryTransactionCount: posted.transactionCount ?? 0,
       inventoryPosted: true,
     });
@@ -23875,31 +23924,116 @@ apiRouter.get('/reports/dashboard-summary', async (req: Request, res: Response) 
   }
 });
 
-// 19.0.1 Persist real calendar date & shift on a ProductionOperation (replaces weekday-only scheduling)
-apiRouter.patch('/wip/operations/:operationId/schedule', async (req: Request, res: Response) => {
+// 19.0.1 Persist real calendar date, shift & machine assignment on a ProductionOperation (Gantt + Shop Floor sync)
+const handlePatchOperationSchedule = async (req: Request, res: Response) => {
   try {
     const operationId = String(req.params.operationId || '').trim();
     if (!operationId) {
       return res.status(400).json({ success: false, error: 'شناسه عملیات الزامی است.' });
     }
-    const updated = await updateOperationScheduleDb(operationId, {
-      startDate: typeof req.body?.startDate === 'string' ? req.body.startDate : undefined,
-      endDate: typeof req.body?.endDate === 'string' ? req.body.endDate : undefined,
-      shiftName: typeof req.body?.shiftName === 'string' ? req.body.shiftName : undefined,
-      notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+    const startDate = typeof req.body?.startDate === 'string' && req.body.startDate.trim() ? req.body.startDate.trim() : undefined;
+    const endDate = typeof req.body?.endDate === 'string' && req.body.endDate.trim() ? req.body.endDate.trim() : undefined;
+    const shiftName = typeof req.body?.shiftName === 'string' && req.body.shiftName.trim() ? req.body.shiftName.trim() : undefined;
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes : undefined;
+    const rawMachineId = req.body?.machineId !== undefined ? req.body.machineId : req.body?.plannedMachineId;
+    const machineId = rawMachineId === undefined ? undefined : (rawMachineId === null ? null : String(rawMachineId).trim());
+
+    if (isDatabaseUrlConfigured()) {
+      const updated = await updateOperationScheduleDb(operationId, {
+        startDate,
+        endDate,
+        shiftName,
+        machineId,
+        notes,
+      });
+      await syncWipReadCacheFromPostgres().catch(() => {});
+      return res.json({
+        success: true,
+        message: 'زمان‌بندی و ماشین تخصیص‌یافته عملیات با موفقیت در پایگاه داده ذخیره و همگام‌سازی شد.',
+        data: updated,
+      });
+    }
+
+    // Memory-store fallback when PostgreSQL is not configured
+    const memResult = await executePersistentWipMutation(() => {
+      let targetMo: any = null;
+      let targetOp: any = null;
+      for (const mo of manufacturingOrdersStore) {
+        const found = (mo.operations || []).find((op: any) => op.id === operationId);
+        if (found) {
+          targetMo = mo;
+          targetOp = found;
+          break;
+        }
+      }
+      if (!targetOp || !targetMo) {
+        return { success: false, error: `عملیات با شناسه «${operationId}» یافت نشد.` };
+      }
+      if (startDate) {
+        targetOp.startDate = startDate.slice(0, 10);
+        targetOp.assignedDate = startDate.slice(0, 10);
+      }
+      if (endDate) {
+        targetOp.endDate = endDate.slice(0, 10);
+      }
+      if (shiftName) {
+        targetOp.shiftName = shiftName;
+      }
+      if (machineId !== undefined) {
+        if (!machineId) {
+          targetOp.machineId = undefined;
+          targetOp.machineCode = undefined;
+          targetOp.machineName = undefined;
+        } else {
+          const matchedMachine = machinesStore.find(
+            m => m.id === machineId || String(m.code).toUpperCase() === machineId.toUpperCase(),
+          );
+          if (!matchedMachine) {
+            return { success: false, error: `ماشین با شناسه یا کد «${machineId}» یافت نشد.` };
+          }
+          targetOp.machineId = matchedMachine.id;
+          targetOp.machineCode = matchedMachine.code;
+          targetOp.machineName = matchedMachine.name;
+        }
+      }
+      targetOp.lastActivityAt = new Date().toISOString();
+      targetOp.version = (targetOp.version || 1) + 1;
+      targetMo.updatedAt = new Date().toISOString();
+      return {
+        success: true,
+        data: {
+          id: targetOp.id,
+          moId: targetMo.id,
+          moNumber: targetMo.moNumber,
+          machineId: targetOp.machineId || null,
+          machineCode: targetOp.machineCode || null,
+          machineName: targetOp.machineName || null,
+          startDate: targetOp.startDate || null,
+          endDate: targetOp.endDate || null,
+          version: targetOp.version,
+        },
+      };
     });
+
+    if (!memResult.success) {
+      return res.status(404).json(memResult);
+    }
+    invalidateAllApiReadCache();
     return res.json({
       success: true,
-      message: 'تاریخ اجرای عملیات با موفقیت در پایگاه داده ثبت و در تمام بخش‌ها همگام‌سازی شد.',
-      data: updated,
+      message: 'زمان‌بندی و ماشین تخصیص‌یافته عملیات با موفقیت ذخیره شد.',
+      data: (memResult as any).data,
     });
   } catch (error) {
     return res.status(400).json({
       success: false,
-      error: error instanceof Error ? error.message : 'خطا در به‌روزرسانی تاریخ اجرای عملیات',
+      error: error instanceof Error ? error.message : 'خطا در به‌روزرسانی زمان‌بندی عملیات',
     });
   }
-});
+};
+
+apiRouter.patch('/wip/operations/:operationId/schedule', handlePatchOperationSchedule);
+apiRouter.patch('/wip/manufacturing-orders/:moId/operations/:operationId/schedule', handlePatchOperationSchedule);
 
 // 19.0.2 Unified MPS (Monthly / Weekly / Daily) + MRP + Carryover + Standalone MO Sync API
 apiRouter.get('/planning/mps-schedule', async (req: Request, res: Response) => {
@@ -32667,6 +32801,909 @@ apiRouter.get('/engineering/readiness', async (_req: Request, res: Response) => 
     });
   }
 });
+
+// =========================================================================
+// 24. COIL-TO-FINISHED-PART TRACEABILITY & SCRAP WEIGHT LOSS ANALYTICS
+// =========================================================================
+const SCRAP_REASON_LABELS_FA: Record<string, string> = {
+  DIE_DEFECT: 'عیب قالب / سنبه و ماتریس',
+  MATERIAL_DEFECT: 'عیب متریال / ورق (پوسته، ترک، زنگ‌زدگی)',
+  OPERATOR_ERROR: 'خطای اپراتور / چیدمان',
+  MACHINE_MALFUNCTION: 'نقص فنی ماشین / پرس',
+  SETUP_SCRAP: 'ضایعات راه‌اندازی و تنظیم قالب (Setup)',
+  DIMENSIONAL_ERROR: 'خروج از تلرانس ابعادی',
+  SURFACE_DEFECT: 'عیب سطحی / خط و خش',
+  WELD_DEFECT: 'عیب جوشکاری',
+  OTHER: 'سایر علل ضایعات',
+};
+
+apiRouter.get('/traceability/coil-to-part', async (_req: Request, res: Response) => {
+  try {
+    const partWeightMap = new Map<string, { code: string; name: string; netKg: number; grossKg: number }>();
+    for (const p of partsStore) {
+      const net = Number((p as any).netWeightKg || (p as any).unitWeight || (p as any).weight || 0);
+      const gross = Number((p as any).grossWeightKg || (p as any).blankWeightKg || net);
+      const info = { code: p.code || '', name: p.name || '', netKg: net, grossKg: gross };
+      if (p.id) partWeightMap.set(p.id, info);
+      if (p.code) partWeightMap.set(String(p.code).toUpperCase(), info);
+    }
+
+    let coils: Array<{
+      id: string;
+      coilId: string;
+      coilPackNumber: string;
+      rawMaterialCode: string;
+      rawMaterialName: string;
+      materialGrade: string;
+      heatNumber: string;
+      thicknessMm: number;
+      widthMm: number;
+      originalWeightKg: number;
+      remainingWeightKg: number;
+      warehouseName: string;
+      locationCode: string;
+      ownership: string;
+      physicalStatus: string;
+    }> = [];
+
+    let issueRecords: Array<{
+      id: string;
+      coilId: string;
+      manufacturingOrderId: string | null;
+      documentNumber: string;
+      issuedWeightKg: number;
+      consumedWeightKg: number;
+      returnedWeightKg: number;
+      varianceWeightKg: number;
+      status: string;
+      issuedAt: string;
+    }> = [];
+
+    let scrapRows: Array<{
+      moId: string;
+      partId: string;
+      reason: string;
+      qty: number;
+      weightKg: number;
+    }> = [];
+
+    let allMos: any[] = [];
+
+    if (isDatabaseUrlConfigured()) {
+      try {
+        const prisma = getPrismaClient();
+        const [dbParts, dbCoils, dbIssues, dbScraps, dbMos] = await Promise.all([
+          prisma.part.findMany({
+            select: { id: true, partNumber: true, name: true, unitWeight: true },
+          }),
+          prisma.physicalCoil.findMany({
+            include: {
+              part: { select: { partNumber: true, name: true } },
+              material: { select: { grade: true, name: true } },
+              warehouse: { select: { name: true } },
+              warehouseLocation: { select: { code: true } },
+            },
+            orderBy: { createdAt: 'desc' },
+          }),
+          prisma.coilIssueReturnRecord.findMany({
+            orderBy: { issuedAt: 'desc' },
+          }),
+          prisma.productionScrap.findMany({
+            include: {
+              productionOperation: {
+                select: {
+                  manufacturingOrderId: true,
+                  manufacturingOrder: { select: { partId: true } },
+                },
+              },
+            },
+          }),
+          listManufacturingOrdersDb(),
+        ]);
+
+        for (const dp of dbParts) {
+          const w = Number(dp.unitWeight || 0);
+          const existing = partWeightMap.get(dp.id) || partWeightMap.get(String(dp.partNumber).toUpperCase());
+          const info = {
+            code: dp.partNumber,
+            name: dp.name,
+            netKg: w > 0 ? w : (existing?.netKg || 0),
+            grossKg: existing?.grossKg || (w > 0 ? w : 0),
+          };
+          partWeightMap.set(dp.id, info);
+          partWeightMap.set(String(dp.partNumber).toUpperCase(), info);
+        }
+
+        coils = dbCoils.map((c: any) => ({
+          id: c.id,
+          coilId: c.coilId,
+          coilPackNumber: c.coilPackNumber || c.coilId,
+          rawMaterialCode: c.part?.partNumber || '',
+          rawMaterialName: c.part?.name || c.material?.name || '',
+          materialGrade: c.material?.grade || '',
+          heatNumber: c.heatNumber || '',
+          thicknessMm: Number(c.thicknessMm || 0),
+          widthMm: Number(c.widthMm || 0),
+          originalWeightKg: Number(c.originalWeightKg || 0),
+          remainingWeightKg: Number(c.remainingWeightKg || 0),
+          warehouseName: c.warehouse?.name || 'انبار ورق و رول',
+          locationCode: c.warehouseLocation?.code || '',
+          ownership: String(c.ownership || ''),
+          physicalStatus: String(c.physicalStatus || 'IN_STOCK'),
+        }));
+
+        issueRecords = dbIssues.map((rec: any) => ({
+          id: rec.id,
+          coilId: rec.coilId,
+          manufacturingOrderId: rec.manufacturingOrderId || null,
+          documentNumber: rec.documentNumber || '',
+          issuedWeightKg: Number(rec.issuedWeightKg || 0),
+          consumedWeightKg: Number(rec.consumedWeightKg || 0),
+          returnedWeightKg: Number(rec.returnedWeightKg || 0),
+          varianceWeightKg: Number(rec.varianceWeightKg || 0),
+          status: String(rec.status || 'ISSUED'),
+          issuedAt: rec.issuedAt ? new Date(rec.issuedAt).toISOString() : new Date().toISOString(),
+        }));
+
+        scrapRows = dbScraps.map((sc: any) => ({
+          moId: sc.productionOperation?.manufacturingOrderId || '',
+          partId: sc.productionOperation?.manufacturingOrder?.partId || '',
+          reason: String(sc.scrapReason || 'OTHER'),
+          qty: Number(sc.quantity || 0),
+          weightKg: Number(sc.weightKg || 0),
+        }));
+
+        allMos = dbMos || [];
+      } catch {
+        // fallback below
+      }
+    }
+
+    if (coils.length === 0 && physicalCoilsStore.length > 0) {
+      coils = physicalCoilsStore.map((c: any) => ({
+        id: c.id,
+        coilId: c.coilId || c.id,
+        coilPackNumber: c.coilPackNumber || c.coilId || c.id,
+        rawMaterialCode: c.partCode || '',
+        rawMaterialName: c.partName || '',
+        materialGrade: c.materialGrade || '',
+        heatNumber: c.heatNumber || '',
+        thicknessMm: Number(c.thicknessMm || 0),
+        widthMm: Number(c.widthMm || 0),
+        originalWeightKg: Number(c.initialWeightKg || c.originalWeightKg || 0),
+        remainingWeightKg: Number(c.remainingWeightKg || 0),
+        warehouseName: c.warehouseName || 'انبار ورق و رول',
+        locationCode: c.locationCode || c.warehouseLocationCode || '',
+        ownership: String(c.ownership || ''),
+        physicalStatus: String(c.physicalStatus || 'IN_STOCK'),
+      }));
+    }
+
+    if (allMos.length === 0) {
+      allMos = getManufacturingOrdersList();
+    }
+
+    const moById = new Map<string, any>();
+    const moByNumber = new Map<string, any>();
+    for (const mo of allMos) {
+      if (mo.id) moById.set(mo.id, mo);
+      if (mo.moNumber) moByNumber.set(String(mo.moNumber).toUpperCase(), mo);
+    }
+
+    const scrapsByMoId = new Map<string, Array<{ reason: string; qty: number; weightKg: number }>>();
+    for (const sc of scrapRows) {
+      if (!sc.moId) continue;
+      const list = scrapsByMoId.get(sc.moId) || [];
+      list.push({ reason: sc.reason, qty: sc.qty, weightKg: sc.weightKg });
+      scrapsByMoId.set(sc.moId, list);
+    }
+
+    const resolveUnitWeights = (partId: string, partCode: string) => {
+      const info =
+        partWeightMap.get(partId) ||
+        partWeightMap.get(String(partCode || '').toUpperCase());
+      const netKg = info?.netKg && info.netKg > 0 ? info.netKg : 0;
+      const grossKg = info?.grossKg && info.grossKg > 0 ? info.grossKg : netKg;
+      return { netKg, grossKg };
+    };
+
+    const coilByAnyKey = new Map<string, (typeof coils)[number]>();
+    for (const c of coils) {
+      coilByAnyKey.set(c.id, c);
+      if (c.coilId) coilByAnyKey.set(c.coilId, c);
+      if (c.coilPackNumber) coilByAnyKey.set(c.coilPackNumber, c);
+    }
+
+    const cuttingByCoilId = new Map<string, Array<{
+      programId: string;
+      cuttingNumber: string;
+      programDateJalali: string;
+      partId: string;
+      partCode: string;
+      partName: string;
+      sheetCount: number;
+      cutWeightKg: number;
+      warehouseIssuedWeightKg: number;
+      linkedMoId?: string | null;
+      linkedMoNumber?: string | null;
+    }>>();
+
+    for (const doc of cuttingProgramsStore) {
+      for (const row of doc.rows || []) {
+        const matched =
+          (row.coilId && coilByAnyKey.get(row.coilId)) ||
+          (row.coilCode && coilByAnyKey.get(row.coilCode)) ||
+          (row.coilPackSerial && coilByAnyKey.get(row.coilPackSerial)) ||
+          null;
+        if (!matched) continue;
+        const arr = cuttingByCoilId.get(matched.id) || [];
+        arr.push({
+          programId: doc.id,
+          cuttingNumber: doc.cuttingNumber,
+          programDateJalali: doc.programDateJalali,
+          partId: row.partId || '',
+          partCode: row.partCode || '',
+          partName: row.partName || '',
+          sheetCount: Number(row.sheetCount || 0),
+          cutWeightKg: Number(row.cutWeightKg || 0),
+          warehouseIssuedWeightKg: Number(row.warehouseIssuedWeightKg || 0),
+          linkedMoId: (row as any).linkedMoId || (row as any).moId || null,
+          linkedMoNumber: (row as any).linkedMoNumber || (row as any).moNumber || null,
+        });
+        cuttingByCoilId.set(matched.id, arr);
+      }
+    }
+
+    const issuesByCoilId = new Map<string, typeof issueRecords>();
+    for (const rec of issueRecords) {
+      const list = issuesByCoilId.get(rec.coilId) || [];
+      list.push(rec);
+      issuesByCoilId.set(rec.coilId, list);
+    }
+
+    const matchedMoIds = new Set<string>();
+    const partScrapAgg = new Map<
+      string,
+      {
+        partId: string;
+        partCode: string;
+        partName: string;
+        moIds: Set<string>;
+        goodQty: number;
+        scrapQty: number;
+        scrapWeightKg: number;
+        reasons: Map<string, number>;
+      }
+    >();
+    const globalReasonAgg = new Map<string, { qty: number; weightKg: number }>();
+
+    const recordPartAndReasonScrap = (
+      mo: any,
+      unitNetKg: number,
+      unitGrossKg: number,
+      explicitScraps: Array<{ reason: string; qty: number; weightKg: number }>,
+    ) => {
+      const pKey = mo.partId || mo.partCode || mo.id;
+      const entry = partScrapAgg.get(pKey) || {
+        partId: mo.partId || '',
+        partCode: mo.partCode || '',
+        partName: mo.partName || '',
+        moIds: new Set<string>(),
+        goodQty: 0,
+        scrapQty: 0,
+        scrapWeightKg: 0,
+        reasons: new Map<string, number>(),
+      };
+
+      if (!entry.moIds.has(mo.id)) {
+        entry.moIds.add(mo.id);
+        const moGoodQty = Number(mo.completedQuantity || 0);
+        const moScrapQty = Number(mo.totalScrapQuantity || 0);
+        const explicitKg = explicitScraps.reduce((s, r) => s + r.weightKg, 0);
+        const explicitQty = explicitScraps.reduce((s, r) => s + r.qty, 0);
+        const effectiveScrapQty = Math.max(moScrapQty, explicitQty);
+        const effectiveScrapKg =
+          explicitKg > 0
+            ? explicitKg
+            : Math.round(effectiveScrapQty * (unitGrossKg || unitNetKg) * 100) / 100;
+
+        entry.goodQty += moGoodQty;
+        entry.scrapQty += effectiveScrapQty;
+        entry.scrapWeightKg = Math.round((entry.scrapWeightKg + effectiveScrapKg) * 100) / 100;
+
+        if (explicitScraps.length > 0) {
+          for (const sc of explicitScraps) {
+            const scWeight = sc.weightKg > 0 ? sc.weightKg : sc.qty * (unitGrossKg || unitNetKg);
+            entry.reasons.set(sc.reason, (entry.reasons.get(sc.reason) || 0) + scWeight);
+            const g = globalReasonAgg.get(sc.reason) || { qty: 0, weightKg: 0 };
+            g.qty += sc.qty;
+            g.weightKg = Math.round((g.weightKg + scWeight) * 100) / 100;
+            globalReasonAgg.set(sc.reason, g);
+          }
+        } else if (effectiveScrapQty > 0) {
+          const fallbackReason = 'OTHER';
+          entry.reasons.set(fallbackReason, (entry.reasons.get(fallbackReason) || 0) + effectiveScrapKg);
+          const g = globalReasonAgg.get(fallbackReason) || { qty: 0, weightKg: 0 };
+          g.qty += effectiveScrapQty;
+          g.weightKg = Math.round((g.weightKg + effectiveScrapKg) * 100) / 100;
+          globalReasonAgg.set(fallbackReason, g);
+        }
+        partScrapAgg.set(pKey, entry);
+      }
+    };
+
+    const buildLinkedMoNode = (mo: any, issuedKgOverride: number, returnedKgOverride: number) => {
+      matchedMoIds.add(mo.id);
+      const { netKg, grossKg } = resolveUnitWeights(mo.partId, mo.partCode);
+      const explicitScraps = scrapsByMoId.get(mo.id) || [];
+      recordPartAndReasonScrap(mo, netKg, grossKg, explicitScraps);
+
+      const completedQty = Number(mo.completedQuantity || 0);
+      const scrapQty = Math.max(
+        Number(mo.totalScrapQuantity || 0),
+        explicitScraps.reduce((s, r) => s + r.qty, 0),
+      );
+      const explicitScrapKg = explicitScraps.reduce((s, r) => s + r.weightKg, 0);
+      const scrapWeightKg =
+        explicitScrapKg > 0
+          ? Math.round(explicitScrapKg * 100) / 100
+          : Math.round(scrapQty * (grossKg || netKg) * 100) / 100;
+      const goodOutputWeightKg = Math.round(completedQty * netKg * 100) / 100;
+      const issuedWeightKg = Math.round((issuedKgOverride || Number(mo.totalIssuedMaterialKg || 0)) * 100) / 100;
+      const returnedWeightKg = Math.round((returnedKgOverride || 0) * 100) / 100;
+      const netIssuedKg = Math.max(0, Math.round((issuedWeightKg - returnedWeightKg) * 100) / 100);
+      const yieldPercent =
+        netIssuedKg > 0 && goodOutputWeightKg > 0
+          ? Math.min(100, Math.round((goodOutputWeightKg / netIssuedKg) * 1000) / 10)
+          : 0;
+
+      return {
+        moId: mo.id,
+        moNumber: mo.moNumber,
+        partId: mo.partId,
+        partCode: mo.partCode,
+        partName: mo.partName,
+        status: mo.status,
+        startDate: mo.startDate,
+        dueDate: mo.dueDate,
+        targetQuantity: Number(mo.targetQuantity || 0),
+        completedQuantity: completedQty,
+        totalScrapQuantity: scrapQty,
+        unitNetWeightKg: netKg,
+        unitGrossWeightKg: grossKg,
+        issuedWeightKg,
+        returnedWeightKg,
+        netIssuedKg,
+        goodOutputWeightKg,
+        scrapWeightKg,
+        yieldPercent,
+        moSnapshot: mo,
+      };
+    };
+
+    const chains: any[] = [];
+
+    for (const coil of coils) {
+      const cIssues = issuesByCoilId.get(coil.id) || [];
+      const cCuts = cuttingByCoilId.get(coil.id) || [];
+
+      const moWeightMap = new Map<string, { mo: any; issuedKg: number; returnedKg: number }>();
+
+      for (const rec of cIssues) {
+        if (rec.manufacturingOrderId && moById.has(rec.manufacturingOrderId)) {
+          const mo = moById.get(rec.manufacturingOrderId);
+          const cur = moWeightMap.get(mo.id) || { mo, issuedKg: 0, returnedKg: 0 };
+          cur.issuedKg += rec.issuedWeightKg;
+          cur.returnedKg += rec.returnedWeightKg;
+          moWeightMap.set(mo.id, cur);
+        }
+      }
+
+      for (const cut of cCuts) {
+        const mo =
+          (cut.linkedMoId && moById.get(cut.linkedMoId)) ||
+          (cut.linkedMoNumber && moByNumber.get(String(cut.linkedMoNumber).toUpperCase())) ||
+          null;
+        if (mo) {
+          const cur = moWeightMap.get(mo.id) || { mo, issuedKg: 0, returnedKg: 0 };
+          if (cur.issuedKg === 0) {
+            cur.issuedKg += cut.warehouseIssuedWeightKg || cut.cutWeightKg;
+          }
+          moWeightMap.set(mo.id, cur);
+        }
+      }
+
+      for (const mo of allMos) {
+        if (moWeightMap.has(mo.id)) continue;
+        const embedded = Array.isArray(mo.coilIssueRecords) ? mo.coilIssueRecords : [];
+        const matchedRec = embedded.find(
+          (r: any) =>
+            r.coilId === coil.id ||
+            r.coilCode === coil.coilId ||
+            r.coilPackNumber === coil.coilPackNumber,
+        );
+        if (matchedRec) {
+          moWeightMap.set(mo.id, {
+            mo,
+            issuedKg: Number(matchedRec.issuedWeightKg || mo.totalIssuedMaterialKg || 0),
+            returnedKg: Number(matchedRec.returnedWeightKg || 0),
+          });
+        }
+      }
+
+      const linkedMos = Array.from(moWeightMap.values()).map(item =>
+        buildLinkedMoNode(item.mo, item.issuedKg, item.returnedKg),
+      );
+
+      const issuedFromRecords = cIssues.reduce((s, r) => s + r.issuedWeightKg, 0);
+      const returnedFromRecords = cIssues.reduce((s, r) => s + r.returnedWeightKg, 0);
+      const issuedFromCuts = cCuts.reduce((s, r) => s + (r.warehouseIssuedWeightKg || r.cutWeightKg), 0);
+      const physicalConsumedKg = Math.max(0, coil.originalWeightKg - coil.remainingWeightKg);
+
+      const totalIssuedKg = Math.round(
+        Math.max(issuedFromRecords, issuedFromCuts, physicalConsumedKg) * 100,
+      ) / 100;
+      const totalReturnedKg = Math.round(returnedFromRecords * 100) / 100;
+      const netUsedKg = Math.max(0, Math.round((totalIssuedKg - totalReturnedKg) * 100) / 100);
+      const totalGoodOutputKg = Math.round(
+        linkedMos.reduce((s, m) => s + m.goodOutputWeightKg, 0) * 100,
+      ) / 100;
+      const totalScrapKg = Math.round(
+        linkedMos.reduce((s, m) => s + m.scrapWeightKg, 0) * 100,
+      ) / 100;
+      const totalScrapQty = linkedMos.reduce((s, m) => s + m.totalScrapQuantity, 0);
+      const yieldPercent =
+        netUsedKg > 0 && totalGoodOutputKg > 0
+          ? Math.min(100, Math.round((totalGoodOutputKg / netUsedKg) * 1000) / 10)
+          : 0;
+
+      chains.push({
+        id: coil.id,
+        kind: 'COIL',
+        coilId: coil.coilId,
+        coilPackNumber: coil.coilPackNumber,
+        rawMaterialCode: coil.rawMaterialCode,
+        rawMaterialName: coil.rawMaterialName,
+        materialGrade: coil.materialGrade,
+        heatNumber: coil.heatNumber,
+        thicknessMm: coil.thicknessMm,
+        widthMm: coil.widthMm,
+        originalWeightKg: coil.originalWeightKg,
+        remainingWeightKg: coil.remainingWeightKg,
+        warehouseName: coil.warehouseName,
+        locationCode: coil.locationCode,
+        ownership: coil.ownership,
+        physicalStatus: coil.physicalStatus,
+        cuttingPrograms: cCuts,
+        linkedMos,
+        totalIssuedKg,
+        totalReturnedKg,
+        netUsedKg,
+        totalGoodOutputKg,
+        totalScrapKg,
+        totalScrapQty,
+        yieldPercent,
+      });
+    }
+
+    for (const mo of allMos) {
+      if (matchedMoIds.has(mo.id)) continue;
+      const hasActivity =
+        Number(mo.totalIssuedMaterialKg || 0) > 0 ||
+        Number(mo.completedQuantity || 0) > 0 ||
+        Number(mo.totalScrapQuantity || 0) > 0;
+      if (!hasActivity) continue;
+      const node = buildLinkedMoNode(mo, Number(mo.totalIssuedMaterialKg || 0), 0);
+      chains.push({
+        id: `mo-unlinked-${mo.id}`,
+        kind: 'MO_DIRECT',
+        coilId: mo.issuedMaterialCode || '—',
+        coilPackNumber: mo.issuedMaterialCode ? `مواد ${mo.issuedMaterialCode}` : 'بدون کلاف ثبت‌شده',
+        rawMaterialCode: mo.issuedMaterialCode || '',
+        rawMaterialName: mo.issuedMaterialName || 'مصرف مستقیم مواد / شیت',
+        materialGrade: '',
+        heatNumber: '',
+        thicknessMm: 0,
+        widthMm: 0,
+        originalWeightKg: node.issuedWeightKg,
+        remainingWeightKg: 0,
+        warehouseName: 'مصرف مستقیم کارگاه',
+        locationCode: '',
+        ownership: '',
+        physicalStatus: 'ISSUED',
+        cuttingPrograms: [],
+        linkedMos: [node],
+        totalIssuedKg: node.issuedWeightKg,
+        totalReturnedKg: 0,
+        netUsedKg: node.netIssuedKg,
+        totalGoodOutputKg: node.goodOutputWeightKg,
+        totalScrapKg: node.scrapWeightKg,
+        totalScrapQty: node.totalScrapQuantity,
+        yieldPercent: node.yieldPercent,
+      });
+    }
+
+    chains.sort(
+      (a, b) =>
+        b.totalScrapKg - a.totalScrapKg ||
+        b.linkedMos.length - a.linkedMos.length ||
+        b.netUsedKg - a.netUsedKg ||
+        b.remainingWeightKg - a.remainingWeightKg,
+    );
+
+    const totalOriginalCoilKg = Math.round(
+      coils.reduce((s, c) => s + c.originalWeightKg, 0) * 100,
+    ) / 100;
+    const totalRemainingCoilKg = Math.round(
+      coils.reduce((s, c) => s + c.remainingWeightKg, 0) * 100,
+    ) / 100;
+    const totalIssuedToShopKg = Math.round(
+      chains.reduce((s, c) => s + c.totalIssuedKg, 0) * 100,
+    ) / 100;
+    const totalReturnedToStoreKg = Math.round(
+      chains.reduce((s, c) => s + c.totalReturnedKg, 0) * 100,
+    ) / 100;
+    const netConsumedKg = Math.round(
+      chains.reduce((s, c) => s + c.netUsedKg, 0) * 100,
+    ) / 100;
+    const totalGoodOutputKg = Math.round(
+      chains.reduce((s, c) => s + c.totalGoodOutputKg, 0) * 100,
+    ) / 100;
+    const totalScrapWeightKg = Math.round(
+      chains.reduce((s, c) => s + c.totalScrapKg, 0) * 100,
+    ) / 100;
+    const totalScrapPieces = chains.reduce((s, c) => s + c.totalScrapQty, 0);
+
+    const overallYieldPercent =
+      netConsumedKg > 0 && totalGoodOutputKg > 0
+        ? Math.min(100, Math.round((totalGoodOutputKg / netConsumedKg) * 1000) / 10)
+        : 0;
+    const scrapLossPercent =
+      netConsumedKg > 0 && totalScrapWeightKg > 0
+        ? Math.min(100, Math.round((totalScrapWeightKg / netConsumedKg) * 1000) / 10)
+        : 0;
+
+    const topScrapParts = Array.from(partScrapAgg.values())
+      .filter(p => p.scrapQty > 0 || p.scrapWeightKg > 0)
+      .map(p => {
+        let topReason = 'OTHER';
+        let topVal = -1;
+        for (const [r, v] of p.reasons.entries()) {
+          if (v > topVal) {
+            topVal = v;
+            topReason = r;
+          }
+        }
+        const totalPcs = p.goodQty + p.scrapQty;
+        return {
+          partId: p.partId,
+          partCode: p.partCode,
+          partName: p.partName,
+          moCount: p.moIds.size,
+          goodQty: p.goodQty,
+          scrapQty: p.scrapQty,
+          scrapWeightKg: p.scrapWeightKg,
+          scrapRatePercent:
+            totalPcs > 0 ? Math.round((p.scrapQty / totalPcs) * 1000) / 10 : 0,
+          topReason,
+          topReasonLabelFa: SCRAP_REASON_LABELS_FA[topReason] || topReason,
+        };
+      })
+      .sort((a, b) => b.scrapWeightKg - a.scrapWeightKg || b.scrapQty - a.scrapQty)
+      .slice(0, 12);
+
+    const totalReasonKg = Array.from(globalReasonAgg.values()).reduce((s, r) => s + r.weightKg, 0);
+    const totalReasonQty = Array.from(globalReasonAgg.values()).reduce((s, r) => s + r.qty, 0);
+    const scrapByReason = Array.from(globalReasonAgg.entries())
+      .map(([reason, vals]) => ({
+        reason,
+        reasonLabelFa: SCRAP_REASON_LABELS_FA[reason] || reason,
+        qty: vals.qty,
+        weightKg: vals.weightKg,
+        sharePercent:
+          totalReasonKg > 0
+            ? Math.round((vals.weightKg / totalReasonKg) * 1000) / 10
+            : totalReasonQty > 0
+              ? Math.round((vals.qty / totalReasonQty) * 1000) / 10
+              : 0,
+      }))
+      .sort((a, b) => b.weightKg - a.weightKg || b.qty - a.qty);
+
+    return res.json({
+      success: true,
+      data: {
+        summary: {
+          totalCoilsTracked: coils.length,
+          activeCoilsCount: coils.filter(c => c.remainingWeightKg > 0).length,
+          linkedChainsCount: chains.filter(c => c.linkedMos.length > 0 || c.cuttingPrograms.length > 0).length,
+          totalOriginalCoilKg,
+          totalRemainingCoilKg,
+          totalIssuedToShopKg,
+          totalReturnedToStoreKg,
+          netConsumedKg,
+          totalGoodOutputKg,
+          totalScrapWeightKg,
+          totalScrapPieces,
+          overallYieldPercent,
+          scrapLossPercent,
+        },
+        chains,
+        topScrapParts,
+        scrapByReason,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در محاسبه ردیابی کلاف به قطعه و تحلیل ضایعات وزنی',
+    });
+  }
+});
+
+/* ============================================================================
+ * 25. SHOP-FLOOR OPERATOR KIOSK, FIRST-ARTICLE INSPECTION (FAI),
+ *     DOWNTIME LOGGING, AUTOMATIC DIE STROKE PM & SHIFT SCORECARD
+ * ============================================================================ */
+
+apiRouter.get('/shopfloor/first-article', (req: Request, res: Response) => {
+  try {
+    const moId = typeof req.query.moId === 'string' ? req.query.moId.trim() : undefined;
+    const operationId = typeof req.query.operationId === 'string' ? req.query.operationId.trim() : undefined;
+    const data = listFirstArticleInspections({ moId, operationId });
+    return res.json({ success: true, count: data.length, data });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در دریافت سوابق بازرسی قطعه اول (FAI)',
+    });
+  }
+});
+
+apiRouter.post('/shopfloor/first-article', (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const moId = String(body.moId || '').trim();
+    const operationId = String(body.operationId || '').trim();
+    const status = String(body.status || 'APPROVED').toUpperCase();
+    if (!moId || !operationId) {
+      return res.status(400).json({ success: false, error: 'شناسه دستور تولید (moId) و مرحله عملیاتی (operationId) الزامی است.' });
+    }
+    if (!['APPROVED', 'CONDITIONAL', 'REJECTED'].includes(status)) {
+      return res.status(400).json({ success: false, error: 'وضعیت تایید قطعه اول نامعتبر است.' });
+    }
+    const checklist = body.checklist && typeof body.checklist === 'object' ? body.checklist : {};
+    const created = createFirstArticleInspection({
+      moId,
+      moNumber: String(body.moNumber || moId).trim(),
+      operationId,
+      stepNumber: Number(body.stepNumber) || 10,
+      stepName: String(body.stepName || 'عملیات تولید').trim(),
+      partId: String(body.partId || '').trim(),
+      partCode: String(body.partCode || '').trim(),
+      partName: String(body.partName || '').trim(),
+      machineId: body.machineId ? String(body.machineId).trim() : null,
+      machineName: body.machineName ? String(body.machineName).trim() : null,
+      dieId: body.dieId ? String(body.dieId).trim() : null,
+      dieCode: body.dieCode ? String(body.dieCode).trim() : null,
+      shiftId: String(body.shiftId || 'SHIFT-MORNING').trim(),
+      shiftName: String(body.shiftName || 'شیفت صبح').trim(),
+      inspectorName: String(body.inspectorName || 'بازرس QC / سرپرست خط').trim(),
+      status: status as 'APPROVED' | 'CONDITIONAL' | 'REJECTED',
+      checklist: {
+        dimensionsOk: Boolean(checklist.dimensionsOk),
+        surfaceOk: Boolean(checklist.surfaceOk),
+        punchingOk: Boolean(checklist.punchingOk),
+        thicknessOk: Boolean(checklist.thicknessOk),
+      },
+      notes: typeof body.notes === 'string' ? body.notes.trim() : undefined,
+    });
+    invalidateAllApiReadCache();
+    return res.status(201).json({
+      success: true,
+      message:
+        status === 'REJECTED'
+          ? 'قطعه اول مردود ثبت شد؛ ادامه تولید نیازمند اصلاح قالب/تنظیم یا تایید سرپرست است.'
+          : 'بازرسی قطعه اول (FAI) با موفقیت ثبت و مجوز شروع خط صادر شد.',
+      data: created,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در ثبت بازرسی قطعه اول (FAI)',
+    });
+  }
+});
+
+apiRouter.get('/shopfloor/downtime', (req: Request, res: Response) => {
+  try {
+    const shiftId = typeof req.query.shiftId === 'string' ? req.query.shiftId.trim() : undefined;
+    const machineId = typeof req.query.machineId === 'string' ? req.query.machineId.trim() : undefined;
+    const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
+    const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
+    const events = listDowntimeEvents({ shiftId, machineId, dateFrom, dateTo });
+    return res.json({
+      success: true,
+      count: events.length,
+      reasons: DOWNTIME_REASONS,
+      data: events,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در دریافت سوابق توقفات کف کارخانه',
+    });
+  }
+});
+
+apiRouter.post('/shopfloor/downtime', (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const reasonCode = String(body.reasonCode || '').trim();
+    const durationMinutes = Number(body.durationMinutes);
+    if (!reasonCode) {
+      return res.status(400).json({ success: false, error: 'انتخاب علت توقف خط الزامی است.' });
+    }
+    if (!Number.isFinite(durationMinutes) || durationMinutes <= 0 || durationMinutes > 1440) {
+      return res.status(400).json({ success: false, error: 'مدت زمان توقف باید بین ۱ تا ۱۴۴۰ دقیقه باشد.' });
+    }
+    const endedAt = body.endedAt ? String(body.endedAt) : new Date().toISOString();
+    const startedAt = body.startedAt
+      ? String(body.startedAt)
+      : new Date(new Date(endedAt).getTime() - durationMinutes * 60_000).toISOString();
+
+    const created = createDowntimeEvent({
+      moId: body.moId ? String(body.moId).trim() : null,
+      moNumber: body.moNumber ? String(body.moNumber).trim() : null,
+      operationId: body.operationId ? String(body.operationId).trim() : null,
+      stepName: body.stepName ? String(body.stepName).trim() : null,
+      machineId: body.machineId ? String(body.machineId).trim() : null,
+      machineCode: body.machineCode ? String(body.machineCode).trim() : null,
+      machineName: String(body.machineName || 'خط تولید').trim(),
+      dieId: body.dieId ? String(body.dieId).trim() : null,
+      dieCode: body.dieCode ? String(body.dieCode).trim() : null,
+      shiftId: String(body.shiftId || 'SHIFT-MORNING').trim(),
+      shiftName: String(body.shiftName || 'شیفت صبح').trim(),
+      operatorName: String(body.operatorName || 'اپراتور خط').trim(),
+      reasonCode,
+      reasonLabelFa: typeof body.reasonLabelFa === 'string' ? body.reasonLabelFa.trim() : undefined,
+      isPlanned: typeof body.isPlanned === 'boolean' ? body.isPlanned : undefined,
+      durationMinutes,
+      startedAt,
+      endedAt,
+      notes: typeof body.notes === 'string' ? body.notes.trim() : undefined,
+    });
+    invalidateAllApiReadCache();
+    return res.status(201).json({
+      success: true,
+      message: `توقف خط (${created.reasonLabelFa} — ${created.durationMinutes} دقیقه) ثبت شد.`,
+      data: created,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در ثبت توقف کف کارخانه',
+    });
+  }
+});
+
+apiRouter.get('/shopfloor/die-pm-status', async (_req: Request, res: Response) => {
+  try {
+    const result = await getDiePmStatuses(diesStore);
+    return res.json({
+      success: true,
+      serviceLabels: DIE_SERVICE_LABELS,
+      data: result,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در محاسبه وضعیت عمر ضربه و نت پیشگیرانه قالب‌ها',
+    });
+  }
+});
+
+apiRouter.post('/shopfloor/dies/:dieId/record-pm', async (req: Request, res: Response) => {
+  try {
+    const dieId = String(req.params.dieId || '').trim();
+    if (!dieId) {
+      return res.status(400).json({ success: false, error: 'شناسه قالب الزامی است.' });
+    }
+    const body = req.body || {};
+    const serviceTypeRaw = String(body.serviceType || 'SHARPENING').toUpperCase();
+    const validTypes = ['SHARPENING', 'PREVENTIVE_PM', 'REPAIR', 'CALIBRATION'];
+    const serviceType = (validTypes.includes(serviceTypeRaw) ? serviceTypeRaw : 'PREVENTIVE_PM') as
+      | 'SHARPENING'
+      | 'PREVENTIVE_PM'
+      | 'REPAIR'
+      | 'CALIBRATION';
+
+    const record = await recordDiePmService({
+      dieId,
+      serviceType,
+      performedBy: String(body.performedBy || 'مسئول قالب‌سازی').trim(),
+      notes: typeof body.notes === 'string' ? body.notes.trim() : undefined,
+      pmIntervalStrokes:
+        body.pmIntervalStrokes != null && body.pmIntervalStrokes !== ''
+          ? Number(body.pmIntervalStrokes)
+          : undefined,
+      diesStoreRef: diesStore,
+    });
+    invalidateAllApiReadCache();
+    return res.status(201).json({
+      success: true,
+      message: 'سرویس / تیزکاری قالب ثبت شد و شمارشگر دوره PM بازنشانی گردید.',
+      data: record,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در ثبت سرویس پیشگیرانه قالب',
+    });
+  }
+});
+
+apiRouter.patch('/shopfloor/dies/:dieId/pm-config', async (req: Request, res: Response) => {
+  try {
+    const dieId = String(req.params.dieId || '').trim();
+    if (!dieId) {
+      return res.status(400).json({ success: false, error: 'شناسه قالب الزامی است.' });
+    }
+    const body = req.body || {};
+    const pmIntervalStrokes =
+      body.pmIntervalStrokes != null && body.pmIntervalStrokes !== ''
+        ? Number(body.pmIntervalStrokes)
+        : undefined;
+    const currentStrokes =
+      body.currentStrokes != null && body.currentStrokes !== ''
+        ? Number(body.currentStrokes)
+        : undefined;
+
+    if (pmIntervalStrokes != null && (!Number.isFinite(pmIntervalStrokes) || pmIntervalStrokes < 500)) {
+      return res.status(400).json({ success: false, error: 'دوره سرویس قالب باید حداقل ۵۰۰ ضرب باشد.' });
+    }
+    if (currentStrokes != null && (!Number.isFinite(currentStrokes) || currentStrokes < 0)) {
+      return res.status(400).json({ success: false, error: 'تعداد ضرب فعلی نمی‌تواند منفی باشد.' });
+    }
+
+    await updateDiePmConfig({
+      dieId,
+      pmIntervalStrokes,
+      currentStrokes,
+      diesStoreRef: diesStore,
+    });
+    invalidateAllApiReadCache();
+    return res.json({
+      success: true,
+      message: 'تنظیمات دوره سرویس و شمارشگر ضرب قالب به‌روزرسانی شد.',
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در به‌روزرسانی تنظیمات PM قالب',
+    });
+  }
+});
+
+apiRouter.get('/shopfloor/shift-scorecard', async (req: Request, res: Response) => {
+  try {
+    const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
+    const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
+    const shiftFilter = typeof req.query.shift === 'string' ? req.query.shift.trim() : undefined;
+    const data = await buildShiftScorecard({
+      dateFrom,
+      dateTo,
+      shiftFilter,
+      fallbackLogs: productionLogsStore,
+    });
+    return res.json({ success: true, data });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : 'خطا در محاسبه کارنامه شیفتی اپراتورها و گزارش بهره‌وری',
+    });
+  }
+});
+
 
 
 
