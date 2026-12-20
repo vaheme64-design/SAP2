@@ -14,6 +14,15 @@ import {
   isPressMachineLike,
   isPressProcessType,
 } from '../utils/factoryLineStandards';
+import { enforceConwipGateInTx } from './services/advancedPlanningInventoryService';
+
+let testProposalPrismaOverride: any = null;
+export function __setRelationalPlanProposalPrismaForTests(client: any): void {
+  testProposalPrismaOverride = client;
+}
+function getProposalPrisma(): any {
+  return testProposalPrismaOverride || getPrismaClient();
+}
 
 const today = () => new Date(new Date().toISOString().slice(0, 10));
 const dateKey = (date: Date) => date.toISOString().slice(0, 10).replace(/-/g, '');
@@ -609,9 +618,18 @@ export async function approveRelationalPlanProposal(id: string, approvedBy: stri
   }, { isolationLevel: 'Serializable', maxWait: 10000, timeout: 30000 });
 }
 
-export async function releaseRelationalPlanProposal(id: string, releasedBy: string) {
-  const prisma = getPrismaClient() as any;
-  const currentReadModel = await getRelationalPlanningReadModel();
+export async function releaseRelationalPlanProposal(
+  id: string,
+  releasedBy: string,
+  options?: {
+    overrideConwipHold?: boolean;
+    overrideReason?: string;
+    actorUserId?: string;
+    skipDemandCurrencyCheck?: boolean;
+  },
+) {
+  const prisma = getProposalPrisma();
+  const currentReadModel = options?.skipDemandCurrencyCheck ? null : await getRelationalPlanningReadModel();
   const result = await prisma.$transaction(async (tx: any) => {
     const proposal = await tx.productionPlanProposal.findUnique({
       where: { id },
@@ -619,7 +637,7 @@ export async function releaseRelationalPlanProposal(id: string, releasedBy: stri
         lines: {
           include: {
             customerOrderLine: { include: { order: true } },
-            route: { include: { operations: { include: { operation: true, die: true }, orderBy: { stepNumber: 'asc' } } } },
+            route: { include: { operations: { include: { operation: true, die: true, machine: true }, orderBy: { stepNumber: 'asc' } } } },
             part: {
               select: {
                 id: true,
@@ -643,7 +661,51 @@ export async function releaseRelationalPlanProposal(id: string, releasedBy: stri
     }
     if (proposal.status !== 'APPROVED') throw new Error('برای صدور برنامه، ابتدا باید پیشنهاد تایید شود.');
     if (!proposal.lines.length) throw new Error('پیشنهاد بدون ردیف تولید قابل صدور نیست.');
-    assertProposalDemandIsCurrent(proposal, currentReadModel);
+    if (currentReadModel) {
+      assertProposalDemandIsCurrent(proposal, currentReadModel);
+    }
+
+    // PL-08: Enforce CONWIP HOLD gate across all target halls in this proposal release batch
+    const hallIncomingCounts = new Map<string, number>();
+    const machineHallCache = new Map<string, string | null>();
+    for (const line of proposal.lines as any[]) {
+      const lineHalls = new Set<string>();
+      const assignments = (line.operationAssignments as OperationAssignment[]) || [];
+      for (const assignment of assignments) {
+        if (!assignment.machineId) continue;
+        let hall = machineHallCache.get(assignment.machineId);
+        if (hall === undefined) {
+          const m = await tx.machine.findUnique({
+            where: { id: assignment.machineId },
+            select: { hallLocation: true },
+          });
+          hall = m?.hallLocation ? String(m.hallLocation).trim() : null;
+          machineHallCache.set(assignment.machineId, hall);
+        }
+        if (hall) lineHalls.add(hall);
+      }
+      if (lineHalls.size === 0 && Array.isArray(line.route?.operations)) {
+        for (const rop of line.route.operations) {
+          const hall = rop?.machine?.hallLocation ? String(rop.machine.hallLocation).trim() : null;
+          if (hall) lineHalls.add(hall);
+        }
+      }
+      for (const h of lineHalls) {
+        hallIncomingCounts.set(h, (hallIncomingCounts.get(h) || 0) + 1);
+      }
+    }
+
+    if (hallIncomingCounts.size > 0) {
+      await enforceConwipGateInTx(tx, {
+        hallIncomingCounts,
+        overrideConwipHold: Boolean(options?.overrideConwipHold),
+        overrideReason: options?.overrideReason,
+        actorUserId: options?.actorUserId || null,
+        actorName: releasedBy,
+        entityName: 'ProductionPlanProposal',
+        entityId: proposal.id,
+      });
+    }
 
     const activeShifts = typeof tx.shift?.findMany === 'function'
       ? await tx.shift.findMany({ where: { active: true }, orderBy: [{ startTime: 'asc' }] }).catch(() => [])

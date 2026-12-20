@@ -119,36 +119,14 @@ interface ProductStructureViewProps {
   parts: Part[];
 }
 
-const STORAGE_KEY_PRODUCT_STRUCTURES = 'kpims_product_structures_v3';
-
 export const ProductStructureView: React.FC<ProductStructureViewProps> = ({ parts }) => {
   const { traceDocument, pushSelectionStep } = useErpRouter();
   const { requestConfirm } = useEnterpriseUx();
-  const [structures, setStructures] = useState<ProductStructureData[]>(() => {
-    try {
-      const saved = window.localStorage.getItem(STORAGE_KEY_PRODUCT_STRUCTURES);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // ignore
-    }
-    return INITIAL_PRODUCT_STRUCTURES;
-  });
+  const [structures, setStructures] = useState<ProductStructureData[]>(INITIAL_PRODUCT_STRUCTURES);
 
-  const [selectedStructureId, setSelectedStructureId] = useState<string>(() => {
-    try {
-      const saved = window.localStorage.getItem(STORAGE_KEY_PRODUCT_STRUCTURES);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed[0].id;
-      }
-    } catch {
-      // ignore
-    }
-    return INITIAL_PRODUCT_STRUCTURES[0]?.id || '';
-  });
+  const [selectedStructureId, setSelectedStructureId] = useState<string>(
+    INITIAL_PRODUCT_STRUCTURES[0]?.id || ''
+  );
 
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -234,19 +212,12 @@ export const ProductStructureView: React.FC<ProductStructureViewProps> = ({ part
         if (res.success && Array.isArray(res.data) && res.data.length > 0) {
           const { next } = reconcileStructuresWithParts(res.data, parts);
           setStructures(next);
-          try {
-            window.localStorage.setItem(STORAGE_KEY_PRODUCT_STRUCTURES, JSON.stringify(next));
-          } catch {
-            // ignore
+          if (next[0]?.id) {
+            setSelectedStructureId(prev => (prev && next.some(x => x.id === prev) ? prev : next[0].id));
           }
         } else {
           const { next } = reconcileStructuresWithParts(structures, parts);
           setStructures(next);
-          try {
-            window.localStorage.setItem(STORAGE_KEY_PRODUCT_STRUCTURES, JSON.stringify(next));
-          } catch {
-            // ignore
-          }
           fetch('/api/production/product-structures', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -267,11 +238,6 @@ export const ProductStructureView: React.FC<ProductStructureViewProps> = ({ part
     setStructures(prev => {
       const { next, changed } = reconcileStructuresWithParts(prev, parts);
       if (changed) {
-        try {
-          window.localStorage.setItem(STORAGE_KEY_PRODUCT_STRUCTURES, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
         fetch('/api/production/product-structures', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -291,11 +257,6 @@ export const ProductStructureView: React.FC<ProductStructureViewProps> = ({ part
   const persistStructures = async (nextStructures: ProductStructureData[], msg: string) => {
     const { next } = reconcileStructuresWithParts(nextStructures, parts);
     setStructures(next);
-    try {
-      window.localStorage.setItem(STORAGE_KEY_PRODUCT_STRUCTURES, JSON.stringify(next));
-    } catch {
-      // ignore
-    }
     setIsSyncing(true);
     try {
       await fetch('/api/production/product-structures', {

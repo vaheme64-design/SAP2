@@ -199,8 +199,7 @@ interface ErpProductionWorkbenchViewProps {
   onMoSelect?: (moId: string | null) => void;
 }
 
-const STORAGE_KEY_MULTI_OP_APS = 'kpims_aps_ecu_schedule_v4';
-const STORAGE_KEY_MO_SCHEDULE_OVERRIDES = 'kpims_mo_schedule_overrides_v1';
+// Schedule overrides and downtime events persist in PostgreSQL (/api/production/schedule-overrides, /api/shopfloor/downtime)
 
 interface MoOpScheduleOverride {
   scheduledDayIndex?: number;
@@ -717,27 +716,69 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     if (onModuleTabChange) onModuleTabChange(tab);
   };
 
-  // Real Manufacturing Orders loaded from /api/wip/manufacturing-orders (Single Source of Truth)
+  // Real Manufacturing Orders & PostgreSQL Schedule Overrides (Single Source of Truth)
   const [realMoOrders, setRealMoOrders] = useState<ManufacturingOrder[]>([]);
-  const [moScheduleOverrides, setMoScheduleOverrides] = useState<Record<string, MoOpScheduleOverride>>(() => {
-    try {
-      const saved = window.localStorage.getItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed === 'object') return parsed;
+  const [moScheduleOverrides, setMoScheduleOverrides] = useState<Record<string, MoOpScheduleOverride>>({});
+
+  const persistScheduleOverridesToServer = React.useCallback(
+    (overridesMap: Record<string, MoOpScheduleOverride>) => {
+      const serialized: Record<string, { day: string; shift: string }> = {};
+      for (const [key, val] of Object.entries(overridesMap)) {
+        if (!val) continue;
+        const dayStr =
+          val.scheduledDate ||
+          (val.scheduledDayIndex != null ? `IDX:${val.scheduledDayIndex}` : '');
+        if (!dayStr) continue;
+        serialized[key] = {
+          day: dayStr,
+          shift: val.shiftName || 'شیفت صبح',
+        };
       }
-    } catch {
-      // ignore
-    }
-    return {};
-  });
+      if (Object.keys(serialized).length === 0) return;
+      fetch('/api/production/schedule-overrides', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ overrides: serialized }),
+      }).catch(() => {});
+    },
+    [],
+  );
 
   const fetchRealManufacturingOrders = React.useCallback(async () => {
     try {
-      const res = await fetch('/api/wip/manufacturing-orders');
-      const json = await res.json();
-      if (res.ok && json?.success && Array.isArray(json.data)) {
+      const [moRes, ovRes] = await Promise.all([
+        fetch('/api/wip/manufacturing-orders'),
+        fetch('/api/production/schedule-overrides').catch(() => null),
+      ]);
+      const json = await moRes.json();
+      if (moRes.ok && json?.success && Array.isArray(json.data)) {
         setRealMoOrders(json.data);
+      }
+      if (ovRes && ovRes.ok) {
+        const ovJson = await ovRes.json().catch(() => null);
+        if (ovJson?.success && ovJson.data && typeof ovJson.data === 'object') {
+          const parsed: Record<string, MoOpScheduleOverride> = {};
+          for (const [key, entry] of Object.entries(ovJson.data as Record<string, { day?: string; shift?: string }>)) {
+            if (!entry?.day) continue;
+            const shiftName = (
+              entry.shift === 'شیفت عصر' || entry.shift === 'شیفت شب' ? entry.shift : 'شیفت صبح'
+            ) as MoOpScheduleOverride['shiftName'];
+            if (entry.day.startsWith('IDX:')) {
+              const idx = Number(entry.day.slice(4));
+              parsed[key] = {
+                scheduledDayIndex: Number.isFinite(idx) ? idx : undefined,
+                shiftName,
+              };
+            } else {
+              parsed[key] = {
+                scheduledDate: entry.day,
+                scheduledDayIndex: getTodayWorkDayIndex(new Date(`${entry.day}T12:00:00`)),
+                shiftName,
+              };
+            }
+          }
+          setMoScheduleOverrides(parsed);
+        }
       }
     } catch {
       // keep existing realMoOrders on transient error
@@ -766,30 +807,8 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
     onRefreshData?.();
   }, [fetchRealManufacturingOrders, onRefreshData]);
 
-  // User-created local draft schedules only — NEVER seed fake ECU demo schedules or auto-fabricate from routings
-  const [localDraftItems, setLocalDraftItems] = useState<MultiPartScheduleItem[]>(() => {
-    try {
-      const saved = window.localStorage.getItem(STORAGE_KEY_MULTI_OP_APS);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          const cleaned = parsed
-            .filter((item: MultiPartScheduleItem) => !isLegacyPhantomScheduleItem(item))
-            .map((item: MultiPartScheduleItem) => ({
-              ...item,
-              sourceType: 'LOCAL_DRAFT' as const,
-            }));
-          if (cleaned.length !== parsed.length) {
-            window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify(cleaned));
-          }
-          return cleaned;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return [];
-  });
+  // Transient session draft schedules only (real MOs persist in PostgreSQL)
+  const [localDraftItems, setLocalDraftItems] = useState<MultiPartScheduleItem[]>([]);
 
   // Update metadata of existing local draft schedules if part info changes in Master Data (without inventing new items)
   useEffect(() => {
@@ -823,13 +842,6 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
         return item;
       });
 
-      if (changed) {
-        try {
-          window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify(updated));
-        } catch {
-          // ignore
-        }
-      }
       return changed ? updated : prev;
     });
   }, [parts]);
@@ -1170,25 +1182,25 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
     saveSchedule(nextSchedule);
 
-    // 2. Automatically log a real downtime event into kpims_dynamic_machine_downtimes_v2
-    try {
-      const rawDt = localStorage.getItem('kpims_dynamic_machine_downtimes_v2');
-      const curDt = rawDt ? JSON.parse(rawDt) : [];
-      const now = new Date();
-      const newDtEntry = {
-        id: `DT-${Date.now()}`,
-        machineCode: op.machineCode,
-        category: 'UNPLANNED_BREAKDOWN' as any,
-        durationMinutes: holdEstimatedMinutes || 30,
-        startHour: `${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}`,
-        reason: `${op.opCode} (${partItem.partName}): ${reasonLabel}${holdDescription ? ` | ${holdDescription}` : ''}`,
-        correctiveAction: 'دستور کار فریز گردید تا عیب فنی رفع شود.',
-        loggedAt: now.toISOString(),
-      };
-      localStorage.setItem('kpims_dynamic_machine_downtimes_v2', JSON.stringify([newDtEntry, ...curDt]));
-    } catch {
-      // ignore
-    }
+    // 2. Log a real downtime event into PostgreSQL via /api/shopfloor/downtime
+    fetch('/api/shopfloor/downtime', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        moId: partItem.moId || null,
+        moNumber: partItem.orderCode || null,
+        operationId: op.opId || null,
+        stepName: op.opTitle || op.opCode,
+        machineCode: op.machineCode || null,
+        machineName: op.machineName || 'خط تولید',
+        shiftName: op.shiftName || 'شیفت صبح',
+        reasonCode: 'UNPLANNED_BREAKDOWN',
+        reasonLabelFa: reasonLabel,
+        isPlanned: false,
+        durationMinutes: Math.max(1, Math.min(1440, Number(holdEstimatedMinutes) || 30)),
+        notes: `${op.opCode} (${partItem.partName}): ${reasonLabel}${holdDescription ? ` | ${holdDescription}` : ''}`,
+      }),
+    }).catch(() => {});
 
     setHoldModalContext(null);
     setToastNotice({
@@ -1505,11 +1517,6 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       onConfirm: async () => {
         const nextDrafts = localDraftItems.filter(d => d.id !== item.id && d.orderCode !== item.orderCode);
         setLocalDraftItems(nextDrafts);
-        try {
-          window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify(nextDrafts));
-        } catch {
-          // ignore
-        }
         setToastNotice({
           type: 'success',
           title: `ردیف زمان‌بندی «${item.partName}» (${item.orderCode}) با موفقیت حذف شد`,
@@ -1635,19 +1642,10 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
 
     if (overridesChanged) {
       setMoScheduleOverrides(nextOverrides);
-      try {
-        window.localStorage.setItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES, JSON.stringify(nextOverrides));
-      } catch {
-        // ignore
-      }
+      persistScheduleOverridesToServer(nextOverrides);
     }
 
     setLocalDraftItems(nextDrafts);
-    try {
-      window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify(nextDrafts));
-    } catch {
-      // ignore
-    }
   };
 
   const isScheduleItemCompleted = React.useCallback((item: MultiPartScheduleItem) => {
@@ -1849,11 +1847,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           ...prev,
           [overrideKey]: { ...prev[overrideKey], scheduledDate: cleanIso, scheduledDayIndex: derivedDayIdx },
         };
-        try {
-          window.localStorage.setItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
+        persistScheduleOverridesToServer(next);
         return next;
       });
 
@@ -2179,11 +2173,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           },
         };
         setMoScheduleOverrides(nextOverrides);
-        try {
-          window.localStorage.setItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES, JSON.stringify(nextOverrides));
-        } catch {
-          // ignore
-        }
+        persistScheduleOverridesToServer(nextOverrides);
       }
 
       await fetchRealManufacturingOrders();
@@ -2319,11 +2309,7 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
           }
         });
         setMoScheduleOverrides(nextOverrides);
-        try {
-          window.localStorage.setItem(STORAGE_KEY_MO_SCHEDULE_OVERRIDES, JSON.stringify(nextOverrides));
-        } catch {
-          // ignore localStorage quota errors
-        }
+        persistScheduleOverridesToServer(nextOverrides);
       }
 
       await fetchRealManufacturingOrders();
@@ -3199,11 +3185,6 @@ export const ErpProductionWorkbenchView: React.FC<ErpProductionWorkbenchViewProp
       variant: 'warning',
       onConfirm: async () => {
         setLocalDraftItems([]);
-        try {
-          window.localStorage.setItem(STORAGE_KEY_MULTI_OP_APS, JSON.stringify([]));
-        } catch {
-          // ignore
-        }
         await fetchRealManufacturingOrders();
         setToastNotice({
           type: 'success',

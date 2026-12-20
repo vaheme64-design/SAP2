@@ -113,11 +113,24 @@ const DOC_TYPE_MAP: Record<InventoryDocType, string> = {
 const VALID_QUALITY_STATUSES = new Set<string>([
   'AVAILABLE',
   'QUARANTINE',
+  'QUALITY_INSPECTION',
   'QUALITY_BLOCKED',
   'REJECTED',
   'IN_TRANSIT',
   'SCRAP',
 ]);
+
+export const BLOCKED_ISSUE_QUALITY_STATUSES = new Set<string>([
+  'QUARANTINE',
+  'QUALITY_INSPECTION',
+  'QUALITY_BLOCKED',
+  'REJECTED',
+]);
+
+export function isIssueBlockedQualityStatus(status?: string | null): boolean {
+  const normalized = String(status || '').trim().toUpperCase();
+  return BLOCKED_ISSUE_QUALITY_STATUSES.has(normalized);
+}
 
 function invertMovementType(type: LedgerMovementType): LedgerMovementType {
   switch (type) {
@@ -138,7 +151,7 @@ function invertMovementType(type: LedgerMovementType): LedgerMovementType {
 
 function lotStatusForQuality(qualityStatus: string, remainingWeightKg: number): 'AVAILABLE' | 'CONSUMED' | 'QUARANTINE' | 'REJECTED' {
   if (remainingWeightKg <= EPS) return 'CONSUMED';
-  if (qualityStatus === 'QUARANTINE') return 'QUARANTINE';
+  if (qualityStatus === 'QUARANTINE' || qualityStatus === 'QUALITY_INSPECTION') return 'QUARANTINE';
   if (qualityStatus === 'REJECTED' || qualityStatus === 'QUALITY_BLOCKED') return 'REJECTED';
   return 'AVAILABLE';
 }
@@ -578,6 +591,7 @@ function deriveAggregateQualityStatus(
   if (positiveStatuses.has('REJECTED')) return 'REJECTED';
   if (positiveStatuses.has('QUALITY_BLOCKED')) return 'QUALITY_BLOCKED';
   if (positiveStatuses.has('QUARANTINE')) return 'QUARANTINE';
+  if (positiveStatuses.has('QUALITY_INSPECTION')) return 'QUALITY_INSPECTION';
   return [...positiveStatuses][0];
 }
 
@@ -945,11 +959,15 @@ export async function postInventoryDocumentInTransaction(
           const absQty = Math.abs(signedQuantity);
           const absKg = Math.abs(signedWeightKg);
 
-          if (signedQuantity < 0 && qualityStatus !== 'AVAILABLE' && !allowNonAvailableDeduction) {
+          if (
+            signedQuantity < 0 &&
+            (isIssueBlockedQualityStatus(qualityStatus) || qualityStatus !== 'AVAILABLE') &&
+            !allowNonAvailableDeduction
+          ) {
             throw new InventoryPostingError(
               'QUALITY_STATUS_BLOCKED',
               409,
-              `خروج کالای دارای وضعیت کیفی «${qualityStatus}» مجاز نیست؛ ابتدا وضعیت کنترل کیفیت را تعیین تکلیف کنید.`
+              `خروج یا مصرف خطی کالای دارای وضعیت کیفی «${qualityStatus}» (قرنطینه/بازرسی/مسدود/مردود) مجاز نیست؛ ابتدا وضعیت کنترل کیفیت را به آزاد (AVAILABLE) تغییر دهید.`
             );
           }
 
@@ -2808,7 +2826,12 @@ export async function postInventoryDocumentInTransaction(
             } else if (mt === '321') {
               targetQualityStatus = targetQualityStatus || 'AVAILABLE';
               if (!sourceQualityStatus) {
-                const candidateStatuses: StockQualityStatus[] = ['QUARANTINE', 'QUALITY_BLOCKED', 'REJECTED'];
+                const candidateStatuses: StockQualityStatus[] = [
+                  'QUALITY_INSPECTION',
+                  'QUARANTINE',
+                  'QUALITY_BLOCKED',
+                  'REJECTED',
+                ];
                 for (const candidate of candidateStatuses) {
                   const candidateBal = await tx.stockBalance.findFirst({
                     where: {
@@ -2834,7 +2857,7 @@ export async function postInventoryDocumentInTransaction(
                   throw new InventoryPostingError(
                     'INSUFFICIENT_QM_STOCK',
                     409,
-                    `موجودی قرنطینه یا بلوکه‌شده کافی برای آزادسازی کیفی (حرکت ۳۲۱) قطعه «${line.partCode}» یافت نشد.`
+                    `موجودی قرنطینه، بازرسی کیفی یا بلوکه‌شده کافی برای آزادسازی کیفی (حرکت ۳۲۱) قطعه «${line.partCode}» یافت نشد.`
                   );
                 }
               }
@@ -3149,9 +3172,11 @@ export async function postInventoryDocumentInTransaction(
 
           // Strict non-available deduction policy: ONLY authorized quality scrap write-offs
           // and supplier returns (RETURN/SCRAP/SCRAP_REPORT/SUPPLIER_RETURN) may deduct non-AVAILABLE stock.
-          // Production issues and customer shipments remain strictly blocked from QUARANTINE/BLOCKED/REJECTED.
+          // Production issues (isIssueDoc) and customer shipments are ALWAYS strictly blocked from
+          // QUARANTINE / QUALITY_INSPECTION / QUALITY_BLOCKED / REJECTED stock.
           const isAuthorizedScrapOrSupplierReturn =
             signedQuantity < 0 &&
+            !isIssueDoc &&
             (isReturnDoc ||
               isScrapDoc ||
               docRefTypeUpper === 'SCRAP_REPORT' ||
@@ -4048,6 +4073,7 @@ export async function prepareQmTransferRetryInDb(
   if (
     params.movementType === '321' &&
     negTx.qualityStatus !== 'QUARANTINE' &&
+    negTx.qualityStatus !== 'QUALITY_INSPECTION' &&
     negTx.qualityStatus !== 'QUALITY_BLOCKED'
   ) {
     return mismatchError();
@@ -4873,7 +4899,9 @@ export async function buildQmStatusTransferDocumentFromDb(
     displayName: 'بازرس کنترل کیفیت (QM)',
   };
   const expectedSourceStatuses =
-    movementType === '321' ? ['QUARANTINE', 'QUALITY_BLOCKED'] : ['AVAILABLE', 'UNRESTRICTED'];
+    movementType === '321'
+      ? ['QUARANTINE', 'QUALITY_INSPECTION', 'QUALITY_BLOCKED']
+      : ['AVAILABLE', 'UNRESTRICTED'];
 
   const lookupKey = (params.key || '').trim() || undefined;
   const lookupPhysicalCoilId = (params.physicalCoilId || '').trim() || undefined;
@@ -6766,7 +6794,8 @@ export async function queryDetailedStockBalancesFromDb(
   const balances: DetailedStockBalance[] = (sbRows || []).map((sb: any) => {
     const rawQual = String(sb.qualityStatus || 'AVAILABLE');
     const qualityStatus = (rawQual === 'UNRESTRICTED' ? 'AVAILABLE' : rawQual) as StockQualityStatus;
-    const isQuarantine = qualityStatus === 'QUARANTINE';
+    const isQuarantine =
+      qualityStatus === 'QUARANTINE' || qualityStatus === 'QUALITY_INSPECTION';
     const isBlocked =
       qualityStatus === 'QUALITY_BLOCKED' ||
       qualityStatus === 'REJECTED' ||
@@ -9739,13 +9768,13 @@ export async function issuePhysicalCoilInDbTransaction(
             );
           }
           if (
-            ['QUARANTINE', 'QUALITY_BLOCKED', 'REJECTED'].includes(dbCoil.qualityStatus) ||
+            isIssueBlockedQualityStatus(dbCoil.qualityStatus) ||
             dbCoil.physicalStatus === 'BLOCKED'
           ) {
             throw new InventoryPostingError(
               'COIL_QUALITY_BLOCKED',
               409,
-              'کلاف قرنطینه یا مسدود است و امکان صدور ندارد.'
+              `کلاف در وضعیت کیفی «${dbCoil.qualityStatus}» (قرنطینه/بازرسی کیفی/مسدود/مردود) قرار دارد و امکان صدور ندارد.`
             );
           }
           const availableKg = round6(Number(dbCoil.remainingWeightKg));
@@ -10589,13 +10618,13 @@ export async function issueCuttingProgramCoilInDbTransaction(
             );
           }
           if (
-            ['QUARANTINE', 'QUALITY_BLOCKED', 'REJECTED'].includes(dbCoil.qualityStatus) ||
+            isIssueBlockedQualityStatus(dbCoil.qualityStatus) ||
             dbCoil.physicalStatus === 'BLOCKED'
           ) {
             throw new InventoryPostingError(
               'COIL_QUALITY_BLOCKED',
               409,
-              `رول ورق «${dbCoil.coilPackNumber || dbCoil.coilId}» در وضعیت قرنطینه یا مسدود است و امکان صدور ندارد.`
+              `رول ورق «${dbCoil.coilPackNumber || dbCoil.coilId}» در وضعیت کیفی «${dbCoil.qualityStatus}» (قرنطینه/بازرسی کیفی/مسدود/مردود) است و امکان صدور ندارد.`
             );
           }
 

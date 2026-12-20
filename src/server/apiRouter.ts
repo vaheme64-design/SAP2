@@ -134,6 +134,8 @@ import {
   lockSopCycleDecision,
   getCapacitySmedConwip,
   saveDieChangeoverRule,
+  applySmedOptimizedSequence,
+  moveFiniteScheduleOperation,
   saveConwipCap,
   getMrpExceptionsAndPegging,
   getStockStatusCycleCountCosting,
@@ -144,10 +146,12 @@ import {
   recordThreeWayMatch,
   applySupplierLeadTimeToMrp,
   clearAdvancedPlanningControlCache,
+  PlanningControlError,
   type ServiceLevelPct,
   type LotSizingMethod,
   type ForecastMethod,
   type StockStatusThree,
+  type ConwipGateStatus,
   type AdjustmentReasonCode,
 } from './services/advancedPlanningInventoryService';
 import {
@@ -157,39 +161,25 @@ import {
   updateRelationalMachineAssignment,
   cancelRelationalMachineAssignment,
 } from './relationalMachineSchedulingService';
+import { incrementDieStrokesFromProduction } from './services/shopFloorKioskService';
 import {
-  DOWNTIME_REASONS,
-  DIE_SERVICE_LABELS,
-  listFirstArticleInspections,
-  createFirstArticleInspection,
-  listDowntimeEvents,
-  createDowntimeEvent,
-  getDiePmStatuses,
-  incrementDieStrokesFromProduction,
-  recordDiePmService,
-  updateDiePmConfig,
-  buildShiftScorecard,
-} from './services/shopFloorKioskService';
+  hydrateMaintenanceSnapshot,
+  exportMaintenanceSnapshot,
+  clearMaintenanceRequestsFallback,
+} from './services/maintenanceService';
+import { upsertCuttingProgramInDb } from './services/cuttingProgramService';
 import {
-  SUBCONTRACT_PROCESS_LABELS,
-  NCR_DEFECT_CATEGORIES,
-  listSubcontractOrders,
-  createSubcontractOrder,
-  recordSubcontractReturn,
-  listQualityNcrs,
-  createQualityNcr,
-  applyNcrDisposition,
-  listUsableOffcuts,
-  createUsableOffcut,
-  consumeOrUpdateOffcut,
-  createShiftHandover,
-  acknowledgeShiftHandover,
-  buildExecutiveMorningBrief,
-  type SubcontractProcessType,
-  type NcrSeverity,
-  type NcrSourceType,
-  type NcrDispositionAction,
-} from './services/factoryOperationsControlService';
+  listEntityRevisions,
+  appendEntityRevision,
+  listScheduleOverrides,
+  upsertScheduleOverrides,
+  listProductStructuresFromDb,
+  saveProductStructuresToDb,
+} from './services/operationalStateService';
+import { createMaintenanceRouter } from './routes/maintenanceRoutes';
+import { createShopFloorRouter } from './routes/shopFloorRoutes';
+import { createFactoryOpsRouter } from './routes/factoryOpsRoutes';
+import { createCuttingProgramRouter } from './routes/cuttingProgramRoutes';
 import {
   getRelationalShopFloorBoard,
   startShopFloorOperation,
@@ -2017,14 +2007,12 @@ function applyHydratedInventoryPayload(payload: any): void {
   if (Array.isArray(payload.transactions)) {
     transactionsStore.splice(0, transactionsStore.length, ...payload.transactions);
   }
-  if (Array.isArray(payload.maintenanceRequests)) {
-    maintenanceRequestsStore = payload.maintenanceRequests;
-  }
-  if (Array.isArray(payload.pmPlans)) {
-    pmPlansStore = payload.pmPlans;
-  }
-  if (Array.isArray(payload.spareParts)) {
-    sparePartsStore = payload.spareParts;
+  if (Array.isArray(payload.maintenanceRequests) || Array.isArray(payload.pmPlans) || Array.isArray(payload.spareParts)) {
+    hydrateMaintenanceSnapshot({
+      maintenanceRequests: Array.isArray(payload.maintenanceRequests) ? payload.maintenanceRequests : undefined,
+      pmPlans: Array.isArray(payload.pmPlans) ? payload.pmPlans : undefined,
+      spareParts: Array.isArray(payload.spareParts) ? payload.spareParts : undefined,
+    });
   }
   if (payload.oeeConsumablesState) {
     hydrateOeeConsumablesSnapshot(payload.oeeConsumablesState);
@@ -2154,9 +2142,7 @@ export function buildInventoryAppStatePayload(): any {
       planSuggestions: planSuggestionsStore,
       machineWorkloadHours: machineWorkloadHoursMap,
       transactions: transactionsStore,
-      maintenanceRequests: maintenanceRequestsStore,
-      pmPlans: pmPlansStore,
-      spareParts: sparePartsStore,
+      ...exportMaintenanceSnapshot(),
       oeeConsumablesState: exportOeeConsumablesSnapshot(),
       productStructures: productStructuresStore,
       fallbackPlanProposals: exportFallbackProposalsSnapshot(),
@@ -5221,9 +5207,17 @@ const handleMoPreflight = async (req: Request, res: Response) => {
 apiRouter.get('/wip/mo-preflight', handleMoPreflight);
 apiRouter.post('/wip/mo-preflight', handleMoPreflight);
 
-apiRouter.get('/production/product-structures', (_req: Request, res: Response) => {
-  reconcileAllPartReferencesFromCatalog();
-  res.json({ success: true, count: productStructuresStore.length, data: productStructuresStore });
+apiRouter.get('/production/product-structures', async (_req: Request, res: Response) => {
+  try {
+    const dbRows = await listProductStructuresFromDb().catch(() => null);
+    if (Array.isArray(dbRows) && dbRows.length > 0) {
+      productStructuresStore = dbRows;
+    }
+    reconcileAllPartReferencesFromCatalog();
+    res.json({ success: true, count: productStructuresStore.length, data: productStructuresStore });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'خطا در دریافت ساختارهای محصول' });
+  }
 });
 
 apiRouter.post('/production/product-structures', async (req: Request, res: Response) => {
@@ -5236,17 +5230,86 @@ apiRouter.post('/production/product-structures', async (req: Request, res: Respo
     if (!incoming) {
       return res.status(400).json({ success: false, error: 'ساختار محصول نامعتبر است (structures array الزامی است).' });
     }
+    const actor = String(req.body?.updatedBy || req.headers['x-kpims-user'] || 'مهندسی تولید').trim();
     productStructuresStore = incoming;
     reconcileAllPartReferencesFromCatalog();
+    const saved = await saveProductStructuresToDb(productStructuresStore, actor).catch(() => productStructuresStore);
+    productStructuresStore = saved;
     await persistInventoryAppState();
     res.json({
       success: true,
-      message: 'ساختارهای درختی محصول با موفقیت در پایگاه داده ذخیره شدند.',
+      message: 'ساختارهای درختی محصول با موفقیت در پایگاه داده PostgreSQL ذخیره شدند.',
       count: productStructuresStore.length,
       data: productStructuresStore,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'خطا در ذخیره‌سازی ساختار محصول' });
+  }
+});
+
+// Entity Revision Logs (PostgreSQL EntityRevisionLog — replaces operational localStorage)
+apiRouter.get('/revisions/:entityType', async (req: Request, res: Response) => {
+  try {
+    const rawType = String(req.params.entityType || '').toUpperCase();
+    if (rawType !== 'CUSTOMER_ORDER' && rawType !== 'MATERIAL_CONTRACT') {
+      return res.status(400).json({ success: false, error: 'نوع موجودیت بازنگری نامعتبر است.' });
+    }
+    const entityId = typeof req.query.entityId === 'string' ? req.query.entityId.trim() : undefined;
+    const data = await listEntityRevisions(rawType, entityId);
+    res.json({ success: true, data });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'خطا در دریافت تاریخچه بازنگری‌ها' });
+  }
+});
+
+apiRouter.post('/revisions/:entityType/:entityId', async (req: Request, res: Response) => {
+  try {
+    const rawType = String(req.params.entityType || '').toUpperCase();
+    if (rawType !== 'CUSTOMER_ORDER' && rawType !== 'MATERIAL_CONTRACT') {
+      return res.status(400).json({ success: false, error: 'نوع موجودیت بازنگری نامعتبر است.' });
+    }
+    const entityId = String(req.params.entityId || '').trim();
+    if (!entityId) {
+      return res.status(400).json({ success: false, error: 'شناسه سند الزامی است.' });
+    }
+    const body = req.body || {};
+    const created = await appendEntityRevision({
+      entityType: rawType,
+      entityId,
+      version: body.version ? Number(body.version) : undefined,
+      date: typeof body.date === 'string' ? body.date : undefined,
+      changedBy: typeof body.changedBy === 'string' ? body.changedBy : undefined,
+      summary: String(body.summary || 'بازنگری سند'),
+      changes: Array.isArray(body.changes) ? body.changes : [],
+    });
+    res.status(201).json({ success: true, data: created });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'خطا در ثبت بازنگری سند' });
+  }
+});
+
+// Production Schedule Overrides (PostgreSQL OperationScheduleOverride — replaces operational localStorage)
+apiRouter.get('/production/schedule-overrides', async (_req: Request, res: Response) => {
+  try {
+    const data = await listScheduleOverrides();
+    res.json({ success: true, data });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'خطا در دریافت جابه‌جایی‌های برنامه تولید' });
+  }
+});
+
+apiRouter.put('/production/schedule-overrides', async (req: Request, res: Response) => {
+  try {
+    const overrides = req.body?.overrides && typeof req.body.overrides === 'object' ? req.body.overrides : req.body;
+    if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
+      return res.status(400).json({ success: false, error: 'فرمت جابه‌جایی برنامه تولید نامعتبر است.' });
+    }
+    const actor = String(req.body?.updatedBy || req.headers['x-kpims-user'] || 'برنامه‌ریزی تولید').trim();
+    const data = await upsertScheduleOverrides(overrides, actor);
+    invalidateAllApiReadCache();
+    res.json({ success: true, data });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'خطا در ذخیره جابه‌جایی برنامه تولید' });
   }
 });
 
@@ -5370,6 +5433,8 @@ apiRouter.post('/production/boms/generate-sub-mos', async (req: Request, res: Re
               ? dueDate
               : new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10),
           createdBy: 'موتور انفجار BOM (SAP PP)',
+          overrideConwipHold: Boolean(req.body?.overrideConwipHold),
+          overrideConwipReason: typeof req.body?.overrideConwipReason === 'string' ? req.body.overrideConwipReason.trim() : undefined,
           items: batchItems,
         });
 
@@ -6666,9 +6731,7 @@ apiRouter.post('/demo-data/clean', async (req: Request, res: Response) => {
   );
 
   // Clear demo maintenance requests, demo PRs, and SAP PP relational demo file
-  maintenanceRequestsStore = (maintenanceRequestsStore || []).filter(
-    (mr: any) => !['MR-01', 'MR-02', 'MR-03', 'MR-04'].includes(String(mr.id))
-  );
+  clearMaintenanceRequestsFallback();
   mrpPurchaseRequisitionsStore.length = 0;
   hydrateOeeConsumablesSnapshot({ purchaseRequisitions: [] });
   planSuggestionsStore.length = 0;
@@ -7492,7 +7555,7 @@ apiRouter.post('/system/point-in-time-restore', async (req: Request, res: Respon
       customerOrdersStore.length = 0;
       planSuggestionsStore.length = 0;
       mrpPurchaseRequisitionsStore.length = 0;
-      maintenanceRequestsStore = [];
+      clearMaintenanceRequestsFallback();
       for (const key of Object.keys(serverQcHoldStore)) delete serverQcHoldStore[key];
       for (const key of Object.keys(machineWorkloadHoursMap)) delete machineWorkloadHoursMap[key];
       hydrateOeeConsumablesSnapshot({ purchaseRequisitions: [] });
@@ -7712,7 +7775,7 @@ apiRouter.post('/system/zero-point-reset', async (req: Request, res: Response) =
     customerOrdersStore.length = 0;
     planSuggestionsStore.length = 0;
     mrpPurchaseRequisitionsStore.length = 0;
-    maintenanceRequestsStore = [];
+    clearMaintenanceRequestsFallback();
     for (const key of Object.keys(serverQcHoldStore)) delete serverQcHoldStore[key];
     for (const key of Object.keys(machineWorkloadHoursMap)) delete machineWorkloadHoursMap[key];
     hydrateOeeConsumablesSnapshot({ purchaseRequisitions: [] });
@@ -20872,6 +20935,8 @@ apiRouter.post('/wip/manufacturing-orders', async (req: Request, res: Response) 
         stepMachineOverrides: Array.isArray(req.body?.stepMachineOverrides) ? req.body.stepMachineOverrides : undefined,
         stepScheduleOverrides: Array.isArray(req.body?.stepScheduleOverrides) ? req.body.stepScheduleOverrides : undefined,
         allowCompatibilityWarnings: Boolean(req.body?.allowCompatibilityWarnings),
+        overrideConwipHold: Boolean(req.body?.overrideConwipHold),
+        overrideConwipReason: typeof req.body?.overrideConwipReason === 'string' ? req.body.overrideConwipReason.trim() : undefined,
         fallbackParts: partsStore,
         fallbackMachines: machinesStore,
       });
@@ -22232,10 +22297,17 @@ apiRouter.post('/planning/proposals/:id/approve', async (req: Request, res: Resp
 apiRouter.post('/planning/proposals/:id/release', async (req: Request, res: Response) => {
   try {
     const releasedBy = typeof req.body?.releasedBy === 'string' && req.body.releasedBy.trim() ? req.body.releasedBy.trim() : 'کاربر صادرکننده';
+    const overrideConwipHold = Boolean(req.body?.overrideConwipHold);
+    const overrideReason = typeof req.body?.overrideConwipReason === 'string' ? req.body.overrideConwipReason.trim() : undefined;
+    const actorUserId = typeof req.body?.actorUserId === 'string' ? req.body.actorUserId.trim() : undefined;
     if (isDatabaseUrlConfigured()) {
       const rel = await getRelationalPlanProposal(req.params.id);
       if (!rel) return res.status(404).json({ success: false, error: 'پیشنهاد برنامه در PostgreSQL یافت نشد.' });
-      const data = await releaseRelationalPlanProposal(req.params.id, releasedBy);
+      const data = await releaseRelationalPlanProposal(req.params.id, releasedBy, {
+        overrideConwipHold,
+        overrideReason,
+        actorUserId,
+      });
       return res.status(data.replayed ? 200 : 201).json({
         success: true,
         message: data.replayed ? 'این پیشنهاد قبلاً صادر شده است؛ دستورهای ساخت قبلی بازگردانده شدند.' : 'برنامه تولید و دستورهای ساخت به‌صورت تراکنشی در PostgreSQL صادر شدند.',
@@ -22251,6 +22323,14 @@ apiRouter.post('/planning/proposals/:id/release', async (req: Request, res: Resp
       data,
     });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        code: error.code,
+        details: error.details,
+        error: error.message,
+      });
+    }
     const message = error instanceof Error ? error.message : 'خطا در صدور برنامه تولید';
     return res.status(/یافت نشد/i.test(message) ? 404 : 409).json({ success: false, error: message });
   }
@@ -22261,6 +22341,9 @@ apiRouter.post('/planning/proposals/:id/approve-and-release', async (req: Reques
     const actor = typeof req.body?.actor === 'string' && req.body.actor.trim()
       ? req.body.actor.trim()
       : (typeof req.body?.releasedBy === 'string' && req.body.releasedBy.trim() ? req.body.releasedBy.trim() : 'مدیر برنامه‌ریزی تولید');
+    const overrideConwipHold = Boolean(req.body?.overrideConwipHold);
+    const overrideReason = typeof req.body?.overrideConwipReason === 'string' ? req.body.overrideConwipReason.trim() : undefined;
+    const actorUserId = typeof req.body?.actorUserId === 'string' ? req.body.actorUserId.trim() : undefined;
 
     if (isDatabaseUrlConfigured()) {
       const rel = await getRelationalPlanProposal(req.params.id);
@@ -22268,7 +22351,11 @@ apiRouter.post('/planning/proposals/:id/approve-and-release', async (req: Reques
       if (rel.status === 'DRAFT') {
         await approveRelationalPlanProposal(req.params.id, actor);
       }
-      const data = await releaseRelationalPlanProposal(req.params.id, actor);
+      const data = await releaseRelationalPlanProposal(req.params.id, actor, {
+        overrideConwipHold,
+        overrideReason,
+        actorUserId,
+      });
       const moNumbers = (data.manufacturingOrders || []).map((m: any) => m.moNumber);
       return res.status(data.replayed ? 200 : 201).json({
         success: true,
@@ -22298,6 +22385,14 @@ apiRouter.post('/planning/proposals/:id/approve-and-release', async (req: Reques
       data,
     });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        code: error.code,
+        details: error.details,
+        error: error.message,
+      });
+    }
     const message = error instanceof Error ? error.message : 'خطا در تأیید و صدور فوری دستور کار';
     return res.status(/یافت نشد/i.test(message) ? 404 : 409).json({ success: false, error: message });
   }
@@ -28567,520 +28662,15 @@ apiRouter.post('/consumables/update-stock', async (req: Request, res: Response) 
 });
 
 // =========================================================================
-// 23. PLANT MAINTENANCE & TPM MODULE (Odoo Maintenance & ERPNext Maintenance)
+// 23. PLANT MAINTENANCE & TPM MODULE (Extracted to routes/maintenanceRoutes.ts)
 // =========================================================================
-let maintenanceRequestsStore: any[] = [
-  {
-    id: 'MR-01',
-    requestCode: 'MR-1404-0101',
-    title: 'افت فشار مدار هیدرولیک و نشت سیلندر بالشتک پرس ۸۰۰ تن',
-    machineId: 'MCH-01',
-    machineCode: 'PRS-800T-G1',
-    machineName: 'پرس هیدرولیک کشش عمیق ۸۰۰ تن',
-    dieMoldId: 'DIE-01',
-    dieMoldName: 'قالب کشش عمیق کاسه سرکمک ۲۰۶',
-    type: 'CORRECTIVE',
-    priority: 'HIGH',
-    stage: 'IN_PROGRESS',
-    failureCategory: 'HYDRAULIC',
-    description: 'در حین کشش مرحله اول کاسه سرکمک، فشار مدار به زیر ۱۱۰ بار افت کرده و روغن هیدرولیک از پکینگ جک بالشتک نشتی دارد.',
-    reportedBy: 'مهندس رضایی (سرپرست شیفت پرس سنگین)',
-    assignedTechnician: 'تکنیسین اکبری',
-    team: 'تیم هیدرولیک و مکانیک',
-    requestedDate: '۱۴۰۴/۰۲/۲۰ - ۰۹:۳۰',
-    startedDate: '۱۴۰۴/۰۲/۲۰ - ۱۰:۰۰',
-    downtimeMinutes: 45,
-    sparePartsUsed: [
-      { partId: 'SP-01', partCode: 'SEAL-HYD-800', partName: 'کیت پکینگ جک بالشتک هیدرولیک', quantity: 1, unitCost: 32000000 },
-    ],
-    rootCauseNotes: 'فرسودگی کاسه‌نمد حرارتی به دلیل گرمای بیش از حد روغن و کارکرد مداوم در شیفت شب',
-    preventiveActionNotes: 'بررسی رادیاتور خنک‌کن روغن هیدرولیک و تعویض فیلتر خط برگشت',
-    costEstimate: 45000000,
-  },
-  {
-    id: 'MR-02',
-    requestCode: 'MR-1404-0102',
-    title: 'شکست فنر نیتروژنی (Gas Spring) قالب فرم رام رادیاتور',
-    machineId: 'MCH-02',
-    machineCode: 'PRS-400T-G2',
-    machineName: 'پرس مکانیکی فرم‌دهی ۴۰۰ تن',
-    dieMoldId: 'DIE-02',
-    dieMoldName: 'قالب فرم کانالی رام رادیاتور سمند',
-    type: 'CORRECTIVE',
-    priority: 'CRITICAL',
-    stage: 'WAITING_SPARES',
-    failureCategory: 'DIE_MOLD',
-    description: 'سنبه قالب در مرحله برگشت گیرپاژ کرده و یکی از فنرهای گازی نیتروژن کالیبره خالی کرده است.',
-    reportedBy: 'مهدی کریمی (اپراتور ارشد پرس)',
-    assignedTechnician: 'استاد احمدی',
-    team: 'تیم قالب‌سازی و نگهداری قالب',
-    requestedDate: '۱۴۰۴/۰۲/۱۹ - ۱۴:۱۵',
-    startedDate: '۱۴۰۴/۰۲/۱۹ - ۱۵:۰۰',
-    downtimeMinutes: 70,
-    sparePartsUsed: [
-      { partId: 'SP-02', partCode: 'GAS-SPR-FIBRO-50', partName: 'فنر گازی نیتروژنی فیبرو سایز ۵۰', quantity: 2, unitCost: 18500000 },
-    ],
-    rootCauseNotes: 'تخلیه گاز نیتروژن پس از ۱۸۰,۰۰۰ ضرب کارکرد متوالی',
-    preventiveActionNotes: 'افزودن تست فشار گاز فنرهای قالب در چک‌لیست سرویس ۵۰ هزار ضرب قالب',
-    costEstimate: 37000000,
-  },
-  {
-    id: 'MR-03',
-    requestCode: 'MR-1404-0103',
-    title: 'خطای اینترلاک و پرده نوری ایمنی اپراتور قیچی گیوتین ۶ متری',
-    machineId: 'MCH-03',
-    machineCode: 'SHR-GUI-01',
-    machineName: 'قیچی گیوتین هیدرولیک ۶ متری',
-    type: 'CORRECTIVE',
-    priority: 'MEDIUM',
-    stage: 'REPAIRED',
-    failureCategory: 'ELECTRICAL',
-    description: 'فرستنده پرده نوری سمت راست به علت لرزش ناشی از برش ورق ۴ میل از کالیبراسیون خارج شده بود.',
-    reportedBy: 'حسینی (اپراتور سالن برش)',
-    assignedTechnician: 'مهندس نجفی',
-    team: 'تیم برق و اتوماسیون صنعتی',
-    requestedDate: '۱۴۰۴/۰۲/۱۸ - ۱۱:۰۰',
-    startedDate: '۱۴۰۴/۰۲/۱۸ - ۱۱:۱۵',
-    completedDate: '۱۴۰۴/۰۲/۱۸ - ۱۱:۴۵',
-    downtimeMinutes: 30,
-    rootCauseNotes: 'شل شدن براکت نگهدارنده سنسور نوری ناشی از ارتعاشات شاسی گیوتین',
-    preventiveActionNotes: 'استفاده از پیچ‌های آلن قفل‌کننده فنری و چسب قفل رزوه Loctite',
-    costEstimate: 2000000,
-  },
-  {
-    id: 'MR-04',
-    requestCode: 'MR-1404-0104',
-    title: 'سایش لنت ترمز کلاچ پنوماتیک پرس ۱۶۰ تن ضربه‌ای',
-    machineId: 'MCH-04',
-    machineCode: 'PRS-160T-01',
-    machineName: 'پرس ضربه‌ای ۱۶۰ تن شماره ۱',
-    type: 'PREVENTIVE',
-    priority: 'LOW',
-    stage: 'CLOSED',
-    failureCategory: 'PNEUMATIC',
-    description: 'در بازرسی دوره‌ای ماهانه، ضخامت لنت ترمز به ۲.۱ میلیمتر رسیده بود (حد تعویض ۲ میلیمتر). تعویض لنت با موفقیت انجام شد.',
-    reportedBy: 'مهندس کاظمی (مسئول نت پیشگیرانه PM)',
-    assignedTechnician: 'تکنیسین محمدی',
-    team: 'تیم هیدرولیک و مکانیک',
-    requestedDate: '۱۴۰۴/۰۲/۱۵ - ۰۸:۰۰',
-    startedDate: '۱۴۰۴/۰۲/۱۵ - ۰۸:۳۰',
-    completedDate: '۱۴۰۴/۰۲/۱۵ - ۱۰:۰۰',
-    downtimeMinutes: 0, // انجام‌شده در زمان توقف برنامه‌ریزی‌شده
-    sparePartsUsed: [
-      { partId: 'SP-03', partCode: 'BRK-LINING-160', partName: 'دست کامل لنت ترمز کلاچ ارتوگل', quantity: 1, unitCost: 14000000 },
-    ],
-    rootCauseNotes: 'استهلاک طبیعی لنت ترمز پس از ۶ ماه کارکرد مداوم',
-    preventiveActionNotes: 'ثبت در کارتکس ماشین و بازرسی بعدی در آبان ۱۴۰۴',
-    costEstimate: 14000000,
-  },
-];
-
-let pmPlansStore: any[] = [
-  {
-    id: 'PM-01',
-    planCode: 'PM-W-PRS800',
-    machineId: 'MCH-01',
-    machineCode: 'PRS-800T-G1',
-    machineName: 'پرس هیدرولیک کشش عمیق ۸۰۰ تن',
-    title: 'سرویس هفتگی سیستم هیدرولیک و روانکاری اسلاید پرس ۸۰۰ تن',
-    frequency: 'WEEKLY',
-    estimatedDurationMinutes: 60,
-    assignedTeam: 'تیم مکانیک و هیدرولیک',
-    lastPerformedDate: '۱۴۰۴/۰۲/۱۴',
-    nextDueDate: '۱۴۰۴/۰۲/۲۱',
-    status: 'SCHEDULED',
-    checklistItems: [
-      { id: 'CHK-01', taskDescription: 'بررسی سطح روغن مخزن اصلی هیدرولیک و درجه شفافیت', checkType: 'VISUAL', standardValue: 'نشانگر بالای گیج (سطح ماکزیمم)' },
-      { id: 'CHK-02', taskDescription: 'اندازه‌گیری فشار کاری پمپ پیستونی دبی متغیر', checkType: 'MEASURE', standardValue: '۲۵۰ الی ۲۸۰ بار در کورس کشش' },
-      { id: 'CHK-03', taskDescription: 'گریس‌کاری نقاط ۴ گانه گایدهای برنز و اسلاید رام پرس', checkType: 'LUBRICATE', standardValue: 'گریس نسوز صابون لیتیوم EP2' },
-      { id: 'CHK-04', taskDescription: 'تست عملکرد کلید قارچی توقف اضطراری (E-Stop) و سنسورهای نوری', checkType: 'VISUAL', standardValue: 'توقف آنی در زیر ۰.۱۵ ثانیه' },
-    ],
-  },
-  {
-    id: 'PM-02',
-    planCode: 'PM-M-PRS400',
-    machineId: 'MCH-02',
-    machineCode: 'PRS-400T-G2',
-    machineName: 'پرس مکانیکی فرم‌دهی ۴۰۰ تن',
-    title: 'سرویس ماهانه کلاچ پنوماتیک، شاتون و لقی میل‌لنگ پرس ۴۰۰ تن',
-    frequency: 'MONTHLY',
-    estimatedDurationMinutes: 90,
-    assignedTeam: 'تیم مکانیک پرس سنگین',
-    lastPerformedDate: '۱۴۰۴/۰۱/۲۵',
-    nextDueDate: '۱۴۰۴/۰۲/۲۵',
-    status: 'DUE',
-    checklistItems: [
-      { id: 'CHK-05', taskDescription: 'بررسی میزان لقی یاتاقان‌های شاتون و میل‌لنگ با ساعت اندیکاتور', checkType: 'MEASURE', standardValue: 'کمتر از ۰.۰۸ میلیمتر' },
-      { id: 'CHK-06', taskDescription: 'چک کردن فشار هوای رگلاتور کلاچ/ترمز پنوماتیک', checkType: 'MEASURE', standardValue: '۵.۵ الی ۶.۲ بار' },
-      { id: 'CHK-07', taskDescription: 'شستشو و تخلیه رطوبت‌گیر فیلتر هوای فستو', checkType: 'CLEAN', standardValue: 'بدون قطرات آب و ذرات روغن سوخته' },
-      { id: 'CHK-08', taskDescription: 'آچارکشی پیچ‌های میز پرس و پیچ‌های فونداسیون', checkType: 'TIGHTEN', standardValue: 'گشتاور ۴۲۰ نیوتن‌متر' },
-    ],
-  },
-  {
-    id: 'PM-03',
-    planCode: 'PM-STRK-DIE-ECU',
-    machineId: 'MCH-04',
-    machineCode: 'PRS-160T-01',
-    machineName: 'پرس ۱۶۰ تن ضربه‌ای',
-    title: 'سرویس و پولیش دوره‌ای قالب بلنکینگ براکت ECU (هر ۵۰ هزار ضرب)',
-    frequency: 'STROKE_BASED',
-    strokeInterval: 50000,
-    currentStrokeCounter: 47850,
-    estimatedDurationMinutes: 45,
-    assignedTeam: 'تیم قالب‌سازی',
-    lastPerformedDate: '۱۴۰۴/۰۱/۱۸',
-    nextDueDate: 'پس از ۲,۱۵۰ ضرب دیگر',
-    status: 'IN_PROGRESS',
-    checklistItems: [
-      { id: 'CHK-09', taskDescription: 'بازرسی چشمی لبه برنده سنبه و ماتریس از نظر پلیسه و لب‌پریدگی', checkType: 'VISUAL', standardValue: 'لبه تیز بدون پریدگی بالای ۰.۰۵ میلیمتر' },
-      { id: 'CHK-10', taskDescription: 'روان‌کاری بوش‌ها و لیدرهای راهنمای قالب (Guide Pillars)', checkType: 'LUBRICATE', standardValue: 'روغن هیدرولیک مخصوص قالب HLP-46' },
-      { id: 'CHK-11', taskDescription: 'بررسی صحت عملکرد پین‌های پران و فنرهای کششی', checkType: 'VISUAL', standardValue: 'برگشت کامل بدون تاخیر' },
-    ],
-  },
-  {
-    id: 'PM-04',
-    planCode: 'PM-D-SHR6M',
-    machineId: 'MCH-03',
-    machineCode: 'SHR-GUI-01',
-    machineName: 'قیچی گیوتین ۶ متری',
-    title: 'چک‌لیست روزانه اپراتوری و فیلرگیری تیغه‌های گیوتین',
-    frequency: 'DAILY',
-    estimatedDurationMinutes: 15,
-    assignedTeam: 'اپراتور شیفت / تکنسین کشیک',
-    lastPerformedDate: '۱۴۰۴/۰۲/۱۹',
-    nextDueDate: '۱۴۰۴/۰۲/۲۰ (امروز)',
-    status: 'SCHEDULED',
-    checklistItems: [
-      { id: 'CHK-12', taskDescription: 'تمیزکاری خط‌کش دیجیتال گِیج عقب و پاکسازی پلیسه‌های ورق', checkType: 'CLEAN', standardValue: 'سطح سنسور تمیز و عاری از براده' },
-      { id: 'CHK-13', taskDescription: 'بررسی فاصله فیلر بین تیغه بالا و پایین بر اساس ضخامت ورق روز', checkType: 'MEASURE', standardValue: '۰.۱۵ تا ۰.۲۵ میلیمتر برای ورق ۲ میل' },
-    ],
-  },
-];
-
-let sparePartsStore: any[] = [
-  {
-    id: 'SP-01',
-    code: 'SEAL-HYD-800',
-    name: 'کیت پکینگ و سیلندر جک بالشتک پرس ۸۰۰ تن',
-    category: 'SEALS',
-    currentStock: 4,
-    minStockAlert: 2,
-    unit: 'دست',
-    compatibleMachines: ['PRS-800T-G1'],
-    storageLocation: 'قفسه B-01 انبار قطعات یدکی نت',
-    unitPrice: 32000000,
-  },
-  {
-    id: 'SP-02',
-    code: 'GAS-SPR-FIBRO-50',
-    name: 'فنر گازی نیتروژنی فیبرو سایز ۵۰ (Fibro Gas Spring)',
-    category: 'MECHANICAL',
-    currentStock: 3,
-    minStockAlert: 4,
-    unit: 'عدد',
-    compatibleMachines: ['PRS-800T-G1', 'PRS-400T-G2', 'PRS-250T-01'],
-    storageLocation: 'قفسه A-04 انبار قالب و سنبه',
-    unitPrice: 18500000,
-  },
-  {
-    id: 'SP-03',
-    code: 'BRK-LINING-160',
-    name: 'دست کامل لنت ترمز کلاچ پنوماتیک پرس ۱۶۰ تن',
-    category: 'PNEUMATIC',
-    currentStock: 2,
-    minStockAlert: 2,
-    unit: 'دست',
-    compatibleMachines: ['PRS-160T-01', 'PRS-160T-02'],
-    storageLocation: 'قفسه C-02 انبار فنی نت',
-    unitPrice: 14000000,
-  },
-  {
-    id: 'SP-04',
-    code: 'OIL-HYD-VG68',
-    name: 'روغن هیدرولیک صنعتی بهران هیدرولیک H-68 (بشکه ۲۰۸ لیتر)',
-    category: 'LUBRICANT',
-    currentStock: 5,
-    minStockAlert: 3,
-    unit: 'بشکه',
-    compatibleMachines: ['PRS-800T-G1', 'SHR-GUI-01', 'PRS-250T-01'],
-    storageLocation: 'انبار روغن و روانکارهای خط پرسکاری',
-    unitPrice: 22000000,
-  },
-  {
-    id: 'SP-05',
-    code: 'SENS-LIGHT-SICK',
-    name: 'فرستنده و گیرنده پرده نوری ایمنی SICK مدل deTec4',
-    category: 'ELECTRICAL',
-    currentStock: 1,
-    minStockAlert: 2,
-    unit: 'جفت',
-    compatibleMachines: ['SHR-GUI-01', 'PRS-250T-01', 'PRS-160T-01'],
-    storageLocation: 'کمد ابزاردقیق انبار برق',
-    unitPrice: 48000000,
-  },
-  {
-    id: 'SP-06',
-    code: 'VALV-PROP-REX',
-    name: 'شیر برقی پروپورشنال کنترل جهت و دبی رکسروت Rexroth',
-    category: 'HYDRAULIC',
-    currentStock: 2,
-    minStockAlert: 1,
-    unit: 'عدد',
-    compatibleMachines: ['PRS-800T-G1'],
-    storageLocation: 'قفسه B-03 انبار هیدرولیک',
-    unitPrice: 65000000,
-  },
-];
-
-// Maintenance Requests Endpoints
-apiRouter.get('/maintenance/requests', (_req: Request, res: Response) => {
-  res.json({ success: true, data: maintenanceRequestsStore });
-});
-
-apiRouter.post('/maintenance/requests', async (req: Request, res: Response) => {
-  try {
-    const payload = req.body || {};
-    const newRequest = {
-      id: `MR-${Date.now()}`,
-      requestCode: payload.requestCode || `MR-1404-${Math.floor(1000 + Math.random() * 9000)}`,
-      title: payload.title || 'درخواست تعمیرات تجهیز',
-      machineId: payload.machineId || 'MCH-01',
-      machineCode: payload.machineCode || 'PRS-800T-G1',
-      machineName: payload.machineName || 'پرس هیدرولیک ۸۰۰ تن',
-      dieMoldId: payload.dieMoldId,
-      dieMoldName: payload.dieMoldName,
-      type: payload.type || 'CORRECTIVE',
-      priority: payload.priority || 'HIGH',
-      stage: payload.stage || 'NEW',
-      failureCategory: payload.failureCategory || 'MECHANICAL',
-      description: payload.description || '',
-      reportedBy: payload.reportedBy || 'سرپرست شیفت',
-      assignedTechnician: payload.assignedTechnician || '',
-      team: payload.team || 'تیم مکانیک و هیدرولیک',
-      requestedDate: payload.requestedDate || '۱۴۰۴/۰۲/۲۰',
-      startedDate: payload.startedDate,
-      completedDate: payload.completedDate,
-      downtimeMinutes: Number(payload.downtimeMinutes) || 0,
-      sparePartsUsed: Array.isArray(payload.sparePartsUsed) ? payload.sparePartsUsed : [],
-      rootCauseNotes: payload.rootCauseNotes || '',
-      preventiveActionNotes: payload.preventiveActionNotes || '',
-      costEstimate: Number(payload.costEstimate) || 0,
-    };
-    maintenanceRequestsStore = [newRequest, ...maintenanceRequestsStore];
-    await persistInventoryAppState();
-    res.status(201).json({
-      success: true,
-      message: `درخواست تعمیرات ${newRequest.requestCode} با موفقیت ثبت و به تیم نت ارجاع گردید.`,
-      data: newRequest,
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در ثبت درخواست تعمیرات' });
-  }
-});
-
-apiRouter.put('/maintenance/requests/:id', async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const payload = req.body || {};
-    let found = false;
-    maintenanceRequestsStore = maintenanceRequestsStore.map(item => {
-      if (item.id === id || item.requestCode === id) {
-        found = true;
-        return { ...item, ...payload };
-      }
-      return item;
-    });
-    if (!found) {
-      return res.status(404).json({ success: false, error: 'درخواست تعمیرات یافت نشد.' });
-    }
-    await persistInventoryAppState();
-    res.json({
-      success: true,
-      message: 'دستور کار تعمیرات با موفقیت بروزرسانی شد.',
-      data: maintenanceRequestsStore.find(i => i.id === id || i.requestCode === id),
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در بروزرسانی درخواست نت' });
-  }
-});
-
-apiRouter.post('/maintenance/requests/:id/cancel', async (req: Request, res: Response) => {
-  try {
-    if (!assertAuthorizedRole(req, res, ['ADMIN', 'PRODUCTION_MANAGER'], 'ابطال درخواست تعمیرات')) {
-      return;
-    }
-    const { id } = req.params;
-    const reason = String(req.body?.reason || 'ابطال درخواست نت').trim();
-    const target = maintenanceRequestsStore.find(i => i.id === id || i.requestCode === id);
-    if (!target) {
-      return res.status(404).json({ success: false, error: 'درخواست تعمیرات یافت نشد.' });
-    }
-    target.stage = 'CANCELLED';
-    target.rootCauseNotes = `${target.rootCauseNotes ? target.rootCauseNotes + ' | ' : ''}[ابطال‌شده]: ${reason}`;
-    auditLogsStore.unshift({
-      id: `AUD-MR-CAN-${Date.now()}`,
-      action: 'CANCEL_MAINTENANCE_REQUEST',
-      entityName: 'MaintenanceRequest',
-      entityId: target.requestCode,
-      user: { uid: 'USR-ADMIN', displayName: req.body?.user?.displayName || 'مدیر تعمیرات و نگهداری' },
-      details: `ابطال درخواست نت ${target.requestCode}. علت: ${reason}`,
-      timestamp: new Date().toISOString(),
-    });
-    await persistInventoryAppState();
-    res.json({ success: true, message: `درخواست تعمیرات ${target.requestCode} ابطال و در تاریخچه ثبت گردید.`, data: target });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در ابطال درخواست نت' });
-  }
-});
-
-apiRouter.delete('/maintenance/requests/:id', async (_req: Request, res: Response) => {
-  return res.status(405).json({
-    success: false,
-    error: 'حذف فیزیکی درخواست تعمیرات مجاز نیست؛ وضعیت سند را ابطال کنید.',
-  });
-});
-
-// Preventive Maintenance (PM) Endpoints
-apiRouter.get('/maintenance/pm-plans', (_req: Request, res: Response) => {
-  res.json({ success: true, data: pmPlansStore });
-});
-
-apiRouter.post('/maintenance/pm-plans', async (req: Request, res: Response) => {
-  try {
-    const payload = req.body || {};
-    const newPlan = {
-      id: `PM-${Date.now()}`,
-      planCode: payload.planCode || `PM-${Math.floor(1000 + Math.random() * 9000)}`,
-      machineId: payload.machineId,
-      machineCode: payload.machineCode,
-      machineName: payload.machineName,
-      title: payload.title,
-      frequency: payload.frequency || 'MONTHLY',
-      strokeInterval: payload.strokeInterval,
-      currentStrokeCounter: payload.currentStrokeCounter || 0,
-      estimatedDurationMinutes: Number(payload.estimatedDurationMinutes) || 60,
-      assignedTeam: payload.assignedTeam || 'تیم مکانیک',
-      lastPerformedDate: payload.lastPerformedDate,
-      nextDueDate: payload.nextDueDate || '۱۴۰۴/۰۲/۳۰',
-      status: payload.status || 'SCHEDULED',
-      checklistItems: Array.isArray(payload.checklistItems) ? payload.checklistItems : [],
-    };
-    pmPlansStore = [newPlan, ...pmPlansStore];
-    await persistInventoryAppState();
-    res.status(201).json({
-      success: true,
-      message: 'برنامه نت پیشگیرانه جدید در تقویم سرویس کارخانه ثبت شد.',
-      data: newPlan,
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در تعریف برنامه نت پیشگیرانه' });
-  }
-});
-
-apiRouter.post('/maintenance/pm-plans/:id/complete', async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const { executionDate, notes, technician } = req.body || {};
-    let updatedPlan: any = null;
-    pmPlansStore = pmPlansStore.map(plan => {
-      if (plan.id === id || plan.planCode === id) {
-        updatedPlan = {
-          ...plan,
-          status: 'COMPLETED',
-          lastPerformedDate: executionDate || '۱۴۰۴/۰۲/۲۰',
-          nextDueDate: '۱۴۰۴/۰۳/۲۰',
-          checklistItems: plan.checklistItems.map((c: any) => ({ ...c, isDone: true })),
-        };
-        return updatedPlan;
-      }
-      return plan;
-    });
-    if (!updatedPlan) {
-      return res.status(404).json({ success: false, error: 'برنامه نت پیشگیرانه یافت نشد.' });
-    }
-    await persistInventoryAppState();
-    res.json({
-      success: true,
-      message: `سرویس دوره‌ای «${updatedPlan.title}» ثبت و موعد بعدی بازتراز گردید.`,
-      data: updatedPlan,
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در ثبت انجام سرویس نت' });
-  }
-});
-
-// Spare Parts Endpoints
-apiRouter.get('/maintenance/spare-parts', (_req: Request, res: Response) => {
-  res.json({ success: true, data: sparePartsStore });
-});
-
-apiRouter.post('/maintenance/spare-parts', async (req: Request, res: Response) => {
-  try {
-    const payload = req.body || {};
-    const newSpare = {
-      id: `SP-${Date.now()}`,
-      code: payload.code || `SP-${Date.now().toString().slice(-4)}`,
-      name: payload.name,
-      category: payload.category || 'MECHANICAL',
-      currentStock: Number(payload.currentStock) || 0,
-      minStockAlert: Number(payload.minStockAlert) || 2,
-      unit: payload.unit || 'عدد',
-      compatibleMachines: Array.isArray(payload.compatibleMachines) ? payload.compatibleMachines : [],
-      storageLocation: payload.storageLocation || 'انبار فنی نت',
-      unitPrice: Number(payload.unitPrice) || 0,
-    };
-    sparePartsStore = [newSpare, ...sparePartsStore];
-    await persistInventoryAppState();
-    res.status(201).json({
-      success: true,
-      message: 'قطعه یدکی جدید در انبار نت ثبت گردید.',
-      data: newSpare,
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در ثبت قطعه یدکی' });
-  }
-});
-
-// TPM Metrics Summary Endpoint
-apiRouter.get('/maintenance/tpm-metrics', (_req: Request, res: Response) => {
-  try {
-    const totalDowntimeMin = maintenanceRequestsStore.reduce((acc, curr) => acc + (Number(curr.downtimeMinutes) || 0), 0);
-    const breakdownCount = maintenanceRequestsStore.filter(r => r.type === 'CORRECTIVE').length;
-    const completedPmCount = pmPlansStore.filter(p => p.status === 'COMPLETED').length;
-    const totalPmCount = pmPlansStore.length;
-
-    const causesMap: Record<string, { count: number; min: number }> = {};
-    maintenanceRequestsStore.forEach(r => {
-      const cat = r.failureCategory || 'MECHANICAL';
-      if (!causesMap[cat]) causesMap[cat] = { count: 0, min: 0 };
-      causesMap[cat].count += 1;
-      causesMap[cat].min += Number(r.downtimeMinutes) || 0;
-    });
-
-    const topFailureCauses = Object.entries(causesMap).map(([cause, val]) => ({
-      cause,
-      downtimeMinutes: val.min,
-      count: val.count,
-      percentage: totalDowntimeMin > 0 ? Math.round((val.min / totalDowntimeMin) * 100) : 0,
-    })).sort((a, b) => b.downtimeMinutes - a.downtimeMinutes);
-
-    const metrics = {
-      mtbfHours: breakdownCount > 0 ? Math.round((480 - totalDowntimeMin / 60) / breakdownCount) : 120,
-      mttrHours: breakdownCount > 0 ? Math.round((totalDowntimeMin / 60 / breakdownCount) * 10) / 10 : 1.2,
-      availabilityRatePercent: Math.round(((480 - totalDowntimeMin / 60) / 480) * 1000) / 10,
-      overallOeePercent: 78.4,
-      totalDowntimeHours: Math.round((totalDowntimeMin / 60) * 10) / 10,
-      breakdownCount,
-      preventiveComplianceRate: totalPmCount > 0 ? Math.round((completedPmCount / totalPmCount) * 100) : 92,
-      pmpRatio: Math.round((pmPlansStore.length / Math.max(1, pmPlansStore.length + breakdownCount)) * 100),
-      topFailureCauses,
-    };
-
-    res.json({ success: true, data: metrics });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'خطا در محاسبه شاخص‌های TPM' });
-  }
-});
+apiRouter.use(
+  '/maintenance',
+  createMaintenanceRouter({
+    assertAuthorizedRole,
+    invalidateAllApiReadCache,
+  }),
+);
 
 // =========================================================================
 // ENTERPRISE ZERO-HARDCODING MASTER DATA & DYNAMIC MENUS API
@@ -30115,8 +29705,8 @@ apiRouter.put('/workspace/preferences', async (req: Request, res: Response) => {
 // ============================================================================
 
 const VALID_SERVICE_LEVELS = new Set<number>([90, 95, 98, 99]);
-const VALID_LOT_SIZING = new Set<string>(['L4L', 'EOQ', 'MOQ_MULTIPLE', 'FOQ']);
-const VALID_FORECAST_METHODS = new Set<string>(['MOVING_AVG', 'EXP_SMOOTHING', 'SEASONAL']);
+const VALID_LOT_SIZING = new Set<string>(['L4L', 'EOQ', 'MOQ_MULTIPLE', 'FOQ', 'POQ', 'SILVER_MEAL']);
+const VALID_FORECAST_METHODS = new Set<string>(['MOVING_AVG', 'EXP_SMOOTHING', 'SEASONAL', 'HOLT_WINTERS']);
 const VALID_SOP_SCENARIOS = new Set<string>(['BASELINE', 'OVERTIME', 'SUBCONTRACT', 'SHIFT_DEMAND']);
 const VALID_RELEASE_POLICIES = new Set<string>(['CONWIP', 'KANBAN']);
 const VALID_STOCK_STATUSES = new Set<string>(['UNRESTRICTED', 'QUALITY_INSPECTION', 'BLOCKED']);
@@ -30125,6 +29715,10 @@ const VALID_ADJUSTMENT_REASONS = new Set<string>([
   'QUALITY_DEFECT',
   'RECORDING_ERROR',
   'COUNT_RECONCILIATION',
+  'COUNT_DISCREPANCY',
+  'THEFT_DAMAGE',
+  'UNRECORDED_SCRAP',
+  'SYSTEM_ERROR',
 ]);
 
 function parseBoundedNumber(raw: unknown, min: number, max: number): number | null {
@@ -30218,6 +29812,9 @@ apiRouter.put('/planning-control/inventory-policies/:partId', async (req: Reques
     invalidateAllApiReadCache();
     return res.json({ success: true, data: saved });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
     return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در ذخیره سیاست کنترل موجودی قطعه',
@@ -30259,17 +29856,21 @@ apiRouter.put('/planning-control/forecast/:partId', async (req: Request, res: Re
 
 apiRouter.post('/planning-control/forecast/push-mps', async (req: Request, res: Response) => {
   try {
+    const partId = parseCleanString(req.body?.partId, 120) || undefined;
     const partNumber = parseCleanString(req.body?.partNumber, 80);
     const partName = parseCleanString(req.body?.partName, 180) || partNumber;
     const nextMonthQty = parseBoundedNumber(req.body?.nextMonthQty, 1, 50_000_000);
     const pushedBy = parseCleanString(req.body?.pushedBy, 120) || 'واحد برنامه‌ریزی تولید';
-    if (!partNumber || nextMonthQty === null) {
+    if ((!partNumber && !partId) || nextMonthQty === null) {
       return res.status(400).json({ success: false, error: 'کد قطعه و مقدار پیشنهادی برای ارسال به MPS الزامی است.' });
     }
-    const data = await pushForecastToMps({ partNumber, partName, nextMonthQty, pushedBy });
+    const data = await pushForecastToMps({ partId, partNumber, partName, nextMonthQty, pushedBy });
     invalidateAllApiReadCache();
     return res.json({ success: true, data });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
     return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در ارسال پیش‌بینی تقاضا به MPS',
@@ -30285,7 +29886,10 @@ apiRouter.post('/planning-control/sop/lock', async (req: Request, res: Response)
     const ownerName = parseCleanString(req.body?.ownerName, 120) || 'مدیر برنامه‌ریزی و عملیات';
     const totalDemandUnits = parseBoundedNumber(req.body?.totalDemandUnits ?? 0, 0, 500_000_000) ?? 0;
     const totalCapacityHours = parseBoundedNumber(req.body?.totalCapacityHours ?? 0, 0, 50_000_000) ?? 0;
-    const projectedMarginPct = parseBoundedNumber(req.body?.projectedMarginPct ?? 0, -100, 100) ?? 0;
+    const projectedMarginPct =
+      req.body?.projectedMarginPct === null || req.body?.projectedMarginPct === undefined
+        ? null
+        : parseBoundedNumber(req.body?.projectedMarginPct, -100, 100);
 
     if (!monthLabel || !VALID_SOP_SCENARIOS.has(scenario) || !decisionText) {
       return res.status(400).json({ success: false, error: 'ماه، سناریوی مصوب و شرح تصمیم S&OP الزامی است.' });
@@ -30302,6 +29906,9 @@ apiRouter.post('/planning-control/sop/lock', async (req: Request, res: Response)
     invalidateAllApiReadCache();
     return res.json({ success: true, data });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
     return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در قفل‌گذاری نسخه مصوب S&OP',
@@ -30315,6 +29922,9 @@ apiRouter.get('/planning-control/capacity-smed-conwip', async (_req: Request, re
     const data = await getCapacitySmedConwip();
     return res.json({ success: true, data });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
     return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در محاسبه ظرفیت سه‌مرحله‌ای، SMED و CONWIP',
@@ -30327,6 +29937,9 @@ apiRouter.put('/planning-control/smed/rule', async (req: Request, res: Response)
     const id = parseCleanString(req.body?.id, 80) || `smed-${Date.now()}`;
     const fromFamily = parseCleanString(req.body?.fromFamily, 120);
     const toFamily = parseCleanString(req.body?.toFamily, 120);
+    const fromDieId = parseCleanString(req.body?.fromDieId, 120) || null;
+    const toDieId = parseCleanString(req.body?.toDieId, 120) || null;
+    const notes = parseCleanString(req.body?.notes, 300) || null;
     const changeoverMinutes = parseBoundedNumber(req.body?.changeoverMinutes, 1, 1440);
     const costPerMinuteToman = parseBoundedNumber(req.body?.costPerMinuteToman ?? 45_000, 0, 50_000_000);
     if (!fromFamily || !toFamily || changeoverMinutes === null || costPerMinuteToman === null) {
@@ -30336,15 +29949,89 @@ apiRouter.put('/planning-control/smed/rule', async (req: Request, res: Response)
       id,
       fromFamily,
       toFamily,
+      fromDieId,
+      toDieId,
       changeoverMinutes,
       costPerMinuteToman,
+      notes,
     });
     invalidateAllApiReadCache();
     return res.json({ success: true, data });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
     return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در ذخیره قاعده ماتریس SMED',
+    });
+  }
+});
+
+apiRouter.post('/planning-control/smed/apply-sequence', async (req: Request, res: Response) => {
+  try {
+    const rawIds = Array.isArray(req.body?.orderedMoIds) ? req.body.orderedMoIds : [];
+    const orderedMoIds = rawIds
+      .map((v: unknown) => parseCleanString(v, 120))
+      .filter((v: string) => Boolean(v));
+    if (orderedMoIds.length === 0) {
+      return res.status(400).json({ success: false, error: 'لیست دستورات ساخت برای اعمال ترتیب SMED الزامی است.' });
+    }
+    const machineId = parseCleanString(req.body?.machineId, 120) || undefined;
+    const startDateIso = parseCleanString(req.body?.startDateIso, 40) || undefined;
+    const actorName = parseCleanString(req.body?.actorName, 120) || 'برنامه‌ریز تولید';
+    const data = await applySmedOptimizedSequence({
+      orderedMoIds,
+      machineId,
+      startDateIso,
+      actorName,
+    });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در اعمال توالی بهینه SMED روی صف عملیات‌ها',
+    });
+  }
+});
+
+apiRouter.post('/planning-control/finite-scheduling/move', async (req: Request, res: Response) => {
+  try {
+    const productionOperationId = parseCleanString(req.body?.productionOperationId, 120);
+    const targetMachineId = parseCleanString(req.body?.targetMachineId, 120);
+    const targetShiftId = parseCleanString(req.body?.targetShiftId, 120);
+    const assignedDate = parseCleanString(req.body?.assignedDate, 40);
+    const reason = parseCleanString(req.body?.reason, 300) || undefined;
+    const actorName = parseCleanString(req.body?.actorName, 120) || 'برنامه‌ریز تولید';
+
+    if (!productionOperationId || !targetMachineId || !targetShiftId || !assignedDate) {
+      return res.status(400).json({
+        success: false,
+        error: 'شناسه عملیات، ماشین مقصد، شیفت مقصد و تاریخ الزامی است.',
+      });
+    }
+
+    const data = await moveFiniteScheduleOperation({
+      productionOperationId,
+      targetMachineId,
+      targetShiftId,
+      assignedDate,
+      reason,
+      actorName,
+    });
+    invalidateAllApiReadCache();
+    return res.json({ success: true, data });
+  } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
+    return res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'خطا در انتقال عملیات گلوگاه در زمان‌بندی محدود',
     });
   }
 });
@@ -30355,13 +30042,26 @@ apiRouter.put('/planning-control/conwip/cap', async (req: Request, res: Response
     const lineName = parseCleanString(req.body?.lineName, 140);
     const wipCap = parseBoundedNumber(req.body?.wipCap, 1, 100);
     const releasePolicy = parseCleanString(req.body?.releasePolicy ?? 'CONWIP', 20);
+    const rawGate = parseCleanString(req.body?.gateStatus ?? '', 16);
+    const gateStatus: ConwipGateStatus | undefined =
+      rawGate === 'HOLD' || rawGate === 'OPEN' ? (rawGate as ConwipGateStatus) : undefined;
     if (!lineId || !lineName || wipCap === null || !VALID_RELEASE_POLICIES.has(releasePolicy)) {
       return res.status(400).json({ success: false, error: 'مشخصات سقف WIP خط تولید نامعتبر است (محدوده ۱ تا ۱۰۰).' });
     }
-    const data = await saveConwipCap(lineId, lineName, wipCap, releasePolicy as 'CONWIP' | 'KANBAN');
+    const data = await saveConwipCap(
+      lineId,
+      lineName,
+      wipCap,
+      releasePolicy as 'CONWIP' | 'KANBAN',
+      gateStatus,
+      parseCleanString(req.body?.updatedBy ?? '', 120) || undefined,
+    );
     invalidateAllApiReadCache();
     return res.json({ success: true, data });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
     return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در به‌روزرسانی سقف CONWIP/Kanban',
@@ -30399,15 +30099,21 @@ apiRouter.post('/planning-control/stock-status/transition', async (req: Request,
   try {
     const partId = parseCleanString(req.body?.partId, 120);
     const targetStatus = parseCleanString(req.body?.targetStatus, 40);
-    const quantity = parseBoundedNumber(req.body?.quantity, 0, 100_000_000);
+    const sourceStatusRaw = parseCleanString(req.body?.sourceStatus ?? '', 40);
+    const warehouseId = parseCleanString(req.body?.warehouseId ?? '', 120) || undefined;
+    const actorUserId = parseCleanString(req.body?.actorUserId ?? '', 120) || undefined;
+    const quantity = parseBoundedNumber(req.body?.quantity, 0.000001, 100_000_000);
     const reason = parseCleanString(req.body?.reason, 280) || 'تصمیم کاربری کنترل کیفیت (Usage Decision)';
     const updatedBy = parseCleanString(req.body?.updatedBy, 120) || 'بازرس کنترل کیفیت';
     if (!partId || !VALID_STOCK_STATUSES.has(targetStatus) || quantity === null) {
-      return res.status(400).json({ success: false, error: 'شناسه قطعه، وضعیت مقصد و مقدار انتقال نامعتبر است.' });
+      return res.status(400).json({ success: false, error: 'شناسه قطعه، وضعیت مقصد و مقدار انتقال (مثبت) الزامی است.' });
     }
     const data = await transitionStockStatus({
       partId,
       targetStatus: targetStatus as StockStatusThree,
+      sourceStatus: VALID_STOCK_STATUSES.has(sourceStatusRaw) ? (sourceStatusRaw as StockStatusThree) : undefined,
+      warehouseId,
+      actorUserId,
       quantity,
       reason,
       updatedBy,
@@ -30415,6 +30121,14 @@ apiRouter.post('/planning-control/stock-status/transition', async (req: Request,
     invalidateAllApiReadCache();
     return res.json({ success: true, data });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        code: error.code,
+        details: error.details,
+        error: error.message,
+      });
+    }
     return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در تغییر وضعیت موجودی (Usage Decision)',
@@ -30425,25 +30139,30 @@ apiRouter.post('/planning-control/stock-status/transition', async (req: Request,
 apiRouter.post('/planning-control/cycle-count/submit', async (req: Request, res: Response) => {
   try {
     const partId = parseCleanString(req.body?.partId, 120);
-    const partNumber = parseCleanString(req.body?.partNumber, 80);
-    const partName = parseCleanString(req.body?.partName, 180);
+    const partNumber = parseCleanString(req.body?.partNumber ?? '', 80) || undefined;
+    const partName = parseCleanString(req.body?.partName ?? '', 180) || undefined;
+    const warehouseId = parseCleanString(req.body?.warehouseId ?? '', 120) || undefined;
+    const actorUserId = parseCleanString(req.body?.actorUserId ?? '', 120) || undefined;
     const abcRaw = parseCleanString(req.body?.abcClass ?? 'B', 4);
     const abcClass: 'A' | 'B' | 'C' = abcRaw === 'A' || abcRaw === 'B' || abcRaw === 'C' ? abcRaw : 'B';
-    const systemQty = parseBoundedNumber(req.body?.systemQty ?? 0, 0, 100_000_000);
+    const systemQty =
+      req.body?.systemQty !== undefined ? parseBoundedNumber(req.body?.systemQty, 0, 100_000_000) : undefined;
     const countedQty = parseBoundedNumber(req.body?.countedQty, 0, 100_000_000);
     const reasonCode = parseCleanString(req.body?.reasonCode, 40);
     const countedBy = parseCleanString(req.body?.countedBy, 120) || 'انباردار کنترل موجودی';
-    const notes = parseCleanString(req.body?.notes, 400);
+    const notes = parseCleanString(req.body?.notes ?? '', 400);
 
-    if (!partId || !partNumber || systemQty === null || countedQty === null || !VALID_ADJUSTMENT_REASONS.has(reasonCode)) {
+    if (!partId || countedQty === null || !VALID_ADJUSTMENT_REASONS.has(reasonCode)) {
       return res.status(400).json({ success: false, error: 'اطلاعات شمارش فیزیکی یا کد علت مغایرت نامعتبر است.' });
     }
     const data = await submitCycleCount({
       partId,
       partNumber,
-      partName: partName || partNumber,
+      partName,
+      warehouseId,
+      actorUserId,
       abcClass,
-      systemQty,
+      systemQty: systemQty ?? undefined,
       countedQty,
       reasonCode: reasonCode as AdjustmentReasonCode,
       countedBy,
@@ -30452,6 +30171,14 @@ apiRouter.post('/planning-control/cycle-count/submit', async (req: Request, res:
     invalidateAllApiReadCache();
     return res.json({ success: true, data });
   } catch (error) {
+    if (error instanceof PlanningControlError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        code: error.code,
+        details: error.details,
+        error: error.message,
+      });
+    }
     return res.status(500).json({
       success: false,
       error: error instanceof Error ? error.message : 'خطا در ثبت شمارش دوره‌ای و تعدیل موجودی',
@@ -31142,331 +30869,11 @@ async function buildLiveMoMaterialLoadsOverview(): Promise<MoMaterialLoadOvervie
   });
 }
 
-apiRouter.get('/cutting-programs', async (_req: Request, res: Response) => {
-  try {
-    await Promise.all([
-      hydrateCuttingStateFromSystemSetting(),
-      hydratePartAliasesFromSystemSetting(),
-    ]);
-
-    // Enrich rows with live Manufacturing Order status + material load overview + shop-floor part aliases
-    const moMaterialLoads = await buildLiveMoMaterialLoadsOverview();
-    const moStatusById = new Map<string, { moNumber: string; status: string }>();
-    for (const mo of moMaterialLoads) {
-      moStatusById.set(mo.moId, { moNumber: mo.moNumber, status: mo.status });
-      moStatusById.set(mo.moNumber, { moNumber: mo.moNumber, status: mo.status });
-    }
-    for (const mo of manufacturingOrdersStore) {
-      if (!moStatusById.has(mo.id)) {
-        moStatusById.set(mo.id, { moNumber: mo.moNumber, status: mo.status });
-      }
-      if (!moStatusById.has(mo.moNumber)) {
-        moStatusById.set(mo.moNumber, { moNumber: mo.moNumber, status: mo.status });
-      }
-    }
-
-    const enriched = cuttingProgramsStore
-      .map(doc => ({
-        ...doc,
-        rows: doc.rows.map(row => {
-          const liveMo =
-            (row.manufacturingOrderId && moStatusById.get(row.manufacturingOrderId)) ||
-            (row.manufacturingOrderNumber && moStatusById.get(row.manufacturingOrderNumber));
-          const partAlias = resolveStoredPartAlias(row.partId, row.partCode, row.partAlias);
-          return {
-            ...row,
-            ...(partAlias ? { partAlias } : {}),
-            ...(liveMo
-              ? {
-                  manufacturingOrderNumber: liveMo.moNumber,
-                  manufacturingOrderStatus: liveMo.status,
-                }
-              : {}),
-          };
-        }),
-      }))
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-    const nextCuttingNumber = generateNextCuttingNumber();
-    return res.json({
-      success: true,
-      data: {
-        programs: enriched,
-        partSpecs: partCuttingSpecsStore,
-        nextCuttingNumber,
-        lastCuttingNumber: String(cuttingSequenceMeta.lastCuttingNumber),
-        sequenceMeta: cuttingSequenceMeta,
-        moMaterialLoads,
-      },
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: err instanceof Error ? err.message : 'خطا در دریافت لیست برنامه‌های برشکاری',
-    });
-  }
-});
-
-apiRouter.post('/cutting-programs', async (req: Request, res: Response) => {
-  try {
-    await hydrateCuttingStateFromSystemSetting();
-    const body = req.body || {};
-    const saveDefaultSpecs = Boolean(body.saveDefaultSpecs);
-    const { rows, totalWeightKg } = normalizeCuttingProgramRows(body.rows, saveDefaultSpecs);
-
-    if (rows.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'حداقل یک ردیف قطعه باید در برنامه برشکاری ثبت شود.',
-      });
-    }
-
-    const nowIso = new Date().toISOString();
-    const cuttingNumber = String(body.cuttingNumber || '').trim() || generateNextCuttingNumber();
-    const newDoc: CuttingProgramDocument = {
-      id: `CUT-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-      cuttingNumber,
-      programDateJalali: String(body.programDateJalali || '').trim() || nowIso.slice(0, 10),
-      programDateIso: String(body.programDateIso || nowIso.slice(0, 10)).trim(),
-      dayOfWeekFa: String(body.dayOfWeekFa || '').trim(),
-      operatorCode: String(body.operatorCode || '').trim(),
-      operatorName: body.operatorName ? String(body.operatorName).trim() : undefined,
-      formCode: String(body.formCode || 'FR-023-01-1398/03/02').trim(),
-      status:
-        body.status === 'DRAFT' ||
-        body.status === 'IN_CUTTING' ||
-        body.status === 'COMPLETED' ||
-        body.status === 'CANCELLED'
-          ? body.status
-          : 'ISSUED',
-      rows,
-      totalWeightKg,
-      notes: String(body.notes || '').trim(),
-      createdBy: body.createdBy ? String(body.createdBy).trim() : 'کاربر سیستم',
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    cuttingProgramsStore.unshift(newDoc);
-    recordCuttingSequenceNumber(newDoc.cuttingNumber, newDoc.rows);
-    invalidateAllApiReadCache();
-    await Promise.all([persistInventoryAppState(), syncCuttingStateToSystemSetting()]);
-
-    const nextCuttingNumber = generateNextCuttingNumber();
-    return res.status(201).json({
-      success: true,
-      message: `برنامه برشکاری شماره ${newDoc.cuttingNumber} با وزن کل ${Math.round(totalWeightKg)} کیلوگرم ثبت شد (شماره بعدی پیشنهادی: ${nextCuttingNumber}).`,
-      data: newDoc,
-      partSpecs: partCuttingSpecsStore,
-      nextCuttingNumber,
-      lastCuttingNumber: String(cuttingSequenceMeta.lastCuttingNumber),
-      sequenceMeta: cuttingSequenceMeta,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: err instanceof Error ? err.message : 'خطا در ثبت برنامه برشکاری',
-    });
-  }
-});
-
-apiRouter.put('/cutting-programs/:id', async (req: Request, res: Response) => {
-  try {
-    await hydrateCuttingStateFromSystemSetting();
-    const id = String(req.params.id || '').trim();
-    const idx = cuttingProgramsStore.findIndex(p => p.id === id);
-    if (idx < 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'برنامه برشکاری مورد نظر یافت نشد.',
-      });
-    }
-
-    const existing = cuttingProgramsStore[idx];
-    const body = req.body || {};
-    const saveDefaultSpecs = Boolean(body.saveDefaultSpecs);
-    const { rows, totalWeightKg } = Array.isArray(body.rows)
-      ? normalizeCuttingProgramRows(body.rows, saveDefaultSpecs)
-      : { rows: existing.rows, totalWeightKg: existing.totalWeightKg };
-
-    const updated: CuttingProgramDocument = {
-      ...existing,
-      cuttingNumber:
-        typeof body.cuttingNumber === 'string' && body.cuttingNumber.trim()
-          ? body.cuttingNumber.trim()
-          : existing.cuttingNumber,
-      programDateJalali:
-        typeof body.programDateJalali === 'string' && body.programDateJalali.trim()
-          ? body.programDateJalali.trim()
-          : existing.programDateJalali,
-      programDateIso:
-        typeof body.programDateIso === 'string' && body.programDateIso.trim()
-          ? body.programDateIso.trim()
-          : existing.programDateIso,
-      dayOfWeekFa:
-        typeof body.dayOfWeekFa === 'string' ? body.dayOfWeekFa.trim() : existing.dayOfWeekFa,
-      operatorCode:
-        typeof body.operatorCode === 'string' ? body.operatorCode.trim() : existing.operatorCode,
-      operatorName:
-        typeof body.operatorName === 'string' ? body.operatorName.trim() : existing.operatorName,
-      status:
-        body.status === 'DRAFT' ||
-        body.status === 'ISSUED' ||
-        body.status === 'IN_CUTTING' ||
-        body.status === 'COMPLETED' ||
-        body.status === 'CANCELLED'
-          ? body.status
-          : existing.status,
-      rows,
-      totalWeightKg,
-      warehouseIssuedWeightKg:
-        Math.round(
-          rows.reduce((sum, r) => sum + (Number(r.warehouseIssuedWeightKg) || 0), 0) * 100
-        ) / 100,
-      warehouseIssueDocNumbers: Array.from(
-        new Set(rows.map(r => r.warehouseIssueDocNumber).filter((x): x is string => Boolean(x)))
-      ),
-      warehouseIssuedAt: existing.warehouseIssuedAt || null,
-      notes: typeof body.notes === 'string' ? body.notes.trim() : existing.notes,
-      updatedAt: new Date().toISOString(),
-    };
-
-    cuttingProgramsStore[idx] = updated;
-    recordCuttingSequenceNumber(updated.cuttingNumber, updated.rows);
-    invalidateAllApiReadCache();
-    await Promise.all([persistInventoryAppState(), syncCuttingStateToSystemSetting()]);
-
-    const nextCuttingNumber = generateNextCuttingNumber();
-    return res.json({
-      success: true,
-      message: `برنامه برشکاری شماره ${updated.cuttingNumber} به‌روزرسانی شد.`,
-      data: updated,
-      partSpecs: partCuttingSpecsStore,
-      nextCuttingNumber,
-      lastCuttingNumber: String(cuttingSequenceMeta.lastCuttingNumber),
-      sequenceMeta: cuttingSequenceMeta,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: err instanceof Error ? err.message : 'خطا در ویرایش برنامه برشکاری',
-    });
-  }
-});
-
-apiRouter.delete('/cutting-programs/:id', async (req: Request, res: Response) => {
-  try {
-    await hydrateCuttingStateFromSystemSetting();
-    const id = String(req.params.id || '').trim();
-    const idx = cuttingProgramsStore.findIndex(p => p.id === id);
-    if (idx < 0) {
-      return res.status(404).json({ success: false, message: 'برنامه برشکاری یافت نشد.' });
-    }
-    cuttingProgramsStore.splice(idx, 1);
-    invalidateAllApiReadCache();
-    await Promise.all([persistInventoryAppState(), syncCuttingStateToSystemSetting()]);
-    return res.json({
-      success: true,
-      message: 'برنامه برشکاری حذف شد.',
-      nextCuttingNumber: generateNextCuttingNumber(),
-      lastCuttingNumber: String(cuttingSequenceMeta.lastCuttingNumber),
-      sequenceMeta: cuttingSequenceMeta,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: err instanceof Error ? err.message : 'خطا در حذف برنامه برشکاری',
-    });
-  }
-});
-
-apiRouter.get('/cutting-specs', (_req: Request, res: Response) => {
-  return res.json({
-    success: true,
-    data: Object.values(partCuttingSpecsStore).sort((a, b) =>
-      a.partCode.localeCompare(b.partCode, 'fa'),
-    ),
-    map: partCuttingSpecsStore,
-  });
-});
-
-apiRouter.put('/cutting-specs/:partId', async (req: Request, res: Response) => {
-  try {
-    const partId = String(req.params.partId || '').trim();
-    const cutDim = Number(req.body?.defaultCutDimensionMm);
-    if (!partId || !Number.isFinite(cutDim) || cutDim <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'شناسه قطعه و ابعاد برش معتبر (بزرگ‌تر از صفر) الزامی است.',
-      });
-    }
-    const matchedPart = partsStore.find(p => p.id === partId || p.code === partId);
-    const resolvedId = matchedPart?.id || partId;
-    const piecesPerStripRaw =
-      req.body?.piecesPerStrip != null && req.body?.piecesPerStrip !== ''
-        ? Number(req.body.piecesPerStrip)
-        : null;
-    const sideCutRaw =
-      req.body?.defaultSideCutMm != null && req.body?.defaultSideCutMm !== ''
-        ? Number(req.body.defaultSideCutMm)
-        : null;
-
-    const spec: PartCuttingSpec = {
-      partId: resolvedId,
-      partCode: String(req.body?.partCode || matchedPart?.code || resolvedId).trim(),
-      partName: String(req.body?.partName || matchedPart?.name || '').trim(),
-      defaultCutDimensionMm: cutDim,
-      defaultSideCutMm:
-        sideCutRaw !== null && Number.isFinite(sideCutRaw) && sideCutRaw >= 0 ? sideCutRaw : null,
-      piecesPerStrip:
-        piecesPerStripRaw !== null && Number.isFinite(piecesPerStripRaw) && piecesPerStripRaw > 0
-          ? piecesPerStripRaw
-          : null,
-      defaultRawMaterialCode: req.body?.defaultRawMaterialCode
-        ? String(req.body.defaultRawMaterialCode).trim()
-        : partCuttingSpecsStore[resolvedId]?.defaultRawMaterialCode || null,
-      notes: typeof req.body?.notes === 'string' ? req.body.notes.trim() : undefined,
-      updatedAt: new Date().toISOString(),
-    };
-
-    partCuttingSpecsStore[resolvedId] = spec;
-    invalidateAllApiReadCache();
-    await persistInventoryAppState();
-
-    return res.json({
-      success: true,
-      message: `ابعاد برش پیش‌فرض برای قطعه «${spec.partName || spec.partCode}» ذخیره شد.`,
-      data: spec,
-      map: partCuttingSpecsStore,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: err instanceof Error ? err.message : 'خطا در ذخیره ابعاد برش پیش‌فرض',
-    });
-  }
-});
-
-apiRouter.delete('/cutting-specs/:partId', async (req: Request, res: Response) => {
-  try {
-    const partId = String(req.params.partId || '').trim();
-    delete partCuttingSpecsStore[partId];
-    invalidateAllApiReadCache();
-    await persistInventoryAppState();
-    return res.json({ success: true, message: 'ابعاد برش پیش‌فرض حذف شد.' });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: err instanceof Error ? err.message : 'خطا در حذف ابعاد برش پیش‌فرض',
-    });
-  }
-});
-
 /**
  * Create real Manufacturing Order(s) directly from Cutting Program rows
  * (اتصال مستقیم ردیف‌های برنامه برشکاری به شروع تولید هر قطعه / صدور MO)
  */
-apiRouter.post('/cutting-programs/:id/start-production', async (req: Request, res: Response) => {
+const handleCuttingStartProduction = async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id || '').trim();
     const docIdx = cuttingProgramsStore.findIndex(p => p.id === id);
@@ -31546,6 +30953,8 @@ apiRouter.post('/cutting-programs/:id/start-production', async (req: Request, re
             notes: moNotes,
             createdBy: req.body?.createdBy || doc.createdBy || 'برنامه‌ریزی برشکاری',
             allowCompatibilityWarnings: true,
+            overrideConwipHold: Boolean(req.body?.overrideConwipHold),
+            overrideConwipReason: typeof req.body?.overrideConwipReason === 'string' ? req.body.overrideConwipReason.trim() : undefined,
             fallbackParts: partsStore,
             fallbackMachines: machinesStore,
           });
@@ -31600,7 +31009,10 @@ apiRouter.post('/cutting-programs/:id/start-production', async (req: Request, re
     cuttingProgramsStore[docIdx] = doc;
     recordCuttingSequenceNumber(doc.cuttingNumber, doc.rows);
     invalidateAllApiReadCache();
-    await Promise.all([persistInventoryAppState(), syncCuttingStateToSystemSetting()]);
+    await Promise.all([
+      persistInventoryAppState(),
+      upsertCuttingProgramInDb(doc).catch(() => null),
+    ]);
 
     return res.status(createdOrders.length > 0 ? 201 : 400).json({
       success: createdOrders.length > 0,
@@ -31620,7 +31032,7 @@ apiRouter.post('/cutting-programs/:id/start-production', async (req: Request, re
       message: err instanceof Error ? err.message : 'خطا در اتصال برنامه برشکاری به دستور تولید',
     });
   }
-});
+};
 
 /**
  * Post official Warehouse Goods Issue (MIGO 261) directly from Cutting Program (FR-023) rows.
@@ -31628,7 +31040,7 @@ apiRouter.post('/cutting-programs/:id/start-production', async (req: Request, re
  * creates POSTED InventoryDocument + InventoryTransaction + CoilIssueReturnRecord, and prevents
  * double deduction via deterministic Idempotency-Key.
  */
-apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res: Response) => {
+const handleCuttingIssueWarehouse = async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id || '').trim();
     const docIdx = cuttingProgramsStore.findIndex(p => p.id === id);
@@ -32077,7 +31489,7 @@ apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res
     await Promise.all([
       persistInventoryAppState(),
       persistProductionWipState(),
-      syncCuttingStateToSystemSetting(),
+      upsertCuttingProgramInDb(doc).catch(() => null),
     ]);
 
     const totalPostedKg =
@@ -32122,206 +31534,37 @@ apiRouter.post('/cutting-programs/:id/issue-warehouse', async (req: Request, res
       message: err instanceof Error ? err.message : 'خطا در ثبت حواله خروجی برشکاری در انبار',
     });
   }
-});
+};
 
-/**
- * Warehouse Cutting & Active Coil Consumption Report
- * Connects Cutting Programs (FR-023), MIGO 261 goods issues, and live active PhysicalCoils.
- */
-apiRouter.get('/cutting-programs/warehouse-report', async (_req: Request, res: Response) => {
-  try {
-    // 1. Load live coils from PostgreSQL (or memory store fallback)
-    let liveCoils: Array<{
-      id: string;
-      coilId: string;
-      coilPackNumber: string;
-      partId: string;
-      partCode: string;
-      partName: string;
-      materialGrade: string;
-      heatNumber: string;
-      thicknessMm: number;
-      widthMm: number;
-      originalWeightKg: number;
-      remainingWeightKg: number;
-      warehouseId: string;
-      warehouseName: string;
-      warehouseLocationCode: string;
-      ownership: string;
-      qualityStatus: string;
-      physicalStatus: string;
-    }> = [];
-
-    if (isDatabaseUrlConfigured()) {
-      try {
-        const prisma = getPrismaClient();
-        const dbCoils = await prisma.physicalCoil.findMany({
-          include: {
-            part: true,
-            material: true,
-            warehouse: true,
-            warehouseLocation: true,
-          },
-          orderBy: { createdAt: 'desc' },
-        });
-        liveCoils = dbCoils.map((c: any) => ({
-          id: c.id,
-          coilId: c.coilId,
-          coilPackNumber: c.coilPackNumber || c.coilId,
-          partId: c.partId || '',
-          partCode: c.part?.partNumber || '',
-          partName: c.part?.name || '',
-          materialGrade: c.material?.grade || '',
-          heatNumber: c.heatNumber || '',
-          thicknessMm: Number(c.thicknessMm || 0),
-          widthMm: Number(c.widthMm || 0),
-          originalWeightKg: Number(c.originalWeightKg || 0),
-          remainingWeightKg: Number(c.remainingWeightKg || 0),
-          warehouseId: c.warehouseId || '',
-          warehouseName: c.warehouse?.name || '',
-          warehouseLocationCode: c.warehouseLocation?.code || '',
-          ownership: String(c.ownership || ''),
-          qualityStatus: String(c.qualityStatus || 'AVAILABLE'),
-          physicalStatus: String(c.physicalStatus || 'IN_STOCK'),
-        }));
-      } catch {
-        // fallback below
-      }
-    }
-
-    if (liveCoils.length === 0 && physicalCoilsStore.length > 0) {
-      liveCoils = physicalCoilsStore.map((c: any) => ({
-        id: c.id,
-        coilId: c.coilId || c.id,
-        coilPackNumber: c.coilPackNumber || c.coilId || c.id,
-        partId: c.partId || '',
-        partCode: c.partCode || '',
-        partName: c.partName || '',
-        materialGrade: c.materialGrade || '',
-        heatNumber: c.heatNumber || '',
-        thicknessMm: Number(c.thicknessMm || 0),
-        widthMm: Number(c.widthMm || 0),
-        originalWeightKg: Number(c.initialWeightKg || c.originalWeightKg || 0),
-        remainingWeightKg: Number(c.remainingWeightKg || 0),
-        warehouseId: c.warehouseId || '',
-        warehouseName: c.warehouseName || 'انبار ورق و رول',
-        warehouseLocationCode: c.locationCode || c.warehouseLocationCode || '',
-        ownership: String(c.ownership || ''),
-        qualityStatus: String(c.qualityStatus || 'AVAILABLE'),
-        physicalStatus: String(c.physicalStatus || 'IN_STOCK'),
-      }));
-    }
-
-    const coilByAnyKey = new Map<string, (typeof liveCoils)[number]>();
-    for (const c of liveCoils) {
-      coilByAnyKey.set(c.id, c);
-      if (c.coilId) coilByAnyKey.set(c.coilId, c);
-      if (c.coilPackNumber) coilByAnyKey.set(c.coilPackNumber, c);
-    }
-
-    // 2. Flatten cutting program rows + accumulate per-coil usage from Cutting Programs
-    const cutIssuedByCoilId = new Map<string, number>();
-    const cutPlannedByCoilId = new Map<string, number>();
-    const cutProgramsByCoilId = new Map<string, Set<string>>();
-
-    const flatRows: any[] = [];
-    let totalPlannedWeightKg = 0;
-    let totalIssuedWeightKg = 0;
-    let totalSheets = 0;
-
-    const sortedPrograms = [...cuttingProgramsStore].sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-    );
-
-    for (const doc of sortedPrograms) {
-      for (const row of doc.rows) {
-        const matchedCoil =
-          (row.coilId && coilByAnyKey.get(row.coilId)) ||
-          (row.coilCode && coilByAnyKey.get(row.coilCode)) ||
-          (row.coilPackSerial && coilByAnyKey.get(row.coilPackSerial)) ||
-          null;
-
-        const rowCutKg = Number(row.cutWeightKg || 0);
-        const rowIssuedKg = Number(row.warehouseIssuedWeightKg || 0);
-        totalPlannedWeightKg += rowCutKg;
-        totalIssuedWeightKg += rowIssuedKg;
-        totalSheets += Number(row.sheetCount || 0);
-
-        if (matchedCoil) {
-          cutPlannedByCoilId.set(
-            matchedCoil.id,
-            (cutPlannedByCoilId.get(matchedCoil.id) || 0) + rowCutKg,
-          );
-          cutIssuedByCoilId.set(
-            matchedCoil.id,
-            (cutIssuedByCoilId.get(matchedCoil.id) || 0) + rowIssuedKg,
-          );
-          const set = cutProgramsByCoilId.get(matchedCoil.id) || new Set<string>();
-          set.add(doc.cuttingNumber);
-          cutProgramsByCoilId.set(matchedCoil.id, set);
-        }
-
-        flatRows.push({
-          ...row,
-          programId: doc.id,
-          cuttingNumber: doc.cuttingNumber,
-          programDateJalali: doc.programDateJalali,
-          programDateIso: doc.programDateIso,
-          dayOfWeekFa: doc.dayOfWeekFa,
-          operatorCode: doc.operatorCode,
-          programStatus: doc.status,
-          liveCoilRemainingKg: matchedCoil ? matchedCoil.remainingWeightKg : null,
-          liveCoilOriginalKg: matchedCoil ? matchedCoil.originalWeightKg : null,
-          liveCoilWarehouseName: matchedCoil ? matchedCoil.warehouseName : null,
-          liveCoilStatus: matchedCoil ? matchedCoil.physicalStatus : null,
-        });
-      }
-    }
-
-    const activeCoils = liveCoils.filter(
-      c => c.remainingWeightKg > 0.01 && c.physicalStatus !== 'CONSUMED' && c.physicalStatus !== 'SCRAPPED',
-    );
-
-    const coilSummaries = liveCoils.map(c => ({
-      ...c,
-      cutProgramPlannedKg: Math.round((cutPlannedByCoilId.get(c.id) || 0) * 100) / 100,
-      cutProgramIssuedKg: Math.round((cutIssuedByCoilId.get(c.id) || 0) * 100) / 100,
-      cutProgramsCount: cutProgramsByCoilId.get(c.id)?.size || 0,
-      cutProgramNumbers: Array.from(cutProgramsByCoilId.get(c.id) || []),
-      consumedPercent:
-        c.originalWeightKg > 0
-          ? Math.min(100, Math.round(((c.originalWeightKg - c.remainingWeightKg) / c.originalWeightKg) * 1000) / 10)
-          : 0,
-    }));
-
-    return res.json({
-      success: true,
-      data: {
-        summary: {
-          totalPrograms: sortedPrograms.length,
-          totalRows: flatRows.length,
-          totalPlannedWeightKg: Math.round(totalPlannedWeightKg * 100) / 100,
-          totalIssuedWeightKg: Math.round(totalIssuedWeightKg * 100) / 100,
-          pendingIssueWeightKg: Math.max(0, Math.round((totalPlannedWeightKg - totalIssuedWeightKg) * 100) / 100),
-          totalSheets,
-          activeCoilsCount: activeCoils.length,
-          totalActiveCoilsRemainingKg:
-            Math.round(activeCoils.reduce((s, c) => s + c.remainingWeightKg, 0) * 100) / 100,
-          totalActiveCoilsOriginalKg:
-            Math.round(activeCoils.reduce((s, c) => s + c.originalWeightKg, 0) * 100) / 100,
-        },
-        programs: sortedPrograms,
-        rows: flatRows,
-        coils: coilSummaries,
-      },
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: err instanceof Error ? err.message : 'خطا در تهیه گزارش انبار برشکاری و رول‌ها',
-    });
-  }
-});
+// Mount modular Cutting Programs & Cutting Specs router (routes/cuttingProgramRoutes.ts)
+apiRouter.use(
+  '/',
+  createCuttingProgramRouter({
+    getCuttingProgramsStore: () => cuttingProgramsStore,
+    setCuttingProgramsStore: items => {
+      cuttingProgramsStore = items;
+    },
+    getPartCuttingSpecsStore: () => partCuttingSpecsStore,
+    setPartCuttingSpecsStore: map => {
+      partCuttingSpecsStore = map;
+    },
+    getPartsStore: () => partsStore,
+    getPhysicalCoilsStore: () => physicalCoilsStore,
+    getManufacturingOrdersStore: () => manufacturingOrdersStore,
+    getCuttingSequenceMeta: () => cuttingSequenceMeta,
+    generateNextCuttingNumber,
+    recordCuttingSequenceNumber: (cuttingNumber: string, rows?: any[]) =>
+      recordCuttingSequenceNumber(cuttingNumber, Array.isArray(rows) ? rows : []),
+    normalizeCuttingProgramRows,
+    hydratePartAliasesFromSystemSetting,
+    buildLiveMoMaterialLoadsOverview,
+    resolveStoredPartAlias,
+    invalidateAllApiReadCache,
+    persistInventoryAppState,
+    handleStartProduction: handleCuttingStartProduction,
+    handleIssueWarehouse: handleCuttingIssueWarehouse,
+  }),
+);
 
 /**
  * Engineering Readiness Hub:
@@ -33461,268 +32704,16 @@ apiRouter.get('/traceability/coil-to-part', async (_req: Request, res: Response)
 });
 
 /* ============================================================================
- * 25. SHOP-FLOOR OPERATOR KIOSK, FIRST-ARTICLE INSPECTION (FAI),
- *     DOWNTIME LOGGING, AUTOMATIC DIE STROKE PM & SHIFT SCORECARD
+ * 25. SHOP-FLOOR OPERATOR KIOSK (Extracted to routes/shopFloorRoutes.ts)
  * ============================================================================ */
-
-apiRouter.get('/shopfloor/first-article', (req: Request, res: Response) => {
-  try {
-    const moId = typeof req.query.moId === 'string' ? req.query.moId.trim() : undefined;
-    const operationId = typeof req.query.operationId === 'string' ? req.query.operationId.trim() : undefined;
-    const data = listFirstArticleInspections({ moId, operationId });
-    return res.json({ success: true, count: data.length, data });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در دریافت سوابق بازرسی قطعه اول (FAI)',
-    });
-  }
-});
-
-apiRouter.post('/shopfloor/first-article', (req: Request, res: Response) => {
-  try {
-    const body = req.body || {};
-    const moId = String(body.moId || '').trim();
-    const operationId = String(body.operationId || '').trim();
-    const status = String(body.status || 'APPROVED').toUpperCase();
-    if (!moId || !operationId) {
-      return res.status(400).json({ success: false, error: 'شناسه دستور تولید (moId) و مرحله عملیاتی (operationId) الزامی است.' });
-    }
-    if (!['APPROVED', 'CONDITIONAL', 'REJECTED'].includes(status)) {
-      return res.status(400).json({ success: false, error: 'وضعیت تایید قطعه اول نامعتبر است.' });
-    }
-    const checklist = body.checklist && typeof body.checklist === 'object' ? body.checklist : {};
-    const created = createFirstArticleInspection({
-      moId,
-      moNumber: String(body.moNumber || moId).trim(),
-      operationId,
-      stepNumber: Number(body.stepNumber) || 10,
-      stepName: String(body.stepName || 'عملیات تولید').trim(),
-      partId: String(body.partId || '').trim(),
-      partCode: String(body.partCode || '').trim(),
-      partName: String(body.partName || '').trim(),
-      machineId: body.machineId ? String(body.machineId).trim() : null,
-      machineName: body.machineName ? String(body.machineName).trim() : null,
-      dieId: body.dieId ? String(body.dieId).trim() : null,
-      dieCode: body.dieCode ? String(body.dieCode).trim() : null,
-      shiftId: String(body.shiftId || 'SHIFT-MORNING').trim(),
-      shiftName: String(body.shiftName || 'شیفت صبح').trim(),
-      inspectorName: String(body.inspectorName || 'بازرس QC / سرپرست خط').trim(),
-      status: status as 'APPROVED' | 'CONDITIONAL' | 'REJECTED',
-      checklist: {
-        dimensionsOk: Boolean(checklist.dimensionsOk),
-        surfaceOk: Boolean(checklist.surfaceOk),
-        punchingOk: Boolean(checklist.punchingOk),
-        thicknessOk: Boolean(checklist.thicknessOk),
-      },
-      notes: typeof body.notes === 'string' ? body.notes.trim() : undefined,
-    });
-    invalidateAllApiReadCache();
-    return res.status(201).json({
-      success: true,
-      message:
-        status === 'REJECTED'
-          ? 'قطعه اول مردود ثبت شد؛ ادامه تولید نیازمند اصلاح قالب/تنظیم یا تایید سرپرست است.'
-          : 'بازرسی قطعه اول (FAI) با موفقیت ثبت و مجوز شروع خط صادر شد.',
-      data: created,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در ثبت بازرسی قطعه اول (FAI)',
-    });
-  }
-});
-
-apiRouter.get('/shopfloor/downtime', (req: Request, res: Response) => {
-  try {
-    const shiftId = typeof req.query.shiftId === 'string' ? req.query.shiftId.trim() : undefined;
-    const machineId = typeof req.query.machineId === 'string' ? req.query.machineId.trim() : undefined;
-    const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
-    const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
-    const events = listDowntimeEvents({ shiftId, machineId, dateFrom, dateTo });
-    return res.json({
-      success: true,
-      count: events.length,
-      reasons: DOWNTIME_REASONS,
-      data: events,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در دریافت سوابق توقفات کف کارخانه',
-    });
-  }
-});
-
-apiRouter.post('/shopfloor/downtime', (req: Request, res: Response) => {
-  try {
-    const body = req.body || {};
-    const reasonCode = String(body.reasonCode || '').trim();
-    const durationMinutes = Number(body.durationMinutes);
-    if (!reasonCode) {
-      return res.status(400).json({ success: false, error: 'انتخاب علت توقف خط الزامی است.' });
-    }
-    if (!Number.isFinite(durationMinutes) || durationMinutes <= 0 || durationMinutes > 1440) {
-      return res.status(400).json({ success: false, error: 'مدت زمان توقف باید بین ۱ تا ۱۴۴۰ دقیقه باشد.' });
-    }
-    const endedAt = body.endedAt ? String(body.endedAt) : new Date().toISOString();
-    const startedAt = body.startedAt
-      ? String(body.startedAt)
-      : new Date(new Date(endedAt).getTime() - durationMinutes * 60_000).toISOString();
-
-    const created = createDowntimeEvent({
-      moId: body.moId ? String(body.moId).trim() : null,
-      moNumber: body.moNumber ? String(body.moNumber).trim() : null,
-      operationId: body.operationId ? String(body.operationId).trim() : null,
-      stepName: body.stepName ? String(body.stepName).trim() : null,
-      machineId: body.machineId ? String(body.machineId).trim() : null,
-      machineCode: body.machineCode ? String(body.machineCode).trim() : null,
-      machineName: String(body.machineName || 'خط تولید').trim(),
-      dieId: body.dieId ? String(body.dieId).trim() : null,
-      dieCode: body.dieCode ? String(body.dieCode).trim() : null,
-      shiftId: String(body.shiftId || 'SHIFT-MORNING').trim(),
-      shiftName: String(body.shiftName || 'شیفت صبح').trim(),
-      operatorName: String(body.operatorName || 'اپراتور خط').trim(),
-      reasonCode,
-      reasonLabelFa: typeof body.reasonLabelFa === 'string' ? body.reasonLabelFa.trim() : undefined,
-      isPlanned: typeof body.isPlanned === 'boolean' ? body.isPlanned : undefined,
-      durationMinutes,
-      startedAt,
-      endedAt,
-      notes: typeof body.notes === 'string' ? body.notes.trim() : undefined,
-    });
-    invalidateAllApiReadCache();
-    return res.status(201).json({
-      success: true,
-      message: `توقف خط (${created.reasonLabelFa} — ${created.durationMinutes} دقیقه) ثبت شد.`,
-      data: created,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در ثبت توقف کف کارخانه',
-    });
-  }
-});
-
-apiRouter.get('/shopfloor/die-pm-status', async (_req: Request, res: Response) => {
-  try {
-    const result = await getDiePmStatuses(diesStore);
-    return res.json({
-      success: true,
-      serviceLabels: DIE_SERVICE_LABELS,
-      data: result,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در محاسبه وضعیت عمر ضربه و نت پیشگیرانه قالب‌ها',
-    });
-  }
-});
-
-apiRouter.post('/shopfloor/dies/:dieId/record-pm', async (req: Request, res: Response) => {
-  try {
-    const dieId = String(req.params.dieId || '').trim();
-    if (!dieId) {
-      return res.status(400).json({ success: false, error: 'شناسه قالب الزامی است.' });
-    }
-    const body = req.body || {};
-    const serviceTypeRaw = String(body.serviceType || 'SHARPENING').toUpperCase();
-    const validTypes = ['SHARPENING', 'PREVENTIVE_PM', 'REPAIR', 'CALIBRATION'];
-    const serviceType = (validTypes.includes(serviceTypeRaw) ? serviceTypeRaw : 'PREVENTIVE_PM') as
-      | 'SHARPENING'
-      | 'PREVENTIVE_PM'
-      | 'REPAIR'
-      | 'CALIBRATION';
-
-    const record = await recordDiePmService({
-      dieId,
-      serviceType,
-      performedBy: String(body.performedBy || 'مسئول قالب‌سازی').trim(),
-      notes: typeof body.notes === 'string' ? body.notes.trim() : undefined,
-      pmIntervalStrokes:
-        body.pmIntervalStrokes != null && body.pmIntervalStrokes !== ''
-          ? Number(body.pmIntervalStrokes)
-          : undefined,
-      diesStoreRef: diesStore,
-    });
-    invalidateAllApiReadCache();
-    return res.status(201).json({
-      success: true,
-      message: 'سرویس / تیزکاری قالب ثبت شد و شمارشگر دوره PM بازنشانی گردید.',
-      data: record,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در ثبت سرویس پیشگیرانه قالب',
-    });
-  }
-});
-
-apiRouter.patch('/shopfloor/dies/:dieId/pm-config', async (req: Request, res: Response) => {
-  try {
-    const dieId = String(req.params.dieId || '').trim();
-    if (!dieId) {
-      return res.status(400).json({ success: false, error: 'شناسه قالب الزامی است.' });
-    }
-    const body = req.body || {};
-    const pmIntervalStrokes =
-      body.pmIntervalStrokes != null && body.pmIntervalStrokes !== ''
-        ? Number(body.pmIntervalStrokes)
-        : undefined;
-    const currentStrokes =
-      body.currentStrokes != null && body.currentStrokes !== ''
-        ? Number(body.currentStrokes)
-        : undefined;
-
-    if (pmIntervalStrokes != null && (!Number.isFinite(pmIntervalStrokes) || pmIntervalStrokes < 500)) {
-      return res.status(400).json({ success: false, error: 'دوره سرویس قالب باید حداقل ۵۰۰ ضرب باشد.' });
-    }
-    if (currentStrokes != null && (!Number.isFinite(currentStrokes) || currentStrokes < 0)) {
-      return res.status(400).json({ success: false, error: 'تعداد ضرب فعلی نمی‌تواند منفی باشد.' });
-    }
-
-    await updateDiePmConfig({
-      dieId,
-      pmIntervalStrokes,
-      currentStrokes,
-      diesStoreRef: diesStore,
-    });
-    invalidateAllApiReadCache();
-    return res.json({
-      success: true,
-      message: 'تنظیمات دوره سرویس و شمارشگر ضرب قالب به‌روزرسانی شد.',
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در به‌روزرسانی تنظیمات PM قالب',
-    });
-  }
-});
-
-apiRouter.get('/shopfloor/shift-scorecard', async (req: Request, res: Response) => {
-  try {
-    const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
-    const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
-    const shiftFilter = typeof req.query.shift === 'string' ? req.query.shift.trim() : undefined;
-    const data = await buildShiftScorecard({
-      dateFrom,
-      dateTo,
-      shiftFilter,
-      fallbackLogs: productionLogsStore,
-    });
-    return res.json({ success: true, data });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در محاسبه کارنامه شیفتی اپراتورها و گزارش بهره‌وری',
-    });
-  }
-});
+apiRouter.use(
+  '/shopfloor',
+  createShopFloorRouter({
+    getDiesStore: () => diesStore,
+    getProductionLogsStore: () => productionLogsStore,
+    invalidateAllApiReadCache,
+  }),
+);
 
 /* ============================================================================
  * 26. FACTORY OPERATIONS CONTROL CENTER:
@@ -33847,657 +32838,18 @@ async function postFactoryOpsInventoryDocument(params: {
   return docNumber;
 }
 
-// 26.1. Subcontracting Dispatch & Return Reconciliation
-apiRouter.get('/factory-ops/subcontracts', (req: Request, res: Response) => {
-  try {
-    const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
-    const vendor = typeof req.query.vendor === 'string' ? req.query.vendor.trim() : undefined;
-    const data = listSubcontractOrders({ status, vendor });
-    return res.json({
-      success: true,
-      processLabels: SUBCONTRACT_PROCESS_LABELS,
-      data,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در دریافت لیست حواله‌های برون‌سپاری',
-    });
-  }
-});
-
-apiRouter.post('/factory-ops/subcontracts', async (req: Request, res: Response) => {
-  try {
-    const body = req.body || {};
-    const vendorName = String(body.vendorName || '').trim();
-    const partId = String(body.partId || '').trim();
-    const sentQty = Number(body.sentQty);
-    if (!vendorName) {
-      return res.status(400).json({ success: false, error: 'نام پیمانکار الزامی است.' });
-    }
-    if (!partId || !Number.isFinite(sentQty) || sentQty <= 0) {
-      return res.status(400).json({ success: false, error: 'انتخاب قطعه و تعداد ارسال معتبر الزامی است.' });
-    }
-    const matchedPart = partsStore.find(p => p.id === partId || p.code === partId);
-    const partCode = String(body.partCode || matchedPart?.code || partId);
-    const partName = String(body.partName || matchedPart?.name || partCode);
-    const processType = (
-      SUBCONTRACT_PROCESS_LABELS[body.processType as SubcontractProcessType]
-        ? body.processType
-        : 'ZINC_PLATING'
-    ) as SubcontractProcessType;
-    const actorName = String(body.createdBy || 'مسئول انبار و برون‌سپاری').trim();
-    const warehouseId = String(body.warehouseId || 'WH-WIP').trim();
-    const warehouseName = String(body.warehouseName || 'انبار نیمه‌ساخته (WIP)').trim();
-
-    // Auto-post Transfer 311 to Subcontractor Consignment Stock in Inventory & Kardex
-    const autoPostInventory = body.autoPostInventory !== false;
-    let dispatchInventoryDocNumber: string | undefined;
-    if (autoPostInventory) {
-      dispatchInventoryDocNumber = await postFactoryOpsInventoryDocument({
-        prefix: 'SUB-OUT',
-        documentType: 'TRANSFER',
-        movementType: '311',
-        movementLabel: '۳۱۱ - ارسال امانی به پیمانکار (Subcontracting Dispatch)',
-        voucherType: 'WIP_TRANSFER_DISPATCH',
-        warehouseId,
-        warehouseName,
-        targetWarehouseId: 'WH-SUBCONTRACT',
-        targetWarehouseName: `انبار امانی پیمانکار — ${vendorName}`,
-        partId: matchedPart?.id || partId,
-        partCode,
-        partName,
-        quantity: Math.round(sentQty),
-        unit: 'PCS',
-        quantityKg: Number(body.sentWeightKg) || 0,
-        referenceType: 'SUBCONTRACT_DISPATCH',
-        referenceNumber: body.moNumber ? String(body.moNumber) : vendorName,
-        actorName,
-        auditAction: 'SUBCONTRACT_DISPATCH_311',
-        notes: `ارسال ${Math.round(sentQty)} عدد «${partName}» به پیمانکار «${vendorName}» جهت ${SUBCONTRACT_PROCESS_LABELS[processType]}`,
-      });
-    }
-
-    const created = createSubcontractOrder({
-      vendorName,
-      vendorPhone: typeof body.vendorPhone === 'string' ? body.vendorPhone : undefined,
-      processType,
-      partId: matchedPart?.id || partId,
-      partCode,
-      partName,
-      moId: body.moId ? String(body.moId) : null,
-      moNumber: body.moNumber ? String(body.moNumber) : null,
-      sentQty: Math.round(sentQty),
-      sentWeightKg: body.sentWeightKg != null && body.sentWeightKg !== '' ? Number(body.sentWeightKg) : undefined,
-      unitPriceRial: body.unitPriceRial != null && body.unitPriceRial !== '' ? Number(body.unitPriceRial) : undefined,
-      palletCount: Number(body.palletCount) || 1,
-      dispatchDate: typeof body.dispatchDate === 'string' ? body.dispatchDate : undefined,
-      expectedReturnDate:
-        typeof body.expectedReturnDate === 'string' && body.expectedReturnDate
-          ? body.expectedReturnDate
-          : new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10),
-      driverName: typeof body.driverName === 'string' ? body.driverName : undefined,
-      vehiclePlate: typeof body.vehiclePlate === 'string' ? body.vehiclePlate : undefined,
-      warehouseId,
-      warehouseName,
-      dispatchInventoryDocNumber,
-      createdBy: actorName,
-      notes: typeof body.notes === 'string' ? body.notes : undefined,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: `حواله ارسال به پیمانکار (${created.dispatchNumber}) ثبت شد${
-        dispatchInventoryDocNumber ? ` و سند انبار ${dispatchInventoryDocNumber} صادر گردید` : ''
-      }.`,
-      data: created,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در ثبت حواله ارسال به پیمانکار',
-    });
-  }
-});
-
-apiRouter.post('/factory-ops/subcontracts/:id/return', async (req: Request, res: Response) => {
-  try {
-    const id = String(req.params.id || '').trim();
-    const body = req.body || {};
-    const existingList = listSubcontractOrders().orders;
-    const target = existingList.find(o => o.id === id || o.dispatchNumber === id);
-    if (!target) {
-      return res.status(404).json({ success: false, error: 'حواله برون‌سپاری یافت نشد.' });
-    }
-
-    const receivedGoodQty = Math.max(0, Math.round(Number(body.receivedGoodQty) || 0));
-    const vendorScrapQty = Math.max(0, Math.round(Number(body.vendorScrapQty) || 0));
-    const reworkQty = Math.max(0, Math.round(Number(body.reworkQty) || 0));
-    const missingQty = Math.max(0, Math.round(Number(body.missingQty) || 0));
-    const actorName = String(body.receivedBy || 'مسئول انبار / کنترل کیفیت').trim();
-    const autoPostInventory = body.autoPostInventory !== false;
-
-    let inventoryDocNumber: string | undefined;
-    let scrapDocNumber: string | undefined;
-
-    if (autoPostInventory && receivedGoodQty > 0) {
-      inventoryDocNumber = await postFactoryOpsInventoryDocument({
-        prefix: 'SUB-IN',
-        documentType: 'TRANSFER',
-        movementType: '311',
-        movementLabel: '۳۱۱ - برگشت قطعه سالم از پیمانکار (Subcontract Receipt)',
-        voucherType: 'RECEIPT',
-        warehouseId: 'WH-SUBCONTRACT',
-        warehouseName: `انبار امانی پیمانکار — ${target.vendorName}`,
-        targetWarehouseId: target.warehouseId || 'WH-WIP',
-        targetWarehouseName: target.warehouseName || 'انبار نیمه‌ساخته (WIP)',
-        partId: target.partId,
-        partCode: target.partCode,
-        partName: target.partName,
-        quantity: receivedGoodQty,
-        unit: 'PCS',
-        quantityKg: Number(body.receivedWeightKg) || 0,
-        referenceType: 'SUBCONTRACT_RETURN',
-        referenceNumber: target.dispatchNumber,
-        actorName,
-        auditAction: 'SUBCONTRACT_RETURN_GOOD',
-        notes: `برگشت ${receivedGoodQty} عدد قطعه سالم از پیمانکار «${target.vendorName}» (${target.dispatchNumber})`,
-      });
-    }
-
-    if (autoPostInventory && vendorScrapQty + missingQty > 0) {
-      scrapDocNumber = await postFactoryOpsInventoryDocument({
-        prefix: 'SUB-SCRAP',
-        documentType: 'SCRAP',
-        movementType: '551' as any,
-        movementLabel: '۵۵۱ - ثبت ضایعات / کسری پیمانکار در کاردکس',
-        voucherType: 'SCRAP',
-        warehouseId: 'WH-SUBCONTRACT',
-        warehouseName: `انبار امانی پیمانکار — ${target.vendorName}`,
-        partId: target.partId,
-        partCode: target.partCode,
-        partName: target.partName,
-        quantity: vendorScrapQty + missingQty,
-        unit: 'PCS',
-        referenceType: 'SUBCONTRACT_DISCREPANCY',
-        referenceNumber: target.dispatchNumber,
-        actorName,
-        auditAction: 'SUBCONTRACT_RETURN_SCRAP',
-        notes: `ضایعات/کسری برگشتی از پیمانکار «${target.vendorName}» (${target.dispatchNumber}): ${vendorScrapQty} ضایعات، ${missingQty} کسری`,
-      });
-    }
-
-    const updated = recordSubcontractReturn(id, {
-      receivedGoodQty,
-      vendorScrapQty,
-      reworkQty,
-      missingQty,
-      receivedWeightKg: body.receivedWeightKg != null && body.receivedWeightKg !== '' ? Number(body.receivedWeightKg) : undefined,
-      driverOrWaybill: typeof body.driverOrWaybill === 'string' ? body.driverOrWaybill : undefined,
-      inventoryDocNumber,
-      scrapDocNumber,
-      receivedBy: actorName,
-      notes: typeof body.notes === 'string' ? body.notes : undefined,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: `برگشت از پیمانکار (${target.dispatchNumber}) ثبت و با کاردکس انبار همگام‌سازی شد.`,
-      data: updated,
-    });
-  } catch (err) {
-    return res.status(400).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در ثبت برگشت از پیمانکار',
-    });
-  }
-});
-
-// 26.2. Quality NCR, Quarantine & Disposition
-apiRouter.get('/factory-ops/ncrs', (req: Request, res: Response) => {
-  try {
-    const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
-    const severity = typeof req.query.severity === 'string' ? req.query.severity.trim() : undefined;
-    const data = listQualityNcrs({ status, severity });
-    return res.json({
-      success: true,
-      defectCategories: NCR_DEFECT_CATEGORIES,
-      data,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در دریافت لیست گزارش‌های عدم انطباق (NCR)',
-    });
-  }
-});
-
-apiRouter.post('/factory-ops/ncrs', async (req: Request, res: Response) => {
-  try {
-    const body = req.body || {};
-    const partId = String(body.partId || '').trim();
-    const quarantinedQty = Number(body.quarantinedQty);
-    if (!partId || !Number.isFinite(quarantinedQty) || quarantinedQty <= 0) {
-      return res.status(400).json({ success: false, error: 'انتخاب قطعه و تعداد قرنطینه معتبر الزامی است.' });
-    }
-    const matchedPart = partsStore.find(p => p.id === partId || p.code === partId);
-    const partCode = String(body.partCode || matchedPart?.code || partId);
-    const partName = String(body.partName || matchedPart?.name || partCode);
-    const actorName = String(body.reportedBy || 'بازرس کنترل کیفیت (QC)').trim();
-    const quarantineLocation = String(body.quarantineLocation || 'انبار قرنطینه کیفی (QC-HOLD)').trim();
-
-    let quarantineInventoryDocNumber: string | undefined;
-    if (body.autoPostInventory !== false) {
-      quarantineInventoryDocNumber = await postFactoryOpsInventoryDocument({
-        prefix: 'NCR-HLD',
-        documentType: 'STOCK_STATUS_TRANSFER',
-        movementType: '322' as any,
-        movementLabel: '۳۲۲ - انتقال به قرنطینه کیفی (NCR Hold)',
-        voucherType: 'WIP_TRANSFER_DISPATCH',
-        warehouseId: 'WH-WIP',
-        warehouseName: 'انبار نیمه‌ساخته / خط تولید',
-        targetWarehouseId: 'WH-QC-HOLD',
-        targetWarehouseName: quarantineLocation,
-        qmStatusTarget: 'QUALITY_INSPECTION',
-        partId: matchedPart?.id || partId,
-        partCode,
-        partName,
-        quantity: Math.round(quarantinedQty),
-        unit: 'PCS',
-        referenceType: 'QUALITY_NCR',
-        referenceNumber: body.moNumber ? String(body.moNumber) : partCode,
-        actorName,
-        auditAction: 'NCR_QUARANTINE_HOLD',
-        notes: `قرنطینه کیفی ${Math.round(quarantinedQty)} عدد «${partName}» به علت ${String(body.defectCode || 'عدم انطباق')}`,
-      });
-    }
-
-    const created = createQualityNcr({
-      sourceType: (['PRODUCTION_LINE', 'SUBCONTRACTOR', 'INCOMING_COIL', 'FINAL_QC'].includes(body.sourceType)
-        ? body.sourceType
-        : 'PRODUCTION_LINE') as NcrSourceType,
-      severity: (['CRITICAL', 'MAJOR', 'MINOR'].includes(body.severity) ? body.severity : 'MAJOR') as NcrSeverity,
-      defectCode: String(body.defectCode || 'DIMENSION_OUT'),
-      partId: matchedPart?.id || partId,
-      partCode,
-      partName,
-      moId: body.moId ? String(body.moId) : null,
-      moNumber: body.moNumber ? String(body.moNumber) : null,
-      subcontractId: body.subcontractId ? String(body.subcontractId) : null,
-      subcontractNumber: body.subcontractNumber ? String(body.subcontractNumber) : null,
-      coilPackSerial: body.coilPackSerial ? String(body.coilPackSerial) : null,
-      quarantinedQty: Math.round(quarantinedQty),
-      quarantineLocation,
-      quarantineInventoryDocNumber,
-      reportedBy: actorName,
-      rootCause: typeof body.rootCause === 'string' ? body.rootCause : undefined,
-      notes: typeof body.notes === 'string' ? body.notes : undefined,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: `گزارش عدم انطباق ${created.ncrNumber} ثبت و در کاردکس قرنطینه (${quarantineInventoryDocNumber || '—'}) اعمال شد.`,
-      data: created,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در ثبت گزارش عدم انطباق (NCR)',
-    });
-  }
-});
-
-apiRouter.post('/factory-ops/ncrs/:id/disposition', async (req: Request, res: Response) => {
-  try {
-    const id = String(req.params.id || '').trim();
-    const body = req.body || {};
-    const action = String(body.action || '').toUpperCase() as Exclude<NcrDispositionAction, 'PENDING'>;
-    if (!['REWORK', 'RELEASE_TO_STOCK', 'SCRAP', 'RETURN_TO_VENDOR'].includes(action)) {
-      return res.status(400).json({ success: false, error: 'نوع تصمیم تعیین‌تکلیف نامعتبر است.' });
-    }
-    const target = listQualityNcrs().ncrs.find(n => n.id === id || n.ncrNumber === id);
-    if (!target) {
-      return res.status(404).json({ success: false, error: 'گزارش عدم انطباق یافت نشد.' });
-    }
-    const qty = Math.max(1, Math.round(Number(body.quantity) || 0));
-    const actorName = String(body.decidedBy || 'کمیته کیفیت (QC / MRB)').trim();
-
-    let inventoryDocNumber: string | undefined;
-    if (body.autoPostInventory !== false) {
-      if (action === 'RELEASE_TO_STOCK') {
-        inventoryDocNumber = await postFactoryOpsInventoryDocument({
-          prefix: 'NCR-REL',
-          documentType: 'STOCK_STATUS_TRANSFER',
-          movementType: '321',
-          movementLabel: '۳۲۱ - آزادسازی از قرنطینه به موجودی سالم (UD Release)',
-          voucherType: 'WIP_TRANSFER_RECEIPT',
-          warehouseId: 'WH-QC-HOLD',
-          warehouseName: target.quarantineLocation,
-          targetWarehouseId: 'WH-FG',
-          targetWarehouseName: 'انبار محصول / موجودی سالم',
-          qmStatusTarget: 'UNRESTRICTED',
-          partId: target.partId,
-          partCode: target.partCode,
-          partName: target.partName,
-          quantity: qty,
-          unit: 'PCS',
-          referenceType: 'NCR_DISPOSITION',
-          referenceNumber: target.ncrNumber,
-          actorName,
-          auditAction: 'NCR_RELEASE_321',
-          notes: `آزادسازی ${qty} عدد «${target.partName}» از قرنطینه (${target.ncrNumber}) به موجودی سالم`,
-        });
-      } else if (action === 'SCRAP') {
-        inventoryDocNumber = await postFactoryOpsInventoryDocument({
-          prefix: 'NCR-SCR',
-          documentType: 'SCRAP',
-          movementType: '551' as any,
-          movementLabel: '۵۵۱ - اسقاط قطعی قطعات قرنطینه (NCR Scrap)',
-          voucherType: 'SCRAP',
-          warehouseId: 'WH-QC-HOLD',
-          warehouseName: target.quarantineLocation,
-          partId: target.partId,
-          partCode: target.partCode,
-          partName: target.partName,
-          quantity: qty,
-          unit: 'PCS',
-          referenceType: 'NCR_DISPOSITION',
-          referenceNumber: target.ncrNumber,
-          actorName,
-          auditAction: 'NCR_SCRAP_551',
-          notes: `اسقاط قطعی ${qty} عدد «${target.partName}» از قرنطینه (${target.ncrNumber})`,
-        });
-      } else if (action === 'RETURN_TO_VENDOR') {
-        inventoryDocNumber = await postFactoryOpsInventoryDocument({
-          prefix: 'NCR-RTV',
-          documentType: 'RETURN',
-          movementType: '122' as any,
-          movementLabel: '۱۲۲ - مرجوعی کیفی به پیمانکار / تامین‌کننده',
-          voucherType: 'ADJUSTMENT',
-          warehouseId: 'WH-QC-HOLD',
-          warehouseName: target.quarantineLocation,
-          partId: target.partId,
-          partCode: target.partCode,
-          partName: target.partName,
-          quantity: qty,
-          unit: 'PCS',
-          referenceType: 'NCR_DISPOSITION',
-          referenceNumber: target.ncrNumber,
-          actorName,
-          auditAction: 'NCR_RETURN_VENDOR',
-          notes: `مرجوع ${qty} عدد «${target.partName}» به پیمانکار/تامین‌کننده (${target.ncrNumber})`,
-        });
-      }
-    }
-
-    const updated = applyNcrDisposition(id, {
-      action,
-      quantity: qty,
-      decidedBy: actorName,
-      rootCause: typeof body.rootCause === 'string' ? body.rootCause : undefined,
-      correctiveAction: typeof body.correctiveAction === 'string' ? body.correctiveAction : undefined,
-      inventoryDocNumber,
-      notes: typeof body.notes === 'string' ? body.notes : undefined,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: `تعیین‌تکلیف ${target.ncrNumber} ثبت شد${
-        inventoryDocNumber ? ` و سند انبار ${inventoryDocNumber} در کاردکس اعمال گردید` : ''
-      }.`,
-      data: updated,
-    });
-  } catch (err) {
-    return res.status(400).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در ثبت تصمیم تعیین‌تکلیف NCR',
-    });
-  }
-});
-
-// 26.3. Usable Coil Offcuts & Strip Remnants
-apiRouter.get('/factory-ops/offcuts', (req: Request, res: Response) => {
-  try {
-    const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
-    const grade = typeof req.query.grade === 'string' ? req.query.grade.trim() : undefined;
-    const data = listUsableOffcuts(partsStore, { status, grade });
-    return res.json({ success: true, data });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در دریافت لیست نوارهای مازاد و سرکلاف‌های قابل مصرف',
-    });
-  }
-});
-
-apiRouter.post('/factory-ops/offcuts', async (req: Request, res: Response) => {
-  try {
-    const body = req.body || {};
-    const thicknessMm = Number(body.thicknessMm);
-    const widthMm = Number(body.widthMm);
-    const lengthMm = Number(body.lengthMm);
-    const weightKg = Number(body.weightKg);
-    if (!Number.isFinite(thicknessMm) || thicknessMm <= 0 || !Number.isFinite(weightKg) || weightKg <= 0) {
-      return res.status(400).json({ success: false, error: 'ضخامت و وزن معتبر (کیلوگرم) الزامی است.' });
-    }
-    const materialGrade = String(body.materialGrade || 'DC01A').trim();
-    const actorName = String(body.createdBy || 'اپراتور برشکاری / انبار').trim();
-
-    let inventoryDocNumber: string | undefined;
-    if (body.autoPostInventory !== false) {
-      inventoryDocNumber = await postFactoryOpsInventoryDocument({
-        prefix: 'REM-IN',
-        documentType: 'RECEIPT_RAW_MATERIAL',
-        movementType: '101',
-        movementLabel: '۱۰۱ - رسید نوار مازاد / تکه‌ورق قابل مصرف به قفسه برش',
-        voucherType: 'RECEIPT',
-        warehouseId: 'WH-OFFCUT',
-        warehouseName: String(body.storageLocation || 'قفسه نوارهای مازاد سالن برش'),
-        partId: String(body.rawMaterialCode || `OFFCUT-${materialGrade}-${thicknessMm}`),
-        partCode: String(body.rawMaterialCode || `REM-${materialGrade}-${thicknessMm}MM`),
-        partName: `نوار مازاد ${materialGrade} ضخامت ${thicknessMm}mm عرض ${widthMm || 0}mm`,
-        quantity: weightKg,
-        unit: 'KG',
-        quantityKg: weightKg,
-        referenceType: 'USABLE_OFFCUT',
-        referenceNumber: String(body.sourceCoilSerial || body.sourceCuttingNumber || 'OFFCUT'),
-        actorName,
-        auditAction: 'OFFCUT_RECEIPT_101',
-        notes: `ثبت ${weightKg} کیلوگرم نوار/تکه‌ورق قابل مصرف (${materialGrade}، ${thicknessMm}×${widthMm}×${lengthMm}mm)`,
-      });
-    }
-
-    const created = createUsableOffcut({
-      sourceCoilSerial: body.sourceCoilSerial ? String(body.sourceCoilSerial) : null,
-      sourceCuttingNumber: body.sourceCuttingNumber ? String(body.sourceCuttingNumber) : null,
-      rawMaterialCode: body.rawMaterialCode ? String(body.rawMaterialCode) : null,
-      materialGrade,
-      thicknessMm,
-      widthMm: Number.isFinite(widthMm) && widthMm > 0 ? widthMm : 100,
-      lengthMm: Number.isFinite(lengthMm) && lengthMm > 0 ? lengthMm : 1000,
-      pieceCount: Number(body.pieceCount) || 1,
-      weightKg,
-      storageLocation: typeof body.storageLocation === 'string' ? body.storageLocation : undefined,
-      inventoryDocNumber,
-      createdBy: actorName,
-      notes: typeof body.notes === 'string' ? body.notes : undefined,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: `تکه‌ورق / نوار مازاد (${created.offcutCode}) ثبت و در موجودی قفسه برش اعمال شد.`,
-      data: created,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در ثبت نوار مازاد / سرکلاف',
-    });
-  }
-});
-
-apiRouter.post('/factory-ops/offcuts/:id/action', async (req: Request, res: Response) => {
-  try {
-    const id = String(req.params.id || '').trim();
-    const body = req.body || {};
-    const action = String(body.action || '').toUpperCase() as 'RESERVE' | 'CONSUME' | 'SCRAP' | 'RELEASE';
-    if (!['RESERVE', 'CONSUME', 'SCRAP', 'RELEASE'].includes(action)) {
-      return res.status(400).json({ success: false, error: 'عملیات درخواستی روی نوار مازاد نامعتبر است.' });
-    }
-    const existing = listUsableOffcuts(partsStore).offcuts.find(o => o.id === id || o.offcutCode === id);
-    if (!existing) {
-      return res.status(404).json({ success: false, error: 'نوار مازاد یافت نشد.' });
-    }
-    const actorName = String(body.actorName || 'مسئول برشکاری / تولید').trim();
-    let inventoryDocNumber: string | undefined;
-
-    if (action === 'CONSUME') {
-      const consumeKg =
-        body.consumeWeightKg != null && Number(body.consumeWeightKg) > 0
-          ? Math.min(existing.remainingWeightKg, Number(body.consumeWeightKg))
-          : existing.remainingWeightKg;
-      inventoryDocNumber = await postFactoryOpsInventoryDocument({
-        prefix: 'REM-ISS',
-        documentType: 'ISSUE_RAW_MATERIAL',
-        movementType: '261',
-        movementLabel: '۲۶۱ - مصرف نوار مازاد در دستور ساخت',
-        voucherType: 'ISSUE',
-        warehouseId: 'WH-OFFCUT',
-        warehouseName: existing.storageLocation,
-        partId: existing.rawMaterialCode || existing.offcutCode,
-        partCode: existing.rawMaterialCode || existing.offcutCode,
-        partName: `نوار مازاد ${existing.materialGrade} (${existing.thicknessMm}mm)`,
-        quantity: consumeKg,
-        unit: 'KG',
-        quantityKg: consumeKg,
-        referenceType: 'OFFCUT_CONSUME',
-        referenceNumber: String(body.moNumber || existing.offcutCode),
-        actorName,
-        auditAction: 'OFFCUT_CONSUME_261',
-        notes: `مصرف ${consumeKg} کیلوگرم از ${existing.offcutCode} برای ${body.moNumber || body.partName || 'تولید'}`,
-      });
-    } else if (action === 'SCRAP') {
-      inventoryDocNumber = await postFactoryOpsInventoryDocument({
-        prefix: 'REM-SCR',
-        documentType: 'SCRAP',
-        movementType: '551' as any,
-        movementLabel: '۵۵۱ - اسقاط نوار مازاد غیرقابل مصرف',
-        voucherType: 'SCRAP',
-        warehouseId: 'WH-OFFCUT',
-        warehouseName: existing.storageLocation,
-        partId: existing.rawMaterialCode || existing.offcutCode,
-        partCode: existing.rawMaterialCode || existing.offcutCode,
-        partName: `نوار مازاد ${existing.materialGrade} (${existing.thicknessMm}mm)`,
-        quantity: existing.remainingWeightKg,
-        unit: 'KG',
-        quantityKg: existing.remainingWeightKg,
-        referenceType: 'OFFCUT_SCRAP',
-        referenceNumber: existing.offcutCode,
-        actorName,
-        auditAction: 'OFFCUT_SCRAP_551',
-        notes: `اسقاط ${existing.remainingWeightKg} کیلوگرم از ${existing.offcutCode}`,
-      });
-    }
-
-    const updated = consumeOrUpdateOffcut(id, {
-      action,
-      moNumber: typeof body.moNumber === 'string' ? body.moNumber : undefined,
-      partName: typeof body.partName === 'string' ? body.partName : undefined,
-      consumeWeightKg: body.consumeWeightKg != null ? Number(body.consumeWeightKg) : undefined,
-      inventoryDocNumber,
-      notes: typeof body.notes === 'string' ? body.notes : undefined,
-    });
-
-    return res.json({
-      success: true,
-      message: `وضعیت ${existing.offcutCode} به‌روزرسانی شد${
-        inventoryDocNumber ? ` (سند کاردکس: ${inventoryDocNumber})` : ''
-      }.`,
-      data: updated,
-    });
-  } catch (err) {
-    return res.status(400).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در به‌روزرسانی نوار مازاد',
-    });
-  }
-});
-
-// 26.4. Executive Morning Brief & Shift Handover Logbook
-apiRouter.get('/factory-ops/morning-brief', async (_req: Request, res: Response) => {
-  try {
-    let mos: any[] = manufacturingOrdersStore;
-    if (isDatabaseUrlConfigured()) {
-      const dbMos = await listManufacturingOrdersDb().catch(() => null);
-      if (Array.isArray(dbMos)) mos = dbMos;
-    }
-    const data = await buildExecutiveMorningBrief({
-      diesStoreRef: diesStore,
-      partsStoreRef: partsStore,
-      manufacturingOrdersRef: mos,
-    });
-    return res.json({ success: true, data });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در محاسبه پنل جلسه صبحگاهی کارخانه',
-    });
-  }
-});
-
-apiRouter.post('/factory-ops/handovers', (req: Request, res: Response) => {
-  try {
-    const body = req.body || {};
-    const generalNotes = String(body.generalNotes || '').trim();
-    if (!generalNotes) {
-      return res.status(400).json({ success: false, error: 'ثبت خلاصه گزارش تحویل شیفت الزامی است.' });
-    }
-    const created = createShiftHandover({
-      handoverDate: typeof body.handoverDate === 'string' ? body.handoverDate : undefined,
-      fromShift: String(body.fromShift || 'شیفت شب'),
-      toShift: String(body.toShift || 'شیفت صبح'),
-      outgoingSupervisor: String(body.outgoingSupervisor || 'سرپرست شیفت خروجی'),
-      priorityLevel: (['NORMAL', 'HIGH', 'CRITICAL'].includes(body.priorityLevel)
-        ? body.priorityLevel
-        : 'NORMAL') as 'NORMAL' | 'HIGH' | 'CRITICAL',
-      urgentMos: typeof body.urgentMos === 'string' ? body.urgentMos : undefined,
-      machineAndDieNotes: typeof body.machineAndDieNotes === 'string' ? body.machineAndDieNotes : undefined,
-      qualityAndSubcontractNotes:
-        typeof body.qualityAndSubcontractNotes === 'string' ? body.qualityAndSubcontractNotes : undefined,
-      generalNotes,
-    });
-    invalidateAllApiReadCache();
-    return res.status(201).json({
-      success: true,
-      message: 'گزارش دفترچه تحویل شیفت با موفقیت ثبت شد.',
-      data: created,
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در ثبت دفترچه تحویل شیفت',
-    });
-  }
-});
-
-apiRouter.post('/factory-ops/handovers/:id/acknowledge', (req: Request, res: Response) => {
-  try {
-    const id = String(req.params.id || '').trim();
-    const incomingSupervisor = String(req.body?.incomingSupervisor || 'سرپرست شیفت تحویل‌گیرنده').trim();
-    const updated = acknowledgeShiftHandover(id, incomingSupervisor);
-    invalidateAllApiReadCache();
-    return res.json({
-      success: true,
-      message: 'تحویل شیفت توسط سرپرست بعدی تایید شد.',
-      data: updated,
-    });
-  } catch (err) {
-    return res.status(400).json({
-      success: false,
-      error: err instanceof Error ? err.message : 'خطا در تایید تحویل شیفت',
-    });
-  }
-});
+// Mount modular Factory Operations Control Center router (routes/factoryOpsRoutes.ts)
+apiRouter.use(
+  '/factory-ops',
+  createFactoryOpsRouter({
+    getPartsStore: () => partsStore,
+    getDiesStore: () => diesStore,
+    getManufacturingOrdersStore: () => manufacturingOrdersStore,
+    buildQualityBridge: buildQualityInventoryBridge,
+    postFactoryOpsInventoryDocument,
+    invalidateAllApiReadCache,
+  }),
+);
 
 
 

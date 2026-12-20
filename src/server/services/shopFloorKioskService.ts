@@ -1,5 +1,3 @@
-import fs from 'fs';
-import path from 'path';
 import { getPrismaClient, isDatabaseUrlConfigured } from '../db/prisma';
 
 export type FaiStatus = 'APPROVED' | 'CONDITIONAL' | 'REJECTED';
@@ -78,168 +76,6 @@ export interface DiePmMetaEntry {
   history: DiePmServiceRecord[];
 }
 
-interface PersistedShopFloorKioskState {
-  version: number;
-  updatedAt: string;
-  firstArticleInspections: FirstArticleInspectionRecord[];
-  downtimeEvents: ShopFloorDowntimeEvent[];
-  diePmMeta: Record<string, DiePmMetaEntry>;
-}
-
-export const DOWNTIME_REASONS: Array<{ code: string; labelFa: string; isPlanned: boolean }> = [
-  { code: 'DIE_CHANGE_SMED', labelFa: 'تنظیم و تعویض قالب (SMED)', isPlanned: true },
-  { code: 'DIE_FAILURE', labelFa: 'نقص قالب / سنبه و ماتریس', isPlanned: false },
-  { code: 'PRESS_MECHANICAL', labelFa: 'خرابی مکانیکی / هیدرولیک پرس', isPlanned: false },
-  { code: 'COIL_CHANGE', labelFa: 'تعویض رول ورق / سرکلاف', isPlanned: true },
-  { code: 'MATERIAL_SHORTAGE', labelFa: 'نبود ورق یا قطعه نیمه‌ساخته', isPlanned: false },
-  { code: 'QC_WAIT', labelFa: 'انتظار تایید کنترل کیفیت (QC)', isPlanned: false },
-  { code: 'ELECTRICAL_UTILITY', labelFa: 'قطع برق / باد / تاسیسات', isPlanned: false },
-  { code: 'OPERATOR_OTHER', labelFa: 'سایر توقفات خط', isPlanned: false },
-];
-
-export const DIE_SERVICE_LABELS: Record<DiePmServiceRecord['serviceType'], string> = {
-  SHARPENING: 'تیزکاری سنبه و ماتریس',
-  PREVENTIVE_PM: 'سرویس دوره‌ای و روانکاری (PM)',
-  REPAIR: 'تعمیر اضطراری و تعویض قطعه قالب',
-  CALIBRATION: 'کالیبراسیون و تنظیم ارتفاع بسته',
-};
-
-const STATE_FILE_PATH = path.resolve(process.cwd(), 'data', 'shopfloor-kiosk-state.json');
-
-let cachedState: PersistedShopFloorKioskState | null = null;
-
-function createEmptyState(): PersistedShopFloorKioskState {
-  return {
-    version: 1,
-    updatedAt: new Date().toISOString(),
-    firstArticleInspections: [],
-    downtimeEvents: [],
-    diePmMeta: {},
-  };
-}
-
-function loadKioskState(): PersistedShopFloorKioskState {
-  if (cachedState) return cachedState;
-  try {
-    if (fs.existsSync(STATE_FILE_PATH)) {
-      const raw = fs.readFileSync(STATE_FILE_PATH, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        cachedState = {
-          version: Number(parsed.version || 1),
-          updatedAt: String(parsed.updatedAt || new Date().toISOString()),
-          firstArticleInspections: Array.isArray(parsed.firstArticleInspections)
-            ? parsed.firstArticleInspections
-            : [],
-          downtimeEvents: Array.isArray(parsed.downtimeEvents) ? parsed.downtimeEvents : [],
-          diePmMeta:
-            parsed.diePmMeta && typeof parsed.diePmMeta === 'object' ? parsed.diePmMeta : {},
-        };
-        return cachedState;
-      }
-    }
-  } catch {
-    // Fall back to fresh state if file is unreadable
-  }
-  cachedState = createEmptyState();
-  return cachedState;
-}
-
-function saveKioskState(state: PersistedShopFloorKioskState): void {
-  state.updatedAt = new Date().toISOString();
-  cachedState = state;
-  try {
-    const dir = path.dirname(STATE_FILE_PATH);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    const tmpPath = `${STATE_FILE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
-    fs.renameSync(tmpPath, STATE_FILE_PATH);
-  } catch {
-    // Non-fatal in read-only environments; state remains live in memory
-  }
-}
-
-export function listFirstArticleInspections(filter?: {
-  moId?: string;
-  operationId?: string;
-}): FirstArticleInspectionRecord[] {
-  const state = loadKioskState();
-  return state.firstArticleInspections
-    .filter(rec => {
-      if (filter?.moId && rec.moId !== filter.moId) return false;
-      if (filter?.operationId && rec.operationId !== filter.operationId) return false;
-      return true;
-    })
-    .sort((a, b) => new Date(b.inspectedAt).getTime() - new Date(a.inspectedAt).getTime());
-}
-
-export function createFirstArticleInspection(
-  input: Omit<FirstArticleInspectionRecord, 'id' | 'inspectedAt'> & { inspectedAt?: string },
-): FirstArticleInspectionRecord {
-  const state = loadKioskState();
-  const record: FirstArticleInspectionRecord = {
-    ...input,
-    id: `FAI-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-    inspectedAt: input.inspectedAt || new Date().toISOString(),
-  };
-  state.firstArticleInspections.unshift(record);
-  if (state.firstArticleInspections.length > 500) {
-    state.firstArticleInspections.length = 500;
-  }
-  saveKioskState(state);
-  return record;
-}
-
-export function listDowntimeEvents(filter?: {
-  shiftId?: string;
-  machineId?: string;
-  dateFrom?: string;
-  dateTo?: string;
-}): ShopFloorDowntimeEvent[] {
-  const state = loadKioskState();
-  const fromMs = filter?.dateFrom ? new Date(`${filter.dateFrom.slice(0, 10)}T00:00:00.000Z`).getTime() : null;
-  const toMs = filter?.dateTo ? new Date(`${filter.dateTo.slice(0, 10)}T23:59:59.999Z`).getTime() : null;
-
-  return state.downtimeEvents
-    .filter(ev => {
-      if (filter?.shiftId && filter.shiftId !== 'ALL' && ev.shiftId !== filter.shiftId && ev.shiftName !== filter.shiftId) {
-        return false;
-      }
-      if (filter?.machineId && ev.machineId !== filter.machineId) return false;
-      const ts = new Date(ev.startedAt || ev.createdAt).getTime();
-      if (fromMs && Number.isFinite(ts) && ts < fromMs) return false;
-      if (toMs && Number.isFinite(ts) && ts > toMs) return false;
-      return true;
-    })
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-}
-
-export function createDowntimeEvent(
-  input: Omit<ShopFloorDowntimeEvent, 'id' | 'createdAt' | 'reasonLabelFa' | 'isPlanned'> & {
-    reasonLabelFa?: string;
-    isPlanned?: boolean;
-  },
-): ShopFloorDowntimeEvent {
-  const state = loadKioskState();
-  const matchedReason = DOWNTIME_REASONS.find(r => r.code === input.reasonCode);
-  const record: ShopFloorDowntimeEvent = {
-    ...input,
-    id: `DT-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-    reasonLabelFa: input.reasonLabelFa || matchedReason?.labelFa || input.reasonCode || 'توقف خط',
-    isPlanned: input.isPlanned ?? matchedReason?.isPlanned ?? false,
-    durationMinutes: Math.max(1, Math.round(Number(input.durationMinutes) || 1)),
-    createdAt: new Date().toISOString(),
-  };
-  state.downtimeEvents.unshift(record);
-  if (state.downtimeEvents.length > 1000) {
-    state.downtimeEvents.length = 1000;
-  }
-  saveKioskState(state);
-  return record;
-}
-
 export interface DiePmStatusRow {
   id: string;
   code: string;
@@ -263,7 +99,394 @@ export interface DiePmStatusRow {
   history: DiePmServiceRecord[];
 }
 
-export async function getDiePmStatuses(diesStoreRef: any[]): Promise<{
+export const DOWNTIME_REASONS: Array<{ code: string; labelFa: string; isPlanned: boolean }> = [
+  { code: 'DIE_CHANGE_SMED', labelFa: 'تنظیم و تعویض قالب (SMED)', isPlanned: true },
+  { code: 'DIE_FAILURE', labelFa: 'نقص قالب / سنبه و ماتریس', isPlanned: false },
+  { code: 'PRESS_MECHANICAL', labelFa: 'خرابی مکانیکی / هیدرولیک پرس', isPlanned: false },
+  { code: 'COIL_CHANGE', labelFa: 'تعویض رول ورق / سرکلاف', isPlanned: true },
+  { code: 'MATERIAL_SHORTAGE', labelFa: 'نبود ورق یا قطعه نیمه‌ساخته', isPlanned: false },
+  { code: 'QC_WAIT', labelFa: 'انتظار تایید کنترل کیفیت (QC)', isPlanned: false },
+  { code: 'ELECTRICAL_UTILITY', labelFa: 'قطع برق / باد / تاسیسات', isPlanned: false },
+  { code: 'OPERATOR_OTHER', labelFa: 'سایر توقفات خط', isPlanned: false },
+];
+
+export const DIE_SERVICE_LABELS: Record<DiePmServiceRecord['serviceType'], string> = {
+  SHARPENING: 'تیزکاری سنبه و ماتریس',
+  PREVENTIVE_PM: 'سرویس دوره‌ای و روانکاری (PM)',
+  REPAIR: 'تعمیر اضطراری و تعویض قطعه قالب',
+  CALIBRATION: 'کالیبراسیون و تنظیم ارتفاع بسته',
+};
+
+// Optional test-only Prisma client override
+let testPrismaOverride: any = null;
+export function __setShopFloorPrismaForTests(prismaMock: any | null): void {
+  testPrismaOverride = prismaMock;
+}
+
+function getDbClient(): any | null {
+  if (testPrismaOverride) return testPrismaOverride;
+  if (!isDatabaseUrlConfigured()) return null;
+  return getPrismaClient();
+}
+
+// Memory fallback ONLY when DATABASE_URL is absent (no JSON disk files!)
+const memoryFallback = {
+  firstArticleInspections: [] as FirstArticleInspectionRecord[],
+  downtimeEvents: [] as ShopFloorDowntimeEvent[],
+  diePmMeta: {} as Record<string, DiePmMetaEntry>,
+};
+
+function mapDbFaiToRecord(row: any): FirstArticleInspectionRecord {
+  const payload =
+    row.measurementsJson && typeof row.measurementsJson === 'object' && !Array.isArray(row.measurementsJson)
+      ? row.measurementsJson
+      : {};
+  const checklist = payload.checklist && typeof payload.checklist === 'object'
+    ? {
+        dimensionsOk: Boolean(payload.checklist.dimensionsOk),
+        surfaceOk: Boolean(payload.checklist.surfaceOk),
+        punchingOk: Boolean(payload.checklist.punchingOk),
+        thicknessOk: Boolean(payload.checklist.thicknessOk),
+      }
+    : { dimensionsOk: true, surfaceOk: true, punchingOk: true, thicknessOk: true };
+
+  const rawStatus = String(row.status || 'APPROVED').toUpperCase();
+  const status: FaiStatus =
+    rawStatus === 'PASSED' || rawStatus === 'APPROVED'
+      ? 'APPROVED'
+      : rawStatus === 'CONDITIONAL'
+        ? 'CONDITIONAL'
+        : 'REJECTED';
+
+  return {
+    id: row.id,
+    moId: row.manufacturingOrderId || payload.moId || '',
+    moNumber: row.moNumber,
+    operationId: row.productionOperationId || payload.operationId || '',
+    stepNumber: Number(row.stepNumber || 10),
+    stepName: row.stepName || '',
+    partId: row.partId || payload.partId || '',
+    partCode: row.partNumber || '',
+    partName: row.partName || '',
+    machineId: row.machineId || payload.machineId || null,
+    machineName: row.machineName || null,
+    dieId: row.dieId || payload.dieId || null,
+    dieCode: row.dieCode || null,
+    shiftId: row.shiftCode || 'SHIFT-1',
+    shiftName: payload.shiftName || row.shiftCode || 'شیفت صبح',
+    inspectorName: row.inspectorName || 'بازرس QC',
+    status,
+    checklist,
+    notes: row.notes || undefined,
+    inspectedAt: row.inspectedAt ? new Date(row.inspectedAt).toISOString() : new Date().toISOString(),
+  };
+}
+
+function mapDbDowntimeToEvent(row: any): ShopFloorDowntimeEvent {
+  const matchedReason = DOWNTIME_REASONS.find(r => r.code === row.reasonCode);
+  let meta: any = {};
+  let cleanNotes = row.notes || undefined;
+  if (typeof row.notes === 'string' && row.notes.startsWith('__META__:')) {
+    try {
+      const idx = row.notes.indexOf('\n');
+      const jsonPart = idx >= 0 ? row.notes.slice(9, idx) : row.notes.slice(9);
+      meta = JSON.parse(jsonPart);
+      cleanNotes = idx >= 0 ? row.notes.slice(idx + 1) || undefined : undefined;
+    } catch {
+      // keep raw notes
+    }
+  }
+  return {
+    id: row.id,
+    moId: row.manufacturingOrderId || meta.moId || null,
+    moNumber: row.moNumber || null,
+    operationId: meta.operationId || null,
+    stepName: meta.stepName || null,
+    machineId: row.machineId || meta.machineId || null,
+    machineCode: row.machineCode || null,
+    machineName: row.machineName || row.machineCode || 'دستگاه خط',
+    dieId: meta.dieId || null,
+    dieCode: meta.dieCode || null,
+    shiftId: row.shiftCode || 'SHIFT-1',
+    shiftName: meta.shiftName || row.shiftCode || 'شیفت صبح',
+    operatorName: row.operatorName || 'اپراتور خط',
+    reasonCode: row.reasonCode,
+    reasonLabelFa: row.reasonLabel || matchedReason?.labelFa || row.reasonCode,
+    isPlanned: meta.isPlanned ?? matchedReason?.isPlanned ?? false,
+    durationMinutes: Number(row.durationMinutes || 1),
+    startedAt: row.startedAt ? new Date(row.startedAt).toISOString() : new Date().toISOString(),
+    endedAt: row.endedAt ? new Date(row.endedAt).toISOString() : new Date().toISOString(),
+    notes: cleanNotes,
+    createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : new Date().toISOString(),
+  };
+}
+
+function mapDbDiePmLogToRecord(row: any): DiePmServiceRecord {
+  const rawType = String(row.serviceType || 'SHARPENING') as DiePmServiceRecord['serviceType'];
+  const serviceType: DiePmServiceRecord['serviceType'] =
+    rawType in DIE_SERVICE_LABELS ? rawType : 'SHARPENING';
+  return {
+    id: row.id,
+    dieId: row.dieId || row.dieCode,
+    dieCode: row.dieCode,
+    serviceType,
+    serviceTypeFa: DIE_SERVICE_LABELS[serviceType] || serviceType,
+    strokesAtService: Number(row.strokesAtService || 0),
+    performedBy: row.performedBy || 'مسئول قالب‌سازی',
+    notes: row.notes || undefined,
+    performedAt: row.performedAt ? new Date(row.performedAt).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function listFirstArticleInspections(filter?: {
+  moId?: string;
+  operationId?: string;
+}): Promise<FirstArticleInspectionRecord[]> {
+  const prisma = getDbClient();
+  if (prisma?.firstArticleInspection) {
+    const rows = await prisma.firstArticleInspection.findMany({
+      orderBy: { inspectedAt: 'desc' },
+      take: 500,
+    });
+    return rows
+      .map(mapDbFaiToRecord)
+      .filter((rec: FirstArticleInspectionRecord) => {
+        if (filter?.moId && rec.moId !== filter.moId && rec.moNumber !== filter.moId) return false;
+        if (filter?.operationId && rec.operationId !== filter.operationId) return false;
+        return true;
+      });
+  }
+
+  return memoryFallback.firstArticleInspections
+    .filter(rec => {
+      if (filter?.moId && rec.moId !== filter.moId && rec.moNumber !== filter.moId) return false;
+      if (filter?.operationId && rec.operationId !== filter.operationId) return false;
+      return true;
+    })
+    .sort((a, b) => new Date(b.inspectedAt).getTime() - new Date(a.inspectedAt).getTime());
+}
+
+export async function createFirstArticleInspection(
+  input: Omit<FirstArticleInspectionRecord, 'id' | 'inspectedAt'> & { inspectedAt?: string },
+): Promise<FirstArticleInspectionRecord> {
+  const inspectedAtIso = input.inspectedAt || new Date().toISOString();
+  const faiNumber = `FAI-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+
+  const prisma = getDbClient();
+  if (prisma?.firstArticleInspection) {
+    const [moMatch, opMatch, partMatch, machineMatch, dieMatch] = await Promise.all([
+      input.moId || input.moNumber
+        ? prisma.manufacturingOrder?.findFirst?.({
+            where: { OR: [{ id: input.moId || '' }, { moNumber: input.moNumber || '' }] },
+            select: { id: true },
+          })
+        : null,
+      input.operationId
+        ? prisma.productionOperation?.findUnique?.({ where: { id: input.operationId }, select: { id: true } })
+        : null,
+      input.partId || input.partCode
+        ? prisma.part?.findFirst?.({
+            where: { OR: [{ id: input.partId || '' }, { partNumber: input.partCode || '' }] },
+            select: { id: true },
+          })
+        : null,
+      input.machineId
+        ? prisma.machine?.findFirst?.({
+            where: { OR: [{ id: input.machineId }, { code: input.machineId }] },
+            select: { id: true, code: true },
+          })
+        : null,
+      input.dieId || input.dieCode
+        ? prisma.die?.findFirst?.({
+            where: { OR: [{ id: input.dieId || '' }, { code: input.dieCode || '' }] },
+            select: { id: true, code: true },
+          })
+        : null,
+    ]);
+
+    const created = await prisma.firstArticleInspection.create({
+      data: {
+        faiNumber,
+        manufacturingOrderId: moMatch?.id || null,
+        moNumber: input.moNumber || 'MO-UNKNOWN',
+        productionOperationId: opMatch?.id || null,
+        partId: partMatch?.id || null,
+        partNumber: input.partCode || '',
+        partName: input.partName || '',
+        stepNumber: Number(input.stepNumber || 10),
+        stepName: input.stepName || '',
+        machineId: machineMatch?.id || null,
+        machineCode: machineMatch?.code || null,
+        machineName: input.machineName || null,
+        dieId: dieMatch?.id || null,
+        dieCode: dieMatch?.code || input.dieCode || null,
+        shiftCode: input.shiftId || 'SHIFT-1',
+        operatorName: input.inspectorName || 'اپراتور خط',
+        inspectorName: input.inspectorName || 'بازرس کنترل کیفیت (QC)',
+        sampleSize: 3,
+        status: input.status === 'APPROVED' ? 'PASSED' : input.status,
+        measurementsJson: {
+          checklist: input.checklist,
+          shiftName: input.shiftName,
+          moId: input.moId,
+          operationId: input.operationId,
+          partId: input.partId,
+          machineId: input.machineId,
+          dieId: input.dieId,
+        },
+        notes: input.notes || null,
+        inspectedAt: new Date(inspectedAtIso),
+      },
+    });
+    return mapDbFaiToRecord(created);
+  }
+
+  const record: FirstArticleInspectionRecord = {
+    ...input,
+    id: faiNumber,
+    inspectedAt: inspectedAtIso,
+  };
+  memoryFallback.firstArticleInspections.unshift(record);
+  if (memoryFallback.firstArticleInspections.length > 500) {
+    memoryFallback.firstArticleInspections.length = 500;
+  }
+  return record;
+}
+
+export async function listDowntimeEvents(filter?: {
+  shiftId?: string;
+  machineId?: string;
+  dateFrom?: string;
+  dateTo?: string;
+}): Promise<ShopFloorDowntimeEvent[]> {
+  const fromMs = filter?.dateFrom ? new Date(`${filter.dateFrom.slice(0, 10)}T00:00:00.000Z`).getTime() : null;
+  const toMs = filter?.dateTo ? new Date(`${filter.dateTo.slice(0, 10)}T23:59:59.999Z`).getTime() : null;
+
+  const prisma = getDbClient();
+  let list: ShopFloorDowntimeEvent[];
+
+  if (prisma?.machineDowntimeEvent) {
+    const where: any = {};
+    if (fromMs || toMs) {
+      where.startedAt = {
+        ...(fromMs ? { gte: new Date(fromMs) } : {}),
+        ...(toMs ? { lte: new Date(toMs) } : {}),
+      };
+    }
+    const rows = await prisma.machineDowntimeEvent.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: 1000,
+    });
+    list = rows.map(mapDbDowntimeToEvent);
+  } else {
+    list = [...memoryFallback.downtimeEvents];
+  }
+
+  return list
+    .filter(ev => {
+      if (filter?.shiftId && filter.shiftId !== 'ALL' && ev.shiftId !== filter.shiftId && ev.shiftName !== filter.shiftId) {
+        return false;
+      }
+      if (filter?.machineId && ev.machineId !== filter.machineId && ev.machineCode !== filter.machineId) {
+        return false;
+      }
+      const ts = new Date(ev.startedAt || ev.createdAt).getTime();
+      if (fromMs && Number.isFinite(ts) && ts < fromMs) return false;
+      if (toMs && Number.isFinite(ts) && ts > toMs) return false;
+      return true;
+    })
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export async function createDowntimeEvent(
+  input: Omit<ShopFloorDowntimeEvent, 'id' | 'createdAt' | 'reasonLabelFa' | 'isPlanned'> & {
+    reasonLabelFa?: string;
+    isPlanned?: boolean;
+  },
+): Promise<ShopFloorDowntimeEvent> {
+  const matchedReason = DOWNTIME_REASONS.find(r => r.code === input.reasonCode);
+  const reasonLabelFa = input.reasonLabelFa || matchedReason?.labelFa || input.reasonCode || 'توقف خط';
+  const isPlanned = input.isPlanned ?? matchedReason?.isPlanned ?? false;
+  const durationMinutes = Math.max(1, Math.round(Number(input.durationMinutes) || 1));
+  const eventNumber = `DT-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+
+  const prisma = getDbClient();
+  if (prisma?.machineDowntimeEvent) {
+    const [machineMatch, moMatch] = await Promise.all([
+      input.machineId || input.machineCode
+        ? prisma.machine?.findFirst?.({
+            where: {
+              OR: [
+                ...(input.machineId ? [{ id: input.machineId }] : []),
+                ...(input.machineCode ? [{ code: input.machineCode }] : []),
+              ],
+            },
+            select: { id: true, code: true, name: true },
+          })
+        : null,
+      input.moId || input.moNumber
+        ? prisma.manufacturingOrder?.findFirst?.({
+            where: {
+              OR: [
+                ...(input.moId ? [{ id: input.moId }] : []),
+                ...(input.moNumber ? [{ moNumber: input.moNumber }] : []),
+              ],
+            },
+            select: { id: true },
+          })
+        : null,
+    ]);
+
+    const meta = {
+      moId: input.moId || null,
+      operationId: input.operationId || null,
+      stepName: input.stepName || null,
+      machineId: input.machineId || null,
+      dieId: input.dieId || null,
+      dieCode: input.dieCode || null,
+      shiftName: input.shiftName,
+      isPlanned,
+    };
+    const encodedNotes = `__META__:${JSON.stringify(meta)}${input.notes ? `\n${input.notes}` : ''}`;
+
+    const created = await prisma.machineDowntimeEvent.create({
+      data: {
+        eventNumber,
+        machineId: machineMatch?.id || null,
+        machineCode: machineMatch?.code || input.machineCode || input.machineId || 'MACHINE',
+        machineName: input.machineName || machineMatch?.name || 'دستگاه خط تولید',
+        manufacturingOrderId: moMatch?.id || null,
+        moNumber: input.moNumber || null,
+        shiftCode: input.shiftId || 'SHIFT-1',
+        reasonCode: input.reasonCode || 'OPERATOR_OTHER',
+        reasonLabel: reasonLabelFa,
+        durationMinutes,
+        operatorName: input.operatorName || 'اپراتور خط',
+        notes: encodedNotes,
+        startedAt: input.startedAt ? new Date(input.startedAt) : new Date(),
+        endedAt: input.endedAt ? new Date(input.endedAt) : new Date(),
+      },
+    });
+    return mapDbDowntimeToEvent(created);
+  }
+
+  const record: ShopFloorDowntimeEvent = {
+    ...input,
+    id: eventNumber,
+    reasonLabelFa,
+    isPlanned,
+    durationMinutes,
+    createdAt: new Date().toISOString(),
+  };
+  memoryFallback.downtimeEvents.unshift(record);
+  if (memoryFallback.downtimeEvents.length > 1000) {
+    memoryFallback.downtimeEvents.length = 1000;
+  }
+  return record;
+}
+
+export async function getDiePmStatuses(diesStoreRef: any[] = []): Promise<{
   summary: {
     totalDies: number;
     overdueCount: number;
@@ -273,7 +496,7 @@ export async function getDiePmStatuses(diesStoreRef: any[]): Promise<{
   };
   dies: DiePmStatusRow[];
 }> {
-  const state = loadKioskState();
+  const prisma = getDbClient();
   let rawDies: Array<{
     id: string;
     code: string;
@@ -289,29 +512,43 @@ export async function getDiePmStatuses(diesStoreRef: any[]): Promise<{
     strokesBetweenSharpening: number;
   }> = [];
 
-  if (isDatabaseUrlConfigured()) {
-    try {
-      const prisma = getPrismaClient();
-      const dbDies = await prisma.die.findMany({
-        include: { part: { select: { partNumber: true, name: true } } },
-        orderBy: { code: 'asc' },
+  const dbHistoryByDie = new Map<string, DiePmServiceRecord[]>();
+
+  if (prisma?.die) {
+    const dbDies = await prisma.die.findMany({
+      include: { part: { select: { partNumber: true, name: true } } },
+      orderBy: { code: 'asc' },
+    });
+    rawDies = dbDies.map((d: any) => ({
+      id: d.id,
+      code: d.code,
+      name: d.name,
+      partId: d.partId || '',
+      partCode: d.part?.partNumber || '',
+      partName: d.part?.name || '',
+      status: String(d.status || 'READY'),
+      location: d.storageLocation || 'انبار قالب‌ها',
+      totalStrokeTarget: Number(d.totalStrokeTarget || 200000),
+      currentStrokes: Number(d.currentStrokes || 0),
+      lastMaintenanceStrokes: Number(d.lastMaintenanceStrokes || 0),
+      strokesBetweenSharpening: Number(d.strokesBetweenSharpening || 25000),
+    }));
+
+    if (prisma.diePmServiceLog) {
+      const dbLogs = await prisma.diePmServiceLog.findMany({
+        orderBy: { performedAt: 'desc' },
+        take: 500,
       });
-      rawDies = dbDies.map((d: any) => ({
-        id: d.id,
-        code: d.code,
-        name: d.name,
-        partId: d.partId || '',
-        partCode: d.part?.partNumber || '',
-        partName: d.part?.name || '',
-        status: String(d.status || 'READY'),
-        location: d.storageLocation || 'انبار قالب‌ها',
-        totalStrokeTarget: Number(d.totalStrokeTarget || 200000),
-        currentStrokes: Number(d.currentStrokes || 0),
-        lastMaintenanceStrokes: Number(d.lastMaintenanceStrokes || 0),
-        strokesBetweenSharpening: Number(d.strokesBetweenSharpening || 25000),
-      }));
-    } catch {
-      // fall back to diesStoreRef
+      for (const row of dbLogs) {
+        if (row.serviceType === 'CONFIG_UPDATE') continue;
+        const mapped = mapDbDiePmLogToRecord(row);
+        const keys = [row.dieId, row.dieCode].filter(Boolean) as string[];
+        for (const k of keys) {
+          const list = dbHistoryByDie.get(k) || [];
+          list.push(mapped);
+          dbHistoryByDie.set(k, list);
+        }
+      }
     }
   }
 
@@ -333,14 +570,22 @@ export async function getDiePmStatuses(diesStoreRef: any[]): Promise<{
   }
 
   const rows: DiePmStatusRow[] = rawDies.map(d => {
-    const meta = state.diePmMeta[d.id] || state.diePmMeta[d.code];
+    const dbHist = dbHistoryByDie.get(d.id) || dbHistoryByDie.get(d.code);
+    const memMeta = memoryFallback.diePmMeta[d.id] || memoryFallback.diePmMeta[d.code];
+    const history = dbHist && dbHist.length > 0 ? dbHist : memMeta?.history || [];
+    const latestService = history[0] || null;
+
     const pmInterval = Math.max(
       500,
-      Number(meta?.pmIntervalStrokes || d.strokesBetweenSharpening || 25000),
+      Number(d.strokesBetweenSharpening || memMeta?.pmIntervalStrokes || 25000),
     );
     const lastPmStrokes = Math.max(
       0,
-      meta ? Number(meta.lastPmStrokes || 0) : Number(d.lastMaintenanceStrokes || 0),
+      d.lastMaintenanceStrokes > 0
+        ? d.lastMaintenanceStrokes
+        : latestService
+          ? latestService.strokesAtService
+          : Number(memMeta?.lastPmStrokes || 0),
     );
     const strokesSinceLastPm = Math.max(0, d.currentStrokes - lastPmStrokes);
     const remainingUntilPm = pmInterval - strokesSinceLastPm;
@@ -371,9 +616,9 @@ export async function getDiePmStatuses(diesStoreRef: any[]): Promise<{
       pmUsagePercent,
       lifeUsagePercent,
       pmAlertLevel,
-      lastPmDate: meta?.lastPmDate || null,
-      lastPmBy: meta?.lastPmBy || null,
-      history: meta?.history || [],
+      lastPmDate: latestService?.performedAt || memMeta?.lastPmDate || null,
+      lastPmBy: latestService?.performedBy || memMeta?.lastPmBy || null,
+      history,
     };
   });
 
@@ -393,16 +638,12 @@ export async function getDiePmStatuses(diesStoreRef: any[]): Promise<{
   };
 }
 
-/**
- * Automatically increments Die stroke counter when shop-floor production is posted.
- * Works safely in both PostgreSQL and memory-fallback modes without ever failing the production post.
- */
 export async function incrementDieStrokesFromProduction(params: {
   dieId?: string | null;
   partId?: string | null;
   operationId?: string | null;
   strokesDelta: number;
-  diesStoreRef: any[];
+  diesStoreRef?: any[];
 }): Promise<{
   dieId: string;
   dieCode: string;
@@ -416,89 +657,82 @@ export async function incrementDieStrokesFromProduction(params: {
   if (delta <= 0) return null;
 
   let resolvedDieId = params.dieId ? String(params.dieId).trim() : '';
+  const prisma = getDbClient();
 
-  if (isDatabaseUrlConfigured()) {
-    try {
-      const prisma = getPrismaClient();
-      if (!resolvedDieId && params.operationId) {
-        const op = await prisma.productionOperation.findUnique({
-          where: { id: params.operationId },
-          select: {
-            plannedDieId: true,
-            manufacturingOrder: { select: { partId: true } },
-          },
-        });
-        if (op?.plannedDieId) {
-          resolvedDieId = op.plannedDieId;
-        } else if (op?.manufacturingOrder?.partId) {
-          const fallbackDie = await prisma.die.findFirst({
-            where: { partId: op.manufacturingOrder.partId, active: true },
-            select: { id: true },
-          });
-          if (fallbackDie) resolvedDieId = fallbackDie.id;
-        }
-      }
-      if (!resolvedDieId && params.partId) {
+  if (prisma?.die) {
+    if (!resolvedDieId && params.operationId && prisma.productionOperation) {
+      const op = await prisma.productionOperation.findUnique({
+        where: { id: params.operationId },
+        select: {
+          plannedDieId: true,
+          manufacturingOrder: { select: { partId: true } },
+        },
+      });
+      if (op?.plannedDieId) {
+        resolvedDieId = op.plannedDieId;
+      } else if (op?.manufacturingOrder?.partId) {
         const fallbackDie = await prisma.die.findFirst({
-          where: { partId: params.partId, active: true },
+          where: { partId: op.manufacturingOrder.partId, active: true },
           select: { id: true },
         });
         if (fallbackDie) resolvedDieId = fallbackDie.id;
       }
+    }
+    if (!resolvedDieId && params.partId) {
+      const fallbackDie = await prisma.die.findFirst({
+        where: { partId: params.partId, active: true },
+        select: { id: true },
+      });
+      if (fallbackDie) resolvedDieId = fallbackDie.id;
+    }
 
-      if (resolvedDieId) {
-        const updatedDie = await prisma.die.update({
-          where: { id: resolvedDieId },
-          data: { currentStrokes: { increment: delta } },
-          select: {
-            id: true,
-            code: true,
-            name: true,
-            currentStrokes: true,
-            lastMaintenanceStrokes: true,
-            strokesBetweenSharpening: true,
-          },
-        });
-        // Mirror into diesStoreRef
-        const memIdx = params.diesStoreRef.findIndex(
-          d => d.id === updatedDie.id || d.code === updatedDie.code,
-        );
-        if (memIdx >= 0) {
-          params.diesStoreRef[memIdx].currentStrokes = updatedDie.currentStrokes;
-        }
-        const state = loadKioskState();
-        const meta = state.diePmMeta[updatedDie.id] || state.diePmMeta[updatedDie.code];
-        const interval = Math.max(500, Number(meta?.pmIntervalStrokes || updatedDie.strokesBetweenSharpening || 25000));
-        const lastPm = meta ? Number(meta.lastPmStrokes || 0) : Number(updatedDie.lastMaintenanceStrokes || 0);
-        const sincePm = Math.max(0, updatedDie.currentStrokes - lastPm);
-        const pct = (sincePm / interval) * 100;
-        return {
-          dieId: updatedDie.id,
-          dieCode: updatedDie.code,
-          dieName: updatedDie.name,
-          addedStrokes: delta,
-          currentStrokes: updatedDie.currentStrokes,
-          pmAlertLevel: pct >= 100 ? 'OVERDUE' : pct >= 85 ? 'WARNING' : 'OK',
-          remainingUntilPm: interval - sincePm,
-        };
+    if (resolvedDieId) {
+      const updatedDie = await prisma.die.update({
+        where: { id: resolvedDieId },
+        data: { currentStrokes: { increment: delta } },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          currentStrokes: true,
+          lastMaintenanceStrokes: true,
+          strokesBetweenSharpening: true,
+        },
+      });
+      const diesRef = Array.isArray(params.diesStoreRef) ? params.diesStoreRef : [];
+      const memIdx = diesRef.findIndex(
+        d => d.id === updatedDie.id || d.code === updatedDie.code,
+      );
+      if (memIdx >= 0) {
+        diesRef[memIdx].currentStrokes = updatedDie.currentStrokes;
       }
-    } catch {
-      // fall through to memory store
+      const interval = Math.max(500, Number(updatedDie.strokesBetweenSharpening || 25000));
+      const lastPm = Number(updatedDie.lastMaintenanceStrokes || 0);
+      const sincePm = Math.max(0, updatedDie.currentStrokes - lastPm);
+      const pct = (sincePm / interval) * 100;
+      return {
+        dieId: updatedDie.id,
+        dieCode: updatedDie.code,
+        dieName: updatedDie.name,
+        addedStrokes: delta,
+        currentStrokes: updatedDie.currentStrokes,
+        pmAlertLevel: pct >= 100 ? 'OVERDUE' : pct >= 85 ? 'WARNING' : 'OK',
+        remainingUntilPm: interval - sincePm,
+      };
     }
   }
 
-  // Memory-fallback die lookup
+  const diesRef = Array.isArray(params.diesStoreRef) ? params.diesStoreRef : [];
   const memDie =
     (resolvedDieId
-      ? params.diesStoreRef.find(d => d.id === resolvedDieId || d.code === resolvedDieId)
+      ? diesRef.find(d => d.id === resolvedDieId || d.code === resolvedDieId)
       : null) ||
-    (params.partId ? params.diesStoreRef.find(d => d.partId === params.partId) : null);
+    (params.partId ? diesRef.find(d => d.partId === params.partId) : null);
 
   if (!memDie) return null;
   memDie.currentStrokes = Number(memDie.currentStrokes || 0) + delta;
 
-  const state = loadKioskState();
-  const meta = state.diePmMeta[memDie.id] || state.diePmMeta[memDie.code];
+  const meta = memoryFallback.diePmMeta[memDie.id] || memoryFallback.diePmMeta[memDie.code];
   const interval = Math.max(500, Number(meta?.pmIntervalStrokes || memDie.strokesBetweenSharpening || 25000));
   const lastPm = meta ? Number(meta.lastPmStrokes || 0) : 0;
   const sincePm = Math.max(0, memDie.currentStrokes - lastPm);
@@ -520,51 +754,74 @@ export async function recordDiePmService(params: {
   performedBy: string;
   notes?: string;
   pmIntervalStrokes?: number;
-  diesStoreRef: any[];
+  diesStoreRef?: any[];
 }): Promise<DiePmServiceRecord> {
-  const state = loadKioskState();
+  const prisma = getDbClient();
   let currentStrokes = 0;
   let dieCode = params.dieId;
+  let dieName = params.dieId;
+  let resolvedDieId: string | null = null;
+  let nextLimit = params.pmIntervalStrokes && params.pmIntervalStrokes >= 500
+    ? Math.round(params.pmIntervalStrokes)
+    : 25000;
 
-  if (isDatabaseUrlConfigured()) {
-    try {
-      const prisma = getPrismaClient();
-      const found = await prisma.die.findFirst({
-        where: { OR: [{ id: params.dieId }, { code: params.dieId }] },
-      });
-      if (found) {
-        currentStrokes = Number(found.currentStrokes || 0);
-        dieCode = found.code;
-        await prisma.die.update({
-          where: { id: found.id },
-          data: {
-            lastMaintenanceStrokes: currentStrokes,
-            ...(params.pmIntervalStrokes && params.pmIntervalStrokes >= 500
-              ? { strokesBetweenSharpening: Math.round(params.pmIntervalStrokes) }
-              : {}),
-            status: 'READY',
-          },
-        });
-      }
-    } catch {
-      // fallback below
+  const diesRef = Array.isArray(params.diesStoreRef) ? params.diesStoreRef : [];
+  const memDie = diesRef.find(d => d.id === params.dieId || d.code === params.dieId);
+  if (memDie) {
+    currentStrokes = Number(memDie.currentStrokes || 0);
+    dieCode = memDie.code || dieCode;
+    dieName = memDie.name || dieName;
+    memDie.status = 'READY';
+    memDie.lastMaintenanceStrokes = currentStrokes;
+    if (params.pmIntervalStrokes && params.pmIntervalStrokes >= 500) {
+      memDie.strokesBetweenSharpening = Math.round(params.pmIntervalStrokes);
     }
   }
 
-  const memDie = params.diesStoreRef.find(d => d.id === params.dieId || d.code === params.dieId);
-  if (memDie) {
-    if (currentStrokes === 0) currentStrokes = Number(memDie.currentStrokes || 0);
-    dieCode = memDie.code || dieCode;
-    memDie.status = 'READY';
-  }
+  if (prisma?.diePmServiceLog) {
+    const found = prisma.die
+      ? await prisma.die.findFirst({
+          where: { OR: [{ id: params.dieId }, { code: params.dieId }] },
+        })
+      : null;
 
-  const existing = state.diePmMeta[params.dieId] || {
-    dieId: params.dieId,
-    dieCode,
-    pmIntervalStrokes: 25000,
-    lastPmStrokes: 0,
-    history: [],
-  };
+    if (found) {
+      resolvedDieId = found.id;
+      currentStrokes = Number(found.currentStrokes || currentStrokes);
+      dieCode = found.code;
+      dieName = found.name;
+      nextLimit =
+        params.pmIntervalStrokes && params.pmIntervalStrokes >= 500
+          ? Math.round(params.pmIntervalStrokes)
+          : Number(found.strokesBetweenSharpening || 25000);
+
+      await prisma.die.update({
+        where: { id: found.id },
+        data: {
+          lastMaintenanceStrokes: currentStrokes,
+          ...(params.pmIntervalStrokes && params.pmIntervalStrokes >= 500
+            ? { strokesBetweenSharpening: Math.round(params.pmIntervalStrokes) }
+            : {}),
+          status: 'READY',
+        },
+      });
+    }
+
+    const createdLog = await prisma.diePmServiceLog.create({
+      data: {
+        dieId: resolvedDieId,
+        dieCode,
+        dieName,
+        serviceType: params.serviceType,
+        strokesAtService: currentStrokes,
+        nextLimitStrokes: nextLimit,
+        performedBy: params.performedBy || 'مسئول قالب‌سازی',
+        notes: params.notes || null,
+        performedAt: new Date(),
+      },
+    });
+    return mapDbDiePmLogToRecord(createdLog);
+  }
 
   const serviceRecord: DiePmServiceRecord = {
     id: `PM-${Date.now()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
@@ -578,17 +835,20 @@ export async function recordDiePmService(params: {
     performedAt: new Date().toISOString(),
   };
 
+  const existing = memoryFallback.diePmMeta[params.dieId] || {
+    dieId: params.dieId,
+    dieCode,
+    pmIntervalStrokes: nextLimit,
+    lastPmStrokes: 0,
+    history: [],
+  };
   existing.dieCode = dieCode;
   existing.lastPmStrokes = currentStrokes;
   existing.lastPmDate = serviceRecord.performedAt;
   existing.lastPmBy = serviceRecord.performedBy;
-  if (params.pmIntervalStrokes && params.pmIntervalStrokes >= 500) {
-    existing.pmIntervalStrokes = Math.round(params.pmIntervalStrokes);
-  }
+  existing.pmIntervalStrokes = nextLimit;
   existing.history = [serviceRecord, ...(existing.history || [])].slice(0, 50);
-
-  state.diePmMeta[params.dieId] = existing;
-  saveKioskState(state);
+  memoryFallback.diePmMeta[params.dieId] = existing;
   return serviceRecord;
 }
 
@@ -598,31 +858,46 @@ export async function updateDiePmConfig(params: {
   currentStrokes?: number;
   diesStoreRef: any[];
 }): Promise<void> {
-  const state = loadKioskState();
+  const prisma = getDbClient();
   let dieCode = params.dieId;
+  let dieName = params.dieId;
 
-  if (isDatabaseUrlConfigured()) {
-    try {
-      const prisma = getPrismaClient();
-      const found = await prisma.die.findFirst({
-        where: { OR: [{ id: params.dieId }, { code: params.dieId }] },
+  if (prisma?.die) {
+    const found = await prisma.die.findFirst({
+      where: { OR: [{ id: params.dieId }, { code: params.dieId }] },
+    });
+    if (found) {
+      dieCode = found.code;
+      dieName = found.name;
+      await prisma.die.update({
+        where: { id: found.id },
+        data: {
+          ...(params.pmIntervalStrokes && params.pmIntervalStrokes >= 500
+            ? { strokesBetweenSharpening: Math.round(params.pmIntervalStrokes) }
+            : {}),
+          ...(params.currentStrokes != null && params.currentStrokes >= 0
+            ? { currentStrokes: Math.round(params.currentStrokes) }
+            : {}),
+        },
       });
-      if (found) {
-        dieCode = found.code;
-        await prisma.die.update({
-          where: { id: found.id },
+      if (prisma.diePmServiceLog) {
+        await prisma.diePmServiceLog.create({
           data: {
-            ...(params.pmIntervalStrokes && params.pmIntervalStrokes >= 500
-              ? { strokesBetweenSharpening: Math.round(params.pmIntervalStrokes) }
-              : {}),
-            ...(params.currentStrokes != null && params.currentStrokes >= 0
-              ? { currentStrokes: Math.round(params.currentStrokes) }
-              : {}),
+            dieId: found.id,
+            dieCode,
+            dieName,
+            serviceType: 'CONFIG_UPDATE',
+            strokesAtService:
+              params.currentStrokes != null ? Math.round(params.currentStrokes) : Number(found.currentStrokes || 0),
+            nextLimitStrokes:
+              params.pmIntervalStrokes && params.pmIntervalStrokes >= 500
+                ? Math.round(params.pmIntervalStrokes)
+                : Number(found.strokesBetweenSharpening || 25000),
+            performedBy: 'تنظیم سیستمی قالب',
+            notes: 'به‌روزرسانی آستانه سرویس یا شمارنده ضرب قالب',
           },
         });
       }
-    } catch {
-      // fallback below
     }
   }
 
@@ -632,9 +907,12 @@ export async function updateDiePmConfig(params: {
     if (params.currentStrokes != null && params.currentStrokes >= 0) {
       memDie.currentStrokes = Math.round(params.currentStrokes);
     }
+    if (params.pmIntervalStrokes && params.pmIntervalStrokes >= 500) {
+      memDie.strokesBetweenSharpening = Math.round(params.pmIntervalStrokes);
+    }
   }
 
-  const existing = state.diePmMeta[params.dieId] || {
+  const existing = memoryFallback.diePmMeta[params.dieId] || {
     dieId: params.dieId,
     dieCode,
     pmIntervalStrokes: 25000,
@@ -644,8 +922,7 @@ export async function updateDiePmConfig(params: {
   if (params.pmIntervalStrokes && params.pmIntervalStrokes >= 500) {
     existing.pmIntervalStrokes = Math.round(params.pmIntervalStrokes);
   }
-  state.diePmMeta[params.dieId] = existing;
-  saveKioskState(state);
+  memoryFallback.diePmMeta[params.dieId] = existing;
 }
 
 export async function buildShiftScorecard(params: {
@@ -654,7 +931,6 @@ export async function buildShiftScorecard(params: {
   shiftFilter?: string;
   fallbackLogs: any[];
 }) {
-  const state = loadKioskState();
   const fromMs = params.dateFrom ? new Date(`${params.dateFrom.slice(0, 10)}T00:00:00.000Z`).getTime() : null;
   const toMs = params.dateTo ? new Date(`${params.dateTo.slice(0, 10)}T23:59:59.999Z`).getTime() : null;
 
@@ -672,34 +948,33 @@ export async function buildShiftScorecard(params: {
   }
 
   let prodRows: UnifiedProdRow[] = [];
+  const prisma = getDbClient();
 
-  if (isDatabaseUrlConfigured()) {
-    try {
-      const prisma = getPrismaClient();
-      const dbReports = await prisma.productionReport.findMany({
-        include: {
-          shift: { select: { name: true, code: true } },
-          operatorUser: { select: { fullName: true } },
-          manufacturingOrder: { include: { part: { select: { name: true } } } },
-        },
-        orderBy: { reportDate: 'desc' },
-        take: 1000,
-      });
-      prodRows = dbReports.map((r: any) => ({
-        shiftName: r.shift?.name || 'شیفت صبح',
-        operatorName: r.operatorUser?.fullName || (r.notes?.match(/اپراتور:\s*([^|·\n]+)/)?.[1]?.trim()) || 'اپراتور خط',
-        partName: r.manufacturingOrder?.part?.name || '',
-        goodQty: Number(r.goodQuantity || 0),
-        scrapQty: Number(r.scrapQuantity || 0),
-        reworkQty: Number(r.reworkQuantity || 0),
-        runTimeMinutes: Number(r.runTimeMinutes || 0),
-        downtimeMinutes: Number(r.downtimeMinutes || 0),
-        downtimeReason: r.downtimeReason || '',
-        timestamp: r.reportDate ? new Date(r.reportDate).toISOString() : new Date().toISOString(),
-      }));
-    } catch {
-      // fallback below
-    }
+  if (prisma?.productionReport) {
+    const dbReports = await prisma.productionReport.findMany({
+      include: {
+        shift: { select: { name: true, code: true } },
+        operatorUser: { select: { fullName: true } },
+        manufacturingOrder: { include: { part: { select: { name: true } } } },
+      },
+      orderBy: { reportDate: 'desc' },
+      take: 1000,
+    });
+    prodRows = dbReports.map((r: any) => ({
+      shiftName: r.shift?.name || 'شیفت صبح',
+      operatorName:
+        r.operatorUser?.fullName ||
+        r.notes?.match(/اپراتور:\s*([^|·\n]+)/)?.[1]?.trim() ||
+        'اپراتور خط',
+      partName: r.manufacturingOrder?.part?.name || '',
+      goodQty: Number(r.goodQuantity || 0),
+      scrapQty: Number(r.scrapQuantity || 0),
+      reworkQty: Number(r.reworkQuantity || 0),
+      runTimeMinutes: Number(r.runTimeMinutes || 0),
+      downtimeMinutes: Number(r.downtimeMinutes || 0),
+      downtimeReason: r.downtimeReason || '',
+      timestamp: r.reportDate ? new Date(r.reportDate).toISOString() : new Date().toISOString(),
+    }));
   }
 
   if (prodRows.length === 0 && Array.isArray(params.fallbackLogs)) {
@@ -719,7 +994,6 @@ export async function buildShiftScorecard(params: {
       }));
   }
 
-  // Filter by date & shift
   const matchesShift = (name: string) => {
     if (!params.shiftFilter || params.shiftFilter === 'ALL') return true;
     return name.includes(params.shiftFilter);
@@ -733,12 +1007,13 @@ export async function buildShiftScorecard(params: {
     return true;
   });
 
-  const filteredDowntime = listDowntimeEvents({
-    dateFrom: params.dateFrom,
-    dateTo: params.dateTo,
-  }).filter(ev => matchesShift(ev.shiftName));
+  const [allDowntime, allFai] = await Promise.all([
+    listDowntimeEvents({ dateFrom: params.dateFrom, dateTo: params.dateTo }),
+    listFirstArticleInspections(),
+  ]);
 
-  const filteredFai = state.firstArticleInspections.filter(rec => {
+  const filteredDowntime = allDowntime.filter(ev => matchesShift(ev.shiftName));
+  const filteredFai = allFai.filter(rec => {
     if (!matchesShift(rec.shiftName)) return false;
     const ts = new Date(rec.inspectedAt).getTime();
     if (fromMs && Number.isFinite(ts) && ts < fromMs) return false;
@@ -746,7 +1021,6 @@ export async function buildShiftScorecard(params: {
     return true;
   });
 
-  // Aggregate by Shift
   const shiftMap = new Map<
     string,
     {
@@ -782,7 +1056,6 @@ export async function buildShiftScorecard(params: {
     return shiftMap.get(key)!;
   };
 
-  // Aggregate by Operator
   const opMap = new Map<
     string,
     {

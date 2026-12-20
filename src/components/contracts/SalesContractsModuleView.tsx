@@ -47,8 +47,6 @@ interface SalesContractsModuleViewProps {
   onGlobalRefresh?: () => void | Promise<void>;
 }
 
-const ORDER_REVISIONS_STORAGE_KEY = 'kpims_order_revisions_v1';
-
 export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> = ({
   parts,
   currentUser,
@@ -66,23 +64,8 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
   const [customerOrders, setCustomerOrders] = useState<CustomerOrder[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Order Revisions Map persisted in localStorage
-  const [orderRevisionsMap, setOrderRevisionsMap] = useState<Record<string, ContractRevisionEntry[]>>(() => {
-    try {
-      const raw = window.localStorage.getItem(ORDER_REVISIONS_STORAGE_KEY);
-      return raw ? JSON.parse(raw) : {};
-    } catch {
-      return {};
-    }
-  });
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(ORDER_REVISIONS_STORAGE_KEY, JSON.stringify(orderRevisionsMap));
-    } catch {
-      // ignore
-    }
-  }, [orderRevisionsMap]);
+  // Order Revisions Map loaded from PostgreSQL (EntityRevisionLog)
+  const [orderRevisionsMap, setOrderRevisionsMap] = useState<Record<string, ContractRevisionEntry[]>>({});
 
   // New Customer Order Modal State
   const [showOrderModal, setShowOrderModal] = useState(false);
@@ -168,20 +151,45 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
   const fetchAllData = useCallback(async () => {
     setLoading(true);
     try {
-      const [cntRes, coilRes, ordRes] = await Promise.all([
+      const [cntRes, coilRes, ordRes, revRes] = await Promise.all([
         fetch('/api/inventory/contracts'),
         fetch('/api/inventory/coils'),
         fetch('/api/planning/customer-orders'),
+        fetch('/api/revisions/CUSTOMER_ORDER'),
       ]);
-      const [cntJson, coilJson, ordJson] = await Promise.all([
+      const [cntJson, coilJson, ordJson, revJson] = await Promise.all([
         cntRes.json(),
         coilRes.json(),
         ordRes.json(),
+        revRes.json().catch(() => ({ success: false })),
       ]);
 
       if (cntJson.success) setContracts(cntJson.data || []);
       if (coilJson.success) setCoils(coilJson.data || []);
       if (ordJson.success) setCustomerOrders(ordJson.data || []);
+      if (revJson?.success && revJson.data && typeof revJson.data === 'object') {
+        const mapped: Record<string, ContractRevisionEntry[]> = {};
+        for (const [entityId, list] of Object.entries(revJson.data as Record<string, any[]>)) {
+          mapped[entityId] = (list || []).map((r: any) => {
+            const first = Array.isArray(r.changes) && r.changes[0] ? r.changes[0] : {};
+            const meta = Array.isArray(r.changes) && r.changes[1] ? r.changes[1] : {};
+            return {
+              id: r.id,
+              revisionNumber: Number(r.version) || 1,
+              timestamp: r.date || '',
+              actor: r.changedBy || 'کاربر سیستم',
+              fieldLabelFa: first.field || 'ویرایش سفارش فروش',
+              oldQty: Number(first.oldVal) || 0,
+              newQty: Number(first.newVal) || 0,
+              unit: meta.field || 'عدد',
+              oldStatus: meta.oldVal || undefined,
+              newStatus: meta.newVal || undefined,
+              reasonFa: r.summary || '',
+            };
+          });
+        }
+        setOrderRevisionsMap(mapped);
+      }
     } catch (err) {
       console.error('Error loading contracts & orders:', err);
     } finally {
@@ -359,6 +367,22 @@ export const SalesContractsModuleView: React.FC<SalesContractsModuleViewProps> =
         if (!res.ok || !json.success) {
           throw new Error(json.error || 'ذخیره تغییرات سفارش در سرور ناموفق بود.');
         }
+
+        // Persist revision log entry in PostgreSQL EntityRevisionLog
+        await fetch(`/api/revisions/CUSTOMER_ORDER/${encodeURIComponent(activeDrawerOrder.id)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            version: newRev.revisionNumber,
+            date: newRev.timestamp,
+            changedBy: newRev.actor,
+            summary: newRev.reasonFa,
+            changes: [
+              { field: newRev.fieldLabelFa, oldVal: String(newRev.oldQty), newVal: String(newRev.newQty) },
+              { field: newRev.unit, oldVal: String(newRev.oldStatus || ''), newVal: String(newRev.newStatus || '') },
+            ],
+          }),
+        }).catch(() => {});
 
         recordAudit({
           actionType: 'UPDATE',

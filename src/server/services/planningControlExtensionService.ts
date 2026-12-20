@@ -8,6 +8,7 @@
 import { getPrismaClient, isDatabaseUrlConfigured, isMissingRelationError } from '../db/prisma';
 import { formatToJalali } from '../../utils/jalali';
 import { releaseReservationInDbTransaction } from './inventoryLedgerService';
+import { buildPastJalaliMonths, getJalaliMonthKey } from './advancedPlanningInventoryService';
 
 const kvCache = new Map<string, unknown>();
 
@@ -780,18 +781,22 @@ export async function computeExtendedFlowKpis(params: {
     status?: string;
   }>;
 }) {
-  const responseLog = await loadJsonSetting<number[]>(KEY_SAPCO_CHANGE_RESPONSE, [
-    18.5, 16.0, 14.2, 12.8, 10.5, 8.4,
-  ]);
+  // Strictly real logged response times — never fabricate hardcoded history
+  const responseLog = await loadJsonSetting<number[]>(KEY_SAPCO_CHANGE_RESPONSE, []);
+
+  const now = new Date();
+  const past6Months = buildPastJalaliMonths(now, 6);
+  const labels = past6Months.map((w) => w.label);
 
   let exactDayCount = 0;
   let earlyProducedCount = 0;
   let lateProducedCount = 0;
   let evaluatedCount = 0;
 
-  for (const mo of params.mos) {
+  const monthlyBuckets = new Map<string, { evaluated: number; exact: number }>();
+
+  for (const mo of params.mos || []) {
     if (!mo.plannedEndDate) continue;
-    evaluatedCount += 1;
     const plannedDay = String(mo.plannedEndDate).slice(0, 10);
     const actualDay = mo.actualEndDate
       ? String(mo.actualEndDate).slice(0, 10)
@@ -799,35 +804,49 @@ export async function computeExtendedFlowKpis(params: {
         ? plannedDay
         : null;
     if (!actualDay) continue;
-    if (actualDay === plannedDay) {
+
+    evaluatedCount += 1;
+    const isExact = actualDay === plannedDay;
+    if (isExact) {
       exactDayCount += 1;
     } else if (actualDay < plannedDay) {
       earlyProducedCount += 1;
     } else {
       lateProducedCount += 1;
     }
+
+    const mKey = getJalaliMonthKey(mo.plannedEndDate);
+    if (mKey) {
+      const b = monthlyBuckets.get(mKey) || { evaluated: 0, exact: 0 };
+      b.evaluated += 1;
+      if (isExact) b.exact += 1;
+      monthlyBuckets.set(mKey, b);
+    }
   }
 
-  const exactDayPct =
-    evaluatedCount > 0 ? Math.round((exactDayCount / evaluatedCount) * 1000) / 10 : 84.5;
-  const earlyProductionTrapPct =
-    evaluatedCount > 0 ? Math.round((earlyProducedCount / evaluatedCount) * 1000) / 10 : 9.2;
+  const exactDayPct: number | null =
+    evaluatedCount > 0 ? Math.round((exactDayCount / evaluatedCount) * 1000) / 10 : null;
+  const earlyProductionTrapPct: number | null =
+    evaluatedCount > 0 ? Math.round((earlyProducedCount / evaluatedCount) * 1000) / 10 : null;
 
-  const avgResponseHours =
+  const exactDayTrend: Array<number | null> = past6Months.map((w) => {
+    const b = monthlyBuckets.get(w.key);
+    if (!b || b.evaluated === 0) return null;
+    return Math.round((b.exact / b.evaluated) * 1000) / 10;
+  });
+
+  const avgResponseHours: number | null =
     responseLog.length > 0
       ? Math.round((responseLog.reduce((s, v) => s + v, 0) / responseLog.length) * 10) / 10
-      : 10.5;
-  const latestResponseHours = responseLog[responseLog.length - 1] ?? avgResponseHours;
+      : null;
+  const latestResponseHours: number | null =
+    responseLog.length > 0 ? responseLog[responseLog.length - 1] : null;
 
-  const labels = ['۶ ماه قبل', '۵ ماه قبل', '۴ ماه قبل', '۳ ماه قبل', 'ماه قبل', 'ماه جاری'];
-  const exactDayTrend = [
-    Math.max(60, Math.round(exactDayPct - 8)),
-    Math.max(62, Math.round(exactDayPct - 6)),
-    Math.max(65, Math.round(exactDayPct - 4)),
-    Math.max(68, Math.round(exactDayPct - 2.5)),
-    Math.max(70, Math.round(exactDayPct - 1)),
-    Math.round(exactDayPct),
-  ];
+  const recentResp = responseLog.slice(-6);
+  const responseTrend: Array<number | null> = Array.from({ length: 6 }, (_, idx) => {
+    const offset = idx - (6 - recentResp.length);
+    return offset >= 0 ? recentResp[offset] : null;
+  });
 
   return {
     dailyExactScheduleAdherence: {
@@ -844,7 +863,7 @@ export async function computeExtendedFlowKpis(params: {
       valueHours: latestResponseHours,
       avgHours: avgResponseHours,
       targetMaxHours: 12,
-      trend: responseLog.slice(-6),
+      trend: responseTrend,
       labels,
     },
   };

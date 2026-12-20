@@ -454,7 +454,7 @@ export type StockOwnership =
   | 'SAPCO_SUPPLIER_OWNED'
   | 'CUSTOMER_SUPPLIED'
   | 'THIRD_PARTY_OWNED';
-export type StockQualityStatus = 'AVAILABLE' | 'QUALITY_BLOCKED' | 'QUARANTINE' | 'REJECTED';
+export type StockQualityStatus = 'AVAILABLE' | 'QUALITY_INSPECTION' | 'QUALITY_BLOCKED' | 'QUARANTINE' | 'REJECTED';
 export type PhysicalCoilStatus = 'AVAILABLE' | 'ISSUED' | 'PARTIALLY_ISSUED' | 'CONSUMED' | 'RETURNED' | 'BLOCKED';
 export type DocumentStatus = 'DRAFT' | 'CONFIRMED' | 'CANCELLED';
 export type PostingStatus = 'UNPOSTED' | 'POSTED' | 'REVERSED';

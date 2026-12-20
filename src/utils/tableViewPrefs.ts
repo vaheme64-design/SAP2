@@ -1,4 +1,5 @@
 import { getActiveFactoryUser } from './userDirectoryStorage';
+import { sanitizeCsvValue } from './csvExport';
 
 export type TableDensity = 'compact' | 'comfortable';
 
@@ -77,8 +78,8 @@ export function saveTableViewPrefs(viewId: string, prefs: TableViewPreferences):
   }
 }
 
-function escapeCsvCell(value: unknown): string {
-  const str = value === null || value === undefined ? '' : String(value);
+export function escapeCsvCell(value: unknown): string {
+  const str = sanitizeCsvValue(value);
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

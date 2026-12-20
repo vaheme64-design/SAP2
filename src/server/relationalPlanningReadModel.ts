@@ -168,7 +168,8 @@ async function computeRelationalPlanningReadModel() {
     shifts,
     machineAssignments,
     openProductionOps,
-    bomItems,
+    officialBoms,
+    legacyBomItems,
     allParts,
   ] = await Promise.all([
     prisma.customerOrder.findMany({
@@ -298,6 +299,18 @@ async function computeRelationalPlanningReadModel() {
         },
         routeOperation: { select: { setupTimeMin: true, standardCycleTimeSec: true } },
       },
+    }),
+    safeFindMany(prisma.bom, {
+      where: { isActive: true },
+      include: {
+        assemblyPart: { include: { material: true, unit: true } },
+        items: {
+          include: {
+            componentPart: { include: { material: true, unit: true } },
+          },
+        },
+      },
+      orderBy: { updatedAt: 'desc' },
     }),
     safeFindMany(prisma.item, {
       where: { isDeleted: false },
@@ -455,8 +468,19 @@ async function computeRelationalPlanningReadModel() {
   const anyPartByCode = new Map<string, any>(
     effectiveAllParts.map((part: any) => [String(part.partNumber || '').trim().toUpperCase(), part]),
   );
+  const officialBomByPartId = new Map<string, any>();
+  const officialBomByPartCode = new Map<string, any>();
+  for (const bom of officialBoms || []) {
+    if (bom?.assemblyPartId && !officialBomByPartId.has(bom.assemblyPartId)) {
+      officialBomByPartId.set(bom.assemblyPartId, bom);
+    }
+    const code = String(bom?.assemblyPart?.partNumber || '').trim().toUpperCase();
+    if (code && !officialBomByPartCode.has(code)) {
+      officialBomByPartCode.set(code, bom);
+    }
+  }
   const itemByCode = new Map<string, any>(
-    bomItems.map((item: any) => [String(item.code || '').trim().toUpperCase(), item]),
+    (legacyBomItems || []).map((item: any) => [String(item.code || '').trim().toUpperCase(), item]),
   );
 
   // -------------------------------------------------------------------------
@@ -533,13 +557,128 @@ async function computeRelationalPlanningReadModel() {
   const plannedRunLoadByMachineDate = new Map<string, number>(); // key: `${machineId}::${dateKey}` -> hours
   const plannedRunLoadByMachineTotal = new Map<string, number>(); // key: machineId -> hours
 
-  // Helper: multi-level BOM explosion for a finished part
+  // Helper: multi-level BOM explosion for a finished part (Official Bom/BomItem primary; legacy Item fallback)
   const explodeBomForPart = (part: any, netQty: number): {
     exploded: RelationalExplodedComponent[];
     usedBomTree: boolean;
     totalMaterialKg: number;
   } => {
     const rootCode = String(part.partNumber || '').trim().toUpperCase();
+    const rootOfficialBom = officialBomByPartId.get(part.id) || officialBomByPartCode.get(rootCode);
+
+    if (rootOfficialBom && Array.isArray(rootOfficialBom.items) && rootOfficialBom.items.length > 0) {
+      const exploded: RelationalExplodedComponent[] = [];
+      let totalMaterialKg = 0;
+
+      const visitOfficial = (bomRow: any, parentQty: number, level: number, visited: Set<string>) => {
+        const lines = Array.isArray(bomRow?.items) ? bomRow.items : [];
+        for (const line of lines) {
+          const compPart = line.componentPart || (line.componentPartId ? partById.get(line.componentPartId) : null);
+          if (!compPart) continue;
+          const childCodeUpper = String(compPart.partNumber || '').trim().toUpperCase();
+          if (visited.has(compPart.id) || (childCodeUpper && visited.has(childCodeUpper))) continue;
+
+          const qtyPerParent = n(line.quantityPerAssembly) > 0 ? n(line.quantityPerAssembly) : 1;
+          const scrapPct = Math.max(0, n(line.scrapAllowancePercent));
+          const matchedPart = anyPartByCode.get(childCodeUpper) || compPart;
+          const unitCode = String(matchedPart?.unit?.code || line.unit || 'PCS').toUpperCase();
+          const rawGross = parentQty * qtyPerParent * (1 + scrapPct / 100);
+          const grossRequired = isDiscreteCountUnit(unitCode)
+            ? roundQuantityByUom(rawGross, unitCode)
+            : round2(rawGross);
+
+          const childBom = officialBomByPartId.get(compPart.id) || (childCodeUpper ? officialBomByPartCode.get(childCodeUpper) : null);
+          const hasGrandchildren = Boolean(childBom && Array.isArray(childBom.items) && childBom.items.length > 0);
+
+          let wipCredited = 0;
+          let netRequired = grossRequired;
+          if (matchedPart && (hasGrandchildren || line.isSubAssembly || matchedPart.category === 'WIP_PART')) {
+            const availWip = remainingWipByPart.get(matchedPart.id) || 0;
+            wipCredited = round2(Math.min(netRequired, availWip));
+            if (wipCredited > 0) {
+              remainingWipByPart.set(matchedPart.id, round2(Math.max(0, availWip - wipCredited)));
+            }
+            netRequired = Math.max(
+              0,
+              isDiscreteCountUnit(unitCode)
+                ? roundQuantityByUom(grossRequired - wipCredited, unitCode)
+                : round2(grossRequired - wipCredited),
+            );
+          }
+
+          let availableQty = 0;
+          if (!hasGrandchildren) {
+            if (matchedPart && remainingRawByPartId.has(matchedPart.id)) {
+              const pBal = remainingRawByPartId.get(matchedPart.id)!;
+              if (unitCode === 'KG') {
+                const matCap = matchedPart.materialId
+                  ? round2(remainingRawByMaterial.get(matchedPart.materialId) ?? pBal.weightKg)
+                  : round2(pBal.weightKg);
+                availableQty = round2(Math.min(pBal.weightKg, matCap));
+                const consumedKg = Math.min(availableQty, netRequired);
+                pBal.weightKg = Math.max(0, round2(pBal.weightKg - consumedKg));
+                if (matchedPart.materialId) {
+                  remainingRawByMaterial.set(
+                    matchedPart.materialId,
+                    Math.max(0, round2(matCap - consumedKg)),
+                  );
+                }
+              } else {
+                availableQty = round2(pBal.qty);
+                pBal.qty = Math.max(0, round2(pBal.qty - netRequired));
+              }
+            } else if (matchedPart?.materialId && unitCode === 'KG') {
+              availableQty = round2(remainingRawByMaterial.get(matchedPart.materialId) || 0);
+              remainingRawByMaterial.set(
+                matchedPart.materialId,
+                Math.max(0, round2(availableQty - netRequired)),
+              );
+            }
+            if (unitCode === 'KG' || matchedPart.category === 'RAW_MATERIAL' || line.componentType === 'MAIN_SHEET') {
+              const kgPerUnit = unitCode === 'KG' ? 1 : n(line.grossWeightKg || matchedPart?.weightGrossKg || 0);
+              if (unitCode === 'KG') {
+                totalMaterialKg += netRequired;
+              } else if (kgPerUnit > 0) {
+                totalMaterialKg += round2(netRequired * kgPerUnit);
+              }
+            }
+          } else {
+            availableQty = wipCredited;
+          }
+
+          const shortageQty = hasGrandchildren ? 0 : round2(Math.max(0, netRequired - availableQty));
+          exploded.push({
+            partId: matchedPart?.id || null,
+            partCode: matchedPart?.partNumber || childCodeUpper,
+            partName: matchedPart?.name || '',
+            unitCode,
+            materialId: matchedPart?.materialId || null,
+            materialGrade: matchedPart?.material?.grade || null,
+            level,
+            qtyPerParent,
+            scrapFactorPercent: scrapPct,
+            grossRequiredQty: grossRequired,
+            wipCreditedQty: wipCredited,
+            netRequiredQty: netRequired,
+            availableQty,
+            shortageQty,
+            hasShortage: shortageQty > 0,
+          });
+
+          if (hasGrandchildren && netRequired > 0) {
+            const nextVisited = new Set(visited);
+            nextVisited.add(compPart.id);
+            if (childCodeUpper) nextVisited.add(childCodeUpper);
+            visitOfficial(childBom, netRequired, level + 1, nextVisited);
+          }
+        }
+      };
+
+      visitOfficial(rootOfficialBom, netQty, 1, new Set([part.id, rootCode]));
+      return { exploded, usedBomTree: exploded.length > 0, totalMaterialKg: round1(totalMaterialKg) };
+    }
+
+    // Read-only backward compatibility for deprecated Item/BomComponent if no official Bom exists yet
     const rootItem = itemByCode.get(rootCode);
     if (!rootItem || !Array.isArray(rootItem.bomParents) || rootItem.bomParents.length === 0) {
       return { exploded: [], usedBomTree: false, totalMaterialKg: 0 };

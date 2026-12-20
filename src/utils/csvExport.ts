@@ -1,6 +1,21 @@
 /**
+ * Neutralizes CSV Formula Injection (DDE / Excel formula execution)
+ * by prefixing a single quote (') whenever a string starts with
+ * =, +, -, @, TAB (\t), or CR (\r) (including after leading tabs/CRs).
+ */
+export function sanitizeCsvValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/^[\t\r]*[=+\-@]|^[\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
+/**
  * Exports tabular report data to an Excel-compatible CSV file with UTF-8 BOM
- * for flawless Persian / RTL text rendering in Microsoft Excel.
+ * for flawless Persian / RTL text rendering in Microsoft Excel,
+ * with CSV Formula Injection sanitization on every cell.
  */
 export function exportToCsv(
   filename: string,
@@ -9,9 +24,9 @@ export function exportToCsv(
 ) {
   const escapeCell = (cell: string | number | undefined | null): string => {
     if (cell === null || cell === undefined) return '""';
-    const cellStr = String(cell);
-    // If the cell contains commas, quotes, or newlines, wrap it in double quotes and escape internal quotes
-    if (cellStr.includes(',') || cellStr.includes('"') || cellStr.includes('\n')) {
+    const cellStr = sanitizeCsvValue(cell);
+    // Wrap every cell in double quotes and escape internal quotes
+    if (cellStr.includes(',') || cellStr.includes('"') || cellStr.includes('\n') || cellStr.includes('\r')) {
       return `"${cellStr.replace(/"/g, '""')}"`;
     }
     return `"${cellStr}"`;

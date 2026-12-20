@@ -27,6 +27,10 @@ import {
 import { validateRouteMachineCompatibilityInTx } from './machineCapabilityValidationService';
 import { getOrComputeCached } from './apiReadCache';
 import { isDbDieCompatExcluded } from '../../utils/factoryLineStandards';
+import {
+  enforceConwipGateInTx,
+  PlanningControlError,
+} from './advancedPlanningInventoryService';
 
 let testPrismaOverride: any = null;
 
@@ -626,6 +630,9 @@ export class WipServiceError extends Error {
 
 function wrapWipTxError(err: unknown): never {
   if (err instanceof WipServiceError) throw err;
+  if (err instanceof PlanningControlError) {
+    throw new WipServiceError(err.message, err.statusCode, err.statusCode === 409);
+  }
   const code = String((err as any)?.code || '');
   if (code === 'P2034' || code === 'P2002') {
     throw new WipServiceError(
@@ -2991,6 +2998,8 @@ export async function createManufacturingOrderDb(params: {
   stepMachineOverrides?: Array<{ stepNumber: number; machineId: string | null }>;
   stepScheduleOverrides?: Array<{ stepNumber: number; startDate?: string; endDate?: string }>;
   allowCompatibilityWarnings?: boolean;
+  overrideConwipHold?: boolean;
+  overrideConwipReason?: string;
   fallbackParts?: any[];
   fallbackMachines?: any[];
 }) {
@@ -3315,6 +3324,28 @@ export async function createManufacturingOrderDb(params: {
             ? 'PLANNED'
             : 'RELEASED';
 
+        // PL-08: Enforce CONWIP HOLD gate per target hall before creating MO
+        const moTargetHalls = new Set<string>();
+        for (const rOp of effectiveRouteOps) {
+          const hall = rOp.machine?.hallLocation;
+          if (hall && String(hall).trim()) {
+            moTargetHalls.add(String(hall).trim());
+          }
+        }
+        if (moTargetHalls.size > 0) {
+          const hallIncomingCounts = new Map<string, number>();
+          for (const h of moTargetHalls) hallIncomingCounts.set(h, 1);
+          await enforceConwipGateInTx(tx, {
+            hallIncomingCounts,
+            overrideConwipHold: Boolean(params.overrideConwipHold),
+            overrideReason: params.overrideConwipReason,
+            actorUserId: params.createdByUserId || null,
+            actorName: params.createdBy || 'مدیر برنامه‌ریزی تولید',
+            entityName: 'ManufacturingOrder',
+            entityId: moNumber,
+          });
+        }
+
         const mo = await tx.manufacturingOrder.create({
           data: {
             moNumber,
@@ -3379,6 +3410,8 @@ export async function createSubManufacturingOrdersBatchDb(params: {
   dueDate?: string;
   createdBy?: string;
   createdByUserId?: string;
+  overrideConwipHold?: boolean;
+  overrideConwipReason?: string;
   items: Array<{
     componentId?: string;
     partId?: string;
@@ -3502,6 +3535,26 @@ export async function createSubManufacturingOrdersBatchDb(params: {
               scrapNormPercent: num(rOp.scrapNormPercent),
               status: idx === 0 ? 'READY' : 'PENDING',
               lastActivityAt: now,
+            });
+          }
+
+          // PL-08: Enforce CONWIP HOLD gate for Sub-MO target halls
+          const subMoHalls = new Set<string>();
+          for (const rOp of route.operations) {
+            const hall = rOp.machine?.hallLocation;
+            if (hall && String(hall).trim()) subMoHalls.add(String(hall).trim());
+          }
+          if (subMoHalls.size > 0) {
+            const hallIncomingCounts = new Map<string, number>();
+            for (const h of subMoHalls) hallIncomingCounts.set(h, 1);
+            await enforceConwipGateInTx(tx, {
+              hallIncomingCounts,
+              overrideConwipHold: Boolean(params.overrideConwipHold),
+              overrideReason: params.overrideConwipReason,
+              actorUserId: params.createdByUserId || null,
+              actorName: params.createdBy || 'موتور انفجار BOM (SAP PP)',
+              entityName: 'ManufacturingOrder',
+              entityId: moNumber,
             });
           }
 

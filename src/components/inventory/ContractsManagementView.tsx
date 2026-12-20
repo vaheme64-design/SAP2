@@ -74,40 +74,6 @@ interface ContractsManagementViewProps {
   embedded?: boolean;
 }
 
-const CONTRACT_REVISIONS_STORAGE_KEY = 'kpims_contract_revisions_v1';
-const CONTRACT_LOCAL_OVERRIDES_KEY = 'kpims_contract_overrides_v1';
-
-const DEFAULT_SEEDED_REVISIONS: Record<string, ContractRevisionEntry[]> = {
-  'CNT-SAPCO-1403-Q3': [
-    {
-      id: 'REV-SEED-1',
-      revisionNumber: 2,
-      timestamp: '۱۴۰۴/۰۲/۱۲ - ۱۰:۳۰',
-      actor: 'مهندس رضایی (واحد بازرگانی)',
-      fieldLabelFa: 'سهمیه وزنی قرارداد (الحاقیه بهاره)',
-      oldQty: 40000,
-      newQty: 50000,
-      unit: 'کیلوگرم',
-      oldStatus: 'ACTIVE',
-      newStatus: 'ACTIVE',
-      reasonFa: 'افزایش برنامه تولید پژو ۲۰۶ و تخصیص ۱۰ تن ورق کششی اضافه از ساپکو',
-    },
-    {
-      id: 'REV-SEED-0',
-      revisionNumber: 1,
-      timestamp: '۱۴۰۴/۰۱/۱۰ - ۰۸:۱۵',
-      actor: 'سیستم بازرگانی ساپکو',
-      fieldLabelFa: 'ثبت اولیه سهمیه قرارداد',
-      oldQty: 0,
-      newQty: 40000,
-      unit: 'کیلوگرم',
-      oldStatus: 'ACTIVE',
-      newStatus: 'ACTIVE',
-      reasonFa: 'ابلاغ رسمی قرارداد تأمین ورق و تحویل قطعات فصل اول',
-    },
-  ],
-};
-
 export const ContractsManagementView: React.FC<ContractsManagementViewProps> = ({
   contracts,
   parts,
@@ -134,58 +100,57 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
     }
   }, [initialSearchQuery, route.docQuery]);
 
-  // Local overrides & revisions state so edits are immediate and persistent
-  const [localContractOverrides, setLocalContractOverrides] = useState<Record<string, Partial<SapcoContract>>>(() => {
-    try {
-      const saved = window.localStorage.getItem(CONTRACT_LOCAL_OVERRIDES_KEY);
-      return saved ? JSON.parse(saved) : {};
-    } catch {
-      return {};
-    }
-  });
-
-  const [revisionsMap, setRevisionsMap] = useState<Record<string, ContractRevisionEntry[]>>(() => {
-    try {
-      const saved = window.localStorage.getItem(CONTRACT_REVISIONS_STORAGE_KEY);
-      return saved ? { ...DEFAULT_SEEDED_REVISIONS, ...JSON.parse(saved) } : DEFAULT_SEEDED_REVISIONS;
-    } catch {
-      return DEFAULT_SEEDED_REVISIONS;
-    }
-  });
+  // Revisions loaded authoritatively from PostgreSQL (EntityRevisionLog)
+  const [revisionsMap, setRevisionsMap] = useState<Record<string, ContractRevisionEntry[]>>({});
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(CONTRACT_LOCAL_OVERRIDES_KEY, JSON.stringify(localContractOverrides));
-    } catch {
-      // ignore
-    }
-  }, [localContractOverrides]);
+    let active = true;
+    fetch('/api/revisions/MATERIAL_CONTRACT')
+      .then(r => r.json())
+      .then(json => {
+        if (!active || !json?.success || !json.data || typeof json.data !== 'object') return;
+        const mapped: Record<string, ContractRevisionEntry[]> = {};
+        for (const [entityId, list] of Object.entries(json.data as Record<string, any[]>)) {
+          mapped[entityId] = (list || []).map((r: any) => {
+            const first = Array.isArray(r.changes) && r.changes[0] ? r.changes[0] : {};
+            const meta = Array.isArray(r.changes) && r.changes[1] ? r.changes[1] : {};
+            return {
+              id: r.id,
+              revisionNumber: Number(r.version) || 1,
+              timestamp: r.date || '',
+              actor: r.changedBy || 'کاربر سیستم',
+              fieldLabelFa: first.field || 'بازنگری قرارداد',
+              oldQty: Number(first.oldVal) || 0,
+              newQty: Number(first.newVal) || 0,
+              unit: meta.field || 'کیلوگرم',
+              oldStatus: meta.oldVal || undefined,
+              newStatus: meta.newVal || undefined,
+              reasonFa: r.summary || '',
+            };
+          });
+        }
+        setRevisionsMap(mapped);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [contracts.length]);
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(CONTRACT_REVISIONS_STORAGE_KEY, JSON.stringify(revisionsMap));
-    } catch {
-      // ignore
-    }
-  }, [revisionsMap]);
-
-  // Merge server contracts with local edits & revisions
+  // Merge server contracts with server-persisted revisions (no browser localStorage overrides)
   const mergedContracts = useMemo(() => {
     return contracts.map(c => {
-      const ov = localContractOverrides[c.id] || localContractOverrides[c.contractNumber] || {};
       const revs =
         revisionsMap[c.id] ||
         revisionsMap[c.contractNumber] ||
         c.revisions ||
-        DEFAULT_SEEDED_REVISIONS[c.contractNumber] ||
         [];
       return {
         ...c,
-        ...ov,
         revisions: revs,
       } as SapcoContract;
     });
-  }, [contracts, localContractOverrides, revisionsMap]);
+  }, [contracts, revisionsMap]);
 
   // Slide-Over Details & Edit Drawer State
   const [drawerContractId, setDrawerContractId] = useState<string | null>(null);
@@ -417,13 +382,7 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
         return;
       }
 
-      // Purge stale local overrides & revisions so deleted contract never ghosts back
-      setLocalContractOverrides(prev => {
-        const next = { ...prev };
-        delete next[deleteTargetContract.id];
-        delete next[deleteTargetContract.contractNumber];
-        return next;
-      });
+      // Purge cached revisions for deleted contract
       setRevisionsMap(prev => {
         const next = { ...prev };
         delete next[deleteTargetContract.id];
@@ -488,12 +447,6 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
         return;
       }
 
-      setLocalContractOverrides(prev => {
-        const next = { ...prev };
-        delete next[deleteTargetContract.id];
-        delete next[deleteTargetContract.contractNumber];
-        return next;
-      });
       if (json.contract?.revisions) {
         setRevisionsMap(prev => ({
           ...prev,
@@ -605,7 +558,6 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
     const executeSave = async () => {
       setSavingEdit(true);
       setEditErrorMsg(null);
-      const prevOverrides = { ...localContractOverrides };
       const prevRevisions = { ...revisionsMap };
 
       const existingRevs = [
@@ -717,14 +669,24 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
           return;
         }
 
-        // Server persisted cleanly: clear stale local override so server remains authoritative
-        setLocalContractOverrides(prev => {
-          const next = { ...prev };
-          delete next[oldContract.id];
-          delete next[oldContract.contractNumber];
-          delete next[trimmedContractNo];
-          return next;
-        });
+        // Persist new revision entries in PostgreSQL EntityRevisionLog
+        for (const rev of newRevEntries) {
+          await fetch(`/api/revisions/MATERIAL_CONTRACT/${encodeURIComponent(oldContract.id)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              version: rev.revisionNumber,
+              date: rev.timestamp,
+              changedBy: rev.actor,
+              summary: rev.reasonFa,
+              changes: [
+                { field: rev.fieldLabelFa, oldVal: String(rev.oldQty), newVal: String(rev.newQty) },
+                { field: rev.unit, oldVal: String(rev.oldStatus || ''), newVal: String(rev.newStatus || '') },
+              ],
+            }),
+          }).catch(() => {});
+        }
+
         setRevisionsMap(prev => ({
           ...prev,
           [oldContract.id]: updatedRevs,
@@ -732,7 +694,6 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
         }));
         await onRefresh();
       } catch (err: any) {
-        setLocalContractOverrides(prevOverrides);
         setRevisionsMap(prevRevisions);
         setEditErrorMsg(err?.message || 'خطا در ارتباط با سرور هنگام ذخیره قرارداد');
         return;
@@ -771,7 +732,6 @@ export const ContractsManagementView: React.FC<ContractsManagementViewProps> = (
             ? `تغییرات قطعات، تیراژ یا وضعیت در تب «تاریخچه تغییرات تیراژ (Revisions)» ثبت شد.`
             : 'مشخصات قرارداد با موفقیت ذخیره شد.',
         onUndo: () => {
-          setLocalContractOverrides(prevOverrides);
           setRevisionsMap(prevRevisions);
         },
       });

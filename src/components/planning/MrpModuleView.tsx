@@ -106,25 +106,94 @@ export const MrpModuleView: React.FC<MrpModuleViewProps> = ({
   const [qcHoldMap, setQcHoldMap] = useState<Record<string, QcHoldRecord>>(() => loadQcHoldMap());
   const [vipMap, setVipMap] = useState<Record<string, boolean>>(() => loadVipPartsMap());
 
-  // Persisted Technical Docs Resolutions (BOM & Routing defined inline via MRP Drawer)
-  const [techDocsMap, setTechDocsMap] = useState<Record<string, TechDocResolution>>(() => {
-    try {
-      const saved = localStorage.getItem('kpims_mrp_tech_docs_v1');
-      return saved ? JSON.parse(saved) : {};
-    } catch {
-      return {};
-    }
-  });
+  // Technical Docs Resolutions loaded from PostgreSQL BOM & Routing APIs
+  const [techDocsMap, setTechDocsMap] = useState<Record<string, TechDocResolution>>({});
 
-  // Persisted Purchase Requisitions (PR) issued for shortage rows
-  const [issuedPrMap, setIssuedPrMap] = useState<Record<string, IssuedPrRecord>>(() => {
-    try {
-      const saved = localStorage.getItem('kpims_mrp_issued_prs_v1');
-      return saved ? JSON.parse(saved) : {};
-    } catch {
-      return {};
-    }
-  });
+  // Issued Purchase Requisitions (PR) loaded authoritatively from /api/mrp/purchase-requisitions
+  const [issuedPrMap, setIssuedPrMap] = useState<Record<string, IssuedPrRecord>>({});
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      fetch('/api/mrp/purchase-requisitions').then(r => r.json()).catch(() => null),
+      fetch('/api/production/boms').then(r => r.json()).catch(() => null),
+      fetch('/api/routings').then(r => r.json()).catch(() => null),
+    ]).then(([prJson, bomJson, rtJson]) => {
+      if (!active) return;
+      if (prJson?.success && Array.isArray(prJson.data)) {
+        const prMap: Record<string, IssuedPrRecord> = {};
+        for (const pr of prJson.data) {
+          if (!pr?.materialCode || pr.status === 'CANCELLED' || pr.status === 'REVERSED') continue;
+          prMap[pr.materialCode] = {
+            prNumber: pr.prNumber || pr.id,
+            materialCode: pr.materialCode,
+            materialName: pr.materialName || pr.materialCode,
+            quantity: Number(pr.quantity) || 0,
+            unit: pr.unit || 'kg',
+            createdAt: pr.createdAtFa || pr.createdAt || '',
+          };
+        }
+        setIssuedPrMap(prMap);
+      }
+      const docs: Record<string, TechDocResolution> = {};
+      if (bomJson?.success && Array.isArray(bomJson.data)) {
+        for (const bom of bomJson.data) {
+          const pId = bom.parentPartId || bom.partId || '';
+          const pCode = bom.parentPartCode || bom.partCode || '';
+          if (!pId && !pCode) continue;
+          const entry: TechDocResolution = {
+            partId: pId || pCode,
+            partCode: pCode || pId,
+            hasBom: true,
+            hasRouting: false,
+            materialGrade: bom.materialGrade || 'DC04',
+            thicknessMm: Number(bom.thicknessMm) || 1.2,
+            unitWeightKg: Number(bom.netWeightKg) || 1.2,
+            scrapAllowancePct: Number(bom.scrapAllowancePercent) || 10,
+            operations: [],
+            updatedAt: bom.updatedAt || '',
+          };
+          if (pId) docs[pId] = entry;
+          if (pCode) docs[pCode] = entry;
+        }
+      }
+      if (rtJson?.success && Array.isArray(rtJson.data)) {
+        for (const rt of rtJson.data) {
+          const pId = rt.partId || '';
+          const pCode = rt.partCode || '';
+          const existing = (pId && docs[pId]) || (pCode && docs[pCode]);
+          const ops = Array.isArray(rt.steps)
+            ? rt.steps.map((s: any) => ({
+                stepCode: s.stepCode || `OP-${s.stepNumber || 10}`,
+                stepName: s.stepName || s.name || '',
+                machineName: s.machineName || '',
+                cycleTimeSec: Number(s.cycleTimeSec || s.standardCycleTimeSeconds) || 10,
+              }))
+            : [];
+          const entry: TechDocResolution = {
+            partId: pId || pCode,
+            partCode: pCode || pId,
+            hasBom: Boolean(existing?.hasBom),
+            hasRouting: ops.length > 0,
+            materialGrade: existing?.materialGrade || 'DC04',
+            thicknessMm: existing?.thicknessMm || 1.2,
+            unitWeightKg: existing?.unitWeightKg || 1.2,
+            scrapAllowancePct: existing?.scrapAllowancePct || 10,
+            operations: ops,
+            updatedAt: rt.updatedAt || existing?.updatedAt || '',
+          };
+          if (pId) docs[pId] = entry;
+          if (pCode) docs[pCode] = entry;
+        }
+      }
+      if (Object.keys(docs).length > 0) {
+        setTechDocsMap(docs);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Inline Slide-Over Drawer State for defining BOM / Routing directly inside MRP
   const [bomRoutingDrawerPart, setBomRoutingDrawerPart] = useState<MrpPartRow | null>(null);
@@ -300,11 +369,6 @@ export const MrpModuleView: React.FC<MrpModuleViewProps> = ({
       [bomRoutingDrawerPart.partCode]: resolution,
     };
     setTechDocsMap(nextDocs);
-    try {
-      localStorage.setItem('kpims_mrp_tech_docs_v1', JSON.stringify(nextDocs));
-    } catch {
-      // ignore
-    }
 
     // Persist Part, Routing AND Advanced BOM to backend APIs so server MRP/Backflush stay synced
     try {
@@ -420,11 +484,6 @@ export const MrpModuleView: React.FC<MrpModuleViewProps> = ({
       variant: 'success',
       onUndo: () => {
         setTechDocsMap(prevDocs);
-        try {
-          localStorage.setItem('kpims_mrp_tech_docs_v1', JSON.stringify(prevDocs));
-        } catch {
-          // ignore
-        }
       },
     });
   };
@@ -481,11 +540,6 @@ export const MrpModuleView: React.FC<MrpModuleViewProps> = ({
           };
           const nextPrs = { ...issuedPrMap, [materialCode]: newPr };
           setIssuedPrMap(nextPrs);
-          try {
-            localStorage.setItem('kpims_mrp_issued_prs_v1', JSON.stringify(nextPrs));
-          } catch {
-            // ignore
-          }
 
           recordAudit({
             actionType: 'CREATE',
@@ -512,11 +566,6 @@ export const MrpModuleView: React.FC<MrpModuleViewProps> = ({
                 }),
               }).catch(() => {});
               setIssuedPrMap(prevPrs);
-              try {
-                localStorage.setItem('kpims_mrp_issued_prs_v1', JSON.stringify(prevPrs));
-              } catch {
-                // ignore
-              }
             },
           });
         } catch (err: any) {

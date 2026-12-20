@@ -55,14 +55,18 @@ interface ForecastRow {
   alpha: number;
   suggestedAlpha: number;
   needsAutoAlphaFix: boolean;
-  mapePct: number;
-  biasPct: number;
+  hasHistory?: boolean;
+  observedHistoryMonths?: number;
+  insufficientHistory?: boolean;
+  mapePct: number | null;
+  biasPct: number | null;
   next3Months: Array<{ month: string; forecastQty: number }>;
   nextMonthQty: number;
 }
 
 interface SopMonthRow {
   month: string;
+  workingDays?: number;
   demandUnits: number;
   requiredHours: number;
   availableHours: number;
@@ -70,7 +74,7 @@ interface SopMonthRow {
   utilizationPct: number;
   revenueMillionToman: number;
   costMillionToman: number;
-  marginPct: number;
+  marginPct: number | null;
   hasGap: boolean;
 }
 
@@ -85,20 +89,23 @@ interface SopCycleRecord {
   status: 'DRAFT' | 'LOCKED';
   totalDemandUnits: number;
   totalCapacityHours: number;
-  projectedMarginPct: number;
+  projectedMarginPct: number | null;
 }
 
 interface ForecastSopResponse {
   summary: {
     trackedParts: number;
-    avgMapePct: number;
-    avgBiasPct: number;
+    partsWithSufficientHistory?: number;
+    insufficientHistoryCount?: number;
+    avgMapePct: number | null;
+    avgBiasPct: number | null;
     autoFixNeededCount: number;
     lockedSopCount: number;
   };
   forecasts: ForecastRow[];
   pushedSnapshots: Array<{
     id: string;
+    planNumber?: string;
     partNumber: string;
     partName: string;
     nextMonthQty: number;
@@ -109,7 +116,35 @@ interface ForecastSopResponse {
   sopCycles: SopCycleRecord[];
 }
 
+interface MovableOperationItem {
+  productionOperationId: string;
+  moId: string;
+  moNumber: string;
+  partNumber: string;
+  partName: string;
+  stepNumber: number;
+  stepName: string;
+  plannedDieId: string | null;
+  plannedDieCode: string | null;
+  remainingHours: number;
+  eligibleTargetMachines: Array<{
+    machineId: string;
+    machineCode: string;
+    machineName: string;
+    hall: string;
+    currentLoadPct: number;
+  }>;
+}
+
 interface CapacitySmedConwipResponse {
+  availableShifts?: Array<{
+    id: string;
+    code: string;
+    name: string;
+    startTime: string;
+    endTime: string;
+    productiveHours: number;
+  }>;
   rccpByHall: Array<{
     hall: string;
     machineCount: number;
@@ -131,14 +166,17 @@ interface CapacitySmedConwipResponse {
   }>;
   finiteShifts: Array<{
     id: string;
+    machineId?: string;
     machineCode: string;
     machineName: string;
     originalLoadPct: number;
     shiftedHours: number;
     newLoadPct: number;
     actionTaken: string;
+    movableOperations?: MovableOperationItem[];
   }>;
   smed: {
+    algorithm?: string;
     matrix: Array<{
       id: string;
       fromFamily: string;
@@ -146,8 +184,8 @@ interface CapacitySmedConwipResponse {
       changeoverMinutes: number;
       costPerMinuteToman: number;
     }>;
-    originalSequence: Array<{ moNumber: string; partNumber: string; partName: string; family: string; qty: number }>;
-    optimizedSequence: Array<{ moNumber: string; partNumber: string; partName: string; family: string; qty: number }>;
+    originalSequence: Array<{ moId?: string; moNumber: string; partNumber: string; partName: string; family: string; qty: number }>;
+    optimizedSequence: Array<{ moId?: string; moNumber: string; partNumber: string; partName: string; family: string; qty: number }>;
     originalMinutes: number;
     optimizedMinutes: number;
     savedMinutes: number;
@@ -227,9 +265,9 @@ interface SupplierScorecardRow {
   supplierCode: string;
   supplierName: string;
   totalPos: number;
-  onTimePct: number;
-  inFullPct: number;
-  otifPct: number;
+  onTimePct: number | null;
+  inFullPct: number | null;
+  otifPct: number | null;
   promisedLeadTimeDays: number;
   actualLeadTimeDays: number;
   leadTimeDriftDays: number;
@@ -321,6 +359,15 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
   const [matchInvoiceNumber, setMatchInvoiceNumber] = useState('');
   const [matchMarkPaid, setMatchMarkPaid] = useState(false);
 
+  // PL-07 SMED Apply Queue State & PL-06 Finite Move State
+  const [applyingSmed, setApplyingSmed] = useState(false);
+  const [movingOp, setMovingOp] = useState<MovableOperationItem | null>(null);
+  const [moveTargetMachineId, setMoveTargetMachineId] = useState('');
+  const [moveTargetShiftId, setMoveTargetShiftId] = useState('');
+  const [moveAssignedDate, setMoveAssignedDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [moveReason, setMoveReason] = useState('');
+  const [submittingMove, setSubmittingMove] = useState(false);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -391,6 +438,7 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          partId: row.partId,
           partNumber: row.partNumber,
           partName: row.partName,
           nextMonthQty: row.nextMonthQty,
@@ -400,10 +448,12 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
       if (res.success) {
         showUndoToast({
           title: `پیش‌بینی ${row.partNumber} به MPS ارسال شد`,
-          detail: `تعداد ماه آینده: ${formatNumber(row.nextMonthQty)} عدد`,
+          detail: `شماره برنامه پیش‌نویس: ${res.data?.planNumber || 'DRAFT'} — مقدار: ${formatNumber(row.nextMonthQty)} عدد`,
           variant: 'success',
         });
         await loadAll();
+      } else {
+        setError(res.error || 'خطا در ارسال پیش‌بینی به MPS');
       }
     },
     [loadAll, showUndoToast]
@@ -416,13 +466,14 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
     setLockingSop(true);
     try {
       const totalDemandUnits = forecastSop.sopSixMonthPlan.reduce((s, m) => s + m.demandUnits, 0);
-      const totalCapacityHours = forecastSop.sopSixMonthPlan.reduce((s, m) => s + m.requiredHours, 0);
+      const totalCapacityHours = forecastSop.sopSixMonthPlan.reduce((s, m) => s + m.availableHours, 0);
+      const validMargins = forecastSop.sopSixMonthPlan
+        .map(m => m.marginPct)
+        .filter((v): v is number => v !== null && v !== undefined);
       const projectedMarginPct =
-        Math.round(
-          (forecastSop.sopSixMonthPlan.reduce((s, m) => s + m.marginPct, 0) /
-            Math.max(1, forecastSop.sopSixMonthPlan.length)) *
-            100
-        ) / 100;
+        validMargins.length > 0
+          ? Math.round((validMargins.reduce((s, v) => s + v, 0) / validMargins.length) * 100) / 100
+          : null;
 
       const res = await fetch('/api/planning-control/sop/lock', {
         method: 'POST',
@@ -492,13 +543,81 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
     [capSmedConwip, runOptimisticMutation, loadAll]
   );
 
-  // PL-08 CONWIP Cap Update
+  // PL-07 Apply SMED Optimized Sequence to live ManufacturingOrder / ProductionOperation queue
+  const handleApplySmedSequence = useCallback(async () => {
+    if (!capSmedConwip) return;
+    const orderedMoIds = capSmedConwip.smed.optimizedSequence
+      .map(item => item.moId)
+      .filter((id): id is string => Boolean(id));
+    if (orderedMoIds.length === 0) return;
+
+    setApplyingSmed(true);
+    try {
+      const res = await fetch('/api/planning-control/smed/apply-sequence', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderedMoIds,
+          actorName: 'برنامه‌ریز تولید',
+        }),
+      }).then(r => r.json());
+      if (!res.success) throw new Error(res.error || 'خطا در اعمال ترتیب بهینه SMED');
+      showUndoToast({
+        title: 'توالی بهینه SMED روی صف واقعی عملیات‌ها اعمال شد',
+        detail: `${toPersianDigits(res.data?.updatedMoCount || orderedMoIds.length)} دستور ساخت و ${toPersianDigits(res.data?.updatedOpCount || 0)} عملیات بازچیدمان شد`,
+        variant: 'success',
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در اعمال ترتیب بهینه SMED');
+    } finally {
+      setApplyingSmed(false);
+    }
+  }, [capSmedConwip, loadAll, showUndoToast]);
+
+  // PL-06 Move Bottleneck Operation to Compatible Machine & Shift
+  const handleMoveFiniteOp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!movingOp || !moveTargetMachineId || !moveTargetShiftId || !moveAssignedDate) return;
+    setSubmittingMove(true);
+    try {
+      const res = await fetch('/api/planning-control/finite-scheduling/move', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productionOperationId: movingOp.productionOperationId,
+          targetMachineId: moveTargetMachineId,
+          targetShiftId: moveTargetShiftId,
+          assignedDate: moveAssignedDate,
+          reason: moveReason.trim() || undefined,
+          actorName: 'برنامه‌ریز تولید',
+        }),
+      }).then(r => r.json());
+      if (!res.success) throw new Error(res.error || 'خطا در انتقال عملیات گلوگاه');
+      showUndoToast({
+        title: `عملیات ${movingOp.moNumber} منتقل شد`,
+        detail: `به ماشین ${res.data?.targetMachineCode || ''} در شیفت ${res.data?.targetShiftName || ''} (${res.data?.assignedDateJalali || ''})`,
+        variant: 'success',
+      });
+      setMovingOp(null);
+      setMoveReason('');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در انتقال عملیات گلوگاه');
+    } finally {
+      setSubmittingMove(false);
+    }
+  };
+
+  // PL-08 CONWIP Cap & Gate Update
   const handleSaveConwipCap = useCallback(
     async (
       line: CapacitySmedConwipResponse['conwipLines'][number],
       wipCap: number,
-      releasePolicy: 'CONWIP' | 'KANBAN'
+      releasePolicy: 'CONWIP' | 'KANBAN',
+      gateStatus?: 'OPEN' | 'HOLD'
     ) => {
+      const nextGate = gateStatus ?? line.gateStatus;
       const prev = capSmedConwip;
       await runOptimisticMutation({
         applyOptimistic: () => {
@@ -512,7 +631,7 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
                           ...l,
                           wipCap,
                           releasePolicy,
-                          gateStatus: l.currentWipCount >= wipCap ? 'HOLD' : 'OPEN',
+                          gateStatus: nextGate,
                         }
                       : l
                   ),
@@ -530,13 +649,14 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
               lineName: line.lineName,
               wipCap,
               releasePolicy,
+              gateStatus: nextGate,
             }),
           }).then(r => r.json());
           if (!res.success) throw new Error(res.error || 'خطا در به‌روزرسانی سقف CONWIP');
           await loadAll();
         },
-        successTitle: `سقف WIP خط «${line.lineName}» ذخیره شد`,
-        successDetail: `سقف جدید: ${toPersianDigits(wipCap)} سفارش (${releasePolicy})`,
+        successTitle: `دروازه CONWIP خط «${line.lineName}» ذخیره شد`,
+        successDetail: `سقف: ${toPersianDigits(wipCap)} سفارش · وضعیت: ${nextGate === 'HOLD' ? 'HOLD (قفل صدور)' : 'OPEN (آزاد)'}`,
       });
     },
     [capSmedConwip, runOptimisticMutation, loadAll]
@@ -728,35 +848,61 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
         render: r => <span className="tabular-nums font-medium">{toPersianDigits(r.alpha)}</span>,
       },
       {
+        key: 'historyMonths',
+        header: 'سابقه واقعی (۶ ماه جلالی)',
+        align: 'center',
+        exportValue: r => `${r.observedHistoryMonths ?? 0} ماه`,
+        render: r =>
+          r.insufficientHistory ? (
+            <FioriObjectStatus
+              tone="critical"
+              label={`تاریخچه ناکافی (${toPersianDigits(r.observedHistoryMonths ?? 0)} ماه)`}
+              icon={false}
+            />
+          ) : (
+            <FioriObjectStatus
+              tone="positive"
+              label={`${toPersianDigits(r.observedHistoryMonths ?? 0)} ماه سابقه`}
+              icon={false}
+            />
+          ),
+      },
+      {
         key: 'mapePct',
         header: 'خطا (MAPE)',
         align: 'center',
         sortable: true,
-        sortValue: r => r.mapePct,
-        exportValue: r => `${r.mapePct}%`,
-        render: r => (
-          <FioriObjectStatus
-            tone={r.mapePct <= 10 ? 'positive' : r.mapePct <= 15 ? 'critical' : 'negative'}
-            label={`${toPersianDigits(r.mapePct)}٪`}
-            icon={false}
-          />
-        ),
+        sortValue: r => r.mapePct ?? 999,
+        exportValue: r => (r.mapePct === null ? 'بدون سابقه' : `${r.mapePct}%`),
+        render: r =>
+          r.mapePct === null ? (
+            <span className="text-xs text-[var(--fiori-text-muted)]">بدون سابقه</span>
+          ) : (
+            <FioriObjectStatus
+              tone={r.mapePct <= 10 ? 'positive' : r.mapePct <= 15 ? 'critical' : 'negative'}
+              label={`${toPersianDigits(r.mapePct)}٪`}
+              icon={false}
+            />
+          ),
       },
       {
         key: 'biasPct',
         header: 'انحراف (Bias)',
         align: 'center',
-        exportValue: r => `${r.biasPct}%`,
-        render: r => (
-          <span
-            className={`tabular-nums text-xs font-semibold ${
-              Math.abs(r.biasPct) > 8 ? 'text-[var(--fiori-negative)]' : 'text-[var(--fiori-text-primary)]'
-            }`}
-          >
-            {r.biasPct > 0 ? '+' : ''}
-            {toPersianDigits(r.biasPct)}٪
-          </span>
-        ),
+        exportValue: r => (r.biasPct === null ? 'بدون سابقه' : `${r.biasPct}%`),
+        render: r =>
+          r.biasPct === null ? (
+            <span className="text-xs text-[var(--fiori-text-muted)]">—</span>
+          ) : (
+            <span
+              className={`tabular-nums text-xs font-semibold ${
+                Math.abs(r.biasPct) > 8 ? 'text-[var(--fiori-negative)]' : 'text-[var(--fiori-text-primary)]'
+              }`}
+            >
+              {r.biasPct > 0 ? '+' : ''}
+              {toPersianDigits(r.biasPct)}٪
+            </span>
+          ),
       },
       {
         key: 'next3',
@@ -851,14 +997,30 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
                 {
                   id: 'fc-mape',
                   label: 'میانگین خطای پیش‌بینی (MAPE)',
-                  value: `${toPersianDigits(forecastSop.summary.avgMapePct)}٪`,
-                  tone: forecastSop.summary.avgMapePct <= 12 ? 'positive' : 'critical',
+                  value:
+                    forecastSop.summary.avgMapePct === null
+                      ? 'بدون سابقه'
+                      : `${toPersianDigits(forecastSop.summary.avgMapePct)}٪`,
+                  tone:
+                    forecastSop.summary.avgMapePct === null
+                      ? 'neutral'
+                      : forecastSop.summary.avgMapePct <= 12
+                      ? 'positive'
+                      : 'critical',
                 },
                 {
                   id: 'fc-bias',
                   label: 'میانگین سوگیری (Bias)',
-                  value: `${forecastSop.summary.avgBiasPct > 0 ? '+' : ''}${toPersianDigits(forecastSop.summary.avgBiasPct)}٪`,
-                  tone: Math.abs(forecastSop.summary.avgBiasPct) <= 6 ? 'positive' : 'critical',
+                  value:
+                    forecastSop.summary.avgBiasPct === null
+                      ? 'بدون سابقه'
+                      : `${forecastSop.summary.avgBiasPct > 0 ? '+' : ''}${toPersianDigits(forecastSop.summary.avgBiasPct)}٪`,
+                  tone:
+                    forecastSop.summary.avgBiasPct === null
+                      ? 'neutral'
+                      : Math.abs(forecastSop.summary.avgBiasPct) <= 6
+                      ? 'positive'
+                      : 'critical',
                 },
                 {
                   id: 'fc-fix',
@@ -956,6 +1118,13 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
                   ),
                 },
                 {
+                  key: 'workingDays',
+                  header: 'روز کاری',
+                  align: 'center',
+                  exportValue: r => r.workingDays ?? 0,
+                  render: r => <span className="tabular-nums">{toPersianDigits(r.workingDays ?? 0)} روز</span>,
+                },
+                {
                   key: 'rev',
                   header: 'درآمد برآوردی (م.تومان)',
                   align: 'center',
@@ -966,12 +1135,15 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
                   key: 'margin',
                   header: 'حاشیه سود عملیاتی',
                   align: 'center',
-                  exportValue: r => `${r.marginPct}%`,
-                  render: r => (
-                    <span className="tabular-nums font-bold text-[var(--fiori-positive)]">
-                      {toPersianDigits(r.marginPct)}٪
-                    </span>
-                  ),
+                  exportValue: r => (r.marginPct === null ? '—' : `${r.marginPct}%`),
+                  render: r =>
+                    r.marginPct === null ? (
+                      <span className="text-xs text-[var(--fiori-text-muted)]">—</span>
+                    ) : (
+                      <span className="tabular-nums font-bold text-[var(--fiori-positive)]">
+                        {toPersianDigits(r.marginPct)}٪
+                      </span>
+                    ),
                 },
               ]}
             />
@@ -1201,8 +1373,117 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
                       render: r => <span className="tabular-nums text-[var(--fiori-positive)] font-bold">{toPersianDigits(r.newLoadPct)}٪</span>,
                     },
                     { key: 'action', header: 'اقدام زمان‌بندی محدود', render: r => <span className="text-xs">{r.actionTaken}</span> },
+                    {
+                      key: 'moveBtn',
+                      header: 'انتقال عملیات',
+                      align: 'center',
+                      render: r => {
+                        const firstMovable = (r.movableOperations || []).find(
+                          op => op.eligibleTargetMachines.length > 0
+                        ) || (r.movableOperations || [])[0];
+                        if (!firstMovable) {
+                          return <span className="text-[11px] text-[var(--fiori-text-muted)]">—</span>;
+                        }
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMovingOp(firstMovable);
+                              setMoveTargetMachineId(firstMovable.eligibleTargetMachines[0]?.machineId || '');
+                              setMoveTargetShiftId(capSmedConwip.availableShifts?.[0]?.id || '');
+                            }}
+                            className="sap-btn-default px-2.5 py-1 text-[11px] whitespace-nowrap cursor-pointer"
+                          >
+                            انتقال عملیات ({toPersianDigits((r.movableOperations || []).length)})
+                          </button>
+                        );
+                      },
+                    },
                   ]}
                 />
+              )}
+
+              {movingOp && (
+                <form
+                  onSubmit={handleMoveFiniteOp}
+                  className="mt-3 p-3.5 rounded border border-[var(--fiori-border)] bg-[var(--fiori-surface-subtle)] space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-[var(--fiori-text-primary)]">
+                      انتقال واقعی عملیات گلوگاه — {movingOp.moNumber} (مرحله {toPersianDigits(movingOp.stepNumber)}: {movingOp.stepName})
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setMovingOp(null)}
+                      className="text-xs text-[var(--fiori-text-secondary)] hover:underline cursor-pointer"
+                    >
+                      بستن
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">ماشین جایگزین سازگار</label>
+                      <select
+                        required
+                        value={moveTargetMachineId}
+                        onChange={e => setMoveTargetMachineId(e.target.value)}
+                        className="fiori-input w-full h-8 text-xs"
+                      >
+                        <option value="">انتخاب ماشین...</option>
+                        {movingOp.eligibleTargetMachines.map(m => (
+                          <option key={m.machineId} value={m.machineId}>
+                            {m.machineCode} — {m.machineName} ({toPersianDigits(m.currentLoadPct)}٪)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">شیفت اجرایی</label>
+                      <select
+                        required
+                        value={moveTargetShiftId}
+                        onChange={e => setMoveTargetShiftId(e.target.value)}
+                        className="fiori-input w-full h-8 text-xs"
+                      >
+                        <option value="">انتخاب شیفت...</option>
+                        {(capSmedConwip.availableShifts || []).map(sh => (
+                          <option key={sh.id} value={sh.id}>
+                            {sh.name} ({sh.startTime}-{sh.endTime})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">تاریخ تخصیص</label>
+                      <input
+                        type="date"
+                        required
+                        value={moveAssignedDate}
+                        onChange={e => setMoveAssignedDate(e.target.value)}
+                        className="fiori-input w-full h-8 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">توضیح جابه‌جایی</label>
+                      <input
+                        type="text"
+                        value={moveReason}
+                        onChange={e => setMoveReason(e.target.value)}
+                        placeholder="رفع گلوگاه پرس..."
+                        className="fiori-input w-full h-8 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="submit"
+                      disabled={submittingMove || !moveTargetMachineId || !moveTargetShiftId}
+                      className="sap-btn-emphasized px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      {submittingMove ? 'در حال ثبت انتقال...' : 'ثبت قطعی انتقال و MachineAssignment'}
+                    </button>
+                  </div>
+                </form>
               )}
             </div>
           </div>
@@ -1288,6 +1569,25 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
                     <p className="text-[11px] text-[var(--fiori-text-secondary)] leading-relaxed">
                       {line.gateMessage}
                     </p>
+                    <div className="flex items-center justify-end pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleSaveConwipCap(
+                            line,
+                            line.wipCap,
+                            line.releasePolicy,
+                            line.gateStatus === 'HOLD' ? 'OPEN' : 'HOLD'
+                          )
+                        }
+                        className="sap-btn-default px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Lock className="w-3 h-3" />
+                        <span>
+                          {line.gateStatus === 'HOLD' ? 'آزادسازی دروازه (OPEN)' : 'فعال‌سازی قفل (HOLD)'}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1326,10 +1626,21 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
               </div>
 
               <div className="lg:col-span-6 fiori-card p-4 space-y-2">
-                <h3 className="text-sm font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-[var(--fiori-positive)]" />
-                  توالی بهینه‌شده بر اساس خانواده قالب (Optimized SMED Queue)
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-[var(--fiori-text-primary)] flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-[var(--fiori-positive)]" />
+                    توالی بهینه‌شده SMED (الگوریتم Greedy + 2-Opt)
+                  </h3>
+                  <button
+                    type="button"
+                    disabled={applyingSmed || capSmedConwip.smed.optimizedSequence.length === 0}
+                    onClick={handleApplySmedSequence}
+                    className="sap-btn-emphasized px-3 py-1 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>{applyingSmed ? 'در حال اعمال...' : 'اعمال ترتیب بهینه روی صف عملیات‌ها'}</span>
+                  </button>
+                </div>
                 <FioriDataTable
                   viewId="plan-smed-queue"
                   exportFileName="smed-optimized-sequence"
@@ -1615,18 +1926,39 @@ export const AdvancedPlanningSuiteView: React.FC = () => {
                 columns={[
                   { key: 'code', header: 'کد تأمین‌کننده', render: r => <Code value={r.supplierCode} /> },
                   { key: 'name', header: 'نام تأمین‌کننده', render: r => <span className="font-semibold">{r.supplierName}</span> },
-                  { key: 'ot', header: 'به‌موقع (On-Time)', align: 'center', render: r => <span className="tabular-nums">{toPersianDigits(r.onTimePct)}٪</span> },
-                  { key: 'if', header: 'کامل (In-Full)', align: 'center', render: r => <span className="tabular-nums">{toPersianDigits(r.inFullPct)}٪</span> },
+                  {
+                    key: 'ot',
+                    header: 'به‌موقع (On-Time)',
+                    align: 'center',
+                    render: r => (
+                      <span className="tabular-nums">
+                        {r.onTimePct === null ? '—' : `${toPersianDigits(r.onTimePct)}٪`}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'if',
+                    header: 'کامل (In-Full)',
+                    align: 'center',
+                    render: r => (
+                      <span className="tabular-nums">
+                        {r.inFullPct === null ? '—' : `${toPersianDigits(r.inFullPct)}٪`}
+                      </span>
+                    ),
+                  },
                   {
                     key: 'otif',
                     header: 'شاخص OTIF',
                     align: 'center',
-                    render: r => (
-                      <FioriObjectStatus
-                        tone={r.otifPct >= 90 ? 'positive' : r.otifPct >= 70 ? 'critical' : 'negative'}
-                        label={`${toPersianDigits(r.otifPct)}٪`}
-                      />
-                    ),
+                    render: r =>
+                      r.otifPct === null ? (
+                        <span className="text-xs text-[var(--fiori-text-muted)]">بدون رسید</span>
+                      ) : (
+                        <FioriObjectStatus
+                          tone={r.otifPct >= 90 ? 'positive' : r.otifPct >= 70 ? 'critical' : 'negative'}
+                          label={`${toPersianDigits(r.otifPct)}٪`}
+                        />
+                      ),
                   },
                   {
                     key: 'lt',

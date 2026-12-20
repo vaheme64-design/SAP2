@@ -330,6 +330,14 @@ model Part {
   purchaseRequisitionLines PurchaseRequisitionLine[]
   assembledBoms            Bom[]                      @relation("BomAssemblyPart")
   usedInBomItems           BomItem[]                  @relation("BomComponentPart")
+  inventoryPolicy          PartInventoryPolicy?
+  cycleCountEntries        CycleCountEntry[]
+  procurementOrders        ProcurementOrderRecord[]
+  firstArticleInspections  FirstArticleInspection[]
+  subcontractOrders        SubcontractOrder[]
+  cuttingProgramRows       CuttingProgramRow[]
+  partCuttingSpec          PartCuttingSpec?
+  productStructureRecords  ProductStructureRecord[]
 
   @@index([category, active])
   @@index([carModel])
@@ -488,6 +496,10 @@ model Machine {
   machineAssignments   MachineAssignment[]
   productionReports    ProductionReport[]
   plannedOperations    ProductionOperation[]
+  firstArticleInspections FirstArticleInspection[]
+  machineDowntimeEvents   MachineDowntimeEvent[]
+  maintenanceRequests     MaintenanceRequest[]
+  preventivePlans         PreventiveMaintenancePlan[]
 
   @@index([machineType, status])
   @@map("machines")
@@ -519,6 +531,7 @@ model Die {
   partId                      String
   part                        Part            @relation(fields: [partId], references: [id])
   dieType                     DieType
+  dieFamily                   String?         // خانواده قالب برای ماتریس تعویض قالب SMED
   tonnageRequired             Decimal // تناژ پرس مورد نیاز
   shutHeightMm                Decimal? // ارتفاع بسته قالب
   upperWeightKg               Decimal? // وزن لنگه بالا
@@ -538,8 +551,15 @@ model Die {
   routeOperations             RouteOperation[]
   productionReports           ProductionReport[]
   plannedOperations           ProductionOperation[]
+  changeoverFromEntries       DieChangeoverMatrix[] @relation("ChangeoverFromDie")
+  changeoverToEntries         DieChangeoverMatrix[] @relation("ChangeoverToDie")
+  firstArticleInspections     FirstArticleInspection[]
+  pmServiceLogs               DiePmServiceLog[]
+  maintenanceRequests         MaintenanceRequest[]
+  preventivePlans             PreventiveMaintenancePlan[]
 
   @@index([partId, status])
+  @@index([dieFamily])
   @@map("dies")
 }
 
@@ -588,6 +608,7 @@ model Warehouse {
   qualityInspections       QualityInspection[]
   qualityNonconformances   QualityNonconformance[]
   qualityReworkOrders      QualityReworkOrder[]
+  cycleCountEntries        CycleCountEntry[]
 
   @@map("warehouses")
 }
@@ -854,6 +875,9 @@ model ManufacturingOrder {
   qualityInspections   QualityInspection[]
   qualityNonconformances QualityNonconformance[]
   qualityReworkOrders  QualityReworkOrder[]
+  firstArticleInspections FirstArticleInspection[]
+  machineDowntimeEvents   MachineDowntimeEvent[]
+  subcontractOrders       SubcontractOrder[]
 
   @@index([partId, status])
   @@index([parentMoId])
@@ -914,6 +938,7 @@ model ProductionOperation {
   qualityInspections    QualityInspection[]
   qualityNonconformances QualityNonconformance[]
   qualityReworkOrders   QualityReworkOrder[]
+  firstArticleInspections FirstArticleInspection[]
 
   @@unique([manufacturingOrderId, stepNumber])
   @@index([manufacturingOrderId, sequence])
@@ -1123,6 +1148,12 @@ model InventoryDocument {
   reworkReturnDocs                 QualityReworkOrder[]             @relation("ReworkReturnDoc")
   reworkScrapDocs                  QualityReworkOrder[]             @relation("ReworkScrapDoc")
   purchaseRequisitionReceiptLinks  PurchaseRequisitionReceiptLink[]
+  cycleCountAdjustments            CycleCountEntry[] @relation("CycleCountAdjustmentDoc")
+  cycleCountScraps                 CycleCountEntry[] @relation("CycleCountScrapDoc")
+  subcontractDispatchDocs          SubcontractOrder[] @relation("SubcontractDispatchDoc")
+  subcontractReceiptDocs           SubcontractReturnReceipt[] @relation("SubcontractReceiptDoc")
+  subcontractScrapDocs             SubcontractReturnReceipt[] @relation("SubcontractScrapDoc")
+  usableOffcutDocs                 UsableOffcut[] @relation("UsableOffcutDoc")
 
   @@index([documentType, documentDate])
   @@index([warehouseId, postingStatus])
@@ -1816,7 +1847,7 @@ model Menu {
   @@map("menus")
 }
 
-// کاتالوگ جامع قطعات و اقلام مهندسی تولید (Items: Finished Goods, WIP, Raw Materials)
+/// @deprecated Legacy parallel catalog model. Use official `Part` instead. Retained read-compatible for legacy migration safety.
 model Item {
   id             String             @id @default(uuid())
   code           String             @unique // کد فنی کالا (e.g. "PRT-ECU-BRK-01", "WIP-ECU-BASE-10", "RM-COIL-DC04")
@@ -1847,7 +1878,7 @@ model Item {
   @@map("items")
 }
 
-// ساختار شکست محصول و ارتباط والد و فرزندی چندسطحی (Multi-Level Bill of Materials)
+/// @deprecated Legacy parallel BOM line model. Use official `Bom` + `BomItem` instead.
 model BomComponent {
   id           String   @id @default(uuid())
   parentItemId String
@@ -1868,7 +1899,7 @@ model BomComponent {
   @@map("bom_components")
 }
 
-// مراکز کاری، ماشین‌آلات و ایستگاه‌های تولید (Work Centers & Production Lines)
+/// @deprecated Legacy parallel work-center model. Use official `Machine` instead.
 model WorkCenter {
   id                 String             @id @default(uuid())
   code               String             @unique // کد ایستگاه یا پرس (e.g. "PRS-800T-01", "WLD-SPOT-02")
@@ -1887,7 +1918,7 @@ model WorkCenter {
   @@map("work_centers")
 }
 
-// توالی عملیات ساخت و روتینگ قطعه با قفل تقدم و تاخر (Routing Operations & Precedence Locking)
+/// @deprecated Legacy parallel routing operation model. Use official `PartRoute` + `RouteOperation` instead.
 model RoutingOperation {
   id              String             @id @default(uuid())
   itemId          String
@@ -1914,7 +1945,7 @@ model RoutingOperation {
   @@map("routing_operations")
 }
 
-// دستور کارهای کارگاهی تولید (Work Orders / Manufacturing Orders)
+/// @deprecated Legacy parallel work-order model. Use official `ManufacturingOrder` instead.
 model WorkOrder {
   id                String          @id @default(uuid())
   orderNumber       String          @unique // شماره یکتای دستور کار (e.g. "WO-1404-1001")
@@ -1940,7 +1971,7 @@ model WorkOrder {
   @@map("work_orders")
 }
 
-// ثبت کارکرد تولید، تیراژ سالم و ضایعات پای خط (Production & Scrap Floor Logs)
+/// @deprecated Legacy parallel production-log model. Use official `ProductionReport` instead.
 model ProductionLog {
   id            String           @id @default(uuid())
   workOrderId   String
@@ -2568,5 +2599,684 @@ model PurchaseRequisitionReceiptLink {
   @@map("purchase_requisition_receipt_links")
 }
 
+// سیاست کنترل موجودی و پارامترهای (Q,R) و بهای تمام‌شده استاندارد هر قطعه (1-to-1 با Part)
+model PartInventoryPolicy {
+  id                  String    @id @default(uuid())
+  partId              String    @unique
+  part                Part      @relation(fields: [partId], references: [id], onDelete: Cascade)
+  serviceLevelPct     Decimal   @default(95) @db.Decimal(6, 2)
+  lotSizingMethod     String    @default("EOQ")
+  moq                 Decimal   @default(1) @db.Decimal(18, 6)
+  orderMultiple       Decimal   @default(1) @db.Decimal(18, 6)
+  orderCap            Decimal   @default(100000) @db.Decimal(18, 6)
+  aggregationDays     Int       @default(14)
+  orderingCostToman   Decimal   @default(450000) @db.Decimal(18, 2)
+  holdingCostRate     Decimal   @default(0.24) @db.Decimal(8, 6)
+  reviewCycleDays     Int       @default(90)
+  lastReviewedAt      DateTime?
+  demandStdDevDaily   Decimal?  @db.Decimal(18, 6)
+  leadTimeStdDevDays  Decimal   @default(2) @db.Decimal(10, 4)
+  unitStdMaterialCost Decimal?  @db.Decimal(18, 2)
+  unitStdOverheadCost Decimal?  @db.Decimal(18, 2)
+  unitActualCost      Decimal?  @db.Decimal(18, 2)
+  forecastMethod      String    @default("MOVING_AVG")
+  forecastAlpha       Decimal   @default(0.35) @db.Decimal(6, 4)
+  updatedBy           String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([lotSizingMethod])
+  @@index([lastReviewedAt])
+  @@map("part_inventory_policies")
+}
+
+// سابقه رسمی شمارش دوره‌ای (Cycle Count) متصل به سند تعدیل و ضایعات انبار
+model CycleCountEntry {
+  id                  String             @id @default(uuid())
+  partId              String
+  part                Part               @relation(fields: [partId], references: [id], onDelete: Restrict)
+  warehouseId         String?
+  warehouse           Warehouse?         @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  abcClass            String             @default("B")
+  systemQty           Decimal            @db.Decimal(18, 6)
+  countedQty          Decimal            @db.Decimal(18, 6)
+  varianceQty         Decimal            @db.Decimal(18, 6)
+  accuracyPct         Decimal            @db.Decimal(6, 2)
+  reasonCode          String
+  linkedScrapQty      Decimal            @default(0) @db.Decimal(18, 6)
+  adjustmentDocId     String?
+  adjustmentDoc       InventoryDocument? @relation("CycleCountAdjustmentDoc", fields: [adjustmentDocId], references: [id], onDelete: SetNull)
+  adjustmentDocNumber String?
+  scrapDocId          String?
+  scrapDoc            InventoryDocument? @relation("CycleCountScrapDoc", fields: [scrapDocId], references: [id], onDelete: SetNull)
+  scrapDocNumber      String?
+  countedBy           String
+  countedAt           DateTime           @default(now())
+  notes               String?
+  createdAt           DateTime           @default(now())
+
+  @@index([partId, countedAt])
+  @@index([warehouseId, countedAt])
+  @@index([adjustmentDocId])
+  @@index([scrapDocId])
+  @@map("cycle_count_entries")
+}
+
+// پیکربندی سقف WIP و دروازه صدور کار (CONWIP / Kanban Gate) برای هر سالن/خط تولید
+model ConwipLineConfig {
+  id            String   @id @default(uuid())
+  lineId        String   @unique
+  lineName      String   @unique
+  wipCap        Int      @default(6)
+  releasePolicy String   @default("CONWIP")
+  gateStatus    String   @default("OPEN")
+  notes         String?
+  updatedBy     String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([gateStatus])
+  @@map("conwip_line_configs")
+}
+
+// مصوبات رسمی چرخه S&OP
+model SopCycleDecision {
+  id                 String   @id @default(uuid())
+  monthLabel         String
+  scenario           String
+  decisionText       String
+  ownerName          String
+  totalDemandUnits   Decimal  @default(0) @db.Decimal(18, 4)
+  totalCapacityHours Decimal  @default(0) @db.Decimal(18, 4)
+  projectedMarginPct Decimal  @default(0) @db.Decimal(8, 2)
+  status             String   @default("LOCKED")
+  lockedAt           DateTime @default(now())
+  createdAt          DateTime @default(now())
+
+  @@index([lockedAt])
+  @@map("sop_cycle_decisions")
+}
+
+// ماتریس زمان و هزینه تعویض قالب وابسته به توالی (SMED)
+model DieChangeoverRule {
+  id                 String   @id @default(uuid())
+  fromFamily         String
+  toFamily           String
+  changeoverMinutes  Int
+  costPerMinuteToman Decimal  @default(45000) @db.Decimal(18, 2)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([fromFamily, toFamily])
+  @@map("die_changeover_rules")
+}
+
+// تنظیمات فعال روش پیش‌بینی تقاضا
+model ForecastConfigRecord {
+  id        String   @id @default("default")
+  method    String   @default("MOVING_AVG")
+  alpha     Decimal  @default(0.35) @db.Decimal(6, 4)
+  updatedBy String?
+  updatedAt DateTime @updatedAt
+
+  @@map("forecast_configs")
+}
+
+// سفارش‌های خرید رسمی (PO) و تطبیق سه‌طرفه (PO / GRN / Invoice)
+model ProcurementOrderRecord {
+  id                     String    @id @default(uuid())
+  poNumber               String    @unique
+  prNumber               String?
+  supplierCode           String
+  supplierName           String
+  partId                 String?
+  part                   Part?     @relation(fields: [partId], references: [id], onDelete: SetNull)
+  partNumber             String
+  partName               String
+  orderedQty             Decimal   @db.Decimal(18, 6)
+  receivedQty            Decimal   @default(0) @db.Decimal(18, 6)
+  invoicedQty            Decimal   @default(0) @db.Decimal(18, 6)
+  unitPriceToman         Decimal   @db.Decimal(18, 2)
+  invoicedUnitPriceToman Decimal   @default(0) @db.Decimal(18, 2)
+  invoiceNumber          String?
+  status                 String    @default("ISSUED")
+  threeWayMatchStatus    String    @default("PENDING")
+  threeWayNote           String?
+  orderDate              DateTime  @default(now())
+  dueDate                DateTime
+  actualReceiptDate      DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@index([supplierCode, status])
+  @@index([partId])
+  @@index([orderDate])
+  @@map("procurement_order_records")
+}
+
+// =========================================================================
+// 7. RELATIONAL S&OP CYCLES, SMED MATRIX & FACTORY CALENDAR (PL-05..PL-07)
+// =========================================================================
+
+// چرخه رسمی برنامه‌ریزی فروش و عملیات (S&OP Cycle) با پشتیبانی قفل نسخه
+model SopCycle {
+  id                    String         @id @default(uuid())
+  version               String         // e.g. V1.0, V2.0
+  monthLabel            String         // عنوان ماه مبنا (جلالی)
+  jalaliYear            Int?
+  jalaliMonth           Int?
+  scenario              String         // BASELINE | OVERTIME | SUBCONTRACT | SHIFT_DEMAND
+  status                String         @default("DRAFT") // DRAFT | LOCKED
+  decisionText          String
+  ownerName             String
+  totalDemandUnits      Decimal        @default(0) @db.Decimal(18, 4)
+  totalRequiredHours    Decimal        @default(0) @db.Decimal(18, 4)
+  totalAvailableHours   Decimal        @default(0) @db.Decimal(18, 4)
+  totalCapacityGapHours Decimal        @default(0) @db.Decimal(18, 4)
+  totalRevenueToman     Decimal        @default(0) @db.Decimal(20, 2)
+  totalCostToman        Decimal        @default(0) @db.Decimal(20, 2)
+  projectedMarginPct    Decimal?       @db.Decimal(8, 2)
+  lockedAt              DateTime?
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
+
+  lines                 SopCycleLine[]
+
+  @@index([status, lockedAt])
+  @@index([jalaliYear, jalaliMonth])
+  @@map("sop_cycles")
+}
+
+// ردیف‌های ماهانه چرخه S&OP (افق ۶ ماهه ظرفیت، تقاضا و وضعیت مالی واقعی)
+model SopCycleLine {
+  id               String   @id @default(uuid())
+  cycleId          String
+  cycle            SopCycle @relation(fields: [cycleId], references: [id], onDelete: Cascade)
+  monthIndex       Int      // 1..6
+  monthLabel       String   // عنوان ماه جلالی
+  jalaliYear       Int?
+  jalaliMonth      Int?
+  workingDays      Int      @default(0)
+  demandUnits      Decimal  @default(0) @db.Decimal(18, 4)
+  requiredHours    Decimal  @default(0) @db.Decimal(18, 4)
+  availableHours   Decimal  @default(0) @db.Decimal(18, 4)
+  capacityGapHours Decimal  @default(0) @db.Decimal(18, 4)
+  utilizationPct   Decimal  @default(0) @db.Decimal(8, 2)
+  revenueToman     Decimal  @default(0) @db.Decimal(20, 2)
+  costToman        Decimal  @default(0) @db.Decimal(20, 2)
+  marginPct        Decimal? @db.Decimal(8, 2)
+  hasGap           Boolean  @default(false)
+
+  @@unique([cycleId, monthIndex])
+  @@index([cycleId])
+  @@map("sop_cycle_lines")
+}
+
+// ماتریس زمان و هزینه تعویض قالب وابسته به توالی بر اساس خانواده/قالب واقعی (SMED)
+model DieChangeoverMatrix {
+  id                 String   @id @default(uuid())
+  fromFamily         String
+  toFamily           String
+  fromDieId          String?
+  fromDie            Die?     @relation("ChangeoverFromDie", fields: [fromDieId], references: [id], onDelete: SetNull)
+  toDieId            String?
+  toDie              Die?     @relation("ChangeoverToDie", fields: [toDieId], references: [id], onDelete: SetNull)
+  changeoverMinutes  Int
+  costPerMinuteToman Decimal  @default(45000) @db.Decimal(18, 2)
+  notes              String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([fromFamily, toFamily])
+  @@index([fromDieId])
+  @@index([toDieId])
+  @@map("die_changeover_matrix")
+}
+
+// تقویم کاری و تعطیلات رسمی کارخانه برای محاسبه دقیق ظرفیت شیفت‌ها و زمان‌بندی محدود
+model FactoryCalendarDay {
+  id                       String   @id @default(uuid())
+  calendarDate             DateTime @unique
+  jalaliDate               String?
+  isWorkingDay             Boolean  @default(true)
+  isHoliday                Boolean  @default(false)
+  holidayName              String?
+  availableShiftMultiplier Decimal  @default(1.0) @db.Decimal(6, 3)
+  notes                    String?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  @@index([calendarDate, isWorkingDay])
+  @@map("factory_calendar_days")
+}
+
+// =========================================================================
+// 8. SHOP-FLOOR KIOSK, FACTORY OPS, CUTTING PROGRAMS, MAINTENANCE & UI STATE
+//    (Eliminates Split-Brain JSON disk files and operational localStorage)
+// =========================================================================
+
+// بازرسی اولین قطعه تولیدی (FAI) در کیوسک اپراتور
+model FirstArticleInspection {
+  id                    String               @id @default(uuid())
+  faiNumber             String               @unique
+  manufacturingOrderId  String?
+  manufacturingOrder    ManufacturingOrder?  @relation(fields: [manufacturingOrderId], references: [id], onDelete: SetNull)
+  moNumber              String
+  productionOperationId String?
+  productionOperation   ProductionOperation? @relation(fields: [productionOperationId], references: [id], onDelete: SetNull)
+  partId                String?
+  part                  Part?                @relation(fields: [partId], references: [id], onDelete: SetNull)
+  partNumber            String
+  partName              String
+  stepNumber            Int
+  stepName              String
+  machineId             String?
+  machine               Machine?             @relation(fields: [machineId], references: [id], onDelete: SetNull)
+  machineCode           String?
+  machineName           String?
+  dieId                 String?
+  die                   Die?                 @relation(fields: [dieId], references: [id], onDelete: SetNull)
+  dieCode               String?
+  shiftCode             String               @default("MORNING")
+  operatorName          String
+  inspectorName         String
+  sampleSize            Int                  @default(3)
+  status                String               @default("PASSED") // PASSED | REJECTED | CONDITIONAL
+  measurementsJson      Json                 @default("[]")
+  notes                 String?
+  inspectedAt           DateTime             @default(now())
+  createdAt             DateTime             @default(now())
+
+  @@index([moNumber, stepNumber])
+  @@index([inspectedAt])
+  @@index([manufacturingOrderId])
+  @@map("first_article_inspections")
+}
+
+// ثبت توقفات زنده ماشین‌آلات از کیوسک اپراتور و میز کار تولید
+model MachineDowntimeEvent {
+  id                   String              @id @default(uuid())
+  eventNumber          String              @unique
+  machineId            String?
+  machine              Machine?            @relation(fields: [machineId], references: [id], onDelete: SetNull)
+  machineCode          String
+  machineName          String
+  manufacturingOrderId String?
+  manufacturingOrder   ManufacturingOrder? @relation(fields: [manufacturingOrderId], references: [id], onDelete: SetNull)
+  moNumber             String?
+  partNumber           String?
+  stepNumber           Int?
+  shiftCode            String              @default("MORNING")
+  reasonCode           String
+  reasonLabel          String
+  durationMinutes      Int
+  operatorName         String
+  notes                String?
+  startedAt            DateTime            @default(now())
+  endedAt              DateTime            @default(now())
+  createdAt            DateTime            @default(now())
+
+  @@index([machineCode, startedAt])
+  @@index([machineId, startedAt])
+  @@index([shiftCode, startedAt])
+  @@map("machine_downtime_events")
+}
+
+// سابقه سرویس، تیزکاری و تنظیم حد ضرب قالب (Die PM Service Logs)
+model DiePmServiceLog {
+  id               String   @id @default(uuid())
+  dieId            String?
+  die              Die?     @relation(fields: [dieId], references: [id], onDelete: SetNull)
+  dieCode          String
+  dieName          String
+  serviceType      String   @default("SHARPENING") // SHARPENING | OVERHAUL | CLEANING | INSPECTION | CONFIG_UPDATE
+  strokesAtService Int      @default(0)
+  nextLimitStrokes Int      @default(50000)
+  performedBy      String
+  notes            String?
+  performedAt      DateTime @default(now())
+  createdAt        DateTime @default(now())
+
+  @@index([dieCode, performedAt])
+  @@index([dieId])
+  @@map("die_pm_service_logs")
+}
+
+// حواله‌های برون‌سپاری پیمانکار (آبکاری، رنگ، عملیات حرارتی، جوشکاری)
+model SubcontractOrder {
+  id                     String                     @id @default(uuid())
+  dispatchNumber         String                     @unique
+  subcontractorName      String
+  subcontractorCode      String?
+  serviceType            String                     @default("PLATING") // PLATING | PAINTING | HEAT_TREATMENT | WELDING | MACHINING | OTHER
+  partId                 String?
+  part                   Part?                      @relation(fields: [partId], references: [id], onDelete: SetNull)
+  partNumber             String
+  partName               String
+  manufacturingOrderId   String?
+  manufacturingOrder     ManufacturingOrder?        @relation(fields: [manufacturingOrderId], references: [id], onDelete: SetNull)
+  moNumber               String?
+  stepNumber             Int?
+  sentQty                Decimal                    @db.Decimal(18, 4)
+  sentWeightKg           Decimal                    @default(0) @db.Decimal(18, 4)
+  returnedGoodQty        Decimal                    @default(0) @db.Decimal(18, 4)
+  returnedReworkQty      Decimal                    @default(0) @db.Decimal(18, 4)
+  returnedScrapQty       Decimal                    @default(0) @db.Decimal(18, 4)
+  unitPriceToman         Decimal?                   @db.Decimal(18, 2)
+  sentDate               String
+  expectedReturnDate     String
+  status                 String                     @default("SENT") // SENT | PARTIALLY_RETURNED | COMPLETED | DISCREPANCY | CANCELLED
+  driverName             String?
+  vehiclePlate           String?
+  dispatchInventoryDocId String?
+  dispatchInventoryDoc   InventoryDocument?         @relation("SubcontractDispatchDoc", fields: [dispatchInventoryDocId], references: [id], onDelete: SetNull)
+  dispatchDocNumber      String?
+  notes                  String?
+  createdBy              String
+  createdAt              DateTime                   @default(now())
+  updatedAt              DateTime                   @updatedAt
+
+  returns                SubcontractReturnReceipt[]
+
+  @@index([status, expectedReturnDate])
+  @@index([partId])
+  @@index([dispatchInventoryDocId])
+  @@map("subcontract_orders")
+}
+
+// رسیدهای برگشتی از پیمانکار برون‌سپاری
+model SubcontractReturnReceipt {
+  id                    String             @id @default(uuid())
+  subcontractOrderId    String
+  subcontractOrder      SubcontractOrder   @relation(fields: [subcontractOrderId], references: [id], onDelete: Cascade)
+  receiptNumber         String             @unique
+  receivedDate          String
+  goodQty               Decimal            @default(0) @db.Decimal(18, 4)
+  reworkQty             Decimal            @default(0) @db.Decimal(18, 4)
+  scrapQty              Decimal            @default(0) @db.Decimal(18, 4)
+  receivedWeightKg      Decimal            @default(0) @db.Decimal(18, 4)
+  receiptInventoryDocId String?
+  receiptInventoryDoc   InventoryDocument? @relation("SubcontractReceiptDoc", fields: [receiptInventoryDocId], references: [id], onDelete: SetNull)
+  receiptDocNumber      String?
+  scrapInventoryDocId   String?
+  scrapInventoryDoc     InventoryDocument? @relation("SubcontractScrapDoc", fields: [scrapInventoryDocId], references: [id], onDelete: SetNull)
+  scrapDocNumber        String?
+  qcInspector           String?
+  notes                 String?
+  createdAt             DateTime           @default(now())
+
+  @@index([subcontractOrderId])
+  @@index([receiptInventoryDocId])
+  @@map("subcontract_return_receipts")
+}
+
+// مدیریت نوار مازاد، تکه‌ورق و سرکلاف قابل مصرف مجدد
+model UsableOffcut {
+  id                         String             @id @default(uuid())
+  offcutCode                 String             @unique
+  sourceCoilPackNumber       String?
+  sourceCuttingProgramNumber String?
+  materialGrade              String
+  thicknessMm                Decimal            @db.Decimal(10, 3)
+  widthMm                    Decimal            @db.Decimal(10, 2)
+  lengthMm                   Decimal            @db.Decimal(10, 2)
+  sheetCount                 Int                @default(1)
+  weightKg                   Decimal            @db.Decimal(18, 4)
+  warehouseCode              String             @default("WH-OFFCUT")
+  rackLocation               String?
+  status                     String             @default("AVAILABLE") // AVAILABLE | RESERVED | CONSUMED | SCRAPPED
+  suggestedPartNumbersJson   Json               @default("[]")
+  reservedForMoNumber        String?
+  consumedByMoNumber         String?
+  consumedAt                 DateTime?
+  inventoryDocId             String?
+  inventoryDoc               InventoryDocument? @relation("UsableOffcutDoc", fields: [inventoryDocId], references: [id], onDelete: SetNull)
+  inventoryDocNumber         String?
+  notes                      String?
+  createdBy                  String
+  createdAt                  DateTime           @default(now())
+  updatedAt                  DateTime           @updatedAt
+
+  @@index([status, materialGrade])
+  @@index([thicknessMm, widthMm])
+  @@map("usable_offcuts")
+}
+
+// دفترچه تحویل شیفت و گزارش جلسه صبحگاهی مدیریت
+model ShiftHandoverLog {
+  id                     String    @id @default(uuid())
+  logNumber              String    @unique
+  shiftDate              String
+  shiftCode              String    @default("MORNING") // MORNING | EVENING | NIGHT
+  supervisorName         String
+  incomingSupervisorName String?
+  hallName               String
+  summary                String
+  pendingIssuesJson      Json      @default("[]")
+  machineNotes           String?
+  dieNotes               String?
+  safetyNotes            String?
+  acknowledgedBy         String?
+  acknowledgedAt         DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@index([shiftDate, shiftCode])
+  @@map("shift_handover_logs")
+}
+
+// برنامه روزانه و شیفتی برشکاری (Cutting Programs)
+model CuttingProgram {
+  id             String              @id @default(uuid())
+  programNumber  String              @unique
+  title          String
+  status         String              @default("DRAFT") // DRAFT | RELEASED | IN_PROGRESS | COMPLETED | CANCELLED
+  planDateJalali String
+  shiftName      String              @default("صبح")
+  operatorName   String?
+  machineName    String?
+  warehouseCode  String?
+  notes          String?
+  createdBy      String
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  rows           CuttingProgramRow[]
+
+  @@index([status, planDateJalali])
+  @@map("cutting_programs")
+}
+
+// ردیف‌های برنامه برشکاری
+model CuttingProgramRow {
+  id                        String         @id @default(uuid())
+  programId                 String
+  program                   CuttingProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+  rowOrder                  Int            @default(0)
+  carModel                  String?
+  partId                    String?
+  part                      Part?          @relation(fields: [partId], references: [id], onDelete: SetNull)
+  partNumber                String
+  partName                  String
+  plannedQty                Decimal        @db.Decimal(18, 4)
+  actualCutQty              Decimal        @default(0) @db.Decimal(18, 4)
+  materialGrade             String?
+  sheetThicknessMm          Decimal        @default(0) @db.Decimal(10, 3)
+  stripWidthMm              Decimal        @default(0) @db.Decimal(10, 2)
+  stripLengthMm             Decimal        @default(0) @db.Decimal(10, 2)
+  piecesPerStrip            Int            @default(1)
+  stripWeightKg             Decimal        @default(0) @db.Decimal(18, 6)
+  unitGrossWeightKg         Decimal        @default(0) @db.Decimal(18, 6)
+  requiredStrips            Int            @default(0)
+  requiredWeightKg          Decimal        @default(0) @db.Decimal(18, 4)
+  allocatedCoilPackNumber   String?
+  allocatedCoilPartNumber   String?
+  allocatedCoilWeightKg     Decimal?       @db.Decimal(18, 4)
+  allocatedLocationCode     String?
+  moNumber                  String?
+  dueDateJalali             String?
+  priority                  Int            @default(1)
+  notes                     String?
+
+  @@index([programId, rowOrder])
+  @@index([partId])
+  @@map("cutting_program_rows")
+}
+
+// مشخصات استاندارد برشکاری هر قطعه
+model PartCuttingSpec {
+  id                    String   @id @default(uuid())
+  partId                String?  @unique
+  part                  Part?    @relation(fields: [partId], references: [id], onDelete: SetNull)
+  partNumber            String   @unique
+  partName              String
+  carModel              String?
+  materialGrade         String?
+  sheetThicknessMm      Decimal  @default(0) @db.Decimal(10, 3)
+  stripWidthMm          Decimal  @default(0) @db.Decimal(10, 2)
+  stripLengthMm         Decimal  @default(0) @db.Decimal(10, 2)
+  piecesPerStrip        Int      @default(1)
+  stripWeightKg         Decimal  @default(0) @db.Decimal(18, 6)
+  unitGrossWeightKg     Decimal  @default(0) @db.Decimal(18, 6)
+  scrapFactorPercent    Decimal  @default(5) @db.Decimal(6, 2)
+  defaultCoilPartNumber String?
+  notes                 String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@index([partNumber])
+  @@map("part_cutting_specs")
+}
+
+// درخواست‌های تعمیرات و نگهداری اضطراری و برنامه‌ریزی‌شده (CMMS)
+model MaintenanceRequest {
+  id                 String    @id @default(uuid())
+  requestNumber      String    @unique
+  title              String
+  assetType          String    @default("MACHINE") // MACHINE | DIE | FACILITY
+  machineId          String?
+  machine            Machine?  @relation(fields: [machineId], references: [id], onDelete: SetNull)
+  dieId              String?
+  die                Die?      @relation(fields: [dieId], references: [id], onDelete: SetNull)
+  assetCode          String
+  assetName          String
+  priority           String    @default("MEDIUM") // CRITICAL | HIGH | MEDIUM | LOW
+  status             String    @default("OPEN") // OPEN | ASSIGNED | IN_PROGRESS | WAITING_SPARE | COMPLETED | VERIFIED
+  reportedBy         String
+  assignedTechnician String?
+  reportedAt         DateTime  @default(now())
+  completedAt        DateTime?
+  downtimeMinutes    Int       @default(0)
+  failureCategory    String
+  rootCause          String?
+  actionTaken        String?
+  sparePartsUsedJson Json      @default("[]")
+  costToman          Decimal   @default(0) @db.Decimal(18, 2)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([status, priority])
+  @@index([assetCode])
+  @@index([machineId])
+  @@index([dieId])
+  @@map("maintenance_requests")
+}
+
+// برنامه‌های نگهداری پیشگیرانه (PM Plans)
+model PreventiveMaintenancePlan {
+  id                 String    @id @default(uuid())
+  planCode           String    @unique
+  machineId          String?
+  machine            Machine?  @relation(fields: [machineId], references: [id], onDelete: SetNull)
+  dieId              String?
+  die                Die?      @relation(fields: [dieId], references: [id], onDelete: SetNull)
+  assetCode          String
+  assetName          String
+  assetType          String    @default("MACHINE")
+  taskTitle          String
+  frequencyType      String    @default("MONTHLY") // DAILY | WEEKLY | MONTHLY | STROKE_BASED
+  intervalValue      Int       @default(30)
+  lastPerformedAt    DateTime?
+  nextDueAt          DateTime?
+  nextDueJalali      String?
+  responsibleTeam    String
+  checklistItemsJson Json      @default("[]")
+  status             String    @default("ON_TRACK") // ON_TRACK | DUE_SOON | OVERDUE
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([status, assetCode])
+  @@index([machineId])
+  @@index([dieId])
+  @@map("preventive_maintenance_plans")
+}
+
+// قطعات یدکی انبار نت (Maintenance Spare Parts) با کسر واقعی موجودی
+model MaintenanceSparePart {
+  id                   String   @id @default(uuid())
+  sku                  String   @unique
+  name                 String
+  category             String
+  currentStock         Decimal  @default(0) @db.Decimal(18, 4)
+  minStock             Decimal  @default(0) @db.Decimal(18, 4)
+  unit                 String   @default("عدد")
+  unitPriceToman       Decimal  @default(0) @db.Decimal(18, 2)
+  location             String
+  compatibleAssetsJson Json     @default("[]")
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@index([category])
+  @@map("maintenance_spare_parts")
+}
+
+// تاریخچه رسمی بازنگری قراردادها و سفارش‌های فروش (جایگزین localStorage)
+model EntityRevisionLog {
+  id           String   @id @default(uuid())
+  entityType   String   // CUSTOMER_ORDER | MATERIAL_CONTRACT
+  entityId     String
+  version      Int      @default(1)
+  revisionDate String
+  changedBy    String
+  summary      String
+  changesJson  Json     @default("[]")
+  createdAt    DateTime @default(now())
+
+  @@index([entityType, entityId, version])
+  @@map("entity_revision_logs")
+}
+
+// ذخیره زمان‌بندی سفارشی عملیات‌های دستور ساخت روی میز کار تولید (جایگزین localStorage)
+model OperationScheduleOverride {
+  id            String   @id @default(uuid())
+  moNumber      String
+  operationKey  String
+  overrideDay   String
+  overrideShift String
+  updatedBy     String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([moNumber, operationKey])
+  @@index([moNumber])
+  @@map("operation_schedule_overrides")
+}
+
+// ذخیره رسمی ساختار درخت محصول مهندسی (جایگزین localStorage)
+model ProductStructureRecord {
+  id          String   @id @default(uuid())
+  code        String   @unique
+  partId      String?
+  part        Part?    @relation(fields: [partId], references: [id], onDelete: SetNull)
+  partNumber  String
+  payloadJson Json
+  updatedBy   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([partNumber])
+  @@index([partId])
+  @@map("product_structure_records")
+}
 
 

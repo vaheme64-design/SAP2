@@ -51,6 +51,7 @@ interface PolicyItem {
   category: string;
   unitCode: string;
   onHandQty: number;
+  hasConsumptionHistory?: boolean;
   avgDailyDemand: number;
   demandStdDevDaily: number;
   leadTimeDays: number;
@@ -63,7 +64,7 @@ interface PolicyItem {
   annualDemand: number;
   unitCostToman: number;
   annualConsumptionValue: number;
-  cv: number;
+  cv: number | null;
   lotSizingMethod: LotSizingMethod;
   moq: number;
   orderMultiple: number;
@@ -72,10 +73,10 @@ interface PolicyItem {
   eoqQty: number;
   recommendedLotQty: number;
   reviewCycleDays: number;
-  lastReviewedJalali: string;
+  lastReviewedJalali: string | null;
   policyExpired: boolean;
   abcClass: 'A' | 'B' | 'C';
-  xyzClass: 'X' | 'Y' | 'Z';
+  xyzClass: 'X' | 'Y' | 'Z' | 'N/A';
   abcXyzCell: string;
   recommendation: {
     cell: string;
@@ -111,6 +112,8 @@ interface StockStatusRow {
   partName: string;
   category: string;
   unitCode: string;
+  warehouseId?: string | null;
+  warehouseName?: string | null;
   unrestrictedQty: number;
   qiQty: number;
   blockedQty: number;
@@ -125,6 +128,7 @@ interface CycleScheduleRow {
   partId: string;
   partNumber: string;
   partName: string;
+  warehouseId?: string | null;
   abcClass: 'A' | 'B' | 'C';
   cadenceFa: string;
   systemQty: number;
@@ -132,7 +136,7 @@ interface CycleScheduleRow {
   lastVarianceQty: number;
   lastReasonCode: AdjustmentReasonCode | null;
   lastCountedAt: string;
-  accuracyPct: number;
+  accuracyPct: number | null;
 }
 
 interface CycleCountLogRow {
@@ -147,6 +151,8 @@ interface CycleCountLogRow {
   accuracyPct: number;
   reasonCode: AdjustmentReasonCode;
   linkedScrapQty: number;
+  adjustmentDocNumber?: string | null;
+  scrapDocNumber?: string | null;
   countedBy: string;
   countedAt: string;
   notes?: string;
@@ -196,7 +202,7 @@ interface StockCycleCostingResponse {
   };
   stockStatusRows: StockStatusRow[];
   cycleCountSummary: {
-    avgInventoryAccuracyPct: number;
+    avgInventoryAccuracyPct: number | null;
     totalCountsLogged: number;
     totalShrinkageUnits: number;
   };
@@ -387,8 +393,17 @@ export const InventoryControlSuiteView: React.FC<{
 
   const handleStockTransition = useCallback(
     async (row: StockStatusRow, targetStatus: StockStatusThree) => {
+      const moveQty =
+        targetStatus === 'UNRESTRICTED'
+          ? row.qiQty + row.blockedQty
+          : targetStatus === 'QUALITY_INSPECTION'
+          ? row.unrestrictedQty + row.blockedQty
+          : row.unrestrictedQty + row.qiQty;
+      if (moveQty <= 0) {
+        setError(`موجودی قابل انتقال برای تغییر وضعیت قطعه ${row.partNumber} وجود ندارد.`);
+        return;
+      }
       const prevStock = stockData;
-      const moveQty = Math.max(1, row.totalQty || 100);
       const reason =
         targetStatus === 'UNRESTRICTED'
           ? 'آزادسازی کیفی جهت صدور حواله تولید (UD-Accept)'
@@ -407,9 +422,9 @@ export const InventoryControlSuiteView: React.FC<{
                   ? {
                       ...r,
                       dominantStatus: targetStatus,
-                      unrestrictedQty: targetStatus === 'UNRESTRICTED' ? moveQty : 0,
-                      qiQty: targetStatus === 'QUALITY_INSPECTION' ? moveQty : 0,
-                      blockedQty: targetStatus === 'BLOCKED' ? moveQty : 0,
+                      unrestrictedQty: targetStatus === 'UNRESTRICTED' ? row.totalQty : 0,
+                      qiQty: targetStatus === 'QUALITY_INSPECTION' ? row.totalQty : 0,
+                      blockedQty: targetStatus === 'BLOCKED' ? row.totalQty : 0,
                       issueBlocked: targetStatus !== 'UNRESTRICTED',
                       lastReason: reason,
                     }
@@ -425,6 +440,7 @@ export const InventoryControlSuiteView: React.FC<{
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               partId: row.partId,
+              warehouseId: row.warehouseId || undefined,
               targetStatus,
               quantity: moveQty,
               reason,
@@ -435,7 +451,7 @@ export const InventoryControlSuiteView: React.FC<{
           await fetchAll();
         },
         successTitle: `وضعیت موجودی ${row.partNumber} به «${STATUS_THREE_META[targetStatus].label}» تغییر یافت`,
-        successDetail: targetStatus !== 'UNRESTRICTED' ? 'قفل صدور حواله فعال شد.' : 'صدور حواله آزاد شد.',
+        successDetail: targetStatus !== 'UNRESTRICTED' ? 'سند انتقال کیفی ثبت و قفل صدور حواله فعال شد.' : 'سند آزادسازی ۳۲۱ ثبت و صدور حواله آزاد شد.',
       });
     },
     [stockData, runOptimisticMutation, currentUser?.displayName, fetchAll]
@@ -456,6 +472,7 @@ export const InventoryControlSuiteView: React.FC<{
           partId: target.partId,
           partNumber: target.partNumber,
           partName: target.partName,
+          warehouseId: target.warehouseId || undefined,
           abcClass: target.abcClass,
           systemQty: target.systemQty,
           countedQty: countedNum,
@@ -514,7 +531,13 @@ export const InventoryControlSuiteView: React.FC<{
           <div className="min-w-[160px]">
             <div className="font-semibold text-[var(--fiori-text-primary)]">{r.partName}</div>
             <div className="text-[11px] text-[var(--fiori-text-secondary)]">
-              کلاس {r.abcXyzCell} · مصرف روزانه: {toPersianDigits(r.avgDailyDemand)} {r.unitCode}
+              {r.hasConsumptionHistory === false ? (
+                <span className="text-[var(--fiori-critical)] font-medium">بدون سابقه مصرف ثبت‌شده</span>
+              ) : (
+                <>
+                  کلاس {r.abcXyzCell} · مصرف روزانه: {toPersianDigits(r.avgDailyDemand)} {r.unitCode}
+                </>
+              )}
             </div>
           </div>
         ),
@@ -682,7 +705,9 @@ export const InventoryControlSuiteView: React.FC<{
         align: 'center',
         exportValue: r => (r.policyExpired ? 'منقضی' : 'معتبر'),
         render: r =>
-          r.policyExpired ? (
+          !r.lastReviewedJalali ? (
+            <FioriObjectStatus tone="critical" label="بازبینی نشده" />
+          ) : r.policyExpired ? (
             <FioriObjectStatus tone="critical" label={`منقضی (${r.lastReviewedJalali})`} />
           ) : (
             <FioriObjectStatus tone="positive" label={`معتبر (${r.lastReviewedJalali})`} icon={false} />
@@ -999,7 +1024,13 @@ export const InventoryControlSuiteView: React.FC<{
               metaFields={[
                 { label: 'تعداد اقلام تحت کنترل', value: formatNumber(policiesData.summary.totalParts) },
                 { label: 'اقلام زیر نقطه سفارش (ROP)', value: formatNumber(policiesData.summary.belowRopCount) },
-                { label: 'دقت موجودی انبار', value: `${toPersianDigits(stockData.cycleCountSummary.avgInventoryAccuracyPct)}٪` },
+                {
+                  label: 'دقت موجودی انبار',
+                  value:
+                    stockData.cycleCountSummary.avgInventoryAccuracyPct === null
+                      ? 'ثبت نشده'
+                      : `${toPersianDigits(stockData.cycleCountSummary.avgInventoryAccuracyPct)}٪`,
+                },
                 {
                   label: 'ارزش کل WIP فعال',
                   value: `${formatNumber(stockData.costingSummary.totalWipValuationToman)} تومان`,
@@ -1333,8 +1364,16 @@ export const InventoryControlSuiteView: React.FC<{
                     {
                       id: 'cc-acc',
                       label: 'شاخص دقت موجودی انبار (Inventory Accuracy)',
-                      value: `${toPersianDigits(stockData.cycleCountSummary.avgInventoryAccuracyPct)}٪`,
-                      tone: stockData.cycleCountSummary.avgInventoryAccuracyPct >= 97 ? 'positive' : 'critical',
+                      value:
+                        stockData.cycleCountSummary.avgInventoryAccuracyPct === null
+                          ? 'ثبت نشده'
+                          : `${toPersianDigits(stockData.cycleCountSummary.avgInventoryAccuracyPct)}٪`,
+                      tone:
+                        stockData.cycleCountSummary.avgInventoryAccuracyPct === null
+                          ? 'neutral'
+                          : stockData.cycleCountSummary.avgInventoryAccuracyPct >= 97
+                          ? 'positive'
+                          : 'critical',
                     },
                     {
                       id: 'cc-cnt',
@@ -1487,14 +1526,17 @@ export const InventoryControlSuiteView: React.FC<{
                           key: 'accuracyPct',
                           header: 'دقت شمارش',
                           align: 'center',
-                          exportValue: r => `${r.accuracyPct}%`,
-                          render: r => (
-                            <FioriObjectStatus
-                              tone={r.accuracyPct >= 98 ? 'positive' : r.accuracyPct >= 95 ? 'critical' : 'negative'}
-                              label={`${toPersianDigits(r.accuracyPct)}٪`}
-                              icon={false}
-                            />
-                          ),
+                          exportValue: r => (r.accuracyPct === null ? 'ثبت نشده' : `${r.accuracyPct}%`),
+                          render: r =>
+                            r.accuracyPct === null ? (
+                              <span className="text-xs text-[var(--fiori-text-muted)]">ثبت نشده</span>
+                            ) : (
+                              <FioriObjectStatus
+                                tone={r.accuracyPct >= 98 ? 'positive' : r.accuracyPct >= 95 ? 'critical' : 'negative'}
+                                label={`${toPersianDigits(r.accuracyPct)}٪`}
+                                icon={false}
+                              />
+                            ),
                         },
                       ]}
                     />
@@ -1529,13 +1571,21 @@ export const InventoryControlSuiteView: React.FC<{
                             </div>
                             <div className="font-semibold text-[var(--fiori-text-primary)]">{log.partName}</div>
                             <div className="flex items-center justify-between text-[11px] text-[var(--fiori-text-secondary)]">
-                              <span>{REASON_LABELS[log.reasonCode]}</span>
+                              <span>{REASON_LABELS[log.reasonCode] || log.reasonCode}</span>
                               <span className="tabular-nums">دقت: {toPersianDigits(log.accuracyPct)}٪</span>
                             </div>
+                            {log.adjustmentDocNumber && (
+                              <div className="text-[11px] text-[var(--fiori-brand)] font-mono" dir="ltr">
+                                سند تعدیل انبار: {log.adjustmentDocNumber}
+                              </div>
+                            )}
                             {log.linkedScrapQty > 0 && (
                               <div className="text-[11px] text-[var(--fiori-negative)] flex items-center gap-1">
                                 <AlertTriangle className="w-3 h-3" />
-                                <span>{formatNumber(log.linkedScrapQty)} واحد به پرونده ضایعات متصل شد</span>
+                                <span>
+                                  {formatNumber(log.linkedScrapQty)} واحد به پرونده ضایعات متصل شد
+                                  {log.scrapDocNumber ? ` (${log.scrapDocNumber})` : ''}
+                                </span>
                               </div>
                             )}
                           </div>
