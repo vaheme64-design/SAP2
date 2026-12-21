@@ -42,6 +42,7 @@ import { FioriMessageStrip } from '../fiori/ui';
 import { useErpRouter } from '../../context/RouterContext';
 import { getActiveFactoryUser } from '../../utils/userDirectoryStorage';
 import { CuttingProgramPrintModal, mapRowsToPrintData } from './CuttingProgramPrintModal';
+import { CoilSlittingOptimizerModal } from './CoilSlittingOptimizerModal';
 import {
   getPartShopFloorAlias,
   resolvePartDisplayName,
@@ -248,6 +249,7 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
   const [programs, setPrograms] = useState<CuttingProgramDocument[]>([]);
   const [partSpecs, setPartSpecs] = useState<Record<string, PartCuttingSpec>>({});
   const [coils, setCoils] = useState<WarehouseCoilOption[]>([]);
+  const [isSlittingOptimizerOpen, setIsSlittingOptimizerOpen] = useState(false);
   const [openMos, setOpenMos] = useState<OpenMoOption[]>([]);
   const [moMaterialLoads, setMoMaterialLoads] = useState<MoMaterialLoadOverview[]>([]);
   const [fetchedRoutings, setFetchedRoutings] = useState<Routing[]>([]);
@@ -1910,6 +1912,16 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
 
           <button
             type="button"
+            onClick={() => setIsSlittingOptimizerOpen(true)}
+            className="sap-btn-emphasized px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer"
+            title="محاسبه الگوهای بهینه نواربری یک‌بعدی کلاف (1D Slitting) با لحاظ پرت تیغه و حاشیه لبه"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>بهینه‌ساز نواربری کلاف</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() =>
               router.navigate({
                 tab: 'production',
@@ -3459,6 +3471,17 @@ export const CoilCuttingProgramView: React.FC<CoilCuttingProgramViewProps> = ({
         isOpen={Boolean(printDoc)}
         onClose={() => setPrintDoc(null)}
         data={printDoc ? mapRowsToPrintData(printDoc) : null}
+      />
+
+      <CoilSlittingOptimizerModal
+        isOpen={isSlittingOptimizerOpen}
+        onClose={() => setIsSlittingOptimizerOpen(false)}
+        coils={coils}
+        actorName={getActiveFactoryUser()?.displayName || 'مهندس برنامه‌ریزی'}
+        onProgramCreated={() => {
+          loadAllData();
+          if (onRefreshData) onRefreshData();
+        }}
       />
     </div>
   );

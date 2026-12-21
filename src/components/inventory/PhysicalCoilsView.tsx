@@ -21,6 +21,7 @@ import {
 import { PhysicalCoil } from '../../types/inventory';
 import { formatNumber, formatWeightKg, toPersianDigits } from '../../utils/formatters';
 import { CoilSlittingGenealogyPanel } from './CoilSlittingGenealogyPanel';
+import { WmsBinTransferAndPickingPanel } from './WmsBinTransferAndPickingPanel';
 import { useEnterpriseUx } from '../../context/EnterpriseUxContext';
 import { useErpRouter } from '../../context/RouterContext';
 import { loadQcHoldMap, saveQcHoldMap, QcHoldRecord } from '../../utils/qcHoldStore';
@@ -1201,6 +1202,16 @@ export const PhysicalCoilsView: React.FC<PhysicalCoilsViewProps> = ({
           </div>
         }
       >
+        {/* WMS Physical Operations: Bin-to-Bin Transfer & FIFO/Offcut Picking */}
+        <WmsBinTransferAndPickingPanel
+          coils={coils}
+          actorName={currentUser?.displayName || 'انباردار'}
+          onTransferComplete={async () => {
+            await fetchCoils();
+            if (onRefresh) await onRefresh();
+          }}
+        />
+
         {/* Visual Parent-to-Child Coil Slitting Genealogy Tree */}
         <CoilSlittingGenealogyPanel coils={coils} />
 

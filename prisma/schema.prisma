@@ -69,6 +69,7 @@ enum DieStatus {
   ON_MACHINE        // روی پرس نصب شده و در حال تولید
   MAINTENANCE       // در کارگاه قالب‌سازی جهت پولیش، تیزکاری یا تعویض سنبه
   CALIBRATION       // در حال اندازه‌برداری CMM و کنترل ابعادی
+  SERVICE_DUE       // هشدار سرویس / رسیده به حد نصاب تیزکاری
   RETIRED           // از رده خارج به دلیل استهلاک کامل
 }
 
@@ -101,6 +102,7 @@ enum InventoryDocType {
   SCRAP            // سند ثبت ضایعات و افت کیفی
   COUNT_ADJUSTMENT // تعدیل کسری یا مازاد انبارگردانی
   INITIAL_BALANCE  // ثبت موجودی اول دوره
+  BIN_TRANSFER     // جابجایی داخلی بین لوکیشن‌های یک انبار
 }
 
 enum DocReferenceType {
@@ -518,6 +520,7 @@ model Machine {
   machineDowntimeEvents   MachineDowntimeEvent[]
   maintenanceRequests     MaintenanceRequest[]
   preventivePlans         PreventiveMaintenancePlan[]
+  dieMountLogs            DieMountLog[]
 
   @@index([machineType, status])
   @@map("machines")
@@ -575,6 +578,7 @@ model Die {
   pmServiceLogs               DiePmServiceLog[]
   maintenanceRequests         MaintenanceRequest[]
   preventivePlans             PreventiveMaintenancePlan[]
+  mountLogs                   DieMountLog[]
 
   @@index([partId, status])
   @@index([dieFamily])
@@ -1613,6 +1617,7 @@ model PhysicalCoil {
   qualityInspections     QualityInspection[]
   qualityNonconformances QualityNonconformance[]
   qualityReworkOrders    QualityReworkOrder[]
+  slittingPlans          CuttingSlittingPlan[]
 
   @@index([coilPackNumber])
   @@index([warehouseId, physicalStatus])
@@ -2958,21 +2963,28 @@ model MachineDowntimeEvent {
 
 // سابقه سرویس، تیزکاری و تنظیم حد ضرب قالب (Die PM Service Logs)
 model DiePmServiceLog {
-  id               String   @id @default(uuid())
-  dieId            String?
-  die              Die?     @relation(fields: [dieId], references: [id], onDelete: SetNull)
-  dieCode          String
-  dieName          String
-  serviceType      String   @default("SHARPENING") // SHARPENING | OVERHAUL | CLEANING | INSPECTION | CONFIG_UPDATE
-  strokesAtService Int      @default(0)
-  nextLimitStrokes Int      @default(50000)
-  performedBy      String
-  notes            String?
-  performedAt      DateTime @default(now())
-  createdAt        DateTime @default(now())
+  id                          String              @id @default(uuid())
+  dieId                       String?
+  die                         Die?                @relation(fields: [dieId], references: [id], onDelete: SetNull)
+  dieCode                     String
+  dieName                     String
+  maintenanceRequestId        String?
+  maintenanceRequest          MaintenanceRequest? @relation(fields: [maintenanceRequestId], references: [id], onDelete: SetNull)
+  serviceType                 String              @default("SHARPENING") // SHARPENING | OVERHAUL | CLEANING | INSPECTION | CONFIG_UPDATE
+  strokesAtService            Int                 @default(0)
+  nextLimitStrokes            Int                 @default(50000)
+  performedBy                 String
+  postServiceInspectionPassed Boolean?
+  postServiceInspectorName    String?
+  postServiceInspectedAt      DateTime?
+  postServiceMeasurementsJson Json?
+  notes                       String?
+  performedAt                 DateTime            @default(now())
+  createdAt                   DateTime            @default(now())
 
   @@index([dieCode, performedAt])
   @@index([dieId])
+  @@index([maintenanceRequestId])
   @@map("die_pm_service_logs")
 }
 
@@ -3071,6 +3083,8 @@ model UsableOffcut {
   createdAt                  DateTime           @default(now())
   updatedAt                  DateTime           @updatedAt
 
+  slittingPlans              CuttingSlittingPlan[]
+
   @@index([status, materialGrade])
   @@index([thicknessMm, widthMm])
   @@map("usable_offcuts")
@@ -3116,6 +3130,7 @@ model CuttingProgram {
   updatedAt      DateTime            @updatedAt
 
   rows           CuttingProgramRow[]
+  slittingPlans  CuttingSlittingPlan[]
 
   @@index([status, planDateJalali])
   @@map("cutting_programs")
@@ -3208,6 +3223,8 @@ model MaintenanceRequest {
   costToman          Decimal   @default(0) @db.Decimal(18, 2)
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
+
+  dieServiceLogs     DiePmServiceLog[]
 
   @@index([status, priority])
   @@index([assetCode])
@@ -3819,3 +3836,72 @@ model ApprovalStepLog {
   @@index([requestId, decision])
   @@map("approval_step_logs")
 }
+
+// ============================================================================
+// 11. DIE TOOL ROOM MOUNT LIFECYCLE & 1D COIL SLITTING OPTIMIZATION
+// ============================================================================
+
+model DieMountLog {
+  id                    String    @id @default(uuid())
+  mountNumber           String    @unique
+  dieId                 String
+  die                   Die       @relation(fields: [dieId], references: [id], onDelete: Cascade)
+  machineId             String
+  machine               Machine   @relation(fields: [machineId], references: [id], onDelete: Cascade)
+  installerName         String
+  unmountedByName       String?
+  mountedAt             DateTime  @default(now())
+  unmountedAt           DateTime?
+  strokesAtMount        Int       @default(0)
+  strokesAtUnmount      Int?
+  strokesProduced       Int       @default(0)
+  adapterPlateUsed      Boolean   @default(false)
+  clampingType          String?
+  compatibilityVerified Boolean   @default(true)
+  compatibilityNotes    String?
+  status                String    @default("MOUNTED") // MOUNTED | UNMOUNTED
+  notes                 String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([dieId, mountedAt])
+  @@index([machineId, status])
+  @@index([status])
+  @@map("die_mount_logs")
+}
+
+model CuttingSlittingPlan {
+  id                   String          @id @default(uuid())
+  planNumber           String          @unique
+  coilId               String?
+  coil                 PhysicalCoil?   @relation(fields: [coilId], references: [id], onDelete: SetNull)
+  coilCode             String
+  coilWidthMm          Decimal         @db.Decimal(10, 2)
+  coilThicknessMm      Decimal         @db.Decimal(10, 3)
+  materialGrade        String
+  bladeKerfMm          Decimal         @default(1.5) @db.Decimal(10, 3)
+  edgeTrimMm           Decimal         @default(20) @db.Decimal(10, 2)
+  usedWidthMm          Decimal         @db.Decimal(10, 2)
+  remnantWidthMm       Decimal         @default(0) @db.Decimal(10, 2)
+  trimWasteMm          Decimal         @db.Decimal(10, 2)
+  trimWastePercent     Decimal         @db.Decimal(6, 3)
+  patternJson          Json
+  status               String          @default("PROPOSED") // PROPOSED | CONVERTED | COMPLETED
+  cuttingProgramId     String?
+  cuttingProgram       CuttingProgram? @relation(fields: [cuttingProgramId], references: [id], onDelete: SetNull)
+  cuttingProgramNumber String?
+  generatedOffcutId    String?
+  generatedOffcut      UsableOffcut?   @relation(fields: [generatedOffcutId], references: [id], onDelete: SetNull)
+  generatedOffcutCode  String?
+  createdBy            String
+  notes                String?
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
+
+  @@index([status, createdAt])
+  @@index([coilId])
+  @@index([cuttingProgramId])
+  @@index([generatedOffcutId])
+  @@map("cutting_slitting_plans")
+}
+

@@ -182,6 +182,9 @@ import { createFactoryOpsRouter } from './routes/factoryOpsRoutes';
 import { createCuttingProgramRouter } from './routes/cuttingProgramRoutes';
 import { createProcurementRouter } from './routes/procurementRoutes';
 import { createApprovalRouter } from './routes/approvalRoutes';
+import { createWmsRouter } from './routes/wmsRoutes';
+import { createDieToolRoomRouter } from './routes/dieToolRoomRoutes';
+import { createSlittingRouter } from './routes/slittingRoutes';
 import {
   checkApprovalRequired,
   createApprovalRequest,
@@ -33049,6 +33052,30 @@ apiRouter.use(
 apiRouter.use(
   '/approvals',
   createApprovalRouter({
+    invalidateAllApiReadCache,
+  }),
+);
+
+// Mount modular WMS physical operations router (routes/wmsRoutes.ts)
+apiRouter.use(
+  '/wms',
+  createWmsRouter({
+    invalidateAllApiReadCache,
+  }),
+);
+
+// Mount modular Die Tool Room lifecycle router (routes/dieToolRoomRoutes.ts)
+apiRouter.use(
+  '/die-toolroom',
+  createDieToolRoomRouter({
+    invalidateAllApiReadCache,
+  }),
+);
+
+// Mount modular 1D Coil Slitting Optimizer router (routes/slittingRoutes.ts)
+apiRouter.use(
+  '/slitting',
+  createSlittingRouter({
     invalidateAllApiReadCache,
   }),
 );

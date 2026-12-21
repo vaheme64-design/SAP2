@@ -33,6 +33,7 @@ import {
 import { EmptyState } from '../common/EmptyState';
 import { ReportModuleSkeleton } from '../ui/Skeleton';
 import { useRouteSubView } from '../../context/RouterContext';
+import { DieToolRoomPanel } from './DieToolRoomPanel';
 
 interface PlantMaintenanceModuleViewProps {
   machines: Machine[];
@@ -915,6 +916,13 @@ export const PlantMaintenanceModuleView: React.FC<PlantMaintenanceModuleViewProp
       {/* ==================================================================== */}
       {activeTab === 'DIE_TOOLING' && (
         <div className="space-y-4">
+          <DieToolRoomPanel
+            machines={machines}
+            onRefreshGlobalData={async () => {
+              await loadData();
+              if (onRefreshGlobalData) await onRefreshGlobalData();
+            }}
+          />
           {dies.length === 0 ? (
             <EmptyState
               variant="NO_DATA"
