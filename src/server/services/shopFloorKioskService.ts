@@ -1,4 +1,5 @@
 import { getPrismaClient, isDatabaseUrlConfigured } from '../db/prisma';
+import { assertGaugeUsableForMeasurement } from './gaugeCalibrationService';
 
 export type FaiStatus = 'APPROVED' | 'CONDITIONAL' | 'REJECTED';
 
@@ -16,6 +17,8 @@ export interface FirstArticleInspectionRecord {
   machineName?: string | null;
   dieId?: string | null;
   dieCode?: string | null;
+  gaugeId?: string | null;
+  gaugeCode?: string | null;
   shiftId: string;
   shiftName: string;
   inspectorName: string;
@@ -273,6 +276,11 @@ export async function createFirstArticleInspection(
   const faiNumber = `FAI-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
 
   const prisma = getDbClient();
+  let verifiedGauge: { id: string; assetCode: string } | null = null;
+  if (input.gaugeId || input.gaugeCode) {
+    const check = await assertGaugeUsableForMeasurement(input.gaugeId || input.gaugeCode, prisma);
+    if (check) verifiedGauge = { id: check.id, assetCode: check.assetCode };
+  }
   if (prisma?.firstArticleInspection) {
     const [moMatch, opMatch, partMatch, machineMatch, dieMatch] = await Promise.all([
       input.moId || input.moNumber
@@ -320,6 +328,8 @@ export async function createFirstArticleInspection(
         machineName: input.machineName || null,
         dieId: dieMatch?.id || null,
         dieCode: dieMatch?.code || input.dieCode || null,
+        gaugeId: verifiedGauge?.id || null,
+        gaugeCode: verifiedGauge?.assetCode || input.gaugeCode || null,
         shiftCode: input.shiftId || 'SHIFT-1',
         operatorName: input.inspectorName || 'اپراتور خط',
         inspectorName: input.inspectorName || 'بازرس کنترل کیفیت (QC)',

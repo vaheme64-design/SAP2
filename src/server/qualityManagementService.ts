@@ -49,6 +49,10 @@ import {
   syncLinkedEntityQualityStatusInTx,
 } from './relationalQualityService';
 import { syncAffectedPrLinesForInventoryTargetsInTx } from './services/prReceiptReconciliation';
+import {
+  GaugeCalibrationError,
+  assertGaugeUsableForMeasurement,
+} from './services/gaugeCalibrationService';
 
 export { __setQualityPrismaForTests, isQualityPostgresPersistenceActive };
 
@@ -577,6 +581,8 @@ export interface CreateInspectionInput {
   defectSummary?: string;
   severity?: NonconformanceSeverity;
   autoCreateNcr?: boolean;
+  gaugeId?: string | null;
+  gaugeCode?: string | null;
   idempotencyKey?: string;
   user: { uid: string; displayName: string };
 }
@@ -618,6 +624,16 @@ export async function createQualityInspection(
     rejectedQty: input.rejectedQty ?? null,
     reworkQty: input.reworkQty ?? null,
   };
+  if (input.gaugeId || input.gaugeCode) {
+    try {
+      await assertGaugeUsableForMeasurement(input.gaugeId || input.gaugeCode);
+    } catch (err) {
+      if (err instanceof GaugeCalibrationError) {
+        return { ok: false, statusCode: err.statusCode, error: err.message };
+      }
+      throw err;
+    }
+  }
   if (isQualityPostgresPersistenceActive()) {
     return createQualityInspectionInDb(input, bridge, fpPayload);
   }
@@ -3293,6 +3309,8 @@ async function createQualityInspectionInDb(
         notes: input.notes || null,
         linkedQmDocumentId: qmDocDbId,
         linkedQmDocumentNumber: qmDocument?.documentNumber || null,
+        gaugeId: input.gaugeId || null,
+        gaugeCode: input.gaugeCode || null,
         inspectorUid: input.user.uid,
         inspectorName: input.user.displayName,
         inspectedAt: now,

@@ -351,6 +351,8 @@ model Part {
   routeOpOutputs           RouteOperation[]           @relation("RouteOpOutputPart")
   prodOpInputs             ProductionOperation[]      @relation("ProdOpInputPart")
   prodOpOutputs            ProductionOperation[]      @relation("ProdOpOutputPart")
+  spcCharacteristics       SpcCharacteristic[]
+  qualityDossier           PartQualityEngineeringDossier?
 
   @@index([category, active])
   @@index([carModel])
@@ -521,6 +523,7 @@ model Machine {
   maintenanceRequests     MaintenanceRequest[]
   preventivePlans         PreventiveMaintenancePlan[]
   dieMountLogs            DieMountLog[]
+  spcCharacteristics      SpcCharacteristic[]
 
   @@index([machineType, status])
   @@map("machines")
@@ -2253,6 +2256,9 @@ model QualityInspection {
   linkedQmDocumentNumber String?
   linkedNcrId            String?
   linkedNcrNumber        String?
+  gaugeId                String?
+  gauge                  MeasuringGauge?         @relation(fields: [gaugeId], references: [id], onDelete: SetNull)
+  gaugeCode              String?
 
   // Audit & idempotency
   inspectorUid           String
@@ -2382,6 +2388,7 @@ model QualityNonconformance {
   updatedAt               DateTime               @updatedAt
 
   reworkOrders            QualityReworkOrder[]
+  eightDReports           QualityEightDReport[]
 
   @@index([status, severity])
   @@index([disposition])
@@ -2916,6 +2923,9 @@ model FirstArticleInspection {
   dieId                 String?
   die                   Die?                 @relation(fields: [dieId], references: [id], onDelete: SetNull)
   dieCode               String?
+  gaugeId               String?
+  gauge                 MeasuringGauge?      @relation(fields: [gaugeId], references: [id], onDelete: SetNull)
+  gaugeCode             String?
   shiftCode             String               @default("MORNING")
   operatorName          String
   inspectorName         String
@@ -3904,4 +3914,199 @@ model CuttingSlittingPlan {
   @@index([generatedOffcutId])
   @@map("cutting_slitting_plans")
 }
+
+// ============================================================================
+// 12. IATF 16949 QUALITY: SPC, GAUGE CALIBRATION, 8D REPORTS & PPAP/PFMEA
+// ============================================================================
+
+enum GaugeStatus {
+  CALIBRATED
+  DUE_SOON
+  EXPIRED
+  OUT_OF_SERVICE
+}
+
+enum GaugeType {
+  MICROMETER
+  CALIPER
+  CHECKING_FIXTURE
+  CMM
+  HEIGHT_GAUGE
+  TORQUE_WRENCH
+  OTHER
+}
+
+enum EightDStatus {
+  OPEN
+  IN_PROGRESS
+  VERIFIED
+  CLOSED
+}
+
+enum PpapStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  SUBMITTED
+  APPROVED
+  INTERIM_APPROVED
+  REJECTED
+}
+
+model MeasuringGauge {
+  id                    String                   @id @default(uuid())
+  assetCode             String                   @unique
+  name                  String
+  gaugeType             GaugeType                @default(CALIPER)
+  serialNumber          String?
+  manufacturer          String?
+  model                 String?
+  measurementRange      String?
+  resolution            String?
+  accuracySpec          String?
+  location              String?
+  custodianName         String?
+  calibrationCycleDays  Int                      @default(180)
+  lastCalibratedAt      DateTime?
+  nextCalibrationDueAt  DateTime?
+  status                GaugeStatus              @default(CALIBRATED)
+  notes                 String?
+  active                Boolean                  @default(true)
+  createdAt             DateTime                 @default(now())
+  updatedAt             DateTime                 @updatedAt
+
+  calibrationRecords    GaugeCalibrationRecord[]
+  spcSamples            SpcMeasurementSample[]
+  qualityInspections    QualityInspection[]
+  firstArticleChecks    FirstArticleInspection[]
+
+  @@index([status, nextCalibrationDueAt])
+  @@index([gaugeType])
+  @@map("measuring_gauges")
+}
+
+model GaugeCalibrationRecord {
+  id                  String         @id @default(uuid())
+  gaugeId             String
+  gauge               MeasuringGauge @relation(fields: [gaugeId], references: [id], onDelete: Cascade)
+  certificateNumber   String
+  labName             String
+  calibratedAt        DateTime
+  nextDueAt           DateTime
+  measurementError    Decimal?       @db.Decimal(12, 5)
+  uncertainty         Decimal?       @db.Decimal(12, 5)
+  result              String         @default("PASS") // PASS | ADJUSTED_PASS | FAIL
+  performedBy         String?
+  notes               String?
+  createdAt           DateTime       @default(now())
+
+  @@index([gaugeId, calibratedAt])
+  @@map("gauge_calibration_records")
+}
+
+model SpcCharacteristic {
+  id             String                 @id @default(uuid())
+  code           String                 @unique
+  name           String
+  partId         String
+  part           Part                   @relation(fields: [partId], references: [id], onDelete: Cascade)
+  machineId      String?
+  machine        Machine?               @relation(fields: [machineId], references: [id], onDelete: SetNull)
+  stationName    String
+  unit           String                 @default("mm")
+  nominal        Decimal                @db.Decimal(14, 5)
+  usl            Decimal                @db.Decimal(14, 5)
+  lsl            Decimal                @db.Decimal(14, 5)
+  subgroupSize   Int                    @default(5)
+  isCritical     Boolean                @default(false)
+  notes          String?
+  active         Boolean                @default(true)
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+
+  samples        SpcMeasurementSample[]
+
+  @@index([partId, active])
+  @@index([machineId])
+  @@map("spc_characteristics")
+}
+
+model SpcMeasurementSample {
+  id                String            @id @default(uuid())
+  characteristicId  String
+  characteristic    SpcCharacteristic @relation(fields: [characteristicId], references: [id], onDelete: Cascade)
+  gaugeId           String?
+  gauge             MeasuringGauge?   @relation(fields: [gaugeId], references: [id], onDelete: SetNull)
+  gaugeCode         String?
+  subgroupNumber    Int
+  subgroupSize      Int
+  valuesJson        Json
+  sampleMean        Decimal           @db.Decimal(14, 5)
+  sampleRange       Decimal           @db.Decimal(14, 5)
+  shiftCode         String            @default("MORNING")
+  moNumber          String?
+  operatorName      String
+  measuredAt        DateTime          @default(now())
+  notes             String?
+  createdAt         DateTime          @default(now())
+
+  @@index([characteristicId, measuredAt])
+  @@index([gaugeId])
+  @@index([moNumber])
+  @@map("spc_measurement_samples")
+}
+
+model QualityEightDReport {
+  id                          String                @id @default(uuid())
+  reportNumber                String                @unique
+  nonconformanceId            String
+  nonconformance              QualityNonconformance @relation(fields: [nonconformanceId], references: [id], onDelete: Cascade)
+  ncrNumber                   String
+  status                      EightDStatus          @default(OPEN)
+  title                       String
+  d1TeamJson                  Json                  @default("[]")
+  d2ProblemDescription        String?
+  d3ContainmentAction         String?
+  d4RootCauseAnalysis         String?
+  d4FiveWhysJson              Json                  @default("[]")
+  d5PermanentCorrectiveAction String?
+  d6ImplementationValidation  String?
+  d7PreventiveStandardization String?
+  d8TeamRecognitionClosure    String?
+  targetCloseDate             DateTime?
+  closedAt                    DateTime?
+  createdBy                   String
+  updatedBy                   String?
+  createdAt                   DateTime              @default(now())
+  updatedAt                   DateTime              @updatedAt
+
+  @@index([nonconformanceId])
+  @@index([status, createdAt])
+  @@map("quality_eight_d_reports")
+}
+
+model PartQualityEngineeringDossier {
+  id                     String     @id @default(uuid())
+  partId                 String     @unique
+  part                   Part       @relation(fields: [partId], references: [id], onDelete: Cascade)
+  customerName           String     @default("ساپکو")
+  ppapLevel              Int        @default(3)
+  ppapStatus             PpapStatus @default(NOT_STARTED)
+  pswNumber              String?
+  pswDate                DateTime?
+  controlPlanVersion     String?
+  controlPlanStatus      String     @default("DRAFT") // DRAFT | REVIEW | APPROVED
+  pfmeaVersion           String?
+  pfmeaItemsJson         Json       @default("[]")
+  documentsChecklistJson Json       @default("[]")
+  maxRpn                 Int        @default(0)
+  notes                  String?
+  updatedBy              String?
+  createdAt              DateTime   @default(now())
+  updatedAt              DateTime   @updatedAt
+
+  @@index([ppapStatus])
+  @@index([maxRpn])
+  @@map("part_quality_engineering_dossiers")
+}
+
 

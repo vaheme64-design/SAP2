@@ -185,6 +185,7 @@ import { createApprovalRouter } from './routes/approvalRoutes';
 import { createWmsRouter } from './routes/wmsRoutes';
 import { createDieToolRoomRouter } from './routes/dieToolRoomRoutes';
 import { createSlittingRouter } from './routes/slittingRoutes';
+import { createQualityIatfRouter } from './routes/qualityIatfRoutes';
 import {
   checkApprovalRequired,
   createApprovalRequest,
@@ -33076,6 +33077,14 @@ apiRouter.use(
 apiRouter.use(
   '/slitting',
   createSlittingRouter({
+    invalidateAllApiReadCache,
+  }),
+);
+
+// Mount modular IATF 16949 Quality router (SPC, Calibration, 8D, PPAP/PFMEA)
+apiRouter.use(
+  '/quality-iatf',
+  createQualityIatfRouter({
     invalidateAllApiReadCache,
   }),
 );

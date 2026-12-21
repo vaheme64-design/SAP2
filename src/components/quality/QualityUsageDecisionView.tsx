@@ -19,7 +19,15 @@ import {
   Eye,
   FilterX,
   ShieldAlert,
+  Activity,
+  Ruler,
+  FileCheck2,
+  FileSpreadsheet,
 } from 'lucide-react';
+import { QualitySpcPanel } from './QualitySpcPanel';
+import { GaugeCalibrationPanel } from './GaugeCalibrationPanel';
+import { QualityEightDPanel } from './QualityEightDPanel';
+import { PpapPfmeaDossierPanel } from './PpapPfmeaDossierPanel';
 import { useRouteSubView } from '../../context/RouterContext';
 import {
   DetailedStockBalance,
@@ -97,7 +105,16 @@ interface MoOption {
   }>;
 }
 
-type QualityTab = 'DASHBOARD' | 'INSPECTIONS' | 'NCR' | 'REWORK' | 'UD_AND_HISTORY';
+type QualityTab =
+  | 'DASHBOARD'
+  | 'INSPECTIONS'
+  | 'NCR'
+  | 'REWORK'
+  | 'UD_AND_HISTORY'
+  | 'SPC'
+  | 'GAUGES'
+  | 'EIGHT_D'
+  | 'PPAP_PFMEA';
 
 const DECISION_LABELS_FA: Record<QualityDecision, string> = {
   PENDING: 'در انتظار تصمیم',
@@ -236,6 +253,10 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
     'NCR',
     'REWORK',
     'UD_AND_HISTORY',
+    'SPC',
+    'GAUGES',
+    'EIGHT_D',
+    'PPAP_PFMEA',
   ]);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -1668,6 +1689,26 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
               label: '۵. تعیین تکلیف و ردیابی کیفی',
               icon: <History className="w-3.5 h-3.5" />,
             },
+            {
+              id: 'SPC',
+              label: '۶. کنترل آماری (SPC)',
+              icon: <Activity className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'GAUGES',
+              label: '۷. کالیبراسیون گیج (MSA)',
+              icon: <Ruler className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'EIGHT_D',
+              label: '۸. گزارش 8D',
+              icon: <FileCheck2 className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'PPAP_PFMEA',
+              label: '۹. پرونده PPAP/PFMEA',
+              icon: <FileSpreadsheet className="w-3.5 h-3.5" />,
+            },
           ]}
         />
       }
@@ -2506,6 +2547,45 @@ export const QualityUsageDecisionView: React.FC<QualityUsageDecisionViewProps> =
             </div>
           </div>
         </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 6: IATF 16949 SPC (X-bar / R CHARTS & Cp / Cpk)               */}
+      {/* ================================================================= */}
+      {activeTab === 'SPC' && (
+        <QualitySpcPanel
+          parts={parts}
+          actorName={currentUser?.displayName || 'مهندس تضمین کیفیت'}
+        />
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 7: MSA MEASURING GAUGE CALIBRATION & CALENDAR                 */}
+      {/* ================================================================= */}
+      {activeTab === 'GAUGES' && (
+        <GaugeCalibrationPanel
+          actorName={currentUser?.displayName || 'مسئول کالیبراسیون'}
+        />
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 8: STRUCTURED 8D CORRECTIVE ACTION REPORTS                    */}
+      {/* ================================================================= */}
+      {activeTab === 'EIGHT_D' && (
+        <QualityEightDPanel
+          ncrs={ncrs}
+          actorName={currentUser?.displayName || 'مهندس تضمین کیفیت'}
+        />
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 9: PPAP / PSW / CONTROL PLAN / PFMEA DOSSIER                  */}
+      {/* ================================================================= */}
+      {activeTab === 'PPAP_PFMEA' && (
+        <PpapPfmeaDossierPanel
+          parts={parts}
+          actorName={currentUser?.displayName || 'مهندس تضمین کیفیت'}
+        />
       )}
 
       {/* ================================================================= */}

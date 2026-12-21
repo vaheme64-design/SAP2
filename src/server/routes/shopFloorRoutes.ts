@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { GaugeCalibrationError } from '../services/gaugeCalibrationService';
 import {
   DOWNTIME_REASONS,
   DIE_SERVICE_LABELS,
@@ -66,6 +67,8 @@ export function createShopFloorRouter(ctx: ShopFloorRouterContext): express.Rout
         machineName: body.machineName ? String(body.machineName).trim() : null,
         dieId: body.dieId ? String(body.dieId).trim() : null,
         dieCode: body.dieCode ? String(body.dieCode).trim() : null,
+        gaugeId: body.gaugeId ? String(body.gaugeId).trim() : null,
+        gaugeCode: body.gaugeCode ? String(body.gaugeCode).trim() : null,
         shiftId: String(body.shiftId || 'SHIFT-MORNING').trim(),
         shiftName: String(body.shiftName || 'شیفت صبح').trim(),
         inspectorName: String(body.inspectorName || 'بازرس QC / سرپرست خط').trim(),
@@ -88,6 +91,13 @@ export function createShopFloorRouter(ctx: ShopFloorRouterContext): express.Rout
         data: created,
       });
     } catch (err) {
+      if (err instanceof GaugeCalibrationError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          code: err.code,
+          error: err.message,
+        });
+      }
       return res.status(500).json({
         success: false,
         error: err instanceof Error ? err.message : 'خطا در ثبت بازرسی قطعه اول (FAI)',

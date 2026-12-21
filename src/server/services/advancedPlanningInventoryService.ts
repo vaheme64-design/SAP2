@@ -22,6 +22,7 @@ import {
   postInventoryDocumentInTransaction,
 } from './inventoryLedgerService';
 import type { InventoryDocument, StockQualityStatus } from '../../types/inventory';
+import { listGaugeCalibrationAlerts } from './gaugeCalibrationService';
 import {
   gregorianToJalali,
   jalaliToGregorian,
@@ -5751,11 +5752,12 @@ export async function pushForecastToMps(payload: {
 }
 
 export async function getActiveExceptions() {
-  const [policies, mrp, capacity, stock] = await Promise.all([
+  const [policies, mrp, capacity, stock, gaugeAlerts] = await Promise.all([
     getInventoryPoliciesAndAbcXyz(),
     getMrpExceptionsAndPegging(),
     getCapacitySmedConwip(),
     getStockStatusCycleCountCosting(),
+    listGaugeCalibrationAlerts().catch(() => []),
   ]);
 
   const items: Array<{
@@ -5813,6 +5815,18 @@ export async function getActiveExceptions() {
       description: `بازرسی کیفی: ${s.qiQty} | مسدود: ${s.blockedQty}`,
       reference: s.partNumber,
       actionLabel: 'ثبت تصمیم کیفی (Usage Decision)',
+    });
+  }
+
+  for (const g of gaugeAlerts) {
+    items.push({
+      id: g.id,
+      category: 'QUALITY',
+      severity: g.severity,
+      title: g.title,
+      description: g.description,
+      reference: g.assetCode,
+      actionLabel: 'ثبت گواهی کالیبراسیون ابزار',
     });
   }
 
