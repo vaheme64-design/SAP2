@@ -245,6 +245,8 @@ const PLAN_SLUG_TO_SUBTAB: Record<string, PlanningSubTabKey> = {
   dashboard: 'dashboard',
   workflow: 'workflow_doc',
   advanced_suite: 'advanced_suite',
+  procurement: 'procurement',
+  approvals: 'approvals',
 };
 
 const PLAN_SUBTAB_TO_SLUG: Record<PlanningSubTabKey, string> = {
@@ -259,6 +261,8 @@ const PLAN_SUBTAB_TO_SLUG: Record<PlanningSubTabKey, string> = {
   dashboard: 'dashboard',
   workflow_doc: 'workflow',
   advanced_suite: 'advanced_suite',
+  procurement: 'procurement',
+  approvals: 'approvals',
 };
 
 // Master Data SubSection slug mapping
@@ -737,6 +741,8 @@ const PLAN_SUB_LABELS: Record<string, string> = {
   dashboard: 'داشبورد شاخص‌های برنامه‌ریزی',
   workflow_doc: 'مستندات فرآیند برنامه‌ریزی',
   advanced_suite: 'پیش‌بینی تقاضا، S&OP، SMED و تدارکات',
+  procurement: 'تدارکات و خرید (SAP MM)',
+  approvals: 'کارتابل تایید و قوانین گردش‌کار',
 };
 
 const MACHINE_SUB_LABELS: Record<string, string> = {

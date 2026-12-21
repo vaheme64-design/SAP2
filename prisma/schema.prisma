@@ -111,6 +111,7 @@ enum DocReferenceType {
   PHYSICAL_COUNT       // برگه شمارش انبارگردانی
   MANUAL               // سند دستی با تایید مدیر
   PURCHASE_REQUISITION // درخواست خرید مواد MRP
+  PURCHASE_ORDER       // سفارش خرید رسمی (SAP MM PO)
 }
 
 enum TransactionType {
@@ -253,6 +254,8 @@ model UnitOfMeasure {
   inventoryTransactions    InventoryTransaction[]
   productionTransfers      ProductionTransfer[]
   purchaseRequisitionLines PurchaseRequisitionLine[]
+  rfqLines                 RfqLine[]
+  purchaseOrderLines       PurchaseOrderLine[]
 
   @@map("units_of_measure")
 }
@@ -338,6 +341,14 @@ model Part {
   cuttingProgramRows       CuttingProgramRow[]
   partCuttingSpec          PartCuttingSpec?
   productStructureRecords  ProductStructureRecord[]
+  supplierPartCatalogs     SupplierPartCatalog[]
+  rfqLines                 RfqLine[]
+  purchaseOrderLines       PurchaseOrderLine[]
+  vendorInvoiceLines       VendorInvoiceLine[]
+  routeOpInputs            RouteOperation[]           @relation("RouteOpInputPart")
+  routeOpOutputs           RouteOperation[]           @relation("RouteOpOutputPart")
+  prodOpInputs             ProductionOperation[]      @relation("ProdOpInputPart")
+  prodOpOutputs            ProductionOperation[]      @relation("ProdOpOutputPart")
 
   @@index([category, active])
   @@index([carModel])
@@ -409,10 +420,17 @@ model RouteOperation {
   standardCycleTimeSec Int             @default(45) // زمان سیکل استاندارد هر ضرب (ثانیه)
   scrapNormPercent     Decimal         @default(1.5) // ضایعات مجاز درصدی استاندارد
   transferBatchQty     Decimal         @default(100) // اندازه بسته انتقال به مرحله بعد
+  inputPartId          String?         // قطعه ورودی این مرحله (null = همان MO.partId)
+  inputPart            Part?           @relation("RouteOpInputPart", fields: [inputPartId], references: [id], onDelete: SetNull)
+  outputPartId         String?         // قطعه خروجی این مرحله (null = همان MO.partId)
+  outputPart           Part?           @relation("RouteOpOutputPart", fields: [outputPartId], references: [id], onDelete: SetNull)
+  transformationRatio  Decimal?        @db.Decimal(18, 6) // ضریب تبدیل ورودی به خروجی (مثلاً 4 برای 1 نوار ← 4 بلنک)
 
   productionOperations ProductionOperation[]
 
   @@unique([routeId, stepNumber])
+  @@index([inputPartId])
+  @@index([outputPartId])
   @@map("route_operations")
 }
 
@@ -919,6 +937,11 @@ model ProductionOperation {
   location              WarehouseLocation?  @relation(fields: [locationId], references: [id])
   standardCycleTimeSec  Int                 @default(0)
   scrapNormPercent      Decimal             @default(0)
+  inputPartId           String?             // قطعه ورودی این عملیات (null = همان MO.partId)
+  inputPart             Part?               @relation("ProdOpInputPart", fields: [inputPartId], references: [id], onDelete: SetNull)
+  outputPartId          String?             // قطعه خروجی این عملیات (null = همان MO.partId)
+  outputPart            Part?               @relation("ProdOpOutputPart", fields: [outputPartId], references: [id], onDelete: SetNull)
+  transformationRatio   Decimal?            @db.Decimal(18, 6) // ضریب تبدیل ورودی به خروجی
   status                ProductionOpStatus  @default(PENDING)
   startDate             DateTime?
   endDate               DateTime?
@@ -943,6 +966,8 @@ model ProductionOperation {
   @@unique([manufacturingOrderId, stepNumber])
   @@index([manufacturingOrderId, sequence])
   @@index([status])
+  @@index([inputPartId])
+  @@index([outputPartId])
   @@map("production_operations")
 }
 
@@ -1154,6 +1179,8 @@ model InventoryDocument {
   subcontractReceiptDocs           SubcontractReturnReceipt[] @relation("SubcontractReceiptDoc")
   subcontractScrapDocs             SubcontractReturnReceipt[] @relation("SubcontractScrapDoc")
   usableOffcutDocs                 UsableOffcut[] @relation("UsableOffcutDoc")
+  purchaseOrderReceiptLinks        PurchaseOrderReceiptLink[]
+  threeWayMatchRecords             ThreeWayMatchRecord[]
 
   @@index([documentType, documentDate])
   @@index([warehouseId, postingStatus])
@@ -1190,6 +1217,7 @@ model InventoryDocumentLine {
   notes                          String?
 
   purchaseRequisitionReceiptLink PurchaseRequisitionReceiptLink?
+  purchaseOrderReceiptLink       PurchaseOrderReceiptLink?
 
   @@unique([documentId, lineNumber])
   @@index([partId, materialLotId])
@@ -1394,6 +1422,8 @@ model MaterialContract {
   qualityNonconformances   QualityNonconformance[]
   qualityReworkOrders      QualityReworkOrder[]
   purchaseRequisitionLines PurchaseRequisitionLine[]
+  purchaseOrders           PurchaseOrder[]
+  purchaseOrderLines       PurchaseOrderLine[]
 
   @@index([supplierCustomerId, status])
   @@map("material_contracts")
@@ -2531,6 +2561,8 @@ model PurchaseRequisition {
   updatedAt            DateTime                  @updatedAt
 
   lines                PurchaseRequisitionLine[]
+  rfqs                 RequestForQuotation[]
+  purchaseOrders       PurchaseOrder[]
 
   @@index([status, createdAt])
   @@index([mrpRunRef])
@@ -2569,6 +2601,8 @@ model PurchaseRequisitionLine {
   updatedAt              DateTime                      @updatedAt
 
   receiptLinks           PurchaseRequisitionReceiptLink[]
+  rfqLines               RfqLine[]
+  purchaseOrderLines     PurchaseOrderLine[]
 
   @@unique([requisitionId, lineNumber])
   @@index([partId, status, requiredDate])
@@ -2722,7 +2756,7 @@ model ForecastConfigRecord {
   @@map("forecast_configs")
 }
 
-// سفارش‌های خرید رسمی (PO) و تطبیق سه‌طرفه (PO / GRN / Invoice)
+/// @deprecated Replaced by official SAP MM Purchasing models (PurchaseOrder, PurchaseOrderLine, VendorInvoice, ThreeWayMatchRecord). Retained for non-destructive backward compatibility only.
 model ProcurementOrderRecord {
   id                     String    @id @default(uuid())
   poNumber               String    @unique
@@ -3279,4 +3313,509 @@ model ProductStructureRecord {
   @@map("product_structure_records")
 }
 
+// =========================================================================
+// 9. SAP MM PURCHASING MODULE (Suppliers, AVL, RFQ, PO, Invoice & 3-Way Match)
+// =========================================================================
 
+enum SupplierCategory {
+  STEEL_MILL_SAPCO     // فولادساز / ساپکو / تامین ورق
+  FASTENERS            // پیچ و مهره و قطعات استاندارد
+  SUBCONTRACT_SERVICE  // خدمات پیمانکاری (آبکاری، رنگ، عملیات حرارتی)
+  GENERAL              // تامین‌کننده عمومی و مصرفی
+}
+
+enum SupplierStatus {
+  ACTIVE
+  SUSPENDED
+  BLACKLISTED
+}
+
+enum RfqStatus {
+  DRAFT
+  SENT
+  EVALUATING
+  AWARDED
+  CANCELLED
+}
+
+enum PurchaseOrderStatus {
+  DRAFT
+  ISSUED
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CLOSED
+  CANCELLED
+}
+
+enum PurchaseOrderLineStatus {
+  OPEN
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CLOSED
+  CANCELLED
+}
+
+enum VendorInvoiceStatus {
+  DRAFT
+  MATCHED
+  DISCREPANCY
+  APPROVED_FOR_PAYMENT
+  PAID
+  CANCELLED
+}
+
+enum ThreeWayMatchStatus {
+  PENDING
+  MATCHED
+  QTY_VARIANCE
+  PRICE_VARIANCE
+  BOTH_VARIANCE
+  OVERRIDDEN
+}
+
+// تامین‌کنندگان رسمی (مجزا از مشتریان/خودروسازان Customer)
+model Supplier {
+  id                    String           @id @default(uuid())
+  code                  String           @unique // e.g. SUP-0001
+  name                  String
+  nationalOrEconomicId  String?          // شناسه ملی / کد اقتصادی
+  category              SupplierCategory @default(GENERAL)
+  allowedGrades         Json             @default("[]") // آرایه گریدهای مجاز (DC04, ST14, ...)
+  qualityScore          Decimal          @default(100) @db.Decimal(6, 2)
+  otifScore             Decimal?         @db.Decimal(6, 2)
+  avgActualLeadTimeDays Decimal?         @db.Decimal(8, 2)
+  paymentTermsDays      Int              @default(30)
+  contactPerson         String?
+  phone                 String?
+  email                 String?
+  address               String?
+  status                SupplierStatus   @default(ACTIVE)
+  notes                 String?
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+
+  partCatalogs          SupplierPartCatalog[]
+  rfqQuotes             RfqVendorQuote[]
+  awardedRfqs           RequestForQuotation[] @relation("RfqAwardedSupplier")
+  purchaseOrders        PurchaseOrder[]
+  vendorInvoices        VendorInvoice[]
+
+  @@index([category, status])
+  @@index([status, name])
+  @@map("suppliers")
+}
+
+// لیست تامین‌کنندگان مجاز به ازای هر قطعه (Approved Vendor List / Info Record)
+model SupplierPartCatalog {
+  id                   String   @id @default(uuid())
+  supplierId           String
+  supplier             Supplier @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  partId               String
+  part                 Part     @relation(fields: [partId], references: [id], onDelete: Cascade)
+  vendorPartCode       String?  // کد قطعه نزد فروشنده
+  moq                  Decimal  @default(1) @db.Decimal(18, 6)
+  contractLeadTimeDays Int      @default(7)
+  baseUnitPriceToman   Decimal  @default(0) @db.Decimal(18, 2)
+  currency             String   @default("TOMAN")
+  isPreferred          Boolean  @default(false)
+  active               Boolean  @default(true)
+  notes                String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@unique([supplierId, partId])
+  @@index([partId, active])
+  @@index([supplierId, active])
+  @@map("supplier_part_catalogs")
+}
+
+// استعلام قیمت رسمی (Request for Quotation - RFQ)
+model RequestForQuotation {
+  id                String               @id @default(uuid())
+  rfqNumber         String               @unique // e.g. RFQ-1405-0001 (atomic via DocumentSequence)
+  title             String
+  status            RfqStatus            @default(DRAFT)
+  requisitionId     String?
+  requisition       PurchaseRequisition? @relation(fields: [requisitionId], references: [id], onDelete: SetNull)
+  issueDate         DateTime             @default(now())
+  closingDate       DateTime
+  awardedSupplierId String?
+  awardedSupplier   Supplier?            @relation("RfqAwardedSupplier", fields: [awardedSupplierId], references: [id], onDelete: SetNull)
+  awardedAt         DateTime?
+  awardedByName     String?
+  awardNotes        String?
+  createdByName     String?
+  notes             String?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  lines             RfqLine[]
+  quotes            RfqVendorQuote[]
+  purchaseOrders    PurchaseOrder[]
+
+  @@index([status, closingDate])
+  @@index([requisitionId])
+  @@index([awardedSupplierId])
+  @@map("request_for_quotations")
+}
+
+// ردیف‌های استعلام قیمت متصل به ردیف درخواست خرید (PR Line)
+model RfqLine {
+  id                String                   @id @default(uuid())
+  rfqId             String
+  rfq               RequestForQuotation      @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  lineNumber        Int
+  requisitionLineId String?
+  requisitionLine   PurchaseRequisitionLine? @relation(fields: [requisitionLineId], references: [id], onDelete: SetNull)
+  partId            String
+  part              Part                     @relation(fields: [partId], references: [id], onDelete: Restrict)
+  unitId            String
+  unit              UnitOfMeasure            @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  requestedQty      Decimal                  @db.Decimal(18, 6)
+  requiredDate      DateTime
+  notes             String?
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+
+  quotes            RfqVendorQuote[]
+
+  @@unique([rfqId, lineNumber])
+  @@index([partId])
+  @@index([requisitionLineId])
+  @@map("rfq_lines")
+}
+
+// پیشنهادهای قیمت تامین‌کنندگان به ازای هر ردیف استعلام (Vendor Quote)
+model RfqVendorQuote {
+  id                   String              @id @default(uuid())
+  rfqId                String
+  rfq                  RequestForQuotation @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  rfqLineId            String
+  rfqLine              RfqLine             @relation(fields: [rfqLineId], references: [id], onDelete: Cascade)
+  supplierId           String
+  supplier             Supplier            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  quotedUnitPriceToman Decimal             @db.Decimal(18, 2)
+  quotedLeadTimeDays   Int                 @default(7)
+  minOrderQty          Decimal?            @db.Decimal(18, 6)
+  paymentTermsDays     Int?
+  validUntil           DateTime?
+  isWinner             Boolean             @default(false)
+  notes                String?
+  quotedAt             DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+
+  @@unique([rfqLineId, supplierId])
+  @@index([rfqId, supplierId])
+  @@index([supplierId])
+  @@map("rfq_vendor_quotes")
+}
+
+// سفارش خرید رسمی (SAP MM Purchase Order)
+model PurchaseOrder {
+  id                   String               @id @default(uuid())
+  poNumber             String               @unique // e.g. PO-1405-0001 (atomic via DocumentSequence)
+  supplierId           String
+  supplier             Supplier             @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  requisitionId        String?
+  requisition          PurchaseRequisition? @relation(fields: [requisitionId], references: [id], onDelete: SetNull)
+  rfqId                String?
+  rfq                  RequestForQuotation? @relation(fields: [rfqId], references: [id], onDelete: SetNull)
+  materialContractId   String?
+  materialContract     MaterialContract?    @relation(fields: [materialContractId], references: [id], onDelete: SetNull)
+  status               PurchaseOrderStatus  @default(ISSUED)
+  orderDate            DateTime             @default(now())
+  expectedDeliveryDate DateTime
+  paymentTermsDays     Int                  @default(30)
+  currency             String               @default("TOMAN")
+  subtotalToman        Decimal              @default(0) @db.Decimal(20, 2)
+  discountTotalToman   Decimal              @default(0) @db.Decimal(20, 2)
+  taxTotalToman        Decimal              @default(0) @db.Decimal(20, 2)
+  grandTotalToman      Decimal              @default(0) @db.Decimal(20, 2)
+  deliveryAddress      String?
+  createdByUserId      String?
+  createdByName        String?
+  approvedByName       String?
+  approvedAt           DateTime?
+  notes                String?
+  idempotencyKey       String?              @unique
+  version              Int                  @default(1)
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @updatedAt
+
+  lines                PurchaseOrderLine[]
+  receiptLinks         PurchaseOrderReceiptLink[]
+  vendorInvoices       VendorInvoice[]
+
+  @@index([supplierId, status])
+  @@index([requisitionId])
+  @@index([rfqId])
+  @@index([materialContractId])
+  @@index([status, expectedDeliveryDate])
+  @@map("purchase_orders")
+}
+
+// ردیف‌های سفارش خرید رسمی با دقت اعشاری Decimal(18,6)
+model PurchaseOrderLine {
+  id                   String                   @id @default(uuid())
+  purchaseOrderId      String
+  purchaseOrder        PurchaseOrder            @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  lineNumber           Int
+  requisitionLineId    String?
+  requisitionLine      PurchaseRequisitionLine? @relation(fields: [requisitionLineId], references: [id], onDelete: SetNull)
+  partId               String
+  part                 Part                     @relation(fields: [partId], references: [id], onDelete: Restrict)
+  unitId               String
+  unit                 UnitOfMeasure            @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  materialContractId   String?
+  materialContract     MaterialContract?        @relation(fields: [materialContractId], references: [id], onDelete: SetNull)
+
+  orderedQty           Decimal                  @db.Decimal(18, 6)
+  receivedQty          Decimal                  @default(0) @db.Decimal(18, 6)
+  invoicedQty          Decimal                  @default(0) @db.Decimal(18, 6)
+  unitPriceToman       Decimal                  @db.Decimal(18, 2)
+  discountPercent      Decimal                  @default(0) @db.Decimal(6, 2)
+  taxPercent           Decimal                  @default(10) @db.Decimal(6, 2)
+  lineTotalToman       Decimal                  @default(0) @db.Decimal(20, 2)
+  expectedDeliveryDate DateTime
+  actualLastReceiptAt  DateTime?
+  status               PurchaseOrderLineStatus  @default(OPEN)
+  notes                String?
+  version              Int                      @default(1)
+  createdAt            DateTime                 @default(now())
+  updatedAt            DateTime                 @updatedAt
+
+  receiptLinks         PurchaseOrderReceiptLink[]
+  invoiceLines         VendorInvoiceLine[]
+  threeWayMatches      ThreeWayMatchRecord[]
+
+  @@unique([purchaseOrderId, lineNumber])
+  @@index([partId, status])
+  @@index([requisitionLineId])
+  @@index([materialContractId])
+  @@index([expectedDeliveryDate])
+  @@map("purchase_order_lines")
+}
+
+// جدول اتصال اتمیک ردیف‌های رسید انبار (RECEIPT) به ردیف‌های سفارش خرید و سنجش OTIF واقعی
+model PurchaseOrderReceiptLink {
+  id                      String                @id @default(uuid())
+  purchaseOrderId         String
+  purchaseOrder           PurchaseOrder         @relation(fields: [purchaseOrderId], references: [id], onDelete: Restrict)
+  purchaseOrderLineId     String
+  purchaseOrderLine       PurchaseOrderLine     @relation(fields: [purchaseOrderLineId], references: [id], onDelete: Restrict)
+  inventoryDocumentId     String
+  inventoryDocument       InventoryDocument     @relation(fields: [inventoryDocumentId], references: [id], onDelete: Restrict)
+  inventoryDocumentLineId String                @unique
+  inventoryDocumentLine   InventoryDocumentLine @relation(fields: [inventoryDocumentLineId], references: [id], onDelete: Restrict)
+
+  creditedQty             Decimal               @db.Decimal(18, 6)
+  creditedWeightKg        Decimal?              @db.Decimal(18, 6)
+  receivedAt              DateTime              @default(now())
+  receivedOnTime          Boolean               @default(true)
+  actualLeadTimeDays      Decimal               @default(1) @db.Decimal(10, 2)
+  isReversed              Boolean               @default(false)
+  reversedAt              DateTime?
+  createdAt               DateTime              @default(now())
+  updatedAt               DateTime              @updatedAt
+
+  @@index([purchaseOrderId, isReversed])
+  @@index([purchaseOrderLineId, isReversed])
+  @@index([inventoryDocumentId])
+  @@map("purchase_order_receipt_links")
+}
+
+// صورتحساب رسمی تامین‌کننده (SAP MIRO Vendor Invoice)
+model VendorInvoice {
+  id                    String              @id @default(uuid())
+  internalVoucherNumber String              @unique // e.g. VINV-1405-0001
+  invoiceNumber         String              // شماره فاکتور فروشنده
+  supplierId            String
+  supplier              Supplier            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  purchaseOrderId       String?
+  purchaseOrder         PurchaseOrder?      @relation(fields: [purchaseOrderId], references: [id], onDelete: SetNull)
+  invoiceDate           DateTime
+  dueDate               DateTime
+  status                VendorInvoiceStatus @default(DRAFT)
+  subtotalToman         Decimal             @default(0) @db.Decimal(20, 2)
+  taxTotalToman         Decimal             @default(0) @db.Decimal(20, 2)
+  grandTotalToman       Decimal             @default(0) @db.Decimal(20, 2)
+  paidAt                DateTime?
+  paymentRef            String?
+  createdByName         String?
+  notes                 String?
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+
+  lines                 VendorInvoiceLine[]
+  threeWayMatches       ThreeWayMatchRecord[]
+
+  @@unique([supplierId, invoiceNumber])
+  @@index([purchaseOrderId, status])
+  @@index([status, dueDate])
+  @@map("vendor_invoices")
+}
+
+// ردیف‌های صورتحساب تامین‌کننده
+model VendorInvoiceLine {
+  id                     String            @id @default(uuid())
+  vendorInvoiceId        String
+  vendorInvoice          VendorInvoice     @relation(fields: [vendorInvoiceId], references: [id], onDelete: Cascade)
+  lineNumber             Int
+  purchaseOrderLineId    String
+  purchaseOrderLine      PurchaseOrderLine @relation(fields: [purchaseOrderLineId], references: [id], onDelete: Restrict)
+  partId                 String
+  part                   Part              @relation(fields: [partId], references: [id], onDelete: Restrict)
+  invoicedQty            Decimal           @db.Decimal(18, 6)
+  invoicedUnitPriceToman Decimal           @db.Decimal(18, 2)
+  discountPercent        Decimal           @default(0) @db.Decimal(6, 2)
+  taxPercent             Decimal           @default(10) @db.Decimal(6, 2)
+  lineTotalToman         Decimal           @default(0) @db.Decimal(20, 2)
+  notes                  String?
+  createdAt              DateTime          @default(now())
+  updatedAt              DateTime          @updatedAt
+
+  threeWayMatches        ThreeWayMatchRecord[]
+
+  @@unique([vendorInvoiceId, lineNumber])
+  @@index([purchaseOrderLineId])
+  @@index([partId])
+  @@map("vendor_invoice_lines")
+}
+
+// رکورد تطبیق سه‌طرفه بین ردیف PO، رسید قطعی انبار (InventoryDocument RECEIPT) و ردیف صورتحساب
+model ThreeWayMatchRecord {
+  id                     String              @id @default(uuid())
+  purchaseOrderLineId    String
+  purchaseOrderLine      PurchaseOrderLine   @relation(fields: [purchaseOrderLineId], references: [id], onDelete: Restrict)
+  inventoryDocumentId    String?
+  inventoryDocument      InventoryDocument?  @relation(fields: [inventoryDocumentId], references: [id], onDelete: SetNull)
+  vendorInvoiceId        String
+  vendorInvoice          VendorInvoice       @relation(fields: [vendorInvoiceId], references: [id], onDelete: Cascade)
+  vendorInvoiceLineId    String
+  vendorInvoiceLine      VendorInvoiceLine   @relation(fields: [vendorInvoiceLineId], references: [id], onDelete: Cascade)
+
+  poOrderedQty           Decimal             @db.Decimal(18, 6)
+  grnReceivedQty         Decimal             @db.Decimal(18, 6)
+  invoicedQty            Decimal             @db.Decimal(18, 6)
+  poUnitPriceToman       Decimal             @db.Decimal(18, 2)
+  invoicedUnitPriceToman Decimal             @db.Decimal(18, 2)
+  qtyVariance            Decimal             @default(0) @db.Decimal(18, 6)
+  priceVariancePct       Decimal             @default(0) @db.Decimal(8, 4)
+  amountVarianceToman    Decimal             @default(0) @db.Decimal(20, 2)
+  status                 ThreeWayMatchStatus @default(PENDING)
+  note                   String?
+  matchedByName          String?
+  matchedAt              DateTime            @default(now())
+
+  @@index([purchaseOrderLineId])
+  @@index([inventoryDocumentId])
+  @@index([vendorInvoiceId, status])
+  @@index([vendorInvoiceLineId])
+  @@map("three_way_match_records")
+}
+
+// =========================================================================
+// 10. CONFIGURABLE APPROVAL WORKFLOW ENGINE (موتور گردش‌کار تایید قابل‌پیکربندی)
+// =========================================================================
+
+enum ApprovalDocumentType {
+  INVENTORY_REVERSAL
+  COUNT_ADJUSTMENT
+  PURCHASE_REQUISITION
+  PO_APPROVAL
+  MO_SCRAP_OVER_NORM
+}
+
+enum ApprovalRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXECUTED
+  CANCELLED
+}
+
+enum ApprovalStepDecision {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model ApprovalRule {
+  id                 String               @id @default(uuid())
+  code               String               @unique
+  documentType       ApprovalDocumentType
+  name               String
+  description        String?
+  isActive           Boolean              @default(true)
+  priority           Int                  @default(100)
+  minAmountToman     Decimal?             @db.Decimal(20, 2)
+  minScrapPercent    Decimal?             @db.Decimal(8, 4)
+  minAbsVarianceQty  Decimal?             @db.Decimal(18, 6)
+  alwaysRequire      Boolean              @default(false)
+  requiredSteps      Int                  @default(1)
+  stepRolesJson      Json                 @default("[]")
+  updatedByName      String?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  requests           ApprovalRequest[]
+
+  @@index([documentType, isActive, priority])
+  @@map("approval_rules")
+}
+
+model ApprovalRequest {
+  id                    String                @id @default(uuid())
+  requestNumber         String                @unique
+  ruleId                String?
+  rule                  ApprovalRule?         @relation(fields: [ruleId], references: [id], onDelete: SetNull)
+  documentType          ApprovalDocumentType
+  targetEntityName      String
+  targetEntityId        String
+  targetDocumentNumber  String?
+  status                ApprovalRequestStatus @default(PENDING)
+  currentStep           Int                   @default(1)
+  totalSteps            Int                   @default(1)
+  thresholdMetricLabel  String?
+  thresholdMetricValue  Decimal?              @db.Decimal(20, 4)
+  ruleThresholdValue    Decimal?              @db.Decimal(20, 4)
+  summaryTitle          String
+  summaryDescription    String?
+  payloadJson           Json
+  requesterName         String
+  requesterRef          String?
+  requestedAt           DateTime              @default(now())
+  decidedAt             DateTime?
+  executedAt            DateTime?
+  executionResultJson   Json?
+  executionError        String?
+  version               Int                   @default(1)
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  steps                 ApprovalStepLog[]
+
+  @@index([status, documentType, requestedAt])
+  @@index([targetEntityName, targetEntityId])
+  @@index([ruleId])
+  @@map("approval_requests")
+}
+
+model ApprovalStepLog {
+  id                 String               @id @default(uuid())
+  requestId          String
+  request            ApprovalRequest      @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  stepNumber         Int
+  approverRoleLabel  String
+  approverName       String?
+  approverRef        String?
+  decision           ApprovalStepDecision @default(PENDING)
+  reason             String?
+  decidedAt          DateTime?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  @@unique([requestId, stepNumber])
+  @@index([requestId, decision])
+  @@map("approval_step_logs")
+}

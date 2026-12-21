@@ -411,6 +411,9 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
     cuttingSideCutMm: null,
     cuttingPiecesPerStrip: null,
     cuttingNotes: '',
+    inputPartId: '',
+    outputPartId: '',
+    transformationRatio: null,
   });
   const [sharedPartSearch, setSharedPartSearch] = useState('');
   const [sharedPartDropdownOpen, setSharedPartDropdownOpen] = useState(false);
@@ -687,6 +690,9 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
       cuttingSideCutMm: null,
       cuttingPiecesPerStrip: null,
       cuttingNotes: '',
+      inputPartId: '',
+      outputPartId: '',
+      transformationRatio: null,
     });
     setSharedPartSearch('');
     setSharedPartDropdownOpen(false);
@@ -763,6 +769,12 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
           ? Number(step.cuttingPiecesPerStrip)
           : null,
       cuttingNotes: step.cuttingNotes || '',
+      inputPartId: step.inputPartId || '',
+      outputPartId: step.outputPartId || '',
+      transformationRatio:
+        step.transformationRatio != null && Number(step.transformationRatio) > 0
+          ? Number(step.transformationRatio)
+          : null,
     });
     setSharedPartSearch('');
     setSharedPartDropdownOpen(false);
@@ -998,6 +1010,12 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
             ? Number(stepData.cuttingPiecesPerStrip)
             : null,
         cuttingNotes: stepData.isCuttingOperation ? (stepData.cuttingNotes || '').trim() : '',
+        inputPartId: stepData.inputPartId?.trim() || null,
+        outputPartId: stepData.outputPartId?.trim() || null,
+        transformationRatio:
+          stepData.transformationRatio != null && Number(stepData.transformationRatio) > 0
+            ? Math.round(Number(stepData.transformationRatio) * 1_000_000) / 1_000_000
+            : null,
       };
 
       let newOps = [...activeRouting.operations];
@@ -1778,6 +1796,16 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                                   : ''}
                                 {step.cuttingPiecesPerStrip
                                   ? ` · ${toPersianDigits(step.cuttingPiecesPerStrip)} قطعه/نوار`
+                                  : ''}
+                              </span>
+                            )}
+                            {(step.inputPartId || step.outputPartId || (step.transformationRatio != null && Number(step.transformationRatio) !== 1)) && (
+                              <span className="mt-1 inline-flex items-center gap-1 flex-wrap text-[10px] font-bold text-[#0a6ed1] bg-[#ebf5ff] border border-[#b8dcff] px-2 py-0.5 rounded-[var(--fiori-radius-sm)] w-fit tabular-nums">
+                                تبدیل هویت قطعه: {step.inputPartCode || parts.find(p => p.id === step.inputPartId)?.code || 'قطعه اصلی MO'}
+                                {' ← '}
+                                {step.outputPartCode || parts.find(p => p.id === step.outputPartId)?.code || 'قطعه اصلی MO'}
+                                {step.transformationRatio != null && Number(step.transformationRatio) > 0
+                                  ? ` · ضریب ${toPersianDigits(step.transformationRatio)}`
                                   : ''}
                               </span>
                             )}
@@ -2759,6 +2787,75 @@ export const RoutingsView: React.FC<RoutingsViewProps> = ({
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Stage Input/Output Part Transformation (تغییر هویت قطعه بین عملیات‌ها) */}
+          <div className="p-3 bg-[#f5f8fc] border border-[#c6d8ec] rounded-[var(--fiori-radius-sm)] space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="font-bold text-xs text-[var(--fiori-text-primary)]">
+                تبدیل هویت قطعه و ضریب تبدیل بین عملیات‌ها (اختیاری)
+              </div>
+              <span className="text-[11px] text-[var(--fiori-text-secondary)]">
+                در صورت خالی بودن، از همان قطعه اصلی دستور تولید (MO.partId) استفاده می‌شود
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div>
+                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                  قطعه ورودی این مرحله (inputPartId)
+                </label>
+                <SearchableSelect
+                  value={stepData.inputPartId || ''}
+                  onChange={val => setStepData({ ...stepData, inputPartId: val || '' })}
+                  placeholder="پیش‌فرض: قطعه اصلی MO"
+                  options={[
+                    { value: '', label: 'پیش‌فرض — همان قطعه اصلی MO' },
+                    ...parts.map(p => ({
+                      value: p.id,
+                      label: `${p.code} — ${p.name}`,
+                      searchText: `${p.code} ${p.name}`,
+                    })),
+                  ]}
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                  قطعه خروجی این مرحله (outputPartId)
+                </label>
+                <SearchableSelect
+                  value={stepData.outputPartId || ''}
+                  onChange={val => setStepData({ ...stepData, outputPartId: val || '' })}
+                  placeholder="پیش‌فرض: قطعه اصلی MO"
+                  options={[
+                    { value: '', label: 'پیش‌فرض — همان قطعه اصلی MO' },
+                    ...parts.map(p => ({
+                      value: p.id,
+                      label: `${p.code} — ${p.name}`,
+                      searchText: `${p.code} ${p.name}`,
+                    })),
+                  ]}
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[var(--fiori-text-primary)] mb-1">
+                  ضریب تبدیل ورودی به خروجی
+                </label>
+                <input
+                  type="number"
+                  min={0.000001}
+                  step="any"
+                  placeholder="مثلاً 4 (۱ نوار ← ۴ بلنک) یا 0.5"
+                  value={stepData.transformationRatio ?? ''}
+                  onChange={e =>
+                    setStepData({
+                      ...stepData,
+                      transformationRatio: e.target.value ? parseFloat(e.target.value) : null,
+                    })
+                  }
+                  className="fiori-input w-full px-3 py-1.5 font-mono tabular-nums"
+                />
+              </div>
+            </div>
           </div>
 
           {/* Auto-Receipt Rule Configuration (قانون رسید خودکار GOODS_RECEIPT) */}

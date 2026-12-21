@@ -651,6 +651,109 @@ const num = (v: unknown): number => {
 
 const round6 = (v: number): number => Math.round(v * 1_000_000) / 1_000_000;
 
+const MICRO_SCALE = 1_000_000n;
+
+function toMicro(v: unknown): bigint {
+  const n = Number(v ?? 0);
+  if (!Number.isFinite(n)) return 0n;
+  return BigInt(Math.round(n * 1_000_000));
+}
+
+function fromMicro(m: bigint): number {
+  return Number(m) / 1_000_000;
+}
+
+/**
+ * Exact BigInt micro-unit multiplication: (qtyMicro * ratioMicro) / 1_000_000
+ * Prevents float drift for both expansion (1 strip -> 4 blanks) and consolidation (2 sub -> 1 assy).
+ */
+export function applyTransformationRatio(qty: number, ratio: number): number {
+  const qtyMicro = toMicro(qty);
+  const ratioMicro = toMicro(ratio);
+  if (qtyMicro <= 0n || ratioMicro <= 0n) return 0;
+  const prod = qtyMicro * ratioMicro;
+  const rounded = (prod + MICRO_SCALE / 2n) / MICRO_SCALE;
+  return fromMicro(rounded);
+}
+
+/**
+ * Computes physical weight (kg) respecting UnitOfMeasure:
+ * - If unit code is KG -> quantity is already kg.
+ * - If unit code is TON -> quantity * 1000.
+ * - Otherwise uses weightNetKg (or weightGrossKg fallback) when positive.
+ */
+export function computePartMovementWeightKg(
+  part: { unit?: { code?: string | null } | null; weightNetKg?: unknown; weightGrossKg?: unknown },
+  qty: number,
+  preferGross = false,
+): number {
+  if (!Number.isFinite(qty) || qty <= 0) return 0;
+  const unitCode = String(part?.unit?.code || '').trim().toUpperCase();
+  if (unitCode === 'KG') return round6(qty);
+  if (unitCode === 'TON' || unitCode === 'T') return round6(qty * 1000);
+  const net = num(part?.weightNetKg);
+  const gross = num(part?.weightGrossKg);
+  const unitWt = preferGross ? (gross > 0 ? gross : net) : (net > 0 ? net : gross);
+  return unitWt > 0 ? round6(qty * unitWt) : 0;
+}
+
+export interface StageTransformationPlan {
+  inputPart: any;
+  outputPart: any;
+  ratio: number;
+  isTransformed: boolean;
+  isPartIdentityChanged: boolean;
+}
+
+async function resolveStageTransformationPlanInTx(
+  tx: any,
+  mo: any,
+  op: any,
+): Promise<StageTransformationPlan> {
+  const basePart = mo.part;
+  const rawInputId = op.inputPartId ? String(op.inputPartId) : null;
+  const rawOutputId = op.outputPartId ? String(op.outputPartId) : null;
+  const rawRatio = op.transformationRatio != null ? num(op.transformationRatio) : null;
+  const ratio = rawRatio != null && rawRatio > 0 ? round6(rawRatio) : 1;
+
+  let inputPart = basePart;
+  if (rawInputId && rawInputId !== basePart.id) {
+    inputPart = op.inputPart && op.inputPart.id === rawInputId
+      ? op.inputPart
+      : await tx.part.findUnique({ where: { id: rawInputId }, include: { unit: true } });
+    if (!inputPart) {
+      throw new WipServiceError(
+        `قطعه ورودی تعریف‌شده در مرحله ${op.stepNumber} یافت نشد.`,
+        404,
+      );
+    }
+  }
+
+  let outputPart = basePart;
+  if (rawOutputId && rawOutputId !== basePart.id) {
+    outputPart = op.outputPart && op.outputPart.id === rawOutputId
+      ? op.outputPart
+      : await tx.part.findUnique({ where: { id: rawOutputId }, include: { unit: true } });
+    if (!outputPart) {
+      throw new WipServiceError(
+        `قطعه خروجی تعریف‌شده در مرحله ${op.stepNumber} یافت نشد.`,
+        404,
+      );
+    }
+  }
+
+  const isPartIdentityChanged = inputPart.id !== outputPart.id || inputPart.id !== basePart.id || outputPart.id !== basePart.id;
+  const isTransformed = isPartIdentityChanged || Math.abs(ratio - 1) > 1e-6;
+
+  return {
+    inputPart,
+    outputPart,
+    ratio,
+    isTransformed,
+    isPartIdentityChanged,
+  };
+}
+
 function assertMoMutable(mo: { status: string; moNumber?: string }): void {
   if (mo.status === 'CANCELLED' || mo.status === 'CLOSED') {
     throw new WipServiceError(
@@ -828,6 +931,16 @@ export function mapRelationalMoToWipDto(
       assignedDate: assignedDateIso,
       carryoverDays,
       isCarryover,
+      inputPartId: op.inputPartId || null,
+      inputPartCode: op.inputPart?.partNumber || null,
+      inputPartName: op.inputPart?.name || null,
+      outputPartId: op.outputPartId || null,
+      outputPartCode: op.outputPart?.partNumber || null,
+      outputPartName: op.outputPart?.name || null,
+      transformationRatio:
+        op.transformationRatio != null && num(op.transformationRatio) > 0
+          ? num(op.transformationRatio)
+          : null,
       lastActivityAt: toIsoSafe(op.lastActivityAt || op.updatedAt || moRow.updatedAt || op.createdAt),
       createdAt: toIsoSafe(op.createdAt || moRow.createdAt),
       version: Number(op.version ?? 1),
@@ -1670,6 +1783,8 @@ const MO_INCLUDE = {
       plannedDie: true,
       warehouse: true,
       location: true,
+      inputPart: { include: { unit: true } },
+      outputPart: { include: { unit: true } },
       assignments: {
         include: { machine: true, shift: true },
         orderBy: [{ assignedDate: 'asc' as const }, { createdAt: 'asc' as const }],
@@ -3310,6 +3425,12 @@ export async function createManufacturingOrderDb(params: {
             locationId: loc.id,
             standardCycleTimeSec: Number(rOp.standardCycleTimeSec || 0),
             scrapNormPercent: num(rOp.scrapNormPercent),
+            inputPartId: rOp.inputPartId || null,
+            outputPartId: rOp.outputPartId || null,
+            transformationRatio:
+              rOp.transformationRatio != null && num(rOp.transformationRatio) > 0
+                ? num(rOp.transformationRatio)
+                : null,
             status: idx === 0 ? 'READY' : 'PENDING',
             startDate: opStart,
             endDate: opEnd,
@@ -3533,6 +3654,12 @@ export async function createSubManufacturingOrdersBatchDb(params: {
               locationId: loc.id,
               standardCycleTimeSec: Number(rOp.standardCycleTimeSec || 0),
               scrapNormPercent: num(rOp.scrapNormPercent),
+              inputPartId: rOp.inputPartId || null,
+              outputPartId: rOp.outputPartId || null,
+              transformationRatio:
+                rOp.transformationRatio != null && num(rOp.transformationRatio) > 0
+                  ? num(rOp.transformationRatio)
+                  : null,
               status: idx === 0 ? 'READY' : 'PENDING',
               lastActivityAt: now,
             });
@@ -4326,14 +4453,22 @@ export async function postWipProductionDb(input: {
         }
         const scrapLocation = scrapWarehouse?.locations?.[0] || null;
 
-        // Check MO-scoped AVAILABLE stock balances before committing anything (prevents cross-MO theft)
+        // Resolve Stage Input/Output Part Transformation (when null, behaves 100% identically to mo.partId)
+        const stageTransform = await resolveStageTransformationPlanInTx(tx, mo, op);
+        const inputPart = stageTransform.inputPart;
+        const outputPart = stageTransform.outputPart;
+        const inputUnitId = inputPart.unitId;
+        const outputUnitId = outputPart.unitId;
         const part = mo.part;
-        const unitId = part.unitId;
-        const unitWeightKg = num(part.weightNetKg);
+        const unitWeightKg = num(inputPart.weightNetKg);
+        const transformedGoodTotal = stageTransform.isTransformed
+          ? applyTransformationRatio(goodQty, stageTransform.ratio)
+          : goodQty;
 
+        // Check MO-scoped AVAILABLE stock balances for the effective input part before committing anything
         let scopedSources = await resolveMoScopedBalancesInTx(tx, {
           moId: mo.id,
-          partId: part.id,
+          partId: inputPart.id,
           warehouseId: sourceLocation.warehouseId,
           locationId: sourceLocation.id,
           qualityStatus: 'AVAILABLE',
@@ -4351,8 +4486,7 @@ export async function postWipProductionDb(input: {
             (opIndex > 0 && (num(prevOp?.outputGoodQty) > 0 || availableStationQty > 0));
           const shortfallQty = round6(availableStationQty - availableStockQty);
           if (hasUpstreamMoProof && shortfallQty > 1e-6) {
-            const effectiveUnitWt = unitWeightKg > 0 ? unitWeightKg : num(part.weightGrossKg);
-            const reconcileWeightKg = round6(shortfallQty * (effectiveUnitWt > 0 ? effectiveUnitWt : 0));
+            const reconcileWeightKg = computePartMovementWeightKg(inputPart, shortfallQty, true);
             const existingPrimary = scopedSources[0]?.balance || null;
             const openIssueRef =
               !existingPrimary && typeof tx.coilIssueReturnRecord?.findFirst === 'function'
@@ -4372,7 +4506,7 @@ export async function postWipProductionDb(input: {
             const stagePhysicalCoilId = existingPrimary?.physicalCoilId || null;
 
             const stageAfter = await adjustStockBalance(tx, {
-              partId: part.id,
+              partId: inputPart.id,
               warehouseId: sourceLocation.warehouseId,
               locationId: sourceLocation.id,
               materialLotId: stageMaterialLotId,
@@ -4389,7 +4523,7 @@ export async function postWipProductionDb(input: {
             await tx.inventoryTransaction.create({
               data: {
                 transactionNumber: `TRX-WIP-STG-RECON-${mo.moNumber}-OP${op.stepNumber}-${randomUUID().slice(0, 6).toUpperCase()}`,
-                partId: part.id,
+                partId: inputPart.id,
                 materialLotId: stageMaterialLotId,
                 physicalCoilId: stagePhysicalCoilId,
                 productionOperationId: op.id,
@@ -4398,7 +4532,7 @@ export async function postWipProductionDb(input: {
                 transactionType: 'INBOUND',
                 quantity: shortfallQty,
                 quantitySigned: shortfallQty,
-                unitId,
+                unitId: inputUnitId,
                 weightKg: reconcileWeightKg,
                 weightKgSigned: reconcileWeightKg,
                 ownership: stageOwnership,
@@ -4420,6 +4554,7 @@ export async function postWipProductionDb(input: {
               stepNumber: op.stepNumber,
               details: {
                 locationCode: sourceLocation.code,
+                partId: inputPart.id,
                 priorCardexQty: availableStockQty,
                 availableStationQty,
                 reconciledShortfallQty: shortfallQty,
@@ -4428,7 +4563,7 @@ export async function postWipProductionDb(input: {
             });
             scopedSources = await resolveMoScopedBalancesInTx(tx, {
               moId: mo.id,
-              partId: part.id,
+              partId: inputPart.id,
               warehouseId: sourceLocation.warehouseId,
               locationId: sourceLocation.id,
               qualityStatus: 'AVAILABLE',
@@ -4438,7 +4573,7 @@ export async function postWipProductionDb(input: {
         }
         if (availableStockQty + 1e-6 < totalReported) {
           throw new WipServiceError(
-            `موجودی کاردکس متعلق به دستور ساخت ${mo.moNumber} در موقعیت ${sourceLocation.code} (${availableStockQty}) از مقدار اعلام‌شده (${totalReported}) کمتر است؛ هیچ تراکنشی ثبت نشد.`,
+            `موجودی کاردکس متعلق به دستور ساخت ${mo.moNumber} (کد ${inputPart.partNumber || inputPart.id}) در موقعیت ${sourceLocation.code} (${availableStockQty}) از مقدار اعلام‌شده (${totalReported}) کمتر است؛ هیچ تراکنشی ثبت نشد.`,
             409,
           );
         }
@@ -4542,34 +4677,40 @@ export async function postWipProductionDb(input: {
               productionOperationId: op.id,
               scrapReason: mapScrapReasonEnum(input.scrapReason),
               quantity: scrapQty,
-              weightKg: round6(scrapQty * unitWeightKg),
+              weightKg: computePartMovementWeightKg(inputPart, scrapQty, false),
               isRecoverable: false,
               notes: input.scrapReason || null,
             },
           });
         }
 
-        // Decision #5: if consecutive operations share the EXACT same locationId & warehouseId,
-        // skip artificial OUTBOUND+INBOUND on AVAILABLE balance for goodQty.
+        // Decision #5: if consecutive operations share the EXACT same locationId & warehouseId
+        // AND no stage part transformation occurs, skip artificial OUTBOUND+INBOUND on AVAILABLE balance for goodQty.
         const isSameLocationGoodTransfer =
           Boolean(nextOp) &&
+          !stageTransform.isTransformed &&
           sourceLocation.id === targetLocation.id &&
           sourceLocation.warehouseId === targetLocation.warehouseId;
 
         let transactionIndex = 0;
         const postTxMovement = async (args: {
           base: any;
+          targetPart: any;
           warehouseId: string;
           locationId: string | null;
           quantity: number;
           direction: 1 | -1;
           qualityStatus: string;
           transactionType: 'INBOUND' | 'OUTBOUND';
+          overrideWeightKg?: number;
         }) => {
           if (args.quantity <= 0) return;
-          const weightKg = round6(args.quantity * unitWeightKg);
+          const weightKg =
+            args.overrideWeightKg != null
+              ? round6(args.overrideWeightKg)
+              : computePartMovementWeightKg(args.targetPart, args.quantity, false);
           const bal = await adjustStockBalance(tx, {
-            partId: part.id,
+            partId: args.targetPart.id,
             warehouseId: args.warehouseId,
             locationId: args.locationId,
             materialLotId: args.base.materialLotId,
@@ -4587,7 +4728,7 @@ export async function postWipProductionDb(input: {
           await tx.inventoryTransaction.create({
             data: {
               transactionNumber: `${reportNumber}-${String(transactionIndex).padStart(2, '0')}`,
-              partId: part.id,
+              partId: args.targetPart.id,
               materialLotId: args.base.materialLotId,
               physicalCoilId: args.base.physicalCoilId,
               productionOperationId: op.id,
@@ -4596,7 +4737,7 @@ export async function postWipProductionDb(input: {
               transactionType: args.transactionType,
               quantity: args.quantity,
               quantitySigned: args.quantity * args.direction,
-              unitId,
+              unitId: args.targetPart.unitId,
               weightKg,
               weightKgSigned: round6(weightKg * args.direction),
               ownership: args.base.ownership,
@@ -4614,18 +4755,18 @@ export async function postWipProductionDb(input: {
           });
         };
 
-        const pieceConsumptionKg = num(part.weightGrossKg) > 0 ? num(part.weightGrossKg) : unitWeightKg;
+        const pieceConsumptionKg = num(inputPart.weightGrossKg) > 0 ? num(inputPart.weightGrossKg) : unitWeightKg;
         const coilDeltasByKey = new Map<
           string,
           { coilId: string; contractId: string | null; consumedKg: number; varianceKg: number }
         >();
 
         let priorFinalAutoReceiptRemainingCredit = 0;
-        if (!nextOp && goodQty > 1e-9 && typeof tx.inventoryTransaction?.findMany === 'function') {
+        if (!nextOp && transformedGoodTotal > 1e-9 && typeof tx.inventoryTransaction?.findMany === 'function') {
           const priorInbounds = await tx.inventoryTransaction.findMany({
             where: {
               manufacturingOrderId: mo.id,
-              partId: part.id,
+              partId: outputPart.id,
               transactionType: 'INBOUND',
               qualityStatus: 'AVAILABLE',
               postingStatus: 'POSTED',
@@ -4636,9 +4777,12 @@ export async function postWipProductionDb(input: {
           const alreadyInWarehouseQty = round6(
             (priorInbounds || []).reduce((sum: number, row: any) => sum + num(row.quantity), 0),
           );
-          const targetCumWarehouseQty = round6(num(op.outputGoodQty) + goodQty);
+          const priorOpGoodConverted = stageTransform.isTransformed
+            ? applyTransformationRatio(num(op.outputGoodQty), stageTransform.ratio)
+            : num(op.outputGoodQty);
+          const targetCumWarehouseQty = round6(priorOpGoodConverted + transformedGoodTotal);
           const neededWarehouseCredit = Math.max(0, round6(targetCumWarehouseQty - alreadyInWarehouseQty));
-          priorFinalAutoReceiptRemainingCredit = Math.max(0, round6(goodQty - neededWarehouseCredit));
+          priorFinalAutoReceiptRemainingCredit = Math.max(0, round6(transformedGoodTotal - neededWarehouseCredit));
         }
 
         let remainingToProcess = totalReported;
@@ -4646,6 +4790,7 @@ export async function postWipProductionDb(input: {
         let remainingScrap = scrapQty;
         let remainingRework = reworkQty;
         let remainingRejected = rejectedQty;
+        let remainingTransformedGood = transformedGoodTotal;
 
         for (const scoped of scopedSources) {
           if (remainingToProcess <= 1e-9) break;
@@ -4661,11 +4806,17 @@ export async function postWipProductionDb(input: {
           const scrapSlice = proportional(scrapQty, remainingScrap);
           const reworkSlice = proportional(reworkQty, remainingRework);
           const rejectedSlice = proportional(rejectedQty, remainingRejected);
+          const transformedGoodSlice = stageTransform.isTransformed
+            ? (isLastSlice
+                ? remainingTransformedGood
+                : Math.min(remainingTransformedGood, applyTransformationRatio(goodSlice, stageTransform.ratio)))
+            : goodSlice;
 
           remainingGood = round6(remainingGood - goodSlice);
           remainingScrap = round6(remainingScrap - scrapSlice);
           remainingRework = round6(remainingRework - reworkSlice);
           remainingRejected = round6(remainingRejected - rejectedSlice);
+          remainingTransformedGood = round6(remainingTransformedGood - transformedGoodSlice);
 
           if (source.physicalCoilId && pieceConsumptionKg > 0) {
             const consumedWeightDelta = round6((goodSlice + reworkSlice) * pieceConsumptionKg);
@@ -4691,6 +4842,7 @@ export async function postWipProductionDb(input: {
           if (outboundQty > 1e-9) {
             await postTxMovement({
               base: source,
+              targetPart: inputPart,
               warehouseId: sourceLocation.warehouseId,
               locationId: sourceLocation.id,
               quantity: outboundQty,
@@ -4700,28 +4852,35 @@ export async function postWipProductionDb(input: {
             });
           }
 
-          if (!isSameLocationGoodTransfer && goodSlice > 1e-9) {
-            let inboundSliceQty = goodSlice;
+          if (!isSameLocationGoodTransfer && transformedGoodSlice > 1e-9) {
+            let inboundSliceQty = transformedGoodSlice;
             if (!nextOp && priorFinalAutoReceiptRemainingCredit > 1e-9) {
               const deduct = Math.min(inboundSliceQty, priorFinalAutoReceiptRemainingCredit);
               inboundSliceQty = round6(inboundSliceQty - deduct);
               priorFinalAutoReceiptRemainingCredit = round6(priorFinalAutoReceiptRemainingCredit - deduct);
             }
             if (inboundSliceQty > 1e-9) {
+              const outputWeightKg = computePartMovementWeightKg(outputPart, inboundSliceQty, false);
+              const fallbackInputWeightKg = stageTransform.isTransformed
+                ? computePartMovementWeightKg(inputPart, goodSlice, false)
+                : outputWeightKg;
               await postTxMovement({
                 base: source,
+                targetPart: outputPart,
                 warehouseId: targetLocation.warehouseId,
                 locationId: targetLocation.id,
                 quantity: inboundSliceQty,
                 direction: 1,
                 qualityStatus: 'AVAILABLE',
                 transactionType: 'INBOUND',
+                overrideWeightKg: outputWeightKg > 0 ? outputWeightKg : fallbackInputWeightKg,
               });
             }
           }
           if (scrapSlice > 1e-9 && scrapLocation) {
             await postTxMovement({
               base: source,
+              targetPart: inputPart,
               warehouseId: scrapLocation.warehouseId,
               locationId: scrapLocation.id,
               quantity: scrapSlice,
@@ -4733,6 +4892,7 @@ export async function postWipProductionDb(input: {
           if (reworkSlice > 1e-9) {
             await postTxMovement({
               base: source,
+              targetPart: inputPart,
               warehouseId: sourceLocation.warehouseId,
               locationId: sourceLocation.id,
               quantity: reworkSlice,
@@ -4744,6 +4904,7 @@ export async function postWipProductionDb(input: {
           if (rejectedSlice > 1e-9) {
             await postTxMovement({
               base: source,
+              targetPart: inputPart,
               warehouseId: sourceLocation.warehouseId,
               locationId: sourceLocation.id,
               quantity: rejectedSlice,
@@ -4908,7 +5069,7 @@ export async function postWipProductionDb(input: {
             const nextOpCas = await tx.productionOperation.updateMany({
               where: { id: nextOp.id, version: nextOp.version },
               data: {
-                waitingInputQty: { increment: goodQty },
+                waitingInputQty: { increment: transformedGoodTotal },
                 status: nextStatusAfterTransfer,
                 ...(nextOp.status === 'COMPLETED' ? { endDate: null } : {}),
                 lastActivityAt: reportDate,
@@ -4920,12 +5081,16 @@ export async function postWipProductionDb(input: {
             }
           }
 
+          const transformNoteSuffix = stageTransform.isTransformed
+            ? ` [تبدیل هویت قطعه: ${goodQty} ${inputPart.partNumber || inputPart.id} ← ${transformedGoodTotal} ${outputPart.partNumber || outputPart.id} با ضریب ${stageTransform.ratio}]`
+            : '';
+
           const transferNumber = `AUTO-${mo.moNumber}-${op.stepNumber}-${Date.now()}-${randomUUID().slice(0, 4).toUpperCase()}`;
           createdTransfer = await tx.productionTransfer.create({
             data: {
               transferNumber,
               manufacturingOrderId: mo.id,
-              partId: part.id,
+              partId: outputPart.id,
               fromStageOperationId: op.id,
               toStageOperationId: nextOp?.id || null,
               fromWarehouseId: sourceLocation.warehouseId,
@@ -4938,8 +5103,8 @@ export async function postWipProductionDb(input: {
               toStepNumber: nextOp?.stepNumber || 999,
               fromStepName: op.stepName || op.operation.name,
               toStepName: nextOp ? nextOp.stepName || nextOp.operation.name : finalDestinationName,
-              quantity: goodQty,
-              unitId,
+              quantity: transformedGoodTotal,
+              unitId: outputUnitId,
               dispatchedByUserId: postingUser.id,
               dispatchedByName: input.operatorName || postingUser.fullName || 'اپراتور تولید',
               dispatchedAt: reportDate,
@@ -4947,11 +5112,11 @@ export async function postWipProductionDb(input: {
               receivedByName: input.operatorName || postingUser.fullName || 'اپراتور تولید',
               receivedAt: reportDate,
               status: 'AUTO_TRANSFERRED',
-              notes: nextOp
+              notes: (nextOp
                 ? isSameLocationGoodTransfer
                   ? 'انتقال منطقی خودکار بین دو عملیات هم‌مکان (بدون جابه‌جایی فیزیکی انبار)'
                   : 'انتقال خودکار خروجی سالم به صف انتظار عملیات بعد؛ بدون تأیید دریافت'
-                : `انتقال خودکار خروجی سالم به مقصد نهایی (${targetLocation.code})`,
+                : `انتقال خودکار خروجی سالم به مقصد نهایی (${targetLocation.code})`) + transformNoteSuffix,
             },
           });
 
@@ -4959,20 +5124,20 @@ export async function postWipProductionDb(input: {
             data: {
               manufacturingOrderId: mo.id,
               moNumber: mo.moNumber,
-              partId: part.id,
+              partId: outputPart.id,
               productionOperationId: op.id,
               stepNumber: op.stepNumber,
               stepName: op.stepName || op.operation.name,
               activityType: 'AUTO_TRANSFER',
-              quantity: goodQty,
+              quantity: transformedGoodTotal,
               operatorName: input.operatorName || postingUser.fullName || 'اپراتور تولید',
               machineId: effectiveMachineId,
               transferId: createdTransfer.id,
               productionReportId: report.id,
               timestamp: reportDate,
-              notes: nextOp
-                ? `انتقال خودکار ${goodQty} عدد به صف انتظار ${nextOp.stepName || nextOp.operation.name}`
-                : `انتقال خودکار ${goodQty} عدد به ${finalDestinationName} (${targetLocation.code})`,
+              notes: (nextOp
+                ? `انتقال خودکار ${transformedGoodTotal} عدد به صف انتظار ${nextOp.stepName || nextOp.operation.name}`
+                : `انتقال خودکار ${transformedGoodTotal} عدد به ${finalDestinationName} (${targetLocation.code})`) + transformNoteSuffix,
             },
           });
 
@@ -4985,7 +5150,7 @@ export async function postWipProductionDb(input: {
                 .catch(() => null);
           const { stepMetaByNumber } = parseStepMetaFromRouteNotes(partRouteRecord?.notes);
           const stepSharedMeta = stepMetaByNumber[Number(op.stepNumber)];
-          const creditedPartIdsInReport: string[] = !nextOp ? [part.id] : [];
+          const creditedPartIdsInReport: string[] = !nextOp ? [outputPart.id] : [];
 
           if (stepSharedMeta?.isSharedOperation && (stepSharedMeta.sharedPartId || stepSharedMeta.sharedPartCode)) {
             const coPart = await tx.part.findFirst({
@@ -5159,7 +5324,7 @@ export async function postWipProductionDb(input: {
               trigger: 'ON_PRODUCTION_REPORT',
               reportDate,
               alreadyCreditedWarehouseId: !nextOp ? targetLocation.warehouseId : null,
-              alreadyCreditedPartId: !nextOp ? part.id : null,
+              alreadyCreditedPartId: !nextOp ? outputPart.id : null,
               alreadyCreditedPartIds: creditedPartIdsInReport,
             });
           }

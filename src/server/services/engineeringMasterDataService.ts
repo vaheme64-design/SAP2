@@ -699,6 +699,16 @@ export function mapDbPartRouteToRouting(route: any): PersistedRouting {
       scrapNormPercent,
       batchTransferQty: transferBatchQty,
       transferBatchQty,
+      inputPartId: ro.inputPartId ? String(ro.inputPartId) : null,
+      inputPartCode: ro.inputPart?.partNumber ? String(ro.inputPart.partNumber) : null,
+      inputPartName: ro.inputPart?.name ? String(ro.inputPart.name) : null,
+      outputPartId: ro.outputPartId ? String(ro.outputPartId) : null,
+      outputPartCode: ro.outputPart?.partNumber ? String(ro.outputPart.partNumber) : null,
+      outputPartName: ro.outputPart?.name ? String(ro.outputPart.name) : null,
+      transformationRatio:
+        ro.transformationRatio != null && Number(ro.transformationRatio) > 0
+          ? Number(ro.transformationRatio)
+          : null,
       predecessorSteps: prevStep !== undefined ? [prevStep] : [],
       description: meta.description || '',
       isSharedOperation: Boolean(meta.isSharedOperation),
@@ -782,6 +792,8 @@ export async function listRoutingsFromDb(
           operation: true,
           machine: true,
           die: true,
+          inputPart: { select: { id: true, partNumber: true, name: true } },
+          outputPart: { select: { id: true, partNumber: true, name: true } },
         },
         orderBy: { stepNumber: 'asc' },
       },
@@ -820,6 +832,8 @@ export async function getRoutingByIdFromDb(
           operation: true,
           machine: true,
           die: true,
+          inputPart: { select: { id: true, partNumber: true, name: true } },
+          outputPart: { select: { id: true, partNumber: true, name: true } },
         },
         orderBy: { stepNumber: 'asc' },
       },
@@ -1226,6 +1240,58 @@ export async function upsertRoutingInDb(
       const scrapNormPercent = Number(step.scrapNormPercent ?? 1.5);
       const transferBatchQty = Number(step.transferBatchQty ?? step.batchTransferQty ?? 100);
 
+      // Optional Stage Input/Output Part Transformation (null preserves MO.partId behavior)
+      const rawInputPartRef = String(step.inputPartId ?? step.inputPartCode ?? '').trim();
+      let resolvedInputPartId: string | null = null;
+      if (rawInputPartRef) {
+        const inputPartRec = await tx.part.findFirst({
+          where: { OR: [{ id: rawInputPartRef }, { partNumber: rawInputPartRef }] },
+          select: { id: true },
+        });
+        if (!inputPartRec) {
+          throw new EngineeringMasterDataError(
+            `قطعه ورودی مرحله ${stepNumber} («${rawInputPartRef}») در کاتالوگ قطعات یافت نشد.`,
+            400,
+            'ROUTE_INPUT_PART_NOT_FOUND',
+          );
+        }
+        resolvedInputPartId = inputPartRec.id;
+      }
+
+      const rawOutputPartRef = String(step.outputPartId ?? step.outputPartCode ?? '').trim();
+      let resolvedOutputPartId: string | null = null;
+      if (rawOutputPartRef) {
+        const outputPartRec = await tx.part.findFirst({
+          where: { OR: [{ id: rawOutputPartRef }, { partNumber: rawOutputPartRef }] },
+          select: { id: true },
+        });
+        if (!outputPartRec) {
+          throw new EngineeringMasterDataError(
+            `قطعه خروجی مرحله ${stepNumber} («${rawOutputPartRef}») در کاتالوگ قطعات یافت نشد.`,
+            400,
+            'ROUTE_OUTPUT_PART_NOT_FOUND',
+          );
+        }
+        resolvedOutputPartId = outputPartRec.id;
+      }
+
+      let resolvedTransformRatio: number | null = null;
+      if (
+        step.transformationRatio !== undefined &&
+        step.transformationRatio !== null &&
+        String(step.transformationRatio).trim() !== ''
+      ) {
+        const parsedRatio = Number(step.transformationRatio);
+        if (!Number.isFinite(parsedRatio) || parsedRatio <= 0) {
+          throw new EngineeringMasterDataError(
+            `ضریب تبدیل مرحله ${stepNumber} باید عددی مثبت و بزرگ‌تر از صفر باشد.`,
+            400,
+            'ROUTE_TRANSFORM_RATIO_INVALID',
+          );
+        }
+        resolvedTransformRatio = Math.round(parsedRatio * 1_000_000) / 1_000_000;
+      }
+
       if (existingStep) {
         await tx.routeOperation.update({
           where: { id: existingStep.id },
@@ -1239,6 +1305,9 @@ export async function upsertRoutingInDb(
             standardCycleTimeSec,
             scrapNormPercent,
             transferBatchQty,
+            inputPartId: resolvedInputPartId,
+            outputPartId: resolvedOutputPartId,
+            transformationRatio: resolvedTransformRatio,
           },
         });
       } else {
@@ -1260,6 +1329,9 @@ export async function upsertRoutingInDb(
             standardCycleTimeSec,
             scrapNormPercent,
             transferBatchQty,
+            inputPartId: resolvedInputPartId,
+            outputPartId: resolvedOutputPartId,
+            transformationRatio: resolvedTransformRatio,
           },
         });
       }
@@ -1314,6 +1386,8 @@ export async function upsertRoutingInDb(
             operation: true,
             machine: true,
             die: true,
+            inputPart: { select: { id: true, partNumber: true, name: true } },
+            outputPart: { select: { id: true, partNumber: true, name: true } },
           },
           orderBy: { stepNumber: 'asc' },
         },

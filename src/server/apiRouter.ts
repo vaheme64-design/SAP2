@@ -180,6 +180,13 @@ import { createMaintenanceRouter } from './routes/maintenanceRoutes';
 import { createShopFloorRouter } from './routes/shopFloorRoutes';
 import { createFactoryOpsRouter } from './routes/factoryOpsRoutes';
 import { createCuttingProgramRouter } from './routes/cuttingProgramRoutes';
+import { createProcurementRouter } from './routes/procurementRoutes';
+import { createApprovalRouter } from './routes/approvalRoutes';
+import {
+  checkApprovalRequired,
+  createApprovalRequest,
+} from './services/approvalWorkflowService';
+import { registerAllApprovalExecutors } from './services/approvalExecutors';
 import {
   getRelationalShopFloorBoard,
   startShopFloorOperation,
@@ -12271,6 +12278,43 @@ apiRouter.post('/inventory/documents/:id/reverse', async (req: Request, res: Res
         | InventoryDocument
         | undefined;
       const mappedTargetDoc = mapDbDocumentToInventoryDocument(dbTargetDoc, auditPostedDoc);
+
+      // Configurable Approval Gate: INVENTORY_REVERSAL (no-op if no active rule matches)
+      const reversalRuleMatch = await checkApprovalRequired({
+        documentType: 'INVENTORY_REVERSAL',
+        absVarianceQty: Math.abs(Number(mappedTargetDoc.totalQuantity || 0)),
+      }).catch(() => null);
+      if (reversalRuleMatch) {
+        const approvalRequest = await createApprovalRequest({
+          ruleMatch: reversalRuleMatch,
+          documentType: 'INVENTORY_REVERSAL',
+          targetEntityName: 'InventoryDocument',
+          targetEntityId: dbTargetDoc.id,
+          targetDocumentNumber: dbTargetDoc.documentNumber,
+          summaryTitle: `درخواست ابطال سند انبار ${dbTargetDoc.documentNumber}`,
+          summaryDescription: `دلیل: ${trimmedReason} | مقدار کل: ${Math.abs(Number(mappedTargetDoc.totalQuantity || 0))}`,
+          payloadJson: {
+            targetDocumentId: dbTargetDoc.id,
+            targetDocumentNumber: dbTargetDoc.documentNumber,
+            reason: trimmedReason,
+            reversalDisposition,
+            requesterName: revUser.displayName,
+            requesterRef: revUser.uid,
+            idempotencyKey,
+          },
+          requesterName: revUser.displayName,
+          requesterRef: revUser.uid,
+        });
+        invalidateAllApiReadCache();
+        return res.status(202).json({
+          success: true,
+          pendingApproval: true,
+          code: 'PENDING_APPROVAL',
+          message: `درخواست ابطال سند «${dbTargetDoc.documentNumber}» مشمول قانون «${reversalRuleMatch.rule.name}» است و در کارتابل تایید (${approvalRequest.requestNumber}) ثبت شد.`,
+          approvalRequest,
+        });
+      }
+
       const nowIso = new Date().toISOString();
       const reversalReqDoc: InventoryDocument = {
         id: `REV-${dbTargetDoc.id}`,
@@ -21791,7 +21835,7 @@ apiRouter.post('/wip/operations/production', async (req: Request, res: Response)
       });
     }
 
-    const posted = await postWipProductionDb({
+    const wipInput = {
       moId: typeof body.moId === 'string' ? body.moId.trim() : '',
       operationId: typeof body.operationId === 'string' ? body.operationId.trim() : '',
       idempotencyKey,
@@ -21824,7 +21868,54 @@ apiRouter.post('/wip/operations/production', async (req: Request, res: Response)
           : undefined,
       allowOverproduction: Boolean(body.allowOverproduction),
       expectedVersion: body.expectedVersion != null ? Number(body.expectedVersion) : undefined,
-    });
+    };
+
+    // Configurable Approval Gate: MO_SCRAP_OVER_NORM
+    const reportedTotalForScrap = wipInput.goodQty + wipInput.scrapQty + wipInput.reworkQty + wipInput.rejectedQty;
+    if (wipInput.scrapQty > 0 && reportedTotalForScrap > 0 && isDatabaseUrlConfigured()) {
+      const scrapPct = Math.round(((wipInput.scrapQty / reportedTotalForScrap) * 100) * 100) / 100;
+      const prismaForScrap = getPrismaClient();
+      const opForNorm = wipInput.operationId
+        ? await prismaForScrap.productionOperation
+            .findUnique({
+              where: { id: wipInput.operationId },
+              select: { scrapNormPercent: true, stepNumber: true, stepName: true, manufacturingOrder: { select: { moNumber: true } } },
+            })
+            .catch(() => null)
+        : null;
+      const normPct = opForNorm?.scrapNormPercent != null ? Number(opForNorm.scrapNormPercent) : 0;
+      const overNorm = normPct > 0 ? scrapPct > normPct : scrapPct > 0;
+      if (overNorm) {
+        const scrapRuleMatch = await checkApprovalRequired({
+          documentType: 'MO_SCRAP_OVER_NORM',
+          scrapPercent: scrapPct,
+        }).catch(() => null);
+        if (scrapRuleMatch) {
+          const approvalRequest = await createApprovalRequest({
+            ruleMatch: scrapRuleMatch,
+            documentType: 'MO_SCRAP_OVER_NORM',
+            targetEntityName: 'ProductionOperation',
+            targetEntityId: wipInput.operationId || wipInput.moId,
+            targetDocumentNumber: opForNorm?.manufacturingOrder?.moNumber || wipInput.moId,
+            summaryTitle: `ثبت ضایعات ${scrapPct}% بیش از نرم مجاز (${normPct}%) — ${opForNorm?.manufacturingOrder?.moNumber || wipInput.moId}`,
+            summaryDescription: `مرحله ${opForNorm?.stepNumber ?? ''} (${opForNorm?.stepName || ''}) | تولید سالم: ${wipInput.goodQty} | ضایعات: ${wipInput.scrapQty} | علت: ${wipInput.scrapReason || '-'}`,
+            payloadJson: { wipInput },
+            requesterName: wipInput.operatorName || 'اپراتور تولید',
+            requesterRef: wipInput.operatorUserId || createdByUserId,
+          });
+          invalidateAllApiReadCache();
+          return res.status(202).json({
+            success: true,
+            pendingApproval: true,
+            code: 'PENDING_APPROVAL',
+            message: `گزارش تولید به دلیل ضایعات (${scrapPct}%) بیش از نرم مجاز (${normPct}%) مشمول قانون «${scrapRuleMatch.rule.name}» است و در کارتابل تایید (${approvalRequest.requestNumber}) ثبت شد.`,
+            approvalRequest,
+          });
+        }
+      }
+    }
+
+    const posted = await postWipProductionDb(wipInput);
 
     let dieStrokeUpdate: any = null;
     if (!posted.duplicate) {
@@ -28256,6 +28347,53 @@ apiRouter.post('/mrp/purchase-requisitions/:id/approve', async (req: Request, re
     }
     const actor = extractPrActorContext(req);
     const key = decodeURIComponent(req.params.id);
+
+    // Configurable Approval Gate: PURCHASE_REQUISITION
+    const prPrisma = getPrismaClient();
+    const prPreview = await prPrisma.purchaseRequisition
+      .findFirst({
+        where: { OR: [{ id: key }, { prNumber: key }] },
+        include: { lines: { select: { requestedQty: true } } },
+      })
+      .catch(() => null);
+    if (prPreview && prPreview.status === 'OPEN') {
+      const totalRequestedQty = (prPreview.lines || []).reduce(
+        (sum: number, l: any) => sum + Number(l.requestedQty || 0),
+        0,
+      );
+      const prRuleMatch = await checkApprovalRequired({
+        documentType: 'PURCHASE_REQUISITION',
+        absVarianceQty: totalRequestedQty,
+      }).catch(() => null);
+      if (prRuleMatch) {
+        const approvalRequest = await createApprovalRequest({
+          ruleMatch: prRuleMatch,
+          documentType: 'PURCHASE_REQUISITION',
+          targetEntityName: 'PurchaseRequisition',
+          targetEntityId: prPreview.id,
+          targetDocumentNumber: prPreview.prNumber,
+          summaryTitle: `درخواست تایید PR شماره ${prPreview.prNumber}`,
+          summaryDescription: `مجموع تعداد درخواستی: ${totalRequestedQty} (${(prPreview.lines || []).length} ردیف)`,
+          payloadJson: {
+            prKey: key,
+            body: req.body || {},
+            actor,
+          },
+          requesterName: actor.userName || 'کاربر برنامه‌ریزی',
+          requesterRef: actor.userId || undefined,
+        });
+        invalidateAllApiReadCache();
+        return res.status(202).json({
+          ok: true,
+          success: true,
+          pendingApproval: true,
+          code: 'PENDING_APPROVAL',
+          message: `درخواست خرید «${prPreview.prNumber}» به دلیل قانون «${prRuleMatch.rule.name}» به کارتابل تایید (${approvalRequest.requestNumber}) ارسال شد.`,
+          approvalRequest,
+        });
+      }
+    }
+
     const updatedPr = await approvePurchaseRequisition(key, req.body || {}, actor);
     invalidateAllApiReadCache();
     return res.json({
@@ -30155,7 +30293,7 @@ apiRouter.post('/planning-control/cycle-count/submit', async (req: Request, res:
     if (!partId || countedQty === null || !VALID_ADJUSTMENT_REASONS.has(reasonCode)) {
       return res.status(400).json({ success: false, error: 'اطلاعات شمارش فیزیکی یا کد علت مغایرت نامعتبر است.' });
     }
-    const data = await submitCycleCount({
+    const cycleCountInput = {
       partId,
       partNumber,
       partName,
@@ -30167,7 +30305,53 @@ apiRouter.post('/planning-control/cycle-count/submit', async (req: Request, res:
       reasonCode: reasonCode as AdjustmentReasonCode,
       countedBy,
       notes: notes || undefined,
-    });
+    };
+
+    // Configurable Approval Gate: COUNT_ADJUSTMENT
+    if (isDatabaseUrlConfigured()) {
+      const ccPrisma = getPrismaClient();
+      const balRows = await ccPrisma.stockBalance
+        .findMany({
+          where: { partId, qualityStatus: 'AVAILABLE', ...(warehouseId ? { warehouseId } : {}) },
+          select: { quantityOnHand: true },
+        })
+        .catch(() => []);
+      const realSysQty =
+        Array.isArray(balRows) && balRows.length > 0
+          ? balRows.reduce((s: number, b: any) => s + Number(b.quantityOnHand || 0), 0)
+          : systemQty ?? 0;
+      const absVariance = Math.abs(countedQty - realSysQty);
+      if (absVariance > 1e-6) {
+        const ccRuleMatch = await checkApprovalRequired({
+          documentType: 'COUNT_ADJUSTMENT',
+          absVarianceQty: absVariance,
+        }).catch(() => null);
+        if (ccRuleMatch) {
+          const approvalRequest = await createApprovalRequest({
+            ruleMatch: ccRuleMatch,
+            documentType: 'COUNT_ADJUSTMENT',
+            targetEntityName: 'CycleCountEntry',
+            targetEntityId: partId,
+            targetDocumentNumber: partNumber || partId,
+            summaryTitle: `درخواست تعدیل انبارگردانی ${partNumber || partName || partId} (مغایرت: ${absVariance})`,
+            summaryDescription: `موجودی سیستم: ${realSysQty} | شمارش فیزیکی: ${countedQty} | علت: ${reasonCode}`,
+            payloadJson: cycleCountInput,
+            requesterName: countedBy,
+            requesterRef: actorUserId,
+          });
+          invalidateAllApiReadCache();
+          return res.status(202).json({
+            success: true,
+            pendingApproval: true,
+            code: 'PENDING_APPROVAL',
+            message: `تعدیل مغایرت انبارگردانی (${absVariance}) مشمول قانون «${ccRuleMatch.rule.name}» است و در کارتابل تایید (${approvalRequest.requestNumber}) ثبت شد.`,
+            approvalRequest,
+          });
+        }
+      }
+    }
+
+    const data = await submitCycleCount(cycleCountInput);
     invalidateAllApiReadCache();
     return res.json({ success: true, data });
   } catch (error) {
@@ -32850,6 +33034,117 @@ apiRouter.use(
     invalidateAllApiReadCache,
   }),
 );
+
+// Mount modular SAP MM Purchasing & Procurement router (routes/procurementRoutes.ts)
+apiRouter.use(
+  '/procurement',
+  createProcurementRouter({
+    getPartsStore: () => partsStore,
+    postInventoryDocument: postDocumentInDbTransaction,
+    invalidateAllApiReadCache,
+  }),
+);
+
+// Mount modular Configurable Approval Workflow router (routes/approvalRoutes.ts)
+apiRouter.use(
+  '/approvals',
+  createApprovalRouter({
+    invalidateAllApiReadCache,
+  }),
+);
+
+// Register atomic executors for all 5 approval document types
+registerAllApprovalExecutors({
+  invalidateAllApiReadCache,
+  executeInventoryReversal: async payload => {
+    const prisma = getPrismaClient();
+    const dbTargetDoc = await prisma.inventoryDocument.findFirst({
+      where: { OR: [{ id: payload.targetDocumentId }, { documentNumber: payload.targetDocumentId }] },
+      include: {
+        warehouse: true,
+        targetWarehouse: true,
+        lines: {
+          orderBy: { lineNumber: 'asc' },
+          include: {
+            part: true,
+            unit: true,
+            location: true,
+            targetLocation: true,
+            materialLot: true,
+            physicalCoil: true,
+          },
+        },
+        transactions: true,
+      },
+    });
+    if (!dbTargetDoc) {
+      throw new Error(`سند انبار «${payload.targetDocumentId}» جهت ابطال یافت نشد.`);
+    }
+    const mappedTargetDoc = mapDbDocumentToInventoryDocument(dbTargetDoc);
+    const nowIso = new Date().toISOString();
+    const revUser = {
+      uid: payload.actorRef || 'USR-APPROVAL',
+      displayName: payload.actorName || 'تاییدکننده کارتابل',
+    };
+    const revDoc: InventoryDocument = {
+      id: `REV-${dbTargetDoc.id}`,
+      documentNumber: `REV-${dbTargetDoc.documentNumber}`,
+      documentType: 'REVERSAL',
+      idempotencyKey: payload.idempotencyKey,
+      documentDate: nowIso,
+      documentStatus: 'DRAFT',
+      postingStatus: 'UNPOSTED',
+      warehouseId: dbTargetDoc.warehouse?.code || dbTargetDoc.warehouseId,
+      warehouseName: dbTargetDoc.warehouse?.name || dbTargetDoc.warehouseId,
+      targetWarehouseId: dbTargetDoc.targetWarehouse?.code || dbTargetDoc.targetWarehouseId || undefined,
+      targetWarehouseName: dbTargetDoc.targetWarehouse?.name || undefined,
+      ownership: mappedTargetDoc.ownership,
+      contractId: mappedTargetDoc.contractId,
+      contractNumber: mappedTargetDoc.contractNumber,
+      referenceType: 'DOCUMENT_REVERSAL',
+      referenceNumber: dbTargetDoc.documentNumber,
+      reversalOfDocumentId: dbTargetDoc.id,
+      reversalOfDocumentNumber: dbTargetDoc.documentNumber,
+      reversalOfDocNumber: dbTargetDoc.documentNumber,
+      reversalDisposition: (payload.reversalDisposition as ReversalPhysicalDisposition) || 'PHYSICAL_REVERSAL',
+      adjustmentReason: payload.reason,
+      auditNote: `ابطال تاییدشده سند ${dbTargetDoc.documentNumber} — دلیل: ${payload.reason}`,
+      lines: mappedTargetDoc.lines.map(l => ({
+        ...l,
+        quantity: -Math.abs(l.quantity),
+        quantityKg: -Math.abs(l.quantityKg),
+      })),
+      totalQuantity: -Math.abs(mappedTargetDoc.totalQuantity),
+      totalWeightKg: -Math.abs(mappedTargetDoc.totalWeightKg),
+      createdByUid: revUser.uid,
+      createdByName: revUser.displayName,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const dbResult = await postDocumentInDbTransaction(revDoc, revUser, {
+      idempotencyKey: payload.idempotencyKey,
+    });
+    if (!dbResult.success) {
+      throw new Error(dbResult.error || 'ثبت سند معکوس ابطال در PostgreSQL ناموفق بود.');
+    }
+    const memIndex = inventoryDocsStore.findIndex(
+      d => d.id === dbTargetDoc.id || d.documentNumber === dbTargetDoc.documentNumber,
+    );
+    if (memIndex >= 0) {
+      inventoryDocsStore[memIndex].postingStatus = 'REVERSED';
+      inventoryDocsStore[memIndex].updatedAt = nowIso;
+      reverseDocumentSideEffects(inventoryDocsStore[memIndex]);
+    } else {
+      reverseDocumentSideEffects(mappedTargetDoc);
+    }
+    await persistInventoryAppState().catch(() => {});
+    return {
+      reversedDocNumber: dbTargetDoc.documentNumber,
+      reversalDocNumber: dbResult.dbDocumentNumber || revDoc.documentNumber,
+      dbDocumentId: dbResult.dbDocumentId,
+    };
+  },
+});
 
 
 

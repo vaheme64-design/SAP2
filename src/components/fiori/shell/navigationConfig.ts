@@ -315,6 +315,22 @@ export const SHELL_NAV_GROUPS: ShellNavGroup[] = [
             isActive: route => route.tab === 'planning' && route.planningSubTab === 'advanced_suite',
           },
           {
+            id: 'plan-procurement',
+            label: 'تدارکات و خرید (SAP MM / PO / RFQ)',
+            keywords: 'تدارکات خرید سفارش خرید po استعلام قیمت rfq تامین کننده supplier avl تطبیق سه طرفه فاکتور otif',
+            icon: ClipboardCheck,
+            routeParams: { tab: 'planning', planningSubTab: 'procurement' },
+            isActive: route => route.tab === 'planning' && route.planningSubTab === 'procurement',
+          },
+          {
+            id: 'plan-approvals',
+            label: 'کارتابل تایید و قوانین گردش‌کار',
+            keywords: 'کارتابل تایید گردش کار approval workflow قانون آستانه ابطال تعدیل ضایعات سفارش خرید',
+            icon: ShieldCheck,
+            routeParams: { tab: 'planning', planningSubTab: 'approvals' },
+            isActive: route => route.tab === 'planning' && route.planningSubTab === 'approvals',
+          },
+          {
             id: 'plan-mrp',
             label: 'موتور نیازسنجی مواد (MRP)',
             keywords: 'انفجار مواد bom mrp کسری خرید ورق',

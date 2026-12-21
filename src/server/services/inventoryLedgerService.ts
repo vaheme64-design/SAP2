@@ -35,6 +35,14 @@ import {
   syncAffectedPrLinesForInventoryTargetsInTx,
 } from './prReceiptReconciliation';
 import {
+  ProcurementError,
+  PoReceiptResolution,
+  applyPurchaseOrderReceiptLinkInTx,
+  reversePurchaseOrderReceiptsForDocumentInTx,
+  syncPurchaseOrdersAndSupplierOtifInTx,
+  validatePurchaseOrderReceiptLineInTx,
+} from './procurementService';
+import {
   getUomFullLabelFa,
   normalizeUomCode,
   roundQuantityByUom,
@@ -480,6 +488,10 @@ export function buildDocumentRequestFingerprint(
         prNumber: l.prNumber || null,
         prLineNumber: l.prLineNumber || null,
         allowPrOverReceipt: Boolean(l.allowPrOverReceipt),
+        purchaseOrderId: l.purchaseOrderId || document.purchaseOrderId || null,
+        purchaseOrderLineId: l.purchaseOrderLineId || null,
+        poNumber: l.poNumber || document.poNumber || null,
+        allowPoOverReceipt: Boolean(l.allowPoOverReceipt ?? document.allowPoOverReceipt),
         returnOfReceiptLinkId: l.returnOfReceiptLinkId || null,
         returnOfDocumentLineId: l.returnOfDocumentLineId || null,
         contractAllocations: (l.contractAllocations || []).map(a => ({
@@ -521,6 +533,7 @@ export function mapToPrismaDocReferenceType(
   | 'PHYSICAL_COUNT'
   | 'MANUAL'
   | 'PURCHASE_REQUISITION'
+  | 'PURCHASE_ORDER'
   | undefined {
   const normalized = String(rawReferenceType || '').trim().toUpperCase();
   if (
@@ -530,7 +543,8 @@ export function mapToPrismaDocReferenceType(
     normalized === 'SCRAP_REPORT' ||
     normalized === 'PHYSICAL_COUNT' ||
     normalized === 'MANUAL' ||
-    normalized === 'PURCHASE_REQUISITION'
+    normalized === 'PURCHASE_REQUISITION' ||
+    normalized === 'PURCHASE_ORDER'
   ) {
     return normalized;
   }
@@ -545,6 +559,9 @@ export function mapToPrismaDocReferenceType(
   }
   if (normalized === 'PR_RETURN') {
     return 'PURCHASE_REQUISITION';
+  }
+  if (normalized === 'PO_RECEIPT' || normalized === 'PO_RETURN') {
+    return 'PURCHASE_ORDER';
   }
   return undefined;
 }
@@ -1865,6 +1882,9 @@ export async function postInventoryDocumentInTransaction(
             });
           }
 
+          // Reverse any SAP MM PurchaseOrderReceiptLink rows and recalculate PO receivedQty + Supplier OTIF
+          await reversePurchaseOrderReceiptsForDocumentInTx(tx, targetDoc.id, now);
+
           const normalizedReversalDisposition = String(
             attemptDoc.reversalDisposition || 'PHYSICAL_REVERSAL'
           )
@@ -1985,9 +2005,51 @@ export async function postInventoryDocumentInTransaction(
         const docRefTypeUpperHeader = String(attemptDoc.referenceType || '').trim().toUpperCase();
         const touchedPrIds = new Set<string>();
         const pendingPrCreditedMicroByLineId = new Map<string, bigint>();
+        const touchedPoIds = new Set<string>();
+        const pendingPoCreditedMicroByLineId = new Map<string, bigint>();
         const touchedPartIds = new Set<string>();
         const touchedCoilIds = new Set<string>();
         const touchedLotIds = new Set<string>();
+
+        const resolveValidatedPoReceiptLinkInTx = async (args: {
+          line: InventoryDocumentLine;
+          part: any;
+          unit: any;
+          qty: number;
+          kg: number;
+        }): Promise<PoReceiptResolution | null> => {
+          if (!isReceiptDoc || attemptDoc.documentType === 'OPENING_BALANCE') return null;
+          const linePoLineId = args.line.purchaseOrderLineId || null;
+          const linePoId = args.line.purchaseOrderId || attemptDoc.purchaseOrderId || null;
+          const linePoNumber =
+            args.line.poNumber ||
+            attemptDoc.poNumber ||
+            (docRefTypeUpperHeader === 'PURCHASE_ORDER' ? attemptDoc.referenceNumber || null : null);
+          if (!linePoLineId && !linePoId && !linePoNumber) return null;
+
+          try {
+            const res = await validatePurchaseOrderReceiptLineInTx(tx, {
+              purchaseOrderLineId: linePoLineId,
+              purchaseOrderId: linePoId,
+              poNumber: linePoNumber,
+              part: args.part,
+              unit: args.unit,
+              qty: args.qty,
+              weightKg: args.kg,
+              allowOverReceipt: Boolean(args.line.allowPoOverReceipt ?? attemptDoc.allowPoOverReceipt),
+              pendingPoCreditedByLineId: pendingPoCreditedMicroByLineId,
+            });
+            if (res) {
+              touchedPoIds.add(res.poId);
+            }
+            return res;
+          } catch (err) {
+            if (err instanceof ProcurementError) {
+              throw new InventoryPostingError(err.code, err.statusCode, err.message);
+            }
+            throw err;
+          }
+        };
 
         const resolveValidatedPrReceiptLinkInTx = async (args: {
           line: InventoryDocumentLine;
@@ -2504,9 +2566,20 @@ export async function postInventoryDocumentInTransaction(
               });
             }
 
-            // Validate PR receipt linkage (if requested on document/line) BEFORE persisting segments
-            const prLinkResolution = await resolveValidatedPrReceiptLinkInTx({
+            // Validate SAP MM PO & PR receipt linkage BEFORE persisting segments
+            const poLinkResolution = await resolveValidatedPoReceiptLinkInTx({
               line,
+              part,
+              unit,
+              qty,
+              kg,
+            });
+            const effectivePrLineForCoil =
+              poLinkResolution?.requisitionLineId && !line.purchaseRequisitionLineId
+                ? { ...line, purchaseRequisitionLineId: poLinkResolution.requisitionLineId }
+                : line;
+            const prLinkResolution = await resolveValidatedPrReceiptLinkInTx({
+              line: effectivePrLineForCoil,
               part,
               unit,
               qty,
@@ -2594,6 +2667,31 @@ export async function postInventoryDocumentInTransaction(
                         : null,
                     isReversed: false,
                   },
+                });
+              }
+
+              if (poLinkResolution) {
+                const segPoConverted =
+                  segments.length === 1
+                    ? {
+                        creditedQtyMicro: poLinkResolution.creditedQtyMicro,
+                        creditedWeightKgMicro: poLinkResolution.creditedWeightKgMicro,
+                      }
+                    : convertQuantityBetweenUnits({
+                        qtyMicro: numberToMicroSafe(seg.weightKg),
+                        weightKgMicro: numberToMicroSafe(seg.weightKg),
+                        sourceUnitCode: unit.code,
+                        targetUnitCode: unit.code,
+                        part,
+                        prLine: null,
+                      });
+                await applyPurchaseOrderReceiptLinkInTx(tx, {
+                  resolution: poLinkResolution,
+                  inventoryDocumentId: dbDocument.id,
+                  inventoryDocumentLineId: dbLine.id,
+                  receiptDate: new Date(attemptDoc.documentDate || now.toISOString()),
+                  creditedQtyMicroOverride: segPoConverted.creditedQtyMicro,
+                  creditedWeightKgMicroOverride: segPoConverted.creditedWeightKgMicro,
                 });
               }
 
@@ -2740,10 +2838,25 @@ export async function postInventoryDocumentInTransaction(
             }
           }
 
-          // Validate PR receipt linkage BEFORE inserting dbLine / stock balance
+          // Validate SAP MM PO & PR receipt linkage BEFORE inserting dbLine / stock balance
+          const poLinkResolution6B = isReceiptDoc
+            ? await resolveValidatedPoReceiptLinkInTx({
+                line,
+                part,
+                unit,
+                qty,
+                kg,
+              })
+            : null;
+
+          const effectivePrLine6B =
+            poLinkResolution6B?.requisitionLineId && !line.purchaseRequisitionLineId
+              ? { ...line, purchaseRequisitionLineId: poLinkResolution6B.requisitionLineId }
+              : line;
+
           const prLinkResolution6B = isReceiptDoc
             ? await resolveValidatedPrReceiptLinkInTx({
-                line,
+                line: effectivePrLine6B,
                 part,
                 unit,
                 qty,
@@ -2800,6 +2913,15 @@ export async function postInventoryDocumentInTransaction(
                     : null,
                 isReversed: false,
               },
+            });
+          }
+
+          if (poLinkResolution6B) {
+            await applyPurchaseOrderReceiptLinkInTx(tx, {
+              resolution: poLinkResolution6B,
+              inventoryDocumentId: dbDocument.id,
+              inventoryDocumentLineId: dbLine.id,
+              receiptDate: new Date(attemptDoc.documentDate || now.toISOString()),
             });
           }
 
@@ -3630,6 +3752,11 @@ export async function postInventoryDocumentInTransaction(
               : `ثبت سند انبار ${dbDocument.documentNumber}`,
             auditAction: isReturnDoc ? 'PR_RETURN' : 'PR_RECEIPT_SYNC',
           });
+        }
+
+        // Reconcile SAP MM Purchase Orders (receivedQty, PO status) & real Supplier OTIF/Lead Time
+        if (touchedPoIds.size > 0) {
+          await syncPurchaseOrdersAndSupplierOtifInTx(tx, [...touchedPoIds], now);
         }
 
         const committedSnapshot: InventoryDocument = JSON.parse(

@@ -58,6 +58,14 @@ export interface ManufacturingOperation {
   carryoverDays?: number;
   isCarryover?: boolean;
   version?: number;
+  // Stage Input/Output Part Transformation (تغییر هویت قطعه بین عملیات‌ها؛ null = MO.partId)
+  inputPartId?: string | null;
+  inputPartCode?: string | null;
+  inputPartName?: string | null;
+  outputPartId?: string | null;
+  outputPartCode?: string | null;
+  outputPartName?: string | null;
+  transformationRatio?: number | null;
   lastActivityAt: string;
   createdAt: string;
 }

@@ -39,6 +39,8 @@ import { ErpProductionWorkbenchView } from '../production/ErpProductionWorkbench
 import { ProductionWorkflowDocumentationView } from './ProductionWorkflowDocumentationView';
 import { MachineCapacityTimelineView } from './MachineCapacityTimelineView';
 import { AdvancedPlanningSuiteView } from './AdvancedPlanningSuiteView';
+import { ProcurementModuleView } from '../procurement/ProcurementModuleView';
+import { ApprovalInboxView } from '../approvals/ApprovalInboxView';
 import { formatNumber, toPersianDigits } from '../../utils/formatters';
 import { formatToJalali } from '../../utils/jalali';
 import { PlanningModuleSkeleton } from '../ui/Skeleton';
@@ -69,7 +71,9 @@ export type PlanningSubTabKey =
   | 'recommendations'
   | 'orders'
   | 'approved_plans'
-  | 'advanced_suite';
+  | 'advanced_suite'
+  | 'procurement'
+  | 'approvals';
 
 interface ProductionPlanningModuleViewProps {
   parts: Part[];
@@ -621,8 +625,10 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
           onChange={id => handleSelectSubTab(id as PlanningSubTabKey)}
           tabs={[
             { id: 'mrp', label: 'نیازسنجی مواد (MRP)' },
+            { id: 'procurement', label: 'تدارکات و خرید (SAP MM)' },
+            { id: 'approvals', label: 'کارتابل تایید' },
             { id: 'daily_schedule', label: 'برنامه تولید (MPS)' },
-            { id: 'advanced_suite', label: 'پیش‌بینی، S&OP، SMED و تدارکات' },
+            { id: 'advanced_suite', label: 'پیش‌بینی، S&OP و SMED' },
             { id: 'erp_workbench', label: 'میز کار برنامه‌ریزی' },
             { id: 'capacity_planning', label: 'تقویم ظرفیت ماشین‌آلات' },
             { id: 'orders', label: 'سفارشات مشتریان', count: customerOrders.length },
@@ -637,6 +643,12 @@ export const ProductionPlanningModuleView: React.FC<ProductionPlanningModuleView
           {planToast}
         </FioriMessageStrip>
       )}
+
+      {/* Sub-Tab: SAP MM Purchasing & Procurement Workbench */}
+      {activeSubTab === 'procurement' && <ProcurementModuleView />}
+
+      {/* Sub-Tab: Configurable Approval Workflow Inbox & Rules */}
+      {activeSubTab === 'approvals' && <ApprovalInboxView />}
 
       {/* Sub-Tab: Advanced Planning Suite (PL-04..09, PL-13, PL-14) */}
       {activeSubTab === 'advanced_suite' && <AdvancedPlanningSuiteView />}

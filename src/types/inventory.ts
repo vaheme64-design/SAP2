@@ -207,6 +207,14 @@ export interface OperationStep {
   cuttingSideCutMm?: number | null;
   cuttingPiecesPerStrip?: number | null;
   cuttingNotes?: string;
+  // Stage Input/Output Part Transformation (تغییر هویت قطعه بین عملیات‌ها؛ null = MO.partId)
+  inputPartId?: string | null;
+  inputPartCode?: string | null;
+  inputPartName?: string | null;
+  outputPartId?: string | null;
+  outputPartCode?: string | null;
+  outputPartName?: string | null;
+  transformationRatio?: number | null;
 }
 
 export interface Routing {
@@ -635,6 +643,10 @@ export interface InventoryDocumentLine {
   prNumber?: string;
   prLineNumber?: number;
   allowPrOverReceipt?: boolean;
+  purchaseOrderId?: string;
+  purchaseOrderLineId?: string;
+  poNumber?: string;
+  allowPoOverReceipt?: boolean;
   returnOfDocumentLineId?: string;
   returnOfReceiptLinkId?: string;
   notes?: string;
@@ -679,6 +691,9 @@ export interface InventoryDocument {
   reversalOfDocumentNumber?: string;
   reversalDisposition?: ReversalPhysicalDisposition;
   allowPrOverReceipt?: boolean;
+  purchaseOrderId?: string;
+  poNumber?: string;
+  allowPoOverReceipt?: boolean;
   idempotencyKey?: string;
   documentFlowLinks?: DocumentFlowLink[];
   adjustmentReason?: string;

@@ -4983,8 +4983,30 @@ export async function submitCycleCount(payload: {
 
 export async function getProcurementOtifAndFlowKpi() {
   const prisma = getPlanningPrisma();
-  const [snap, dbPos, dbCycleCounts] = await Promise.all([
+  const [snap, mmPos, dbPos, dbCycleCounts] = await Promise.all([
     loadCoreErpSnapshot(prisma),
+    typeof prisma.purchaseOrder?.findMany === 'function'
+      ? prisma.purchaseOrder.findMany({
+          where: { status: { not: 'CANCELLED' } },
+          include: {
+            supplier: true,
+            requisition: { select: { id: true, prNumber: true } },
+            lines: {
+              where: { status: { not: 'CANCELLED' } },
+              include: {
+                part: { select: { id: true, partNumber: true, name: true } },
+                receiptLinks: { where: { isReversed: false }, orderBy: { receivedAt: 'desc' } },
+              },
+            },
+            vendorInvoices: {
+              include: {
+                threeWayMatches: true,
+              },
+            },
+          },
+          orderBy: { orderDate: 'desc' },
+        })
+      : Promise.resolve([]),
     typeof prisma.procurementOrderRecord?.findMany === 'function'
       ? prisma.procurementOrderRecord.findMany({ orderBy: { orderDate: 'desc' } })
       : Promise.resolve([]),
@@ -5013,61 +5035,131 @@ export async function getProcurementOtifAndFlowKpi() {
       };
     });
 
-  const purchaseOrders = ((dbPos || []) as any[]).map((p: any) => {
-    const orderedQty = round2(num(p.orderedQty));
-    const receivedQty = round2(num(p.receivedQty));
-    const invoicedQty = round2(num(p.invoicedQty));
-    const unitPriceToman = round2(num(p.unitPriceToman));
-    const invoicedUnitPriceToman = round2(num(p.invoicedUnitPriceToman));
+  const useRealMmPos = Array.isArray(mmPos) && mmPos.length > 0;
 
-    const threeWayStatus:
-      | 'PENDING_RECEIPT'
-      | 'PARTIAL_RECEIPT'
-      | 'MATCHED'
-      | 'PRICE_VARIANCE'
-      | 'QTY_VARIANCE' =
-      p.threeWayMatchStatus === 'MATCHED'
-        ? 'MATCHED'
-        : p.threeWayMatchStatus === 'PRICE_VARIANCE'
-          ? 'PRICE_VARIANCE'
-          : p.threeWayMatchStatus === 'QTY_VARIANCE'
-            ? 'QTY_VARIANCE'
-            : receivedQty > 0 && receivedQty < orderedQty
-              ? 'PARTIAL_RECEIPT'
-              : 'PENDING_RECEIPT';
+  const purchaseOrders = useRealMmPos
+    ? (mmPos as any[]).flatMap((po: any) => {
+        const invoices = po.vendorInvoices || [];
+        const allPaid = invoices.length > 0 && invoices.every((inv: any) => inv.status === 'PAID');
+        const allMatches = invoices.flatMap((inv: any) => inv.threeWayMatches || []);
+        const latestInvoice = invoices[0];
 
-    const paymentStatus: 'UNPAID' | 'SCHEDULED' | 'PAID' =
-      p.status === 'PAID'
-        ? 'PAID'
-        : threeWayStatus === 'MATCHED'
-          ? 'SCHEDULED'
-          : 'UNPAID';
+        return (po.lines || []).map((line: any) => {
+          const orderedQty = round2(num(line.orderedQty));
+          const receivedQty = round2(num(line.receivedQty));
+          const invoicedQty = round2(num(line.invoicedQty));
+          const unitPriceToman = round2(num(line.unitPriceToman));
+          const lineMatches = allMatches.filter((m: any) => m.purchaseOrderLineId === line.id);
+          const latestMatch = lineMatches[0];
+          const invoicedUnitPriceToman = latestMatch ? round2(num(latestMatch.invoicedUnitPriceToman)) : 0;
 
-    return {
-      id: p.id,
-      poNumber: p.poNumber,
-      prNumber: p.prNumber || undefined,
-      supplierCode: p.supplierCode,
-      supplierName: p.supplierName,
-      partId: p.partId || '',
-      partNumber: p.partNumber,
-      partName: p.partName,
-      orderedQty,
-      unitPriceToman,
-      promisedDateJalali: toJalaliStr(p.dueDate),
-      deliveredDateJalali: p.actualReceiptDate ? toJalaliStr(p.actualReceiptDate) : '—',
-      receivedQty,
-      invoicedQty,
-      invoicedUnitPriceToman,
-      invoiceNumber: p.invoiceNumber || undefined,
-      threeWayStatus,
-      paymentStatus,
-      totalAmountToman: Math.round(orderedQty * unitPriceToman),
-      orderDate: new Date(p.orderDate).toISOString(),
-      dueDate: new Date(p.dueDate).toISOString(),
-      actualReceiptDate: p.actualReceiptDate ? new Date(p.actualReceiptDate).toISOString() : undefined,
-    };
-  });
+          const threeWayStatus:
+            | 'PENDING_RECEIPT'
+            | 'PARTIAL_RECEIPT'
+            | 'MATCHED'
+            | 'PRICE_VARIANCE'
+            | 'QTY_VARIANCE' =
+            latestMatch?.matchStatus === 'MATCHED'
+              ? 'MATCHED'
+              : latestMatch?.matchStatus === 'PRICE_VARIANCE'
+                ? 'PRICE_VARIANCE'
+                : latestMatch?.matchStatus === 'QTY_VARIANCE' || latestMatch?.matchStatus === 'BOTH_VARIANCE'
+                  ? 'QTY_VARIANCE'
+                  : receivedQty > 0 && receivedQty < orderedQty
+                    ? 'PARTIAL_RECEIPT'
+                    : 'PENDING_RECEIPT';
+
+          const paymentStatus: 'UNPAID' | 'SCHEDULED' | 'PAID' = allPaid
+            ? 'PAID'
+            : threeWayStatus === 'MATCHED'
+              ? 'SCHEDULED'
+              : 'UNPAID';
+
+          const lastReceiptAt =
+            line.actualLastReceiptAt ||
+            (line.receiptLinks?.[0]?.receivedAt ? line.receiptLinks[0].receivedAt : null);
+
+          return {
+            id: po.id,
+            poNumber: po.poNumber,
+            prNumber: po.requisition?.prNumber || undefined,
+            supplierCode: po.supplier?.code || '',
+            supplierName: po.supplier?.name || '—',
+            partId: line.partId || '',
+            partNumber: line.part?.partNumber || '—',
+            partName: line.part?.name || '—',
+            orderedQty,
+            unitPriceToman,
+            promisedDateJalali: toJalaliStr(line.expectedDeliveryDate || po.expectedDeliveryDate),
+            deliveredDateJalali: lastReceiptAt ? toJalaliStr(lastReceiptAt) : '—',
+            receivedQty,
+            invoicedQty,
+            invoicedUnitPriceToman,
+            invoiceNumber: latestInvoice?.invoiceNumber || undefined,
+            threeWayStatus,
+            paymentStatus,
+            totalAmountToman: Math.round(num(line.lineTotalToman) || orderedQty * unitPriceToman),
+            orderDate: new Date(po.orderDate).toISOString(),
+            dueDate: new Date(line.expectedDeliveryDate || po.expectedDeliveryDate).toISOString(),
+            actualReceiptDate: lastReceiptAt ? new Date(lastReceiptAt).toISOString() : undefined,
+          };
+        });
+      })
+    : ((dbPos || []) as any[]).map((p: any) => {
+        const orderedQty = round2(num(p.orderedQty));
+        const receivedQty = round2(num(p.receivedQty));
+        const invoicedQty = round2(num(p.invoicedQty));
+        const unitPriceToman = round2(num(p.unitPriceToman));
+        const invoicedUnitPriceToman = round2(num(p.invoicedUnitPriceToman));
+
+        const threeWayStatus:
+          | 'PENDING_RECEIPT'
+          | 'PARTIAL_RECEIPT'
+          | 'MATCHED'
+          | 'PRICE_VARIANCE'
+          | 'QTY_VARIANCE' =
+          p.threeWayMatchStatus === 'MATCHED'
+            ? 'MATCHED'
+            : p.threeWayMatchStatus === 'PRICE_VARIANCE'
+              ? 'PRICE_VARIANCE'
+              : p.threeWayMatchStatus === 'QTY_VARIANCE'
+                ? 'QTY_VARIANCE'
+                : receivedQty > 0 && receivedQty < orderedQty
+                  ? 'PARTIAL_RECEIPT'
+                  : 'PENDING_RECEIPT';
+
+        const paymentStatus: 'UNPAID' | 'SCHEDULED' | 'PAID' =
+          p.status === 'PAID'
+            ? 'PAID'
+            : threeWayStatus === 'MATCHED'
+              ? 'SCHEDULED'
+              : 'UNPAID';
+
+        return {
+          id: p.id,
+          poNumber: p.poNumber,
+          prNumber: p.prNumber || undefined,
+          supplierCode: p.supplierCode,
+          supplierName: p.supplierName,
+          partId: p.partId || '',
+          partNumber: p.partNumber,
+          partName: p.partName,
+          orderedQty,
+          unitPriceToman,
+          promisedDateJalali: toJalaliStr(p.dueDate),
+          deliveredDateJalali: p.actualReceiptDate ? toJalaliStr(p.actualReceiptDate) : '—',
+          receivedQty,
+          invoicedQty,
+          invoicedUnitPriceToman,
+          invoiceNumber: p.invoiceNumber || undefined,
+          threeWayStatus,
+          paymentStatus,
+          totalAmountToman: Math.round(orderedQty * unitPriceToman),
+          orderDate: new Date(p.orderDate).toISOString(),
+          dueDate: new Date(p.dueDate).toISOString(),
+          actualReceiptDate: p.actualReceiptDate ? new Date(p.actualReceiptDate).toISOString() : undefined,
+        };
+      });
 
   const unpaidCommitmentsToman = purchaseOrders
     .filter((po) => po.paymentStatus !== 'PAID')
@@ -5085,7 +5177,7 @@ export async function getProcurementOtifAndFlowKpi() {
   const supplierScorecards = Array.from(supplierGroup.values()).map((sup) => {
     const delivered = sup.pos.filter((p) => p.receivedQty > 0);
     const onTimeCount = delivered.filter(
-      (p) => p.actualReceiptDate && new Date(p.actualReceiptDate) <= new Date(p.dueDate),
+      (p) => p.actualReceiptDate && new Date(p.actualReceiptDate).getTime() <= new Date(p.dueDate).getTime() + 86400_000 - 1,
     ).length;
     const inFullCount = delivered.filter((p) => p.receivedQty >= p.orderedQty * 0.98).length;
     const onTimePct = delivered.length ? round1((onTimeCount / delivered.length) * 100) : null;
@@ -5107,10 +5199,10 @@ export async function getProcurementOtifAndFlowKpi() {
       ? round1(
           delivered.reduce((s, p) => {
             const end = p.actualReceiptDate ? new Date(p.actualReceiptDate) : new Date(p.dueDate);
-            return s + Math.max(1, (end.getTime() - new Date(p.orderDate).getTime()) / 86400_000);
+            return s + Math.max(0.5, (end.getTime() - new Date(p.orderDate).getTime()) / 86400_000);
           }, 0) / delivered.length,
         )
-      : promisedLeadTimeDays;
+      : null;
 
     return {
       supplierCode: sup.code,
@@ -5120,8 +5212,8 @@ export async function getProcurementOtifAndFlowKpi() {
       inFullPct,
       otifPct,
       promisedLeadTimeDays,
-      actualLeadTimeDays,
-      leadTimeDriftDays: round1(actualLeadTimeDays - promisedLeadTimeDays),
+      actualLeadTimeDays: actualLeadTimeDays ?? promisedLeadTimeDays,
+      leadTimeDriftDays: actualLeadTimeDays !== null ? round1(actualLeadTimeDays - promisedLeadTimeDays) : 0,
       linkedPartIds: Array.from(new Set(sup.pos.map((p) => p.partId).filter(Boolean))),
     };
   });
